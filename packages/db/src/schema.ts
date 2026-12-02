@@ -1,0 +1,262 @@
+/**
+ * Platform DB schema. Single SQLite (LibSQL) database, WAL mode.
+ * Append-only: content fields are never updated; only lifecycle fields
+ * (status, finished_at, output) change on the row written at start.
+ * See docs/probe-harness-architecture.md §3.
+ *
+ * Every fixed-vocabulary CHECK constraint is built from the enum lists
+ * in ./enums — extend the vocabulary there, never by editing literals
+ * inside this DDL.
+ */
+import {
+	ATTEMPT_STATUSES,
+	CHECK_STATUSES,
+	DEFINITION_KINDS,
+	GOLDEN_SET_STATUSES,
+	NOTE_KINDS,
+	REPORT_KINDS,
+	RUN_KINDS,
+	RUN_STATUSES,
+	STEP_STATUSES,
+	VERDICTS,
+	checkIn,
+} from "./enums";
+
+export const PLATFORM_SCHEMA_VERSION = 1;
+
+const TS = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+/** Also used by the additive migration for databases created before reports.
+ * One persistence model for every derived report (owner 2026-11-24): the
+ * report kind scopes the row — matrix_id for "matrix", run_id for
+ * "run_golden". */
+export const STABILITY_REPORTS_DDL = `
+CREATE TABLE IF NOT EXISTS stability_reports (
+  scope_id    TEXT PRIMARY KEY,
+  report_kind TEXT NOT NULL ${checkIn("report_kind", REPORT_KINDS)},
+  probe_id    TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  report_json TEXT NOT NULL CHECK (json_valid(report_json)),
+  fingerprint_inputs_json TEXT,
+  computed_at TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_stability_reports_probe ON stability_reports(probe_id);
+`;
+
+/** Owner decision §8.5 (24.11): acceptance is a SEPARATE append-only entity
+ * (reviewer/acceptedAt/rationale/smokeRunId/probeHash/dataset), not only the
+ * ui_smoke_accepted event. The launch gate reads the latest record for the
+ * probe_hash + dataset; the event stays as the audit trail. */
+export const ACCEPTANCE_DDL = `
+CREATE TABLE IF NOT EXISTS acceptance (
+  acceptance_id TEXT PRIMARY KEY,
+  probe_id      TEXT NOT NULL,
+  probe_hash    TEXT NOT NULL,
+  dataset_ref   TEXT NOT NULL,
+  smoke_run_id  TEXT NOT NULL REFERENCES runs(run_id),
+  reviewer      TEXT NOT NULL,
+  rationale     TEXT NOT NULL,
+  accepted_at   TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_acceptance_gate ON acceptance(probe_id, probe_hash, dataset_ref, accepted_at DESC);
+`;
+
+/** Created only by the migration: on pre-scope databases the column does not
+ * exist yet when PLATFORM_DDL runs, so this index cannot be part of it. */
+export const STABILITY_REPORTS_KIND_INDEX_DDL = `
+CREATE INDEX IF NOT EXISTS idx_stability_reports_kind ON stability_reports(report_kind);
+`;
+
+/** Write-through embedding vectors (owner WRITE-perf, 25.11.2026): the first
+ * report computation persists the vectors it paid for; recompute reuses them
+ * (no embedder call, deterministic reports). Keyed by embedder identity
+ * (model label + implementation source hash) and text hash — never shared
+ * across models. Additive: readers on pre-migration DBs simply miss. */
+export const EMBEDDING_CACHE_DDL = `
+CREATE TABLE IF NOT EXISTS embedding_cache (
+  embedder_key TEXT NOT NULL,
+  text_hash    TEXT NOT NULL,
+  vector_json  TEXT NOT NULL,
+  created_at   TEXT NOT NULL DEFAULT (${TS}),
+  PRIMARY KEY (embedder_key, text_hash)
+);
+`;
+
+export const PLATFORM_DDL = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS definitions (
+  hash         TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL ${checkIn("kind", DEFINITION_KINDS)},
+  id           TEXT NOT NULL,
+  version      TEXT NOT NULL,
+  content_json TEXT NOT NULL,
+  graph_json   TEXT,
+  created_at   TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_definitions_id ON definitions(id);
+
+CREATE TABLE IF NOT EXISTS runs (
+  run_id               TEXT PRIMARY KEY,
+  probe_hash           TEXT NOT NULL REFERENCES definitions(hash),
+  probe_id             TEXT NOT NULL,
+  kind                 TEXT NOT NULL ${checkIn("kind", RUN_KINDS)},
+  status               TEXT NOT NULL ${checkIn("status", RUN_STATUSES)},
+  dataset_ref          TEXT NOT NULL,
+  input_hash           TEXT NOT NULL,
+  matrix_id            TEXT,
+  variant_json         TEXT,
+  model_requested      TEXT,
+  resolved_policy_json TEXT NOT NULL,
+  stats_json           TEXT,
+  error                TEXT,
+  git_sha              TEXT,
+  workflow_execution_id TEXT,
+  resumed_from         TEXT,
+  replay_from_step     TEXT,
+  restart_claim_pid    INTEGER,
+  restart_claimed_at   TEXT,
+  restart_claim_token  TEXT,
+  started_at           TEXT NOT NULL DEFAULT (${TS}),
+  finished_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_runs_probe ON runs(probe_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_matrix ON runs(matrix_id);
+CREATE INDEX IF NOT EXISTS idx_runs_gate ON runs(probe_hash, kind, status);
+
+CREATE TABLE IF NOT EXISTS run_inputs (
+  run_id     TEXT PRIMARY KEY REFERENCES runs(run_id),
+  input_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS steps (
+  step_row_id       TEXT PRIMARY KEY,
+  run_id            TEXT NOT NULL REFERENCES runs(run_id),
+  step_id           TEXT NOT NULL,
+  step_type         TEXT NOT NULL,
+  name              TEXT,
+  parent_step_row_id TEXT,
+  status            TEXT NOT NULL ${checkIn("status", STEP_STATUSES)},
+  input_json        TEXT,
+  output_json       TEXT,
+  error             TEXT,
+  started_at        TEXT NOT NULL DEFAULT (${TS}),
+  finished_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  attempt_id       TEXT PRIMARY KEY,
+  run_id           TEXT NOT NULL REFERENCES runs(run_id),
+  step_row_id      TEXT REFERENCES steps(step_row_id),
+  stage            TEXT,
+  item_key         TEXT,
+  agent_name       TEXT,
+  model_requested  TEXT,
+  model_observed   TEXT,
+  provider_observed TEXT,
+  attempt_seq      INTEGER NOT NULL,
+  status           TEXT NOT NULL ${checkIn("status", ATTEMPT_STATUSES)},
+  input_json       TEXT,
+  prompt           TEXT,
+  model_messages   TEXT,
+  raw_output       TEXT,
+  parsed_output    TEXT,
+  finish_reason    TEXT,
+  error            TEXT,
+  error_details_json TEXT,
+  usage_json       TEXT,
+  started_at       TEXT NOT NULL DEFAULT (${TS}),
+  duration_ms      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_item ON attempts(run_id, stage, item_key);
+
+CREATE TABLE IF NOT EXISTS metrics (
+  run_id     TEXT NOT NULL REFERENCES runs(run_id),
+  name       TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  PRIMARY KEY (run_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  run_id     TEXT NOT NULL REFERENCES runs(run_id),
+  name       TEXT NOT NULL,
+  json       TEXT NOT NULL,
+  result_hash TEXT,
+  created_at TEXT NOT NULL DEFAULT (${TS}),
+  PRIMARY KEY (run_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS checks (
+  check_id     TEXT PRIMARY KEY,
+  run_id       TEXT NOT NULL REFERENCES runs(run_id),
+  name         TEXT NOT NULL,
+  status       TEXT NOT NULL ${checkIn("status", CHECK_STATUSES)},
+  details_json TEXT,
+  created_at   TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_checks_run ON checks(run_id);
+
+CREATE TABLE IF NOT EXISTS run_events (
+  event_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id       TEXT NOT NULL REFERENCES runs(run_id),
+  type         TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at   TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON run_events(run_id, event_id);
+
+-- Вывод рана: авто (метрики/дельта checks против предыдущего done-рана) и
+-- человеческий (гипотеза/решение на этапе ресерча). Цепочка выводов по
+-- probe id — рабочая память итераций (заменяет статичный INVARIANTS.md).
+CREATE TABLE IF NOT EXISTS run_notes (
+  note_id    TEXT PRIMARY KEY,
+  run_id     TEXT NOT NULL REFERENCES runs(run_id),
+  kind       TEXT NOT NULL ${checkIn("kind", NOTE_KINDS)},
+  text       TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_notes_run ON run_notes(run_id);
+
+CREATE TABLE IF NOT EXISTS verdicts (
+  verdict_id      TEXT PRIMARY KEY,
+  target_kind     TEXT NOT NULL,
+  target_key      TEXT NOT NULL,
+  run_id          TEXT REFERENCES runs(run_id),
+  verdict         TEXT NOT NULL ${checkIn("verdict", VERDICTS)},
+  candidate_json  TEXT,
+  correction_json TEXT,
+  rationale       TEXT,
+  created_at      TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_verdicts_target ON verdicts(target_kind, target_key);
+
+CREATE TABLE IF NOT EXISTS golden_sets (
+  golden_id   TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  version     INTEGER NOT NULL,
+  status      TEXT NOT NULL ${checkIn("status", GOLDEN_SET_STATUSES)},
+  created_at  TEXT NOT NULL DEFAULT (${TS}),
+  UNIQUE (name, version)
+);
+
+CREATE TABLE IF NOT EXISTS golden_items (
+  golden_id         TEXT NOT NULL REFERENCES golden_sets(golden_id),
+  item_key          TEXT NOT NULL,
+  payload_json      TEXT NOT NULL,
+  source_verdict_id TEXT REFERENCES verdicts(verdict_id),
+  PRIMARY KEY (golden_id, item_key)
+);
+
+-- Derived stability reports (matrix + run-vs-golden) are persisted by
+-- lifecycle hooks. The UIs read this table instead of recomputing embeddings
+-- during page loads.
+${STABILITY_REPORTS_DDL}
+
+-- Owner smoke acceptance (§8.5): the launch gate entity.
+${ACCEPTANCE_DDL}
+`;

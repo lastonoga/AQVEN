@@ -1,0 +1,155 @@
+---
+import "../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Faq1 } from "@/components/faq1";
+import { Feature101 } from "@/components/feature101";
+import { Footer2 } from "@/components/footer2";
+import { Hero206 } from "@/components/hero206";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import { CodeShowcase } from "@/components/landing/code-showcase";
+import { Providers } from "@/components/landing/provider-logos";
+import {
+	Comparison,
+	FAQS,
+	HomeCompare,
+	HomeProcess,
+	TrustStrip,
+} from "@/components/landing/sections";
+import {
+	AUTH,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+	REPO,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE = "AQVEN — Make AI workflows reliable before they hit production";
+const SITE_DESCRIPTION =
+	"A TypeScript toolkit and local Studio built on VoltAgent. Your coding agent runs small, fast tests on every LLM step; you inspect the results, approve what works, and ship the exact same code.";
+const LICENSE = `${REPO}/blob/main/LICENSE`;
+
+const release = await latestRelease;
+
+const startButtons = {
+	primary: { text: "Get started", url: QUICKSTART },
+	secondary: { text: "GitHub", url: REPO },
+};
+
+const siteUrl = new URL("/", Astro.site).href;
+const organizationId = `${siteUrl}#organization`;
+const softwareId = `${siteUrl}#software`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "Organization",
+			"@id": organizationId,
+			name: "AQVEN",
+			url: siteUrl,
+			logo: new URL("/logo.png", siteUrl).href,
+			sameAs: [REPO],
+		},
+		{
+			"@type": "WebSite",
+			"@id": `${siteUrl}#website`,
+			name: "AQVEN",
+			url: siteUrl,
+			description: SITE_DESCRIPTION,
+			inLanguage: "en",
+			publisher: { "@id": organizationId },
+		},
+		{
+			"@type": "SoftwareApplication",
+			"@id": softwareId,
+			name: "AQVEN",
+			description: SITE_DESCRIPTION,
+			applicationCategory: "DeveloperApplication",
+			softwareRequirements: "Node.js 20.19+",
+			url: siteUrl,
+			...(release === null ? {} : { softwareVersion: release.version }),
+			offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+			license: LICENSE,
+			publisher: { "@id": organizationId },
+		},
+		{
+			"@type": "SoftwareSourceCode",
+			"@id": `${siteUrl}#source`,
+			name: "AQVEN",
+			codeRepository: REPO,
+			programmingLanguage: "TypeScript",
+			license: LICENSE,
+			targetProduct: { "@id": softwareId },
+		},
+		{
+			"@type": "FAQPage",
+			"@id": `${siteUrl}#faq`,
+			mainEntity: FAQS.map((faq) => ({
+				"@type": "Question",
+				name: faq.question,
+				acceptedAnswer: { "@type": "Answer", text: faq.answer },
+			})),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <SeoHead title={TITLE} description={SITE_DESCRIPTION} path="/" jsonLd={jsonLd} />
+  </head>
+  <body>
+    <Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+    <main>
+      <Hero206
+        badge="TypeScript · Built on VoltAgent · Local Studio"
+        heading="Make AI workflows reliable before they hit production."
+        description="Your coding agent tests every LLM step locally. You inspect results in Studio and ship the exact same code."
+        command="npm create @aqven@latest my-project"
+        buttons={startButtons}
+        image={{
+          sources: [{ type: "image/webp", srcSet: "/screenshots/crop-hero-run.webp" }],
+          src: "/screenshots/crop-hero-run.png",
+          srcSet: "/screenshots/crop-hero-run.png",
+          sizes: "(min-width: 1280px) 1152px, 100vw",
+          alt: "AQVEN Studio showing verified support ticket triage run with 10/10 Golden coverage, ARI 1.00 partition agreement, 5 incident clusters, and 2/2 contract checks",
+          width: 1500,
+          height: 1038,
+        }}
+        mockupUrl="127.0.0.1:4174/runs/d1ae29a3"
+      />
+
+      <TrustStrip />
+      <HomeCompare />
+      <CodeShowcase client:load />
+      <HomeProcess client:load />
+      <Feature101 />
+      <Comparison />
+      <Providers />
+      <Faq1 client:load items={FAQS} />
+
+      <Cta10
+        heading="Test your first AI step in 10 minutes."
+        description="Run free offline checks, test on 3 real items, and inspect everything in local Studio."
+        buttons={startButtons}
+      />
+    </main>
+
+    <Footer2
+      logo={FOOTER_LOGO}
+      description={FOOTER_DESCRIPTION}
+      sections={FOOTER_SECTIONS}
+      copyright={FOOTER_COPYRIGHT}
+      legalLinks={FOOTER_LEGAL}
+    />
+  </body>
+</html>

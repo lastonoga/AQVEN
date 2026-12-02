@@ -1,0 +1,294 @@
+/**
+ * Enum-domain presentation maps (tone + glyph + label, never color alone)
+ * and platform bucket derive-functions.
+ *
+ * Source of truth for the vocabularies: @aqven/db/enums (owner rule
+ * 2026-11-21). Maps transferred from the approved mockup
+ * docs/ui-review/mockups/index.html (DOMAINS / ariBucket / ariWord / ariTone /
+ * ratioTone, read 24.11.2026); buckets per redesign-spec §2.
+ * Unknown value → neutral badge with the raw value (isOneOf), never dropped.
+ *
+ * `icon` carries the lucide-react icon name per component-architecture §5;
+ * the glyph is kept as data for parity with the mockup. Rendering lives in
+ * components (StatusBadge), not here.
+ */
+import {
+	ATTEMPT_STATUSES,
+	CHECK_STATUSES,
+	GOLDEN_SET_STATUSES,
+	PARTITION_REPORT_STATUSES,
+	RUN_KINDS,
+	RUN_STATUSES,
+	STABILITY_REPORT_STATES,
+	STEP_STATUSES,
+	VERDICTS,
+	isOneOf,
+} from "@aqven/db/enums";
+import type { Tone } from "@aqven/shared";
+import { GLOSSARY } from "./glossary";
+
+export type StatusDomain =
+	| "run"
+	| "runKind"
+	| "step"
+	| "attempt"
+	| "check"
+	| "report"
+	| "partition"
+	| "verdict"
+	| "goldenSet";
+
+export type StatusMeta = {
+	tone: Tone;
+	glyph: string;
+	/** lucide-react icon name (component-architecture §5). */
+	icon: string;
+	label: string;
+	/** live-dot instead of a static glyph (running/evaluating). */
+	live?: boolean;
+	/** outline badge variant (fresh report). */
+	outline?: boolean;
+	tip?: string;
+};
+
+/* Lifecycle domains — keyed by the enum lists, exhaustiveness checked by TS. */
+
+const RUN_STATUS: Record<(typeof RUN_STATUSES)[number], StatusMeta> = {
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Running",
+	},
+	evaluating: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Evaluating",
+	},
+	done: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "Done" },
+	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
+	aborted: { tone: "error", glyph: "×", icon: "Ban", label: "Aborted" },
+};
+
+const RUN_KIND: Record<(typeof RUN_KINDS)[number], StatusMeta> = {
+	smoke: {
+		tone: "warning",
+		glyph: "⚗",
+		icon: "FlaskConical",
+		label: "Smoke",
+	},
+	full: { tone: "neutral", glyph: "▦", icon: "Layers", label: "Full" },
+};
+
+const STEP_STATUS: Record<(typeof STEP_STATUSES)[number], StatusMeta> = {
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Running",
+	},
+	success: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "Success",
+	},
+	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
+	skipped: { tone: "neutral", glyph: "–", icon: "Minus", label: "Skipped" },
+};
+
+const ATTEMPT_STATUS: Record<(typeof ATTEMPT_STATUSES)[number], StatusMeta> = {
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Running",
+	},
+	ok: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "OK" },
+	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
+	retried: { tone: "warning", glyph: "↻", icon: "RotateCw", label: "Retried" },
+};
+
+const CHECK_STATUS: Record<(typeof CHECK_STATUSES)[number], StatusMeta> = {
+	passed: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "Passed" },
+	failed: { tone: "error", glyph: "×", icon: "CircleX", label: "Failed" },
+	skipped: { tone: "neutral", glyph: "–", icon: "Minus", label: "Skipped" },
+};
+
+const REPORT_STATE: Record<
+	(typeof STABILITY_REPORT_STATES)[number],
+	StatusMeta
+> = {
+	fresh: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		outline: true,
+		label: "Fresh",
+		tip: GLOSSARY.fresh.tip,
+	},
+	stale: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "Stale",
+		tip: GLOSSARY.stale.tip,
+	},
+	not_computed: {
+		tone: "neutral",
+		glyph: "○",
+		icon: "CircleDashed",
+		label: "Not computed",
+		tip: GLOSSARY.notComputed.tip,
+	},
+};
+
+const PARTITION_STATUS: Record<
+	(typeof PARTITION_REPORT_STATUSES)[number],
+	StatusMeta
+> = {
+	ok: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "ok" },
+	not_applicable: { tone: "neutral", glyph: "–", icon: "Minus", label: "n/a" },
+	measurement_error: {
+		tone: "error",
+		glyph: "×",
+		icon: "CircleX",
+		label: "measurement error",
+	},
+};
+
+const VERDICT: Record<(typeof VERDICTS)[number], StatusMeta> = {
+	keep: { tone: "success", glyph: "✓", icon: "Check", label: "keep" },
+	drop: { tone: "neutral", glyph: "–", icon: "Minus", label: "drop" },
+	fix: { tone: "warning", glyph: "!", icon: "Wrench", label: "fix" },
+};
+
+const GOLDEN_SET: Record<(typeof GOLDEN_SET_STATUSES)[number], StatusMeta> = {
+	draft: { tone: "neutral", glyph: "○", icon: "Circle", label: "draft" },
+	approved: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "approved",
+	},
+};
+
+export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
+	run: RUN_STATUS,
+	runKind: RUN_KIND,
+	step: STEP_STATUS,
+	attempt: ATTEMPT_STATUS,
+	check: CHECK_STATUS,
+	report: REPORT_STATE,
+	partition: PARTITION_STATUS,
+	verdict: VERDICT,
+	goldenSet: GOLDEN_SET,
+};
+
+/** Enum list per domain — the guard source for unknown values. */
+export const DOMAIN_ENUMS: Record<StatusDomain, readonly string[]> = {
+	run: RUN_STATUSES,
+	runKind: RUN_KINDS,
+	step: STEP_STATUSES,
+	attempt: ATTEMPT_STATUSES,
+	check: CHECK_STATUSES,
+	report: STABILITY_REPORT_STATES,
+	partition: PARTITION_REPORT_STATUSES,
+	verdict: VERDICTS,
+	goldenSet: GOLDEN_SET_STATUSES,
+};
+
+/**
+ * Resolve presentation for a domain value. Unknown → neutral + raw value
+ * + explanatory tip (never silently dropped).
+ */
+export function statusMeta(domain: StatusDomain, value: string): StatusMeta {
+	const list = DOMAIN_ENUMS[domain];
+	if (isOneOf(list, value)) {
+		const meta = DOMAINS[domain][value];
+		if (meta) return meta;
+	}
+	return {
+		tone: "neutral",
+		glyph: "?",
+		icon: "CircleHelp",
+		label: value,
+		tip: `Unknown value in domain ${domain}`,
+	};
+}
+
+/* ---------- llm_retry class presentation (R74) ---------- */
+
+/** Presentation labels for persisted llm_retry classes. Vocabulary source:
+ *  ErrorClass in @aqven/core/errors.ts (type-only there; studio has no
+ *  core dependency). The repairable classes (patterns/inference.ts repair
+ *  loop) get a human label + warning tone; every other or unknown value
+ *  renders as a neutral badge with the RAW value (owner rule 2026-11-21),
+ *  never dropped. The persisted entry.repair flag — not this map — decides
+ *  whether an event is a repair round. */
+const REPAIR_CLASS_LABEL: Record<string, string> = {
+	schema_validation: "schema repair",
+	parse: "parse repair",
+};
+
+export function retryClassMeta(value: string): { label: string; tone: Tone } {
+	const label = REPAIR_CLASS_LABEL[value];
+	return label ? { label, tone: "warning" } : { label: value, tone: "neutral" };
+}
+
+/* ---------- platform buckets (redesign-spec §2, mockup as-is) ---------- */
+
+/** Heatmap bucket index b0…b6: <0, <0.3, <0.65, <0.8, <0.9, <0.95, ≥0.95. */
+export function ariBucket(v: number): 0 | 1 | 2 | 3 | 4 | 5 | 6 {
+	if (v < 0) return 0;
+	if (v < 0.3) return 1;
+	if (v < 0.65) return 2;
+	if (v < 0.8) return 3;
+	if (v < 0.9) return 4;
+	if (v < 0.95) return 5;
+	return 6;
+}
+
+export function ariWord(v: number): string {
+	if (v < 0) return "worse than random";
+	if (v < 0.3) return "as random";
+	if (v < 0.65) return "weak";
+	if (v < 0.9) return "moderate";
+	if (v < 0.95) return "near-identical";
+	return "identical";
+}
+
+export function ariTone(v: number): Tone {
+	if (v < 0.65) return "error";
+	if (v < 0.9) return "warning";
+	return "success";
+}
+
+export function ratioTone(r: number): Tone {
+	if (r >= 0.95) return "success";
+	if (r >= 0.8) return "warning";
+	return "error";
+}
+
+/** AriMeter axis: fill from the zero (chance) line, left for negative ARI. */
+export const ARI_METER_RANGE = { lo: -0.2, hi: 1 } as const;
+
+/** Heatmap legend words per bucket (legend in words, R10/G8). */
+export const ARI_BUCKET_LEGEND: {
+	bucket: number;
+	upTo: number | null;
+	word: string;
+}[] = [
+	{ bucket: 0, upTo: 0, word: "worse than random" },
+	{ bucket: 1, upTo: 0.3, word: "as random" },
+	{ bucket: 2, upTo: 0.65, word: "weak" },
+	{ bucket: 3, upTo: 0.8, word: "moderate" },
+	{ bucket: 4, upTo: 0.9, word: "moderate" },
+	{ bucket: 5, upTo: 0.95, word: "near-identical" },
+	{ bucket: 6, upTo: null, word: "identical" },
+];

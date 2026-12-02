@@ -1,0 +1,35 @@
+{
+	"name": "aqven-project",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"aqven": "PROBE_DIR=./probes aqven",
+		"mcp": "PROBE_DIR=./probes aqven mcp",
+		"validate": "PROBE_DIR=./probes aqven probe validate example.classify",
+		"test:probe": "PROBE_DIR=./probes aqven probe test example.classify --dataset ./datasets/example.json",
+		"smoke": "PROBE_DIR=./probes aqven run example.classify --dataset ./datasets/example.json --smoke 3",
+		"studio": "PROBE_DIR=./probes aqven studio",
+		"ui": "PROBE_DIR=./probes aqven ui",
+		"skills:sync": "aqven-skills sync .",
+		"typecheck": "tsc --noEmit"
+	},
+	"dependencies": {
+		"@aqven/harness": "^0.1.0",
+		"@aqven/matching": "^0.1.0",
+		"@aqven/patterns": "^0.1.0",
+		"@aqven/runtime": "^0.1.0",
+		"@openrouter/ai-sdk-provider": "^2.9.1",
+		"@voltagent/core": "^2.11.1",
+		"remeda": "^2.62.2",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"@types/node": "^22.10.5",
+		"tsx": "^4.19.2",
+		"typescript": "^5.7.3"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	}
+}

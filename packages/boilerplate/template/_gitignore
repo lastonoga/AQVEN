@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.aqven/
+.env
+.env.local
+*.tsbuildinfo
+.DS_Store

@@ -1,0 +1,634 @@
+/**
+ * Hono JSON API routes (Phase B, backend-gaps P1). Every response is a
+ * @aqven/shared contract type built from REAL persisted data — reads
+ * never call the embedder and never launch runs. Write paths open their own
+ * short-lived write connections: POST /api/probes/:id/accept (Phase C, §8.5
+ * acceptance entity) and POST /api/recompute (+ the scoped matrix/run-golden
+ * aliases, gap #13 — real persisted-report recompute, embedder gated).
+ * Enum filters validate against @aqven/db domains; unknown values are
+ * a 400, never silently dropped.
+ */
+import { RUN_KINDS, RUN_STATUSES, isOneOf } from "@aqven/db";
+import type {
+	CompareResult,
+	DatasetDetail,
+	DatasetSummary,
+	GoldenBinding,
+	OverviewData,
+	Paginated,
+	ProbeDefinition,
+	ProbeDetail,
+	ProbeVersion,
+	RunDetail,
+	RunGoldenReport,
+	RunSummary,
+	StabilityReport,
+} from "@aqven/shared";
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import type { RecomputeExecutor } from "../recompute-executor";
+import { acceptanceOf, recordAcceptanceViaApi } from "./acceptance";
+import { compareOf } from "./compare";
+import type { ApiContext } from "./context";
+import { runControlStatuses, settleOrphanedRuns } from "./control";
+import { datasetCatalog, datasetDetailOf, filterDatasets } from "./datasets";
+import { probeDefinitionOf } from "./definition";
+import { goldenBindingOf } from "./golden";
+import { goldenSetOf } from "./golden-set";
+import {
+	type RunRecord,
+	loadRunIndex,
+	paginate,
+	toRunSummary,
+} from "./journal";
+import { launchRunViaApi, launchStabilizeViaApi } from "./launch";
+import { stabilityReportOf } from "./matrix";
+import { probeDetailOf, probeSummariesOf, probeVersionsOf } from "./probes";
+import { recomputeReportViaApi } from "./recompute";
+import {
+	type RunAction,
+	approveGoldenSetViaApi,
+	runActionViaApi,
+} from "./run-actions";
+import {
+	attemptIoOf,
+	readRunGoldenView,
+	runDetailOf,
+	runInputOf,
+	runResultOf,
+	stepIoOf,
+} from "./runs";
+import { versionDiffOf } from "./versions";
+
+export class ApiError extends Error {
+	constructor(
+		public readonly status: 400 | 403 | 404 | 409 | 500,
+		message: string,
+		public readonly extra?: Record<string, unknown>,
+	) {
+		super(message);
+		this.name = "ApiError";
+	}
+}
+
+const STUDIO_DEV_ORIGINS = [
+	"http://localhost:5199",
+	"http://127.0.0.1:5199",
+	"http://localhost:5173",
+	"http://127.0.0.1:5173",
+	"http://localhost:5200",
+	"http://127.0.0.1:5200",
+];
+
+export function studioOrigins(): string[] {
+	const extra = (process.env.STUDIO_ORIGINS ?? "")
+		.split(",")
+		.map((origin) => origin.trim())
+		.filter(Boolean);
+	return [...STUDIO_DEV_ORIGINS, ...extra];
+}
+
+function intParam(
+	value: string | undefined,
+	fallback: number,
+	name: string,
+): number {
+	if (value === undefined) return fallback;
+	const parsed = Number(value);
+	if (!Number.isInteger(parsed) || parsed < 1) {
+		throw new ApiError(400, `${name} must be a positive integer`);
+	}
+	return parsed;
+}
+
+function resolveRun(index: RunRecord[], id: string): RunRecord {
+	const exact = index.find((run) => run.id === id);
+	if (exact) return exact;
+	const matches = index.filter((run) => run.id.startsWith(id));
+	if (matches.length === 1) return matches[0] as RunRecord;
+	if (matches.length > 1) {
+		throw new ApiError(
+			400,
+			`Run prefix "${id}" is ambiguous (${matches.length} matches)`,
+		);
+	}
+	throw new ApiError(404, `Run "${id}" not found`);
+}
+
+function runFilters(url: URL): {
+	statuses: string[] | undefined;
+	kind: string | undefined;
+	q: string | undefined;
+	regressionsOnly: boolean;
+	sort: "started" | "quality";
+} {
+	const statusRaw = url.searchParams.get("status");
+	let statuses: string[] | undefined;
+	if (statusRaw) {
+		statuses = statusRaw.split(",").filter(Boolean);
+		for (const status of statuses) {
+			if (!isOneOf(RUN_STATUSES, status)) {
+				throw new ApiError(
+					400,
+					`Unknown run status "${status}" (domain: ${RUN_STATUSES.join(", ")})`,
+				);
+			}
+		}
+	}
+	const kind = url.searchParams.get("kind") ?? undefined;
+	if (kind !== undefined && !isOneOf(RUN_KINDS, kind)) {
+		throw new ApiError(
+			400,
+			`Unknown run kind "${kind}" (domain: ${RUN_KINDS.join(", ")})`,
+		);
+	}
+	const sortRaw = url.searchParams.get("sort") ?? "started";
+	if (sortRaw !== "started" && sortRaw !== "quality") {
+		throw new ApiError(400, `sort must be "started" or "quality"`);
+	}
+	return {
+		statuses,
+		kind,
+		q: url.searchParams.get("q") ?? undefined,
+		regressionsOnly: ["true", "1"].includes(
+			url.searchParams.get("regressionsOnly") ?? "",
+		),
+		sort: sortRaw,
+	};
+}
+
+/** Platform quality target (the KPI meter threshold): a run below 95%
+ *  coverage is a regression candidate (Phase A filter convention). */
+const COVERAGE_TARGET = 0.95;
+
+function filterRuns(
+	runs: RunRecord[],
+	filters: ReturnType<typeof runFilters>,
+): RunRecord[] {
+	let out = runs;
+	if (filters.statuses) {
+		out = out.filter((run) => filters.statuses?.includes(run.status));
+	}
+	if (filters.kind) out = out.filter((run) => run.kind === filters.kind);
+	if (filters.q) {
+		const q = filters.q.toLowerCase();
+		out = out.filter(
+			(run) =>
+				run.id.toLowerCase().includes(q) ||
+				run.id.slice(0, 8).toLowerCase().includes(q),
+		);
+	}
+	if (filters.regressionsOnly) {
+		out = out.filter(
+			(run) =>
+				run.coverage != null &&
+				run.coverage.matched < run.coverage.total * COVERAGE_TARGET,
+		);
+	}
+	if (filters.sort === "quality") {
+		out = [...out].sort((a, b) => {
+			const ra =
+				a.coverage && a.coverage.total > 0
+					? a.coverage.matched / a.coverage.total
+					: -1;
+			const rb =
+				b.coverage && b.coverage.total > 0
+					? b.coverage.matched / b.coverage.total
+					: -1;
+			return rb - ra || Date.parse(b.startedAt) - Date.parse(a.startedAt);
+		});
+	}
+	return out;
+}
+
+export function createApiApp(
+	ctx: ApiContext,
+	options?: { recomputeExecutor?: RecomputeExecutor },
+): Hono {
+	const app = new Hono();
+	const recomputeExecutor = options?.recomputeExecutor;
+	const origins = studioOrigins();
+	app.use(
+		"/api/*",
+		cors({
+			origin: (origin) => (origins.includes(origin) ? origin : null),
+			// POST: acceptance (§8.5) + recompute (gap #13) write paths only.
+			allowMethods: ["GET", "POST", "OPTIONS"],
+		}),
+	);
+
+	app.onError((error, c) => {
+		if (error instanceof ApiError) {
+			return c.json(
+				{ error: error.message, ...(error.extra ?? {}) },
+				error.status,
+			);
+		}
+		console.error("[api] unhandled error:", error);
+		return c.json({ error: error.message || String(error) }, 500);
+	});
+	app.notFound((c) =>
+		c.json({ error: `No such API route: ${c.req.path}` }, 404),
+	);
+
+	app.get("/api/health", (c) =>
+		c.json({
+			ok: true,
+			readOnly: true,
+			probeDir: ctx.probeDir,
+			probes: [...ctx.probes.keys()].sort(),
+			probeErrors: ctx.probeErrors,
+			dbUrl: ctx.dbUrl,
+		}),
+	);
+
+	app.get("/api/overview", async (c) => {
+		const url = new URL(c.req.url);
+		const page = intParam(url.searchParams.get("page") ?? undefined, 1, "page");
+		const perPage = intParam(
+			url.searchParams.get("perPage") ?? undefined,
+			10,
+			"perPage",
+		);
+		const datasetsLimit = intParam(
+			url.searchParams.get("datasetsLimit") ?? undefined,
+			5,
+			"datasetsLimit",
+		);
+		const index = await loadRunIndex(ctx.client);
+		const probes = await probeSummariesOf(ctx, index);
+		const filters = runFilters(url);
+		const runs = filterRuns(index, filters);
+		const datasets = await datasetCatalog(ctx.client);
+		const overview: OverviewData = {
+			attention: {
+				regressions: probes.filter((probe) => probe.regression).length,
+				staleReports: probes.filter((probe) => probe.stale).length,
+				errorProbes: probes.filter(
+					(probe) => probe.latestRun?.status === "error",
+				).length,
+			},
+			probes,
+			runs: paginate(runs.map(toRunSummary), page, perPage),
+			datasets: {
+				items: datasets.slice(0, datasetsLimit),
+				total: datasets.length,
+			},
+		};
+		return c.json(overview);
+	});
+
+	app.get("/api/probes/:id", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const detail = await probeDetailOf(ctx, c.req.param("id"), index);
+		if (!detail)
+			throw new ApiError(404, `Probe "${c.req.param("id")}" not found`);
+		return c.json(detail satisfies ProbeDetail);
+	});
+
+	app.get("/api/probes/:id/runs", async (c) => {
+		const url = new URL(c.req.url);
+		const page = intParam(url.searchParams.get("page") ?? undefined, 1, "page");
+		const perPage = intParam(
+			url.searchParams.get("perPage") ?? undefined,
+			10,
+			"perPage",
+		);
+		const probeId = c.req.param("id");
+		const index = await loadRunIndex(ctx.client);
+		const probeRuns = index.filter((run) => run.probeId === probeId);
+		if (probeRuns.length === 0 && !ctx.probes.has(probeId)) {
+			throw new ApiError(404, `Probe "${probeId}" not found`);
+		}
+		const filtered = filterRuns(probeRuns, runFilters(url));
+		const result: Paginated<RunSummary> = paginate(
+			filtered.map(toRunSummary),
+			page,
+			perPage,
+		);
+		return c.json(result);
+	});
+
+	app.get("/api/probes/:id/definition", async (c) => {
+		const definition = await probeDefinitionOf(ctx, c.req.param("id"));
+		if (!definition) {
+			throw new ApiError(404, `Probe "${c.req.param("id")}" not found`);
+		}
+		return c.json(definition satisfies ProbeDefinition);
+	});
+
+	app.get("/api/probes/:id/versions", async (c) => {
+		const versions = await probeVersionsOf(ctx.client, c.req.param("id"));
+		if (versions.length === 0) {
+			throw new ApiError(
+				404,
+				`No definitions for probe "${c.req.param("id")}"`,
+			);
+		}
+		return c.json(versions satisfies ProbeVersion[]);
+	});
+
+	app.get("/api/probes/:id/versions/:hash/diff", async (c) => {
+		const probeId = c.req.param("id");
+		const hash = c.req.param("hash");
+		const diff = await versionDiffOf(ctx, probeId, hash);
+		if (!diff) {
+			throw new ApiError(
+				404,
+				`No definition snapshot for probe "${probeId}" hash "${hash}"`,
+			);
+		}
+		return c.json(diff);
+	});
+
+	app.get("/api/probes/:id/golden", async (c) => {
+		const binding = await goldenBindingOf(ctx, c.req.param("id"));
+		return c.json(binding satisfies GoldenBinding);
+	});
+
+	app.get("/api/probes/:id/golden-set", async (c) => {
+		const set = await goldenSetOf(ctx, c.req.param("id"));
+		if (!set) {
+			throw new ApiError(404, `Probe "${c.req.param("id")}" not found`);
+		}
+		return c.json(set);
+	});
+
+	// Owner acceptance entity (Phase C, §8.5): gate state read + the API's
+	// only write path (short-lived write connection inside the handler).
+	app.get("/api/probes/:id/acceptance", async (c) => {
+		const view = await acceptanceOf(ctx, c.req.param("id"), new URL(c.req.url));
+		return c.json(view);
+	});
+
+	app.post("/api/probes/:id/accept", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(400, "accept requires a JSON body");
+		}
+		const record = await recordAcceptanceViaApi(ctx, c.req.param("id"), {
+			dataset: typeof body.dataset === "string" ? body.dataset : undefined,
+			smokeRunId:
+				typeof body.smokeRunId === "string" ? body.smokeRunId : undefined,
+			probeHash:
+				typeof body.probeHash === "string" ? body.probeHash : undefined,
+			reviewer: body.reviewer,
+			rationale: body.rationale,
+		});
+		return c.json(record, 201);
+	});
+
+	// Launch JSON contracts (gap #14, §8.5): validation 400s; smoke + owner
+	// acceptance gates return 403 + disabledReason BEFORE any spawn. The API
+	// never writes acceptance and never bypasses the owner-acceptance rule.
+	app.post("/api/probes/:id/run", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(
+				400,
+				"run launch requires a JSON body (RunConfigOptions)",
+			);
+		}
+		const result = await launchRunViaApi(ctx, c.req.param("id"), body);
+		return c.json(result, 202);
+	});
+
+	app.post("/api/probes/:id/stabilize", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(
+				400,
+				"stabilize launch requires a JSON body (MatrixConfigOptions)",
+			);
+		}
+		const result = await launchStabilizeViaApi(ctx, c.req.param("id"), body);
+		return c.json(result, 202);
+	});
+
+	// Recompute action (gap #13, R49): real persisted-report recompute through
+	// the CLI derive paths — no new runs; embedder gated; one per scope (409).
+	// The heavy derive runs through the executor (worker_threads in the live
+	// server, owner @96) so the API event loop stays free during the compute.
+	app.post("/api/recompute", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(
+				400,
+				"recompute requires a JSON body {reportKind, id}",
+			);
+		}
+		const result = await recomputeReportViaApi(
+			ctx,
+			body.reportKind,
+			body.id,
+			recomputeExecutor,
+		);
+		return c.json(result);
+	});
+
+	app.post("/api/matrix/:id/recompute", async (c) => {
+		const result = await recomputeReportViaApi(
+			ctx,
+			"matrix",
+			c.req.param("id"),
+			recomputeExecutor,
+		);
+		return c.json(result);
+	});
+
+	app.post("/api/runs/:id/golden/recompute", async (c) => {
+		const result = await recomputeReportViaApi(
+			ctx,
+			"run_golden",
+			c.req.param("id"),
+			recomputeExecutor,
+		);
+		return c.json(result);
+	});
+
+	app.get("/api/runs/:id", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const record = resolveRun(index, c.req.param("id"));
+		const detail = await runDetailOf(ctx, record);
+		return c.json(detail satisfies RunDetail);
+	});
+
+	// Lazy large-body endpoints (perf, owner @583): RunDetail carries {__blob}
+	// markers; the full step IO / attempt bodies / result / input load here on
+	// demand. Reads never launch runs and never call the embedder.
+	app.get("/api/runs/:id/steps/:stepId/io", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const record = resolveRun(index, c.req.param("id"));
+		const url = new URL(c.req.url);
+		const body = await stepIoOf(
+			ctx,
+			record,
+			c.req.param("stepId"),
+			url.searchParams.get("row") ?? undefined,
+		);
+		return c.json(body);
+	});
+
+	app.get("/api/runs/:id/attempts/:attemptId/io", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const record = resolveRun(index, c.req.param("id"));
+		const body = await attemptIoOf(ctx, record, c.req.param("attemptId"));
+		return c.json(body);
+	});
+
+	app.get("/api/runs/:id/result", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const record = resolveRun(index, c.req.param("id"));
+		return c.json(await runResultOf(ctx, record));
+	});
+
+	app.get("/api/runs/:id/input", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const record = resolveRun(index, c.req.param("id"));
+		return c.json(await runInputOf(ctx, record));
+	});
+
+	app.get("/api/runs/:id/golden", async (c) => {
+		const index = await loadRunIndex(ctx.client);
+		const record = resolveRun(index, c.req.param("id"));
+		const view = await readRunGoldenView(
+			ctx,
+			record.id,
+			record.probeId,
+			record.status,
+		);
+		if (view.kind === "not_computed") {
+			throw new ApiError(
+				404,
+				`run_golden report not computed for ${record.id}`,
+				{
+					state: "not_computed",
+				},
+			);
+		}
+		if (view.kind === "unavailable") {
+			throw new ApiError(404, view.message, {
+				state: "unavailable",
+				status: view.status,
+			});
+		}
+		return c.json(view.report satisfies RunGoldenReport);
+	});
+
+	app.get("/api/matrix/:id", async (c) => {
+		// Reconcile settle before assembly: a dead-owner rep reads as aborted
+		// (honest headline), never as a phantom running row.
+		await settleOrphanedRuns({
+			client: ctx.client,
+			dbUrl: ctx.dbUrl,
+			cwd: ctx.cwd,
+		});
+		const index = await loadRunIndex(ctx.client);
+		const report = await stabilityReportOf(ctx, c.req.param("id"), index);
+		if (!report)
+			throw new ApiError(404, `Matrix "${c.req.param("id")}" not found`);
+		return c.json(report satisfies StabilityReport);
+	});
+
+	app.get("/api/compare", async (c) => {
+		const url = new URL(c.req.url);
+		const a = url.searchParams.get("a");
+		const b = url.searchParams.get("b");
+		if (!a || !b)
+			throw new ApiError(400, "compare requires ?a=<run-id>&b=<run-id>");
+		const index = await loadRunIndex(ctx.client);
+		const result = await compareOf(ctx, a, b, index);
+		if (!result) throw new ApiError(404, `Run "${a}" or "${b}" not found`);
+		return c.json(result satisfies CompareResult);
+	});
+
+	// Ownership/alive evidence for in-progress runs (gap #15) — the honest
+	// data behind a disabled «Stop all». The reconcile settle runs FIRST:
+	// provably dead-owner runs become aborted («process died») instead of
+	// staying running forever; live-owner runs are never touched.
+	app.get("/api/control/runs", async (c) => {
+		await settleOrphanedRuns({
+			client: ctx.client,
+			dbUrl: ctx.dbUrl,
+			cwd: ctx.cwd,
+		});
+		const statuses = await runControlStatuses(ctx, ctx.cwd);
+		return c.json(statuses);
+	});
+
+	// Run-control actions (gap #15): ownership/alive checked server-side; an
+	// external/orphaned run is refused with an honest disabledReason (409).
+	const RUN_ACTIONS: readonly RunAction[] = [
+		"stop",
+		"resume",
+		"replay",
+		"pause",
+		"unpause",
+	];
+	app.post("/api/runs/:id/:action", async (c) => {
+		const action = c.req.param("action");
+		if (!RUN_ACTIONS.includes(action as RunAction)) {
+			throw new ApiError(
+				404,
+				`Unknown run action "${action}" (domain: ${RUN_ACTIONS.join(", ")})`,
+			);
+		}
+		const body = (await c.req.json().catch(() => ({}))) as Record<
+			string,
+			unknown
+		>;
+		const result = await runActionViaApi(
+			ctx,
+			c.req.param("id"),
+			action as RunAction,
+			body ?? {},
+		);
+		return c.json(result);
+	});
+
+	// Golden-set approve (gap #17): journal set draft→approved (append-only).
+	app.post("/api/golden-sets/:id/approve", async (c) => {
+		const result = await approveGoldenSetViaApi(ctx, c.req.param("id"));
+		return c.json(result);
+	});
+
+	app.get("/api/datasets", async (c) => {
+		const url = new URL(c.req.url);
+		const page = intParam(url.searchParams.get("page") ?? undefined, 1, "page");
+		const perPage = intParam(
+			url.searchParams.get("perPage") ?? undefined,
+			10,
+			"perPage",
+		);
+		const catalog = await datasetCatalog(ctx.client);
+		const filtered = filterDatasets(catalog, {
+			q: url.searchParams.get("q") ?? undefined,
+			type: url.searchParams.get("type") ?? undefined,
+		});
+		const result: Paginated<DatasetSummary> = paginate(filtered, page, perPage);
+		return c.json(result);
+	});
+
+	app.get("/api/datasets/*", async (c) => {
+		const ref = decodeURIComponent(c.req.path.slice("/api/datasets/".length));
+		if (!ref) throw new ApiError(400, "dataset ref is required");
+		const index = await loadRunIndex(ctx.client);
+		const detail = await datasetDetailOf(ctx.client, ref, index);
+		if (!detail) throw new ApiError(404, `Dataset "${ref}" not found`);
+		return c.json(detail satisfies DatasetDetail);
+	});
+
+	return app;
+}

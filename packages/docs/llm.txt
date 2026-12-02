@@ -1,0 +1,618 @@
+@aqven/* — LLM guide (single-file library documentation)
+
+As-of: 2026-12-02. Sources: packages/{core,db,journal,matching,patterns,runtime,shared}/src, packages/harness/skills/probe-iteration/SKILL.md, packages/boilerplate/template.
+This single file is sufficient to write and iterate probes on the platform. Read it fully before your first probe.
+
+=====================================================================
+1. WHAT THIS IS
+=====================================================================
+
+A platform for iterative LLM-probe development on top of VoltAgent 2.11.1. A
+probe is a workflow (VoltAgent chain) + inferences (declarative LLM calls) +
+evaluation (checks/metrics) + optional stability/golden comparison. The
+platform journals every step and every LLM attempt (prompt, model_messages,
+raw/parsed output, observed model & provider, provider-reported cost, retries,
+fallbacks) and drives the loop: change → run → conclusion → change.
+
+Invariants:
+- Schema is the single source of truth: types are derived (z.infer), never
+  hand-written.
+- Smoke gate: a full run unlocks only after a done smoke with the same
+  probe_hash and dataset.
+- Append-only journal (.aqven/platform.db) + files as source of truth
+  (.aqven/runs/<probe>/<runId>.input.json|result.json and .steps/*.json).
+- probe_hash = contentHash of all .ts files in the probe folder — any edit
+  to a prompt/schema is a new version.
+
+=====================================================================
+2. PACKAGES (monorepo, scope @aqven/*)
+=====================================================================
+
+- @aqven/core — ALS scope (withScope/currentScope), concurrency/retry
+  policies, classifyError / PlatformError, contentHash, stableStringify.
+- @aqven/shared — shared wire/DTO contracts (StepRetryTraceEntry, etc.).
+- @aqven/matching — composable FieldMatcher / FieldExtractor algebra,
+  prepared embeddings (AiSdkEmbeddingAdapter / EmbeddingAdapterLike), and
+  mergeItems / buildMergeResult / mergeComponents / pickRepresentatives used
+  by andMerge and runtime stability.
+- @aqven/db — LibSQL client + platform schema (.aqven/platform.db).
+- @aqven/journal — Journal (append-only), createJournalHooks (including
+  onFallback → llm_fallback), golden store, compare, iteration notes.
+- @aqven/patterns — defineAgent, definePrompt, defineInference,
+  defineWorkflow, createWorkflowChain (andAgent, andForEach, andDivergent,
+  andMerge, andCriticLoop, andWorkflow, andTap, andMap, andGuardrail),
+  promptedEnum, allowedField, withCompleteness, exactCover, exactCoverCheck,
+  applyPartition, validators, dataset helpers.
+- @aqven/runtime — defineProbe, evaluateProbe, pass/fail/skip,
+  exactCoverCheck, defineAqvenConfig, createProbeRuntime, validateProbeDefinition,
+  runProbeSelfTest, stability/lifecycle, CLI, MCP stdio server, UI.
+
+Provider configuration (e.g. pinOpenRouter) lives at PROJECT level
+(agents/providers.ts or src/probes/_shared/providers.ts), NOT in the library.
+
+=====================================================================
+3. PROBE ANATOMY (folder probes/<name>/)
+=====================================================================
+
+aqven.config.ts (project root) — provider limits, AiSdkEmbeddingAdapter, workflow config
+agents/index.ts — shared defineAgent(...) + .with(...) declarations
+prompt.ts       — definePrompt: template + vars (checked via ExtractVariableNames)
+schema.ts       — zod schemas (source of truth), promptedEnum, types = z.infer
+inferences.ts   — 1-arg declarative defineInference(...) + .with(...) + validate
+input.ts        — domain dataset loading/adaptation helpers (called by probe only)
+workflow.ts     — defineWorkflow: input/result/config/inferences + build(deps, ctx); no I/O
+probe.ts        — defineProbe: prepareInput(DatasetRef→pure data) + workflow + stability + golden + evaluate
+
+3.1 Minimal probe (see packages/boilerplate/template for full scaffold)
+
+// schema.ts
+import { allowedField, nonBlankString, promptedEnum } from "@aqven/patterns";
+import { z } from "zod";
+
+export const categoryEnum = promptedEnum("category", [
+  { value: "primary", description: "Core record in main active group" },
+  { value: "secondary", description: "Supporting record outside primary group" },
+  { value: "archive", description: "Inactive or low-priority record" },
+]);
+
+export const decisionSchema = z.object({
+  itemId: allowedField("itemId").pipe(z.string()),
+  category: categoryEnum.schema,
+  label: nonBlankString,
+  tags: z.array(z.string()).min(1),
+}).strict();
+
+export const classifyInputSchema = z.object({
+  items: z.array(z.object({ id: z.string(), text: z.string(), tags: z.array(z.string()) })),
+});
+export const classifyOutputSchema = z.object({
+  decisions: z.array(decisionSchema),
+}).strict();
+export const configSchema = z.object({
+  labelThreshold: z.number().min(0).max(1).default(0.85),
+});
+export const resultSchema = z.object({
+  universe: z.array(z.string()),
+  records: z.array(decisionSchema),
+  labelThreshold: z.number(),
+});
+
+// agents/index.ts — defineAgent + .with()
+import { defineAgent } from "@aqven/patterns";
+import { pinOpenRouter } from "./providers"; // project helper, NOT library
+
+export const exampleAgent = defineAgent({
+  name: "example",
+  model: "deepseek/deepseek-v4.1-flash-1017", // accepts ModelRouterModelId or VoltAgent fallback array
+  instructions: "Classify each item. Structured output only.",
+  providerOptions: pinOpenRouter("deepinfra/fp8"),
+  callDefaults: { temperature: 0 },
+});
+export const exampleStrictAgent = exampleAgent.with({
+  name: "example-strict",
+  providerOptions: pinOpenRouter("deepinfra/fp8", { reasoningEffort: "low" }),
+});
+
+// prompt.ts — ExtractVariableNames<Template> verifies {{var}} keys at compile time
+import { definePrompt } from "@aqven/patterns";
+export const classifyPrompt = definePrompt({
+  template: "Classify every record in {{items}}.",
+  vars: { items: (input: z.infer<typeof classifyInputSchema>) => input.items },
+});
+
+// inferences.ts — 1-arg declarative defineInference (no ctx) + .with() + typed validate
+import { defineInference, withCompleteness } from "@aqven/patterns";
+export const classifyItems = defineInference({
+  agent: exampleAgent,
+  input: classifyInputSchema,   // infers I
+  prompt: classifyPrompt,       // or inline { template: "... {{items}}" } (auto-selects matching keys of I)
+  allowedSets: { itemId: (input) => input.items.map((item) => item.id) },
+  output: withCompleteness(classifyOutputSchema, {
+    universe: "itemId",
+    refs: (o) => o.decisions.map((d) => d.itemId),
+  }),
+  validate: ({ output, input }) =>
+    output.decisions.flatMap((d, idx) =>
+      d.tags.some((t) => t.trim().length === 0)
+        ? [{ path: ["decisions", idx, "tags"], message: `Blank tag for ${d.itemId}` }]
+        : [],
+    ),
+});
+export const classifyItemsStrict = classifyItems.with({ agent: exampleStrictAgent });
+
+3.2 Workflow (defineWorkflow — canonical form, PURE input, typed config)
+
+import { defineWorkflow } from "@aqven/patterns";
+export const exampleWorkflow = defineWorkflow({
+  id: "example.classify",
+  name: "Example Classify",
+  input: classifyInputSchema,   // pure prepared data, never a file reference
+  result: resultSchema,         // zod output schema
+  config: configSchema,         // parsed & defaulted from aqven.config.ts (with probes[id] overrides)
+  inferences: { classifyItems },// deps are inferred as InferenceDefinition<I, O>
+  build: (deps, { chain, config }) =>
+    chain.andAgent({
+      id: "classify",
+      inference: deps.classifyItems,
+      // input?: ({ data, initialInput, steps }) => ... (optional when Current extends I)
+      map: (llmOutput, { initialInput }) => ({
+        universe: initialInput.items.map((item) => item.id),
+        records: llmOutput.decisions,
+        labelThreshold: config.labelThreshold,
+      }),
+    }),
+});
+
+Rules:
+- id/name/input/result/config are declared ONCE at definition level; `deps` types
+  are inferred directly from `inferences` (no manual `interface *Deps`).
+- `build(deps, { chain, resources, config })` receives `resources`
+  (`embedder`, `cache`) and parsed `config` (must work on `{}` when no config file
+  is present; never use `.strict()` on `workflow.config` because `aqven.config.ts`
+  is project-wide).
+- For LLM calls inside a DAG, use `chain.andAgent({ id, inference, input?, map? })`
+  (or `andForEach({ id, items, map?, itemKey?, containment?, step })` for per-item
+  loops). Do NOT look for `andInference` (does not exist) and do NOT use
+  `@deprecated inferenceThenApply`.
+- Workflows NEVER do I/O or read dataset files; `prepareInput` lives on the probe.
+
+3.3 Probe (probe.ts) — prepareInput + workflow + typed stability/golden + evaluate
+
+import { arrayMatcher, by, embeddingMatcher, exactMatcher, exactSetMatcher, features, normalizedMatcher, numbersExtractor, stemExtractor } from "@aqven/matching";
+import { prepareJsonItems } from "@aqven/patterns";
+import { defineProbe, errorRate, exactCoverCheck, fail, pass } from "@aqven/runtime";
+import * as R from "remeda";
+
+export const probe = defineProbe({
+  // `id` is optional and defaults to `workflow.id` ("example.classify")
+  version: 1,
+  description: "Classify items into categories, labels, and tags.",
+  workflow: exampleWorkflow,
+  prepareInput: prepareJsonItems<{ items: ExampleItem[] }, ExampleItem>({ select: (dataset) => dataset.items }),
+  stability: {
+    items: (result) => result.records.map((r) => ({ category: r.category, label: r.label, tags: r.tags })),
+    identity: "label", // autocompleted against keyof TItem & string (must be in fields if string)
+    fields: {
+      category: exactMatcher(),
+      label: features({
+        stem: by(stemExtractor(), embeddingMatcher({ threshold: 0.85 })),
+        numbers: by(numbersExtractor(), exactSetMatcher()),
+      }),
+      tags: arrayMatcher(normalizedMatcher(), { mode: "bipartite", threshold: 0.5 }),
+    },
+  },
+  golden: {
+    set: "example-golden", // or file: "path/to/golden.json"
+    adapt: (payload: { category?: Category; label?: string; tags?: string[] }, key) => ({
+      category: payload.category ?? "primary",
+      label: payload.label ?? key,
+      tags: payload.tags ?? [],
+    }), // return type checked against TItem from stability.items!
+  },
+  evaluate: {
+    checks: [
+      exactCoverCheck<ExampleResult>({
+        name: "item-id-conservation",
+        universe: ({ result }) => result.universe,
+        refs: ({ result }) => result.records.map((r) => r.itemId),
+      }),
+      {
+        name: "nonempty-tags",
+        run: ({ result }) => {
+          const bad = result.records.filter((r) => r.tags.length === 0).map((r) => r.itemId);
+          return bad.length === 0 ? pass() : fail({ bad });
+        },
+      },
+    ],
+    metrics: [
+      errorRate(),
+      { name: "category-counts", primary: true, run: ({ result }) => R.countBy(result.records, (r) => r.category) },
+    ],
+  },
+});
+
+No registration needed: the runner discovers probes/*/probe.ts automatically.
+Legacy `probeInputSchema` and `loadJsonItems` remain deprecated compatibility
+surfaces only.
+
+=====================================================================
+4. CASES & API REFERENCE
+=====================================================================
+
+4.1 Agents & Prompts (@aqven/patterns)
+
+- `defineAgent(config: PlatformAgentConfig): DefinedAgent` — immutable config
+  with `.with(overrides)` shallow/record-merged cloning (`providerOptions`,
+  `callDefaults`, `hooks`). Supports VoltAgent `AgentModelValue` (router model
+  IDs or fallback model arrays), `inputGuardrails`, `outputGuardrails`,
+  `attemptTimeoutMs` (default 300_000ms), `retryPolicy`, `maxRetries`.
+- `definePrompt({ template, vars, variables? }): PromptBundle<I, Template>` —
+  uses VoltAgent `createPrompt` and `ExtractVariableNames<Template>` so
+  placeholder keys are checked at compile time. `collectPromptVariables(tpl)`
+  returns `{{key}}` names in order.
+- `defineInference(spec)` (1-arg declarative → `DeclaredInference<I, O>` with
+  `.with(overrides)` / `.withOverrides(overrides)`) or `defineInference(ctx, spec)`
+  (2-arg → `RunnableInferenceDefinition<I, O>`).
+  - `messages?: (input: I, renderedPrompt: string) => ModelMessage[]` — build
+    multimodal or custom `ModelMessage[]` turns from the fully rendered prompt
+    (including schema format, `promptedEnum`s, and `allowedSets`); schema repair
+    rounds append feedback automatically.
+  - `validate: ({ output, input, valuesOf, allowed }) => ValidateResult`:
+    returns `undefined | true | false | string | ValidateIssue | ValidateIssue[] | { valid|pass|ok, issues? }`.
+  - Inline `prompt: { template, vars?, variables? }` auto-fills `vars[k]` for
+    matching keys of object `input`.
+
+4.2 Batching, Allowed Sets, promptedEnum, Validators
+
+- `chunkByBudget(items, { maxChars })` / `chunkBySize(items, size)`
+- `allowedField("key")` (mark string field; works inside `.pipe()`, `object`,
+  `array`, `optional`, `nullable`, `default`, `union`, `discriminatedUnion`,
+  `record`, `tuple`, `intersection`, `catch`, `readonly`, `withCompleteness`)
+  + `allowedSets: { key: (input) => string[] }`.
+- `promptedEnum(name, entries: [{ value, description }])` — `.schema` is a real
+  Zod enum; `collectPromptedEnums` + `renderPromptedEnums` auto-append values
+  and descriptions to every inference prompt (never duplicate them in templates).
+- `exactCoverage(allowedSetKey, refsFn)` in `validators: [...]` or
+  `withCompleteness(schema, { universe, refs })` on `output`.
+- `renderSchemaFormat(spec.input)` auto-appends input schema shape to the prompt.
+- Schema refinements: `nonBlankString`, `nonBlank`, `refsWithin`, `uniqueBy`,
+  `exactlyCovers`, `allowedEnum`.
+- Non-LLM invariants: `verify(output, [uniqueValues(...), referencesWithin(...), nonBlankFields(...)])` (throws `ViolationsError`).
+
+4.3 Inference-level & Workflow-level Repair
+
+- Inference-level repair is ON by default (`repair: { maxRounds: 2 }`; set `0` to
+  disable). `schema_validation`/`parse` failures trigger bounded feedback
+  generations (original prompt + grouped validator issues + up to 8KiB raw
+  output + structural reference hints). Emits `llm_retry` events with
+  `stepRowId` and `details: { repair: true, round, issuesCount, issuesTop }`.
+  Sums usage and raw provider cost across rounds. Non-schema errors
+  (`timeout`, `rate_limited`, `upstream_error`, `network`) go to §4.10 retry.
+- Workflow-level: `repair`, `repairFailed` for domain checks outside Zod.
+
+4.4 Workflow Chain Primitives (`createWorkflowChain` / `defineWorkflow`)
+
+Every step receives `{ data, initialInput, steps, emit, getStepData, ... }`:
+- `initialInput`: typed original workflow input.
+- `steps`: typed outputs of all prior steps by `id` (durable across replay).
+- `emit(type, payload)`: journal structured events without importing ALS.
+
+Chain methods (all instrumented into `steps` DB rows with `parentStepRowId` /
+logical `parentStepId` / `iteration`):
+- `chain.andThen({ id, execute, ... })`
+- `chain.andAgent({ id, inference, input?, map? })` — canonical LLM step. Writes
+  `steps` row, links `step_row_id` on attempts, populates `StepContract` for
+  Studio Pipeline & `probe validate`. Positional VoltAgent overload
+  `chain.andAgent(task, agent, { id?, schema }, map?)` is also instrumented and
+  preserves `Steps` generic.
+- `chain.andForEach({ id, items, map?, itemKey?, pattern?, containment?: "fail" | "collect", step })` —
+  supports native `map: (ctx, item, index) => ...` to forward parent context
+  into each element. Read `"collect"` envelopes via `successfulOutputs(items)` or
+  `requireSingleSuccess(items)`.
+- `chain.andWorkflow(definedWorkflow, options?: SubWorkflowOptions)` or native
+  VoltAgent `Workflow` — composes reusable sub-workflows on the same runtime
+  resources/config/agents.
+- `chain.andTap(...)`, `chain.andMap(...)`, `chain.andGuardrail(...)`,
+  `chain.andWhen(...)`, `chain.andAll(...)`, `chain.andRace(...)`,
+  `chain.andBranch(...)`.
+- `chain.andDivergent({ id, containment?: "fail" | "collect", input?, writers: (w) => [...] })` —
+  parallel independent inferences returning `{ input, variants: [{ writerId, output }], errors: [{ writerId, error }] }`
+  in declaration order. Outer retries disabled (`retries: 0`); group-atomic on
+  replay; outputs must be JSON-durable.
+- `chain.andMerge({ id, items?, fields | strategy, clustering?, output? })` —
+  optional `items?: ({ data, initialInput, steps }) => readonly Item[]` lets
+  `andMerge` follow `andDivergent` directly without a glue `andThen` step.
+  - `fields`: accepts bare `FieldMatcher`s OR `{ select?, extractor?, matcher }` rules.
+  - `clustering`: `"connected"` (default Union-Find), `"complete"` (complete-linkage,
+    prevents transitive `A~B, B~C => A~C`), or `{ mode: "bounded", maxSize }`.
+  - `output` or `outputById({ by, schema })` returns any non-array object;
+    engine attaches `merge: { stats, comparisons }` (`"merge"` key is reserved).
+  - If any matcher/extractor has `.prepare` (e.g. `embeddingMatcher`), `andMerge`
+    adds a durable `<id>-prepare` step before final `<id>`.
+- `chain.andCriticLoop({ id, initialOutput?, initialPrompt?, writer, critic?, createState?, maxIterations?, stopOnRepeat?, stopAfterCritic?, stopAfterWriter?, onStopped?: "fail" | "salvage", finalize? })` —
+  - Track A: omit `initialOutput` → calls `writer.inference` for initial draft.
+  - Track B: supply `initialOutput: (ctx) => W` (+ optional `initialPrompt`) →
+    skips initial writer LLM call and journals `<id>-initial` step (`stepType: "initial-adapt"`).
+  - `finalize?: (ctx & { exit }) => TFinal` returns custom final state shape (`state: TFinal`).
+  - `exit.outcome`: `"approved" | "writer_only" | "stalled" | "exhausted" | "stopped"`.
+
+4.5 `@aqven/matching` Composable `FieldMatcher` Algebra
+
+All matchers are branded (`fieldMatcherBrand`), immutable, carry a JSON-safe
+`FactoryDescriptor` (`factoryProvenance(m)`), validate thresholds in `[0, 1]`
+(`assertThreshold`), support `NullishPolicy = "mismatch" | "skip" | "bothNullMatch"`
+(`"mismatch"` default; `"skip"` returns `{ score: 1, threshold, passed: true, notApplicable: true }`),
+and work identically in `mergeItems`, `andMerge`, and `stability.fields`:
+
+- Primitives:
+  - `exactMatcher({ threshold?, nullish? })` — strict canonical deep JSON equality
+    via `canonicalEquals(left, right)` (`Object.is`/NaN, `Date`, `RegExp`, arrays,
+    plain objects ignoring key order and `undefined`-valued properties; NO `"legacy"` coercion).
+  - `normalizedMatcher({ threshold?, nullish? })` — `normalizeText` (folds `№` → space,
+    NFKC, lowercase, punctuation/whitespace normalization).
+  - `setMatcher({ threshold?, mode?: "jaccard" | "overlap", nullish?, normalize? })` —
+    canonical structural keys (`stableStringify` for objects, never `[object Object]`), default `threshold: 0.5`.
+  - `exactSetMatcher({ mode?, nullish?, normalize? })` — `setMatcher({ ...options, threshold: 1 })`.
+  - `embeddingMatcher({ threshold?, nullish? })` (deferred, default `0.85`) or
+    `embeddingMatcher({ embedder, cache?, threshold?, nullish? })` (bound).
+    Accepts `EmbedderInput = Embedder | EmbeddingAdapterLike` (VoltAgent
+    `AiSdkEmbeddingAdapter` normalized via `resolveEmbedder`; identity key via
+    `embedderIdentityKey`; empty/whitespace strings handled deterministically
+    before provider API calls).
+- Built-in extractors:
+  `identityExtractor()`, `stemExtractor()`, `numbersExtractor()`,
+  `tokensExtractor()`, `identifiersExtractor()`, `identifierStemExtractor()`,
+  `normalizeText(s)`.
+- Structural & logical combinators (all propagate `.prepare` single-batch
+  deduplication and recursive `bindMatcher(matcher, resources)` / `hasDeferredMatcher(matcher)`):
+  - `by(keyOrAccessor, matcher, { name? })` — dot-path string or selector/`FieldExtractor`.
+  - `features(recordOfMatchers, { threshold?, weights? })` / `allOf` (alias) —
+    AND-gate (`min` score) or weighted average when weights provided; emits
+    `perFeature` details via `compareDetailed`; skips `notApplicable` features.
+  - `weighted(entries, { threshold? })` — normalized weighted sum (default `0.5`).
+  - `anyOf(matchers, { threshold? })` — OR-gate (`max` score across applicable branches).
+  - `objectMatcher(fields, { threshold?, nullish?, weights? })` — nested object matching.
+  - `arrayMatcher(elementMatcher, { mode?: "bipartite" | "any" | "all" | "ordered", threshold?, nullish?, emptyMatch? })` —
+    `"bipartite"` uses Hungarian `maxWeightBipartiteMatch` normalized by `max(M, N)`;
+    flattens & deduplicates all element `.prepare` values into one batch.
+  - `withNullish(policy, matcher)` — non-mutating `NullishPolicy` override.
+- Namespaces: `match` (`exact`, `normalized`, `set`, `exactSet`, `embedding`,
+  `custom`, `by`, `features`, `allOf`, `weighted`, `anyOf`, `object`, `array`,
+  `withNullish`) and `extract` (`identity`, `stem`, `identifierStem`, `tokens`,
+  `numbers`, `custom`) provide concise grouped access to all factories.
+- First-class custom escape hatches & engine helpers:
+  - `customMatcher({ name, threshold?, nullish?, prepare?, score })`
+  - `customExtractor({ name, extract, prepare? })`
+  - `mergeItems(items, logic, resources?)`
+  - `buildMergeResult(items, comparisons, clustering?, fieldNames?)`
+  - `mergeComponents(result)`, `pickRepresentatives(result, pick?)`
+  - `MATCHING_ALGORITHM_VERSION`, `matchingImplementationHash` (pinning report freshness).
+
+4.6 `applyPartition` & `exactCover` / `exactCoverCheck`
+
+- `exactCover<T>({ refs, universe })` → `.asZodCheck()`, `.assert(data)`,
+  `.report(data)`, `.asCheck({ name, data })`.
+- `exactCoverCheck` (exported from `@aqven/patterns` and `@aqven/runtime`):
+  - In `@aqven/patterns`: accepts direct `{ id?, refs: string[], universe: string[], path? }`
+    (for `defineInference` `validate`), selector `{ id?, refs: fn, universe: fn }`,
+    or named `{ name, refs: fn, universe: fn }`.
+  - In `@aqven/runtime`: `exactCoverCheck<TResult>({ name, universe: (ctx) => string[], refs: (ctx) => string[], desc?, rule?, threshold? })`
+    for `defineProbe({ evaluate: { checks: [...] } })`.
+- `applyPartition({ items, idOf, decisions, idsOf, idOfDecision, onMerge, onKeep, onDrop?, onReview? })` —
+  deterministic application of `{ merges?, keeps, drops?, reviews? }`.
+
+4.7 Evaluation Helpers (`@aqven/runtime`)
+
+`evaluateProbe({ checks, metrics, artifacts })` (or plain object `{ checks, metrics, artifacts }`
+passed to `defineProbe({ evaluate })`):
+- Check helpers: `pass(msgOrDetails?)`, `fail(msgOrDetails?, details?)`, `skip(reason?, details?)`;
+  checks may also return a plain `boolean` or `{ passed, details?, message? }`.
+- Built-in checks: `coverage(opts?)`, `resultsCarryInputId(opts?)`, `noFailedAttempts()`,
+  `exactCoverCheck({ name, universe, refs })`.
+- Built-in metrics: `errorRate()`. Set `primary: true` on at least one custom metric.
+
+4.8 Step I/O > 256KB & Error Registry
+
+- Step `input`/`output` > 256KB writes FULL JSON atomically to
+  `.aqven/runs/<probe>/<runId>.steps/<stepRowId>.<input|output>.json`; DB keeps
+  a `{ truncated, sizeBytes, head, file }` marker.
+- Unified error registry (`classifyError` / `PlatformError` from `@aqven/core`):
+  `rate_limited`, `provider_unavailable`, `upstream_error`, `timeout`, `network`,
+  `abort`, `schema_validation`, `parse`, `unknown`. `Attempt` DTO exposes
+  `error.code = errorDetails.class ?? "error"` and `providerObserved`.
+
+4.9 Project Config (`aqven.config.ts`) & LLM Queue / Retries
+
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { AiSdkEmbeddingAdapter } from "@voltagent/core";
+import { defineAqvenConfig } from "@aqven/runtime";
+
+const openrouter = createOpenRouter({ apiKey: process.env.OPENROUTER_API_KEY });
+
+export default defineAqvenConfig({
+  providers: {
+    "deepinfra/fp8": {
+      capacity: 8,
+      ratePerMinute: 240,
+      models: { "deepseek/deepseek-v4.1-flash-1017": { capacity: 4 } },
+    },
+  },
+  defaultLimit: { capacity: 4 },
+  resources: {
+    embedder: new AiSdkEmbeddingAdapter(
+      openrouter.textEmbeddingModel("qwen/qwen3-embedding-8b"),
+      { maxBatchSize: 128, timeout: 60_000 },
+    ),
+  },
+  config: { labelThreshold: 0.85 },
+  probes: { "example.classify": { labelThreshold: 0.9 } },
+  retention: { checkpoints: { olderThanDays: 7 } },
+  hooks: [], // appended after built-in platform.stability
+});
+
+- `LlmQueue`: process-wide FIFO per route (`provider+model → provider → defaultLimit`)
+  plus circuit breaker (opens after N transient failures, cools down, half-open probe).
+- Platform-owned retries: Agent runs with `maxRetries: 0`; model wrapper retries
+  retryable error classes (`Retry-After` respected) and journals `llm_retry`
+  (with `stepRowId`). VoltAgent `onFallback` journals `llm_fallback` (with `stepRowId`).
+
+4.10 Resume, Stability & Lifecycle
+
+- `aqven resume <run-id> [--step <id>]`: durable VoltAgent `timeTravel` from a
+  top-level historical step (`--restart` recovers crashed running/aborted runs via DB lease).
+- `aqven stabilize <id> --dataset <p> [-n 10]`: runs N repetitions under one
+  `matrix_id`; `matrixCompleted` triggers built-in `platform.stability` hook to
+  persist matrix report (`report_kind="matrix"`); `runCompleted` persists
+  run-vs-golden report (`report_kind="run_golden"`) when `golden` is bound.
+- `stability` spec:
+  - `items(result) → TItem[]` (bare field objects).
+  - `fields`: accepts factory-first `FieldMatcher`s (`exactMatcher()`, `normalizedMatcher()`,
+    `setMatcher()`, `exactSetMatcher()`, deferred `embeddingMatcher()`, `features(...)`,
+    `by(...)`, `arrayMatcher(...)`, `objectMatcher(...)`, `anyOf(...)`, `weighted(...)`,
+    `withNullish(...)`, `customMatcher(...)`, or `match.*` / `extract.*` namespaces)
+    OR `{ matcher, extractor?, select? }`.
+  - `identity`: field key (`keyof TItem & string`, must be in `fields` if string) or
+    `(fields: TItem) => string`; default joins all bare field values.
+  - `partition`: `{ of, clusterBy }` (ARI + pairwise F1, crisp collapse of multi-item clusters).
+  - Embedder precedence: `probe.stability.embedder ?? aqvenConfig.resources?.embedder`.
+- Fingerprint v2 pins `matchingImplementationHash` from `@aqven/matching`.
+
+=====================================================================
+5. CLI & VALIDATION (all commands)
+=====================================================================
+
+npm run aqven -- <command>          # ← the -- is required
+
+aqven probes
+aqven probe validate <id>           # static + workflow dry-build checks (0 LLM calls)
+aqven probe test <id> --dataset <p> [--limit N] [--chaos N] [--keep-db]
+aqven run <id> --dataset <p> [--smoke N|--full] [--model <m>]
+              [--concurrency max|safe|sequential|manual:N] [--retry standard|aggressive|none]
+              [--matrix <id>] [--variant k=v,..] [--force]
+platform runs [--probe <id>] [--matrix [id]] [--status a,b] [--kind smoke|full]
+              [--dataset <ref>] [--hash <prefix>] [--since <iso>] [--limit N] [--json]
+aqven list …                        # alias of runs
+aqven run <run-id> [--trace] [--steps] [--attempts] [--checks] [--metrics]
+              [--notes] [--artifacts] [--result] [--input] [--events]
+              [--event-type a,b] [--attempt-status a,b] [--item <key>]
+              [--stage <id>] [--limit N] [--golden [--recompute]] [--json]
+aqven step <step-row-id|run-id:step-id[#N]> [--input] [--output] [--attempts]
+              [--out <path>] [--json]
+platform attempt <id> [--input] [--prompt] [--messages] [--raw] [--parsed]
+              [--error-details] [--usage] [--out <path>] [--json]
+platform artifact <run-id> <name> [--out <path>] [--json]
+platform definitions [--probe <id>] [--kind probe|agent] [--json]
+aqven definition <hash> [--content|--graph] [--out <path>] [--json]
+aqven definition diff <hash-a> <hash-b> [--json]
+aqven db info [--counts] [--json]
+aqven db prune-checkpoints [--older-than Nd] [--dry-run]
+platform matrices [--probe <id>] [--limit N] [--json]
+platform matrix <id> [--runs] [--infra] [--report] [--items] [--json]
+aqven run finalize <id> --orphaned --reason "…" [--yes] [--json]
+aqven resume <run-id> [--step <id>|--restart]
+aqven stabilize <id> --dataset <p> [-n 10]
+aqven history <probe-id>
+aqven conclude <run-id>
+aqven note --run <id> "<learning + hypothesis + ONE next variable>"
+aqven golden list|show|verdicts|queue|ingest|build|approve|fork
+aqven compare --run <run-id> --golden <name> [--version N]
+aqven stability recompute <matrix-id>
+aqven ui [--port 4173]
+aqven api [--port 4174]
+aqven mcp [--enable-finalize]
+
+Debugging trace flags:
+- `aqven run <run-id> --trace [--json]`: prints full step hierarchy tree
+  (`parentStepRowId`, `parentStepId`, `iteration`), durations, costs, attempts
+  (`providerObserved`, `error.code`), `retryTrace`, `llm_fallback` key events,
+  and unassigned attempts in one call.
+- `aqven step <run-id>:<step-id>[#<N>] [--input] [--output] [--attempts]`:
+  resolves semantic selector `<runIdOrPrefix>:<stepId>` (and `#N` 1-based occurrence
+  for cyclic steps like `andCriticLoop`), and allows combining `--input`, `--output`,
+  and `--attempts` in one request (`--out` requires exactly one of `--input` or `--output`).
+
+`aqven probe validate <id>` checks (0 LLM calls; also rendered in Studio ValidationStrip):
+- Prompts & Agents: `prompt-missing-var` (ERR), `prompt-unused-var` (WARN),
+  `prompt-no-placeholders` (WARN), `prompt-malformed-braces` (WARN), `agent-contract` (ERR).
+- Schemas, `promptedEnum`, `allowedSets`: `allowed-set-mismatch` (ERR, traverses
+  `WithCompleteness` & all Zod containers incl. `discriminatedUnion`/`record`/`tuple`),
+  `universe-ref-missing` (ERR), `prompted-enum-collision` (ERR), `prompted-enum-blank-desc` (WARN),
+  `bare-enum-in-output` (WARN), `output-object-not-strict` (WARN), `prompted-enum-duplicated` (WARN),
+  `schema-json-unrepresentable` (ERR output / WARN input), `non-durable-workflow-schema` (ERR).
+- Workflow graph & config (pure dry-build): `unused-inference` (WARN), `duplicate-step-id` (ERR),
+  `invalid-resume-step` (ERR), `workflow-dry-build` (ERR), `missing-embedder-resource` (ERR),
+  `workflow-config-invalid` (ERR), `no-dead-project-config` (WARN), `probe-workflow-contract` (WARN).
+- Patterns, stability, golden, evaluate: `critic-loop-unbounded` (ERR),
+  `critic-same-as-writer` (WARN), `divergent-writers-check` (ERR/WARN),
+  `matcher-threshold-range` (ERR, must be in `[0, 1]`), `stability-fields` (ERR),
+  `golden-alignment` (ERR/WARN, checks `stability.fields` as well as `compare`),
+  `evaluate-contract` / `checks-declared` / `content-hash-coverage` (ERR/WARN).
+  (`allowed-set-mismatch` checks every `allowedField("x")` ↔ `allowedSets.x` pair
+  and rejects dead/missing declarations before any LLM call.)
+
+5.1 MCP stdio server (`npm run aqven -- mcp [--enable-finalize]`)
+
+Read-only tools (all return `{ schemaVersion: 1, data, page }`; summary cap 128KiB; ranged reads max 32KiB/chunk):
+- `aqven_runs_list`: filter runs by probe/matrix/matrixOnly/statuses/kind/dataset/hash/since/limit.
+- `aqven_run_get`: run summary + selectors (`steps`, `attempts`, `checks`, `metrics`, `notes`, `artifacts`, `events`).
+- `aqven_run_trace`: `{ runId, includeAttempts?, limit? }` — hierarchical execution trace (step tree, `providerObserved`, `error.code`, `retryTrace`, `llm_fallback`).
+- `aqven_step_get`: `{ step, runId?, includeAttempts?, previewBytes? }` — inspect step by `stepRowId` or `<runId>:<stepId>[#<N>]` with hierarchy, attempts, and previews.
+- `aqven_step_content`: `{ step, runId?, part: "input" | "output" | "attempts", offset?, limit? }` — bounded base64 byte range of full step I/O or linked attempt payloads.
+- `aqven_attempt_get` / `aqven_attempt_content`: attempt metadata & bounded base64 byte ranges (`input|prompt|messages|raw|parsed|errorDetails|usage`).
+- `aqven_artifact_get`: artifact descriptor or bounded base64 byte range.
+- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & stored stability reports.
+- `aqven_probe_validate`: `{ probeId, checkGoldenSet? }` — runs `validateProbeDefinition` with loaded `AqvenConfig`.
+Write tool (only when `--enable-finalize` is passed; uses form elicitation):
+- `aqven_run_finalize_orphaned`: `{ runId, orphaned: true, reason, apply? }` (dry-run by default).
+
+=====================================================================
+6. GOLDEN, ITERATION LOOP & SELFTEST
+=====================================================================
+
+Golden flow:
+run → golden queue (JSONL) → verdict (keep|drop|fix) + correction + rationale
+    → golden ingest → golden build → golden approve → compare --run <id> --golden <name>
+
+Iteration loop (details in packages/harness/skills/probe-iteration/SKILL.md):
+1. `aqven conclude <run-id>` (plus `aqven run <id> --trace` / `aqven step <id>:<step>`).
+2. Classify failures by evidence (schema/prompt/wiring/coverage/routing/flake).
+3. Decide ONE variable; record `aqven note --run <id> "<learning + hypothesis + one variable>"`.
+4. Edit → `aqven probe validate <id>` → `aqven probe test <id> --dataset <p>` → smoke → compare/delta.
+
+Selftest (`aqven probe test <id> --dataset <p> [--chaos 1] [--keep-db]`):
+Runs on a deterministic mock model in a temp DB and verifies:
+`run-completed`, `attempts-exist`, `steps-journaled`, `non-empty-result`,
+`input-coverage`, `request-contains-item`, `observed-model`, `structured-output`,
+`retry-rows` (chaos), `checks-declared`, `prompt-deterministic`,
+`no-unresolved-placeholders`, `prompted-enums-delivered`, `allowed-sets-healthy`,
+`result-matches-schema`.
+
+=====================================================================
+7. PITFALLS & BEST PRACTICES
+=====================================================================
+
+- VoltAgent: bare workflow.run hangs the process unless observability sync is
+  disabled (done in createProbeRuntime).
+- ESM package boundary: probe directories (including scaffolded boilerplate
+  projects) must resolve under `"type": "module"` so `@aqven/matching`
+  factory symbols (`fieldMatcherBrand`, `factoryDescriptorBrand`) are shared
+  across `@aqven/runtime` and probe code.
+- zod v4: `.meta()` lives in `z.core.globalRegistry.get(schema)` (handled by `allowedField`).
+- CLI: the double dash is required (`npm run aqven -- <cmd>`).
+- Observed != requested model → pin provider via `pinOpenRouter` (project helper).
+- Journaled prompt != template file: `defineInference` appends input format,
+  `promptedEnum`s, and `allowedSets`. Always inspect the journaled prompt/messages.
+- Schema first (`z.infer`), `promptedEnum` for enum domains, `exactCover`/`exactCoverCheck`
+  for partition invariants, remeda for data transforms, `andAgent` for workflow LLM steps.
+
+=====================================================================
+8. QUICK START (scaffold from @aqven/boilerplate)
+=====================================================================
+
+node packages/boilerplate/bin/create.mjs <project-dir>
+# rename probes/example -> probes/<your-probe>, edit schema.ts/prompt.ts/inferences.ts/workflow.ts/probe.ts
+PROBE_DIR=<project-dir>/probes npm run aqven -- probe validate <probe-id>
+PROBE_DIR=<project-dir>/probes npm run aqven -- probe test <probe-id> --dataset <project-dir>/datasets/example.json
+PROBE_DIR=<project-dir>/probes npm run aqven -- run <probe-id> --dataset <project-dir>/datasets/example.json --smoke 3
+PROBE_DIR=<project-dir>/probes npm run aqven -- run <run-id> --trace
+PROBE_DIR=<project-dir>/probes npm run aqven -- conclude <run-id>

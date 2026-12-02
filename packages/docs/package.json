@@ -1,0 +1,23 @@
+{
+	"name": "@aqven/docs",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "Single-file LLM-ready API reference (llm.txt) for AQVEN.",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git",
+		"directory": "packages/docs"
+	},
+	"exports": {
+		"./llm.txt": "./llm.txt"
+	},
+	"files": ["llm.txt", "LICENSE"],
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

@@ -1,0 +1,99 @@
+/**
+ * Standalone JSON API server (Phase B) — SEPARATE from ui.ts (concurrent
+ * sessions own that file). Read-only over .aqven/platform.db; port 4174
+ * (env API_PORT / --port). node:http adapter, zero extra deps — the same
+ * proven Request → app.fetch → Response pattern as the legacy UI server.
+ *
+ * Start: aqven api [--port 4174]
+ *    or: PROBE_DIR=probes tsx packages/runtime/src/api/main.ts
+ */
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { createWorkerRecomputeExecutor } from "../recompute-executor";
+import { closeApiContext, createApiContext } from "./context";
+import { createApiApp } from "./routes";
+
+export const DEFAULT_API_PORT = 4174;
+
+export async function startApiServer(options?: {
+	port?: number;
+	probeDir?: string;
+	dbUrl?: string;
+}): Promise<{ port: number; close: () => void }> {
+	const port =
+		options?.port ?? Number(process.env.API_PORT ?? DEFAULT_API_PORT);
+	if (!Number.isInteger(port) || port < 0 || port > 65535) {
+		throw new Error(`Invalid API port: ${port}`);
+	}
+	const ctx = await createApiContext({
+		probeDir: options?.probeDir,
+		dbUrl: options?.dbUrl,
+	});
+	// No response cache to pre-warm (owner @669/@676): createApiContext already
+	// preloads the golden invariants; the run index + freshness are cheap live
+	// reads over persisted invariants, so the first request is fast on its own.
+	// Recompute derive runs on a worker thread (owner @96): the ~550 ms
+	// synchronous stability compute must not block this server's event loop.
+	const app = createApiApp(ctx, {
+		recomputeExecutor: createWorkerRecomputeExecutor(),
+	});
+	const server = createServer(async (req, res) => {
+		try {
+			const url = `http://localhost:${port}${req.url ?? "/"}`;
+			const headers = new Headers();
+			for (const [key, value] of Object.entries(req.headers)) {
+				if (typeof value === "string") headers.set(key, value);
+			}
+			const method = req.method ?? "GET";
+			const hasBody = method !== "GET" && method !== "HEAD";
+			const init: RequestInit & { duplex?: "half" } = {
+				method,
+				headers,
+				...(hasBody
+					? {
+							body: Readable.toWeb(req) as unknown as BodyInit,
+							duplex: "half" as const,
+						}
+					: {}),
+			};
+			const response = await app.fetch(new Request(url, init));
+			res.writeHead(
+				response.status,
+				Object.fromEntries(response.headers) as Record<string, string>,
+			);
+			res.end(Buffer.from(await response.arrayBuffer()));
+		} catch (error) {
+			res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+			res.end(
+				JSON.stringify({
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			);
+		}
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(port, "127.0.0.1", resolve);
+	});
+	// The ACTUAL listening port (port 0 → ephemeral; tests rely on this).
+	const address = server.address();
+	const boundPort =
+		typeof address === "object" && address !== null ? address.port : port;
+	console.log(
+		`[api] http://localhost:${boundPort}/api (read-only; PROBE_DIR=${ctx.probeDir}; probes: ${[...ctx.probes.keys()].join(", ")})`,
+	);
+	if (ctx.probeErrors.length > 0) {
+		for (const probeError of ctx.probeErrors) {
+			console.error(
+				`[api] probe load error — ${probeError.dir}: ${probeError.error}`,
+			);
+		}
+	}
+	return {
+		port: boundPort,
+		close: () => {
+			server.close();
+			closeApiContext(ctx);
+		},
+	};
+}

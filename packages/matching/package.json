@@ -1,0 +1,35 @@
+{
+	"name": "@aqven/matching",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "Domain-agnostic field extractors, similarity matchers, composite feature gates, and clustering for AQVEN.",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git",
+		"directory": "packages/matching"
+	},
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"@aqven/source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"files": ["dist", "LICENSE"],
+	"scripts": {
+		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
+	},
+	"dependencies": {
+		"@aqven/core": "^0.1.0",
+		"zod": "^4.6.7"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

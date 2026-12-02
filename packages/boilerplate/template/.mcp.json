@@ -1,0 +1,9 @@
+{
+	"mcpServers": {
+		"aqven": {
+			"type": "stdio",
+			"command": "npm",
+			"args": ["run", "--silent", "mcp"]
+		}
+	}
+}

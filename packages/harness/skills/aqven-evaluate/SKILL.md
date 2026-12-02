@@ -1,0 +1,141 @@
+---
+name: aqven-evaluate
+description: Designs and interprets AQVEN evaluations, metrics, coverage invariants, Golden comparisons, and repeated-run stability matrices (pass@1, pass^m, gap, flaky items, fieldStability, partition ARI/F1, runOnlyLinked). Use whenever writing probe.evaluate or probe.stability, reading CLI/MCP run or matrix reports, comparing two runs or variants, or managing datasets and Golden benchmarks.
+---
+
+# Evaluation, Metric Semantics, Coverage & Stability (`aqven-evaluate`)
+
+Assume zero prior context: this skill explains **what every AQVEN metric means, how it is computed, how metrics interact, and how to decide whether a change actually improved the probe**.
+
+## MUST
+
+1. **Evaluate across all 3 orthogonal axes — never declare success from 1 number:**
+   - **Coverage / Conservation** (*Was every input processed and accounted for without ID loss/invention?*)
+   - **Correctness** (*Do outputs match ground truth / Golden and pass semantic review?*)
+   - **Repeatability / Stability** (*Does the probe produce the same answer across $m$ identical runs?*)
+   - *Trap 1:* `100%` coverage can coexist with `50%` semantic hallucinations.
+   - *Trap 2:* `pass^m = 1.0` (or `ARI = 1.0`) proves **zero variance**, NOT correctness — a model can be *consistently wrong* 10/10 times!
+   - *Trap 3:* A `+2` item gain on a single run (`n=1`) on items that normally flip `5/10` times is **sampling noise**, not an improvement.
+2. **Golden datasets are evaluation references only — NEVER inference input** and never a hidden list of allowed names in prompts.
+3. **Golden benchmarks are immutable once approved:** Never edit an approved Golden set in place; always use `aqven golden fork` with human sign-off.
+4. **Never hardcode caps (`slice(0, 25)`) or domain enum literals in evaluation code:** 100–200+ items must evaluate without truncation.
+5. **Check report `state` (`"fresh"` vs `"stale"` vs `"not_computed"`) before reading numbers:** If a Golden or Stability report is `"stale"` (probe matcher, embedder, or Golden changed), run its `recomputeCommand` first.
+
+---
+
+## 1. The Four Kinds of "Coverage" (Never Conflate Them)
+
+| Coverage Type | Formula / Source | Target & How to Interpret |
+|---|---|---|
+| **1. Execution Coverage** (`coverage()`) | `succeeded / total` batch items (`status === "ok"`). Fails loudly if `total === 0` (`"no items collected"`). | **Target: `100%`** (`errorRate = 0`). If `< 100%`, inspect `details.failedItems` (`{ itemKey, error }`) — this is an infra, schema-exhaustion, or wiring failure. |
+| **2. ID Conservation / Exact Cover** (`exactCoverCheck`, `withCompleteness`) | Strict 1-to-1 bijection between `universe` IDs and output `refs` (`missing = 0`, `extra/unknown = 0`, `duplicates = 0`). | **Target: `100%` (`0` violations).** Mandatory whenever every input record/candidate must be classified, kept/dropped, or merged into exactly one output cluster (`originalIdCoverage = 100%`, `lostOriginalIdRate = 0`, `duplicateMergedIdRate = 0`). |
+| **3. Keyed Subset Coverage** (`coverage({ expect, cover })`) | Every key in `expect(ctx)` appears at least once in `cover(item)` (`details.uncovered = []`). | **Target: `100%` of expected keys**, when duplicates are allowed (unlike `exactCoverCheck`). |
+| **4. Source Citation Rate** (`cited / input`) | Unique input `sourceId`s referenced in output evidence / total inputs. | **NOT a 100% target!** Many real inputs contain zero target entities. Forcing `cited/input -> 100%` causes hallucinations. Only verify uncited inputs were *processed* (`attempt.prompt`), not silently dropped. |
+
+### Built-In `@aqven/runtime` Evaluate Helpers (`probe.ts`)
+- `coverage()` / `coverage({ expect, cover })` — batch or keyed coverage check.
+- `exactCoverCheck({ name, universe, refs })` — 1-to-1 ID conservation check.
+- `resultsCarryInputId({ field })` — verifies every `ok` output preserves its input ID.
+- `noFailedAttempts()` — opt-in strict check failing if any journaled LLM attempt ended in `"error"`.
+- `errorRate()` — metric returning `{ value: failed / total, total, failed }`.
+- Custom checks/metrics: always mark **one** headline business metric with `primary: true`, and verify every new check **can fail** on a broken fixture before trusting green.
+
+---
+
+## 2. Reading Run-vs-Golden Reports (`aqven run <id> --golden --json`)
+
+Persisted in `stability_reports` (`scope: "run_golden"`). Read via CLI `aqven run <runId> --golden --json` (recompute if stale: `--golden --recompute`) or `aqven_run_get`:
+
+### `comparison.totals` — Precision, Recall & Near-Miss Diagnosis
+- `golden`: reference item count.
+- `runItems`: candidate items extracted by `probe.stability.items(result)`.
+- `matched`: 1-to-1 bipartite matches where **every** declared field passed its threshold.
+  - **Recall** $= \text{matched} / \text{golden}$.
+- `missing`: unmatched Golden items (`golden - matched`).
+- `runOnlyClusters`: unmatched extra items produced by the run.
+  - **Precision** $\approx \text{matched} / (\text{matched} + \text{runOnlyClusters})$.
+- **`runOnlyLinked` (Critical Diagnostic!):** how many `runOnly` items are the `nearestOf` a `missing` Golden item!
+
+**How to interpret `missing` + `runOnly` together:**
+1. **`missing > 0` AND `runOnlyLinked` is high:** Open `runOnly[].nearestOf[].failedFields` and `rows[].fieldScores`! The model **found the entity**, it was *not* missed — either one field failed (e.g. wrong category/number, over-specific rename) or `stability.fields` matcher is too strict (`exactMatcher` where `features` stem+embedding is needed).
+2. **`missing > 0` AND `nearestScore` is low/`null`:** True **recall miss** (or `wrongDrop` in a clean/dedup stage).
+3. **`missing === 0` AND `runOnlyClusters > 0`:** Pure **false-positive / hallucination / duplicate split** (`duplicateZoneRate` or `nonConcreteRate`). Audit whether any `runOnly` item is actually right in the source text -> if so, propose `golden fork` to the owner!
+
+### `comparison.partition` (When Grouping / Clustering Entities)
+When `probe.stability.partition: { of, clusterBy }` is declared:
+- `ari` (**Adjusted Rand Index** $\in [-1, 1]$): label-invariant clustering agreement (`1.0` = identical grouping even if group names changed; `0.0` = random; `< 0` = worse than random).
+- `f1`: pairwise co-membership F1 (*do items that belong together stay together?*).
+- `moved[]`: matched entities placed in the wrong group (`runCluster` vs `goldenCluster`) — your exact list of mis-grouped items!
+- `degenerate: true`: warning that all items collapsed into 1 cluster or all singletons.
+
+---
+
+## 3. Reading Repeatability / Stability Matrices (`aqven_matrix_get` / `stabilize`)
+
+Launched via `aqven stabilize <probeId> --dataset <path> -n 10` (**only after owner approves smoke!**). Read via MCP `aqven_matrix_get({ matrixId, include: ["infra", "report", "items"] })` or CLI.
+
+Always read the **3 layers in order**:
+
+### Layer 1: `infra` (Check First!)
+`{ done, error, retries, errorAttempts, runawayAttempts, totalCost, durationMs: { min, avg, max } }`
+- `runawayAttempts`: attempts where `finish_reason === "length"` (output/reasoning hit `max_tokens`).
+- **Rule:** If `infra.error > 0` or `runawayAttempts > 0`, **stop semantic analysis** and fix provider routing, concurrency (`aqven.config.ts`), or `maxOutputTokens` (`aqven-models`). Never tune prompts to fix provider storms.
+
+### Layer 2: Item Repeatability (`passAt1`, `passAtM`, `gap`, `flaky`)
+- **`passAt1` (`pass@1` $\in [0, 1]$):** average fraction of aligned universe items present in one run (optimistic single-run expectation).
+- **`passAtM` (`pass^m` $\in [0, 1]$):** fraction of items present across **ALL $m$ runs** (`stableCount / itemsTotal` — pessimistic production consistency guarantee).
+- **`gap` (`pass@1 - pass^m`):** **the pure instability / flakiness score.**
+  - `gap <= 0.05`: highly repeatable.
+  - `gap > 0.15`: major run-to-run churn (ambiguous prompt boundary, unpinned backend, `temperature > 0`, or `int4` quantization drift).
+- **`flaky[]` (`{ id, text, present, runs }`, $0 < \text{present} < m$):** sorted most unstable first:
+  - `present = 1..2 / 10`: sporadic hallucination or rare duplicate split -> tighten negative criteria or merge rule.
+  - `present = 4..6 / 10`: genuine boundary ambiguity -> add 1 explicit rule to `promptedEnum` / `prompt.ts` (or move to Golden edge cases).
+  - `present = 8..9 / 10`: occasional recall drop (check batch length / tail attention or `llm_retry`).
+
+### Layer 3: Where Does Instability Live? (`fieldStability` & `meanPairwiseSimilarity`)
+- `meanPairwiseSimilarity` $\in [0, 1]$: U-statistic mean similarity across all $\binom{m}{2}$ run pairs.
+- **`fieldStability[]` (`{ field, type, mean, majorityAgreement?, goldenPassRate? }`):** isolates *which field* flips!
+  - Example: `category.mean = 0.99`, `label.mean = 0.54` -> classification is rock-solid; only wording varies!
+- **Preventing Embedding Numeric Blindness in `stability.fields` & `andMerge`:**
+  - Raw embeddings score `"Building 1"` vs `"Building 2"` at `0.97` cosine! Whenever labels contain numbers, codes, or Roman numerals, use composite `features` (AND-veto gate):
+    ```ts
+    label: features({
+      stem: by(identifierStemExtractor(), embeddingMatcher({ threshold: 0.85 })),
+      ids:  by(identifiersExtractor(), exactSetMatcher()), // veto if numbers/letters differ!
+    })
+    ```
+
+---
+
+## 4. How to Compare Run A vs Run B (Decision Rules)
+
+Before claiming Variant B beat Baseline A (`aqven conclude <runB>` + `--golden` / `--matrix`):
+
+1. **Verify Baseline Compatibility:** Same `datasetRef`, `inputHash`, Golden version, and pinned provider. If any changed, establish a fresh baseline run first.
+2. **Check Precision–Recall Coupling (Never Optimize One Blindly):**
+   - `matched ↑` while `runOnlyClusters ↑↑` -> **Rejected / Needs refinement:** prompt became too loose and flooded output with false positives.
+   - `runOnlyClusters ↓` while `matched ↓` -> **Rejected (`wrongDrop`):** cleanup rule deleted valid entities; inspect newly `missing` Golden rows.
+   - `matched ↑` AND `runOnlyClusters <=` AND `checks` green AND `cost/latency` within budget -> **Valid improvement.**
+3. **Check Critic / Loop Repeatness (on `andCriticLoop` probes):**
+   - Inspect loop iterations (`#1`, `#2`, `#3`): track `meanRepairIterations` and `exit.outcome` (`"approved"` vs `"stalled"` / `"exhausted"`). If the critic repeats the same complaint across turns (`repeatness` / overloop) or oscillates `keep <-> drop`, more iterations will not help — align critic instructions with schema invariants or add repeat-critique stopping in `shouldStop`.
+4. **Choose Repeat Count ($m$) & Equal-Budget Baselines:**
+   - Exploration / screening (`--matrix` on dev slice): `m = 1` to `3` repeats.
+   - Confirming a subtle prompt/quantization change or production gate: `m = 8` to `12` repeats (typically `-n 10`). An accuracy gain only counts if `pass^m` (and `ARI`) did not regress!
+   - **Equal-budget fairness:** A multi-call workflow (`andDivergent`, `andCriticLoop`, split pipeline) can beat a single call simply because it spent `3x` more tokens. Compare multi-call designs against an equal-budget control (or explicit cost-per-correct-item target) before crediting the architecture.
+
+---
+
+## 5. Golden Dataset Design (4 Buckets) & Judge Calibration
+
+### The 4 Mandatory Golden Buckets
+*60 distinct boundary cases beat 500 random easy records.* Cover all 4 buckets without benchmark leakage:
+1. **Production sample:** messy real-world inputs at native quality/length.
+2. **Decision-boundary / edge cases:** items sitting right between adjacent `promptedEnum` classes, multi-entity collisions, numbered siblings (`"Unit 1"` vs `"Unit 2"`).
+3. **Negative controls / empty / OOD:** inputs with **zero** valid matches (tests the `[]` empty-array pathology!), unreadable/cut-off inputs (`cannot_tell`), and out-of-scope records (`other`).
+4. **Failure replays:** every confirmed production or smoke failure promoted into a regression case.
+
+### Testing by Node Archetype & Calibrating Judges
+- **Extractor:** deterministic ID/span conservation + bipartite Golden recall/precision (`runOnlyLinked` + `failedFields`).
+- **Classifier / Router:** per-class confusion pairs + OOD/`cannot_tell` handling + downstream route accuracy.
+- **Critic / LLM-as-a-Judge:** a judge is itself a model with **position bias**, **verbosity bias**, and **self-preference bias**:
+  - Require `rationale` *before* `verdict`, prefer cross-family judges over self-judging, and test the critic itself against **planted defects** (recall) + **clean negative controls** (false-alarm rate). Human inter-rater agreement is the ceiling: if humans disagree on labels, fix the rubric definition before tuning models.

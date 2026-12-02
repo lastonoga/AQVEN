@@ -1,0 +1,27 @@
+{
+	"name": "@aqven/create",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "Scaffold a new AQVEN AI workflow & probe project with pre-wired MCP configs, AGENTS.md, and coding-agent skills (npm create @aqven@latest).",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git",
+		"directory": "packages/boilerplate"
+	},
+	"bin": {
+		"create": "bin/create.mjs"
+	},
+	"files": ["bin", "template", "skills", "LICENSE", "README.md"],
+	"scripts": {
+		"build": "node ./scripts/bundle-skills.mjs",
+		"prepack": "npm run build"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

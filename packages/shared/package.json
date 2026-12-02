@@ -1,0 +1,34 @@
+{
+	"name": "@aqven/shared",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "Shared API contracts and DTO types between AQVEN Runtime and AQVEN Studio.",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git",
+		"directory": "packages/shared"
+	},
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"@aqven/source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"files": ["dist", "LICENSE"],
+	"scripts": {
+		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
+	},
+	"dependencies": {
+		"@aqven/db": "^0.1.0"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

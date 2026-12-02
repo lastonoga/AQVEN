@@ -1,0 +1,64 @@
+{
+	"items": [
+		{
+			"id": "tkt-101",
+			"subject": "Checkout failing with 502 on Stripe invoice.paid webhook",
+			"body": "Since 09:14 UTC our enterprise checkout hangs after card confirmation and returns HTTP 502 from /webhooks/stripe.",
+			"customerTier": "enterprise"
+		},
+		{
+			"id": "tkt-102",
+			"subject": "Okta SAML login rejected with NotBefore clock skew error",
+			"body": "All EU employees are locked out of SSO with 'SAML assertion NotBefore is 4s in the future' after IDP rotation.",
+			"customerTier": "enterprise"
+		},
+		{
+			"id": "tkt-103",
+			"subject": "German VAT ID truncated on downloaded PDF invoice",
+			"body": "Our DE reverse-charge VAT registration number loses its last two digits in the billing PDF header.",
+			"customerTier": "growth"
+		},
+		{
+			"id": "tkt-104",
+			"subject": "Subscription renewals stuck pending — Stripe webhook 502",
+			"body": "Stripe dashboard shows 18 failed delivery attempts to your webhook endpoint with 502 Bad Gateway.",
+			"customerTier": "enterprise"
+		},
+		{
+			"id": "tkt-105",
+			"subject": "Bulk CSV contact import times out at 30 seconds",
+			"body": "Uploading a 65,000-row contacts CSV aborts with gateway timeout after 30s; 10,000-row files succeed.",
+			"customerTier": "growth"
+		},
+		{
+			"id": "tkt-106",
+			"subject": "Higher contrast badge colors in dark mode sidebar",
+			"body": "Could we get slightly brighter status pills in dark theme when viewing the compact navigation rail?",
+			"customerTier": "starter"
+		},
+		{
+			"id": "tkt-107",
+			"subject": "Enterprise SSO loop: SAML timestamp validation failure",
+			"body": "Users authenticating via Okta SAML bounce back to login because assertion issue instant exceeds skew tolerance.",
+			"customerTier": "enterprise"
+		},
+		{
+			"id": "tkt-108",
+			"subject": "Paid orders not activating — 502 errors on payment callback",
+			"body": "Customers are charged in Stripe, but workspaces stay unpaid because invoice.paid callbacks fail with 502.",
+			"customerTier": "growth"
+		},
+		{
+			"id": "tkt-109",
+			"subject": "EU VAT number clipped on monthly PDF receipt export",
+			"body": "Finance flagged that NL and DE VAT numbers overflow the right column when exporting PDF receipts.",
+			"customerTier": "growth"
+		},
+		{
+			"id": "tkt-110",
+			"subject": "50k+ row CSV upload fails with HTTP 504 timeout",
+			"body": "Importing 58k migration rows via CSV importer consistently fails at the 30-second request limit.",
+			"customerTier": "enterprise"
+		}
+	]
+}

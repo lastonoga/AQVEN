@@ -1,0 +1,88 @@
+{
+	"$schema": "example-classify-golden-v1",
+	"asOf": "2026-12-02",
+	"status": "approved",
+	"description": "Approved Golden reference for support ticket triage and root-cause incident clustering.",
+	"items": [
+		{
+			"kind": "ticket",
+			"itemId": "tkt-101",
+			"priority": "urgent",
+			"queue": "payments",
+			"incidentGroup": "stripe-webhook-502",
+			"label": "Stripe invoice.paid webhook 502 checkout outage"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-102",
+			"priority": "urgent",
+			"queue": "identity",
+			"incidentGroup": "saml-clock-skew",
+			"label": "Okta SAML NotBefore clock-skew authentication failure"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-103",
+			"priority": "normal",
+			"queue": "billing",
+			"incidentGroup": "vat-invoice-pdf",
+			"label": "EU VAT registration number truncated on PDF invoice"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-104",
+			"priority": "urgent",
+			"queue": "payments",
+			"incidentGroup": "stripe-webhook-502",
+			"label": "Stripe webhook 502 blocking subscription renewals"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-105",
+			"priority": "normal",
+			"queue": "platform",
+			"incidentGroup": "csv-import-timeout",
+			"label": "Bulk CSV import 30s timeout above 50k rows"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-106",
+			"priority": "low",
+			"queue": "product",
+			"incidentGroup": "dark-mode-contrast",
+			"label": "Dark mode sidebar status badge contrast enhancement"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-107",
+			"priority": "urgent",
+			"queue": "identity",
+			"incidentGroup": "saml-clock-skew",
+			"label": "Okta SAML assertion timestamp skew login loop"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-108",
+			"priority": "urgent",
+			"queue": "payments",
+			"incidentGroup": "stripe-webhook-502",
+			"label": "Payment callback 502 preventing workspace activation"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-109",
+			"priority": "normal",
+			"queue": "billing",
+			"incidentGroup": "vat-invoice-pdf",
+			"label": "EU VAT ID clipped in PDF receipt column"
+		},
+		{
+			"kind": "ticket",
+			"itemId": "tkt-110",
+			"priority": "normal",
+			"queue": "platform",
+			"incidentGroup": "csv-import-timeout",
+			"label": "Large CSV migration upload 30s gateway timeout"
+		}
+	]
+}

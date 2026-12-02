@@ -1,0 +1,122 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* aqvendark theme — перенесено из packages/runtime/ui-src/input.css.
+   Dark-only приложение (html class="dark"); :root и .dark совпадают. */
+:root,
+.dark {
+	--background: #0f1115;
+	--foreground: #d7dae0;
+	--card: #12151b;
+	--card-foreground: #d7dae0;
+	--popover: #15181f;
+	--popover-foreground: #d7dae0;
+	--primary: #2c62c4;
+	--primary-foreground: #ffffff;
+	--secondary: #23262e;
+	--secondary-foreground: #9aa0ac;
+	--muted: #15181f;
+	--muted-foreground: #6b7280;
+	--accent: #7aa2f7;
+	--accent-foreground: #0f1115;
+	--destructive: #f87171;
+	--destructive-foreground: #2a0808;
+	--border: #23262e;
+	--input: #2a2e38;
+	--ring: #2c62c4;
+	--success: #4ade80;
+	--success-foreground: #06281a;
+	--warning: #fbbf24;
+	--warning-foreground: #2a1e05;
+	--info: #67e8f9;
+	--info-foreground: #062a30;
+	--error: #f87171;
+	--error-foreground: #2a0808;
+	--chart-1: #7aa2f7;
+	--chart-2: #4ade80;
+	--chart-3: #fbbf24;
+	--chart-4: #f87171;
+	--chart-5: #67e8f9;
+	--chart-track: #454c59;
+	--chart-track-border: #6b7280;
+	/* R70: ink for SECONDARY text inside colored heat cells. The heat mixes
+	   (success 28–55% / error 16% / warning 14% over --card) land at mid
+	   luminance: --foreground gives 3.3:1 and muted 2.0–2.8:1 there, while
+	   white clears ≥4.5:1 on every mix (4.6:1 at success 55%). */
+	--heat-cell-ink: #ffffff;
+	--radius: 8px;
+
+	/* spacing scale (R24) */
+	--sp-1: 4px;
+	--sp-2: 8px;
+	--sp-3: 12px;
+	--sp-4: 16px;
+	--sp-5: 24px;
+	--sp-6: 32px;
+}
+
+@theme inline {
+	--color-background: var(--background);
+	--color-foreground: var(--foreground);
+	--color-card: var(--card);
+	--color-card-foreground: var(--card-foreground);
+	--color-popover: var(--popover);
+	--color-popover-foreground: var(--popover-foreground);
+	--color-primary: var(--primary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-secondary: var(--secondary);
+	--color-secondary-foreground: var(--secondary-foreground);
+	--color-muted: var(--muted);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-accent: var(--accent);
+	--color-accent-foreground: var(--accent-foreground);
+	--color-destructive: var(--destructive);
+	--color-destructive-foreground: var(--destructive-foreground);
+	--color-border: var(--border);
+	--color-input: var(--input);
+	--color-ring: var(--ring);
+	--color-success: var(--success);
+	--color-success-foreground: var(--success-foreground);
+	--color-warning: var(--warning);
+	--color-warning-foreground: var(--warning-foreground);
+	--color-info: var(--info);
+	--color-info-foreground: var(--info-foreground);
+	--color-error: var(--error);
+	--color-error-foreground: var(--error-foreground);
+	--color-chart-1: var(--chart-1);
+	--color-chart-2: var(--chart-2);
+	--color-chart-3: var(--chart-3);
+	--color-chart-4: var(--chart-4);
+	--color-chart-5: var(--chart-5);
+	--color-chart-track: var(--chart-track);
+	--color-heat-cell-ink: var(--heat-cell-ink);
+	--color-chart-track-border: var(--chart-track-border);
+	--radius-sm: calc(var(--radius) - 4px);
+	--radius-md: calc(var(--radius) - 2px);
+	--radius-lg: var(--radius);
+	--radius-xl: calc(var(--radius) + 4px);
+}
+
+/* Indeterminate progress (unknown pct) — used by core RunProgress. */
+@keyframes studio-indeterminate {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(100%);
+	}
+}
+
+@layer base {
+	* {
+		@apply border-border;
+	}
+	body {
+		@apply bg-background text-foreground;
+		font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+			"Helvetica Neue", Arial, sans-serif;
+		-webkit-font-smoothing: antialiased;
+	}
+}

@@ -1,0 +1,64 @@
+{
+	"name": "aqven",
+	"version": "0.1.0",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "AQVEN — TypeScript probe and AI workflow platform built on VoltAgent, with local Studio UI, CLI, and MCP server",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git"
+	},
+	"type": "module",
+	"private": true,
+	"workspaces": [
+		"packages/boilerplate",
+		"packages/core",
+		"packages/db",
+		"packages/docs",
+		"packages/harness",
+		"packages/journal",
+		"packages/matching",
+		"packages/patterns",
+		"packages/runtime",
+		"packages/shared",
+		"packages/studio"
+	],
+	"scripts": {
+		"build": "node scripts/build-packages.mjs",
+		"lint": "node node_modules/@biomejs/biome/bin/biome check ./packages ./scripts/build-packages.mjs ./scripts/publish-packages.mjs ./scripts/set-version.mjs ./scripts/hot-reload.test.ts",
+		"lint:fix": "node node_modules/@biomejs/biome/bin/biome check --write ./packages ./scripts/build-packages.mjs ./scripts/publish-packages.mjs ./scripts/set-version.mjs ./scripts/hot-reload.test.ts",
+		"typecheck": "tsc --noEmit",
+		"test": "tsx --conditions=@aqven/source --test 'packages/core/**/*.test.ts' 'packages/db/**/*.test.ts' 'packages/journal/**/*.test.ts' 'packages/matching/**/*.test.ts' 'packages/patterns/**/*.test.ts' 'packages/runtime/**/*.test.ts' 'packages/shared/**/*.test.ts' 'packages/harness/**/*.test.ts' 'packages/boilerplate/**/*.test.ts' 'scripts/*.test.ts' && npm --workspace=@aqven/studio test",
+		"aqven": "tsx --conditions=@aqven/source --env-file=.env packages/runtime/src/cli.ts",
+		"create": "node packages/boilerplate/bin/create.mjs",
+		"skills:sync": "node packages/harness/bin/sync-skills.mjs",
+		"version:set": "node scripts/set-version.mjs",
+		"version:check": "node scripts/set-version.mjs --check",
+		"release:dry-run": "node scripts/publish-packages.mjs --dry-run",
+		"release:publish": "node scripts/publish-packages.mjs",
+		"docs:dev": "pnpm --dir packages/site dev",
+		"docs:build": "pnpm --dir packages/site build",
+		"docs:llms": "pnpm --dir packages/site llms",
+		"docs:llms:check": "pnpm --dir packages/site llms:check",
+		"ui:css": "tailwindcss -i packages/runtime/ui-src/input.css -o packages/runtime/ui-dist/ui.css --minify",
+		"ui:css:watch": "tailwindcss -i packages/runtime/ui-src/input.css -o packages/runtime/ui-dist/ui.css --watch"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^1.9.4",
+		"@tailwindcss/cli": "^4.3.5",
+		"@types/node": "^22.10.5",
+		"daisyui": "^5.8.1",
+		"remeda": "^2.62.2",
+		"tailwindcss": "^4.3.5",
+		"tsdown": "^0.15.2",
+		"tsx": "^4.19.2",
+		"typescript": "^5.7.3"
+	},
+	"overrides": {
+		"@hono/node-server": "1.19.19",
+		"zod": "^4.6.7"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	}
+}

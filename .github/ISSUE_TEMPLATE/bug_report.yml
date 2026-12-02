@@ -1,0 +1,40 @@
+name: Bug report
+description: Something in @aqven/* packages, Studio, CLI, or MCP server does not work as documented
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: "@aqven/* & Node version"
+      description: "`node -v` and `npm ls @aqven/runtime`"
+      placeholder: "Node v24.x, @aqven/runtime 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: macOS 15, Ubuntu 24.04, Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: The command, probe/workflow snippet, or Studio action. The smallest reproducible probe is ideal.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the error code and message, or the output of `aqven probe validate`. Remove API keys.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true

@@ -1,0 +1,3 @@
+[mcp_servers.aqven]
+command = "npm"
+args = ["run", "--silent", "mcp"]

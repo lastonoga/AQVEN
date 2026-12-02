@@ -1,0 +1,37 @@
+{
+	"name": "@aqven/journal",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "Append-only LibSQL run, step, attempt, check, metric, and verdict journal for AQVEN.",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git",
+		"directory": "packages/journal"
+	},
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"@aqven/source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"files": ["dist", "LICENSE"],
+	"scripts": {
+		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
+	},
+	"dependencies": {
+		"@aqven/core": "^0.1.0",
+		"@aqven/db": "^0.1.0",
+		"@libsql/client": "^0.15.15",
+		"@voltagent/core": "^2.11.1"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

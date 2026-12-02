@@ -1,0 +1,17 @@
+{
+	"compilerOptions": {
+		"target": "ES2022",
+		"module": "ES2022",
+		"moduleResolution": "bundler",
+		"customConditions": ["@aqven/source"],
+		"esModuleInterop": true,
+		"forceConsistentCasingInFileNames": true,
+		"strict": true,
+		"allowImportingTsExtensions": true,
+		"noEmit": true,
+		"outDir": "dist",
+		"skipLibCheck": true
+	},
+	"include": ["packages", "scripts/hot-reload.test.ts"],
+	"exclude": ["node_modules", "**/dist", "packages/studio", "packages/site"]
+}

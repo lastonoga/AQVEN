@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packages:
+    name: Packages, Studio, CLI & Scaffolder
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Verify lockstep package versions
+        run: npm run version:check
+
+      - name: Typecheck monorepo
+        run: npm run typecheck
+
+      - name: Build all 10 @aqven/* packages & bundle Studio + skills
+        run: npm run build
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Dry-run npm publish for all @aqven/* packages
+        run: npm run release:dry-run
+
+      - name: Smoke-test @aqven/create project scaffolder
+        run: |
+          node packages/boilerplate/bin/create.mjs /tmp/aqven-ci-app
+          test -f /tmp/aqven-ci-app/package.json
+          test -f /tmp/aqven-ci-app/.gitignore
+          test -f /tmp/aqven-ci-app/.env.example
+          test -f /tmp/aqven-ci-app/.mcp.json
+          test -f /tmp/aqven-ci-app/opencode.json
+          test -f /tmp/aqven-ci-app/.codex/config.toml
+          test -f /tmp/aqven-ci-app/AGENTS.md
+          test -f /tmp/aqven-ci-app/CLAUDE.md
+          test -f /tmp/aqven-ci-app/.agents/skills/aqven-loop/SKILL.md
+          test -f /tmp/aqven-ci-app/.claude/skills/aqven-evaluate/SKILL.md
+          test -f /tmp/aqven-ci-app/probes/example/probe.ts
+
+  site:
+    name: Docs Site & llms.txt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: "9.15.0"
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: packages/site/pnpm-lock.yaml
+
+      - name: Install site dependencies
+        run: pnpm --dir packages/site install --frozen-lockfile
+
+      - name: Build Astro + Starlight site
+        run: npm run docs:build
+
+      - name: Verify generated llms.txt & llms-full.txt
+        run: npm run docs:llms:check

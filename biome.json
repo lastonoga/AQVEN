@@ -1,0 +1,21 @@
+{
+  "$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
+  "files": {
+    "ignore": [
+      "packages/runtime/ui-src",
+      "packages/runtime/ui-dist",
+      "packages/runtime/studio-dist",
+      "packages/boilerplate/skills",
+      "packages/boilerplate/template",
+      "packages/*/dist",
+      "**/.aqven",
+      "packages/studio/dist",
+      "packages/site/dist",
+      "packages/site/.astro",
+      "packages/site/public",
+      "packages/studio/src/mocks/fixtures.ts",
+      "packages/studio/src/mocks/real-data.json",
+      "packages/studio/src/mocks/real-blobs.json"
+    ]
+  }
+}

@@ -1,0 +1,238 @@
+import {
+	type Column,
+	DataTable,
+	EntityHeader,
+	FieldStructure,
+	JsonViewer,
+	Section,
+	StateBlock,
+	StatusBadge,
+} from "@/components/core";
+import { ScreenSkeleton } from "@/components/layout/app-shell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { NotFound, ScreenError } from "@/features/shared/screen";
+import { fmtDateTime } from "@/lib/format";
+import { datasetCardForLabel, useDataset } from "@/mocks";
+/**
+ * Dataset detail (/datasets/:ref) — file content preview IMMEDIATELY (R13:
+ * pretty JSON open + structure), runs-using with INLINE full access (R68).
+ * States: present / run-result / absent (ENOENT) / no-runs — all from data.
+ */
+import { useState } from "react";
+import { Link, useParams } from "react-router-dom";
+
+export default function DatasetScreen() {
+	const params = useParams();
+	const ref = params["*"] ?? "";
+	const dataset = useDataset(ref);
+	const [runsExpanded, setRunsExpanded] = useState(false);
+
+	if (dataset.loading) return <ScreenSkeleton />;
+	if (dataset.error)
+		return <ScreenError error={dataset.error} reload={dataset.reload} />;
+	const d = dataset.data;
+	if (!d)
+		return (
+			<NotFound what="Dataset" to="/datasets" toLabel="Back to Datasets" />
+		);
+
+	const runColumns: Column<(typeof d.runsUsing)[number]>[] = [
+		{
+			key: "runId",
+			label: "Run",
+			render: (r) => (
+				<Link
+					to={`/runs/${r.runId}`}
+					className="font-mono text-xs text-accent underline-offset-3 hover:underline"
+				>
+					{r.runId.slice(0, 8)}
+				</Link>
+			),
+		},
+		{
+			key: "probeId",
+			label: "Probe",
+			render: (r) => (
+				<Link
+					to={`/probes/${r.probeId}`}
+					className="font-mono text-[11px] text-secondary-foreground underline-offset-3 hover:underline"
+				>
+					{r.probeId}
+				</Link>
+			),
+		},
+		{
+			key: "status",
+			label: "Status",
+			render: (r) => <StatusBadge domain="run" value={r.status} size="xs" />,
+		},
+	];
+
+	const scrollTo = (id: string) =>
+		document
+			.getElementById(id)
+			?.scrollIntoView({ behavior: "smooth", block: "start" });
+	/* R46: name and source are separate fields, never one «name · source» line. */
+	const card = datasetCardForLabel(d.label);
+
+	return (
+		<div className="space-y-[var(--sp-5)]">
+			<EntityHeader
+				breadcrumb={[
+					{ label: "Overview", to: "/" },
+					{ label: "Datasets", to: "/datasets" },
+					{ label: card.name },
+				]}
+				title={card.name}
+				uuid={d.ref}
+				live={dataset}
+				meta={[
+					...(card.source ? [{ label: "Source", value: card.source }] : []),
+					{ label: "Type", value: d.type },
+					{ label: "Last used", value: fmtDateTime(d.lastUsed) },
+					...(d.sourceProbeId
+						? [
+								{
+									label: "Source probe",
+									value: (
+										<Link
+											to={`/probes/${d.sourceProbeId}`}
+											className="font-mono text-[11px] text-accent underline-offset-3 hover:underline"
+										>
+											{d.sourceProbeId}
+										</Link>
+									),
+								},
+							]
+						: []),
+				]}
+				headline={
+					d.preview.exists
+						? {
+								tone: "success",
+								sentence: `Dataset available: ${card.name}, used by ${d.runs} runs across ${d.probes} probes, last ${fmtDateTime(d.lastUsed)}.`,
+							}
+						: {
+								tone: "error",
+								sentence: `Dataset file not found: ${d.ref} (ENOENT). Runs referencing it cannot be re-read.`,
+							}
+				}
+				kpis={[
+					{
+						label: "Runs on dataset",
+						value: d.runs,
+						meter: { kind: "ratio", value: d.runs > 0 ? 1 : null },
+						secondary: `${d.probes} probes use it`,
+					},
+					{
+						label: "Type",
+						value: d.type === "run result" ? "probe output" : "source dataset",
+						text: true,
+						secondary: d.sourceProbeId
+							? `artifact of ${d.sourceProbeId}`
+							: "input file",
+					},
+				]}
+				primaryAction={
+					<>
+						<Button size="sm" onClick={() => scrollTo("dataset-preview")}>
+							Open structure
+						</Button>
+						<Button
+							size="sm"
+							variant="outline"
+							onClick={() => scrollTo("dataset-runs")}
+						>
+							Runs using
+						</Button>
+					</>
+				}
+			/>
+
+			<div id="dataset-preview" className="scroll-mt-20 space-y-[var(--sp-4)]">
+				<Section title="File content preview">
+					{d.preview.exists ? (
+						<>
+							{d.preview.structure && (
+								<FieldStructure
+									title="structure"
+									rows={[
+										{
+											key: "items",
+											value: d.preview.structure.items,
+											mono: true,
+										},
+										{
+											key: "fields",
+											value: d.preview.structure.fields.join(", "),
+											mono: true,
+										},
+										{
+											key: "source",
+											value: d.preview.structure.source,
+											mono: true,
+										},
+									]}
+								/>
+							)}
+							<JsonViewer
+								data={d.preview.json}
+								title="dataset content (pretty)"
+								defaultOpen
+							/>
+						</>
+					) : (
+						<StateBlock
+							kind="error"
+							title="File not found"
+							reason={`${d.ref} — ENOENT. The catalog entry exists but the file is missing.`}
+						/>
+					)}
+				</Section>
+			</div>
+
+			<div id="dataset-runs" className="scroll-mt-20">
+				<Section
+					title={
+						<>
+							Runs using{" "}
+							<Badge
+								variant="outline"
+								className="ml-1 h-5 px-2 text-[11px] tabular-nums"
+							>
+								{d.runsUsing.length}
+							</Badge>
+						</>
+					}
+					actions={
+						d.runsUsing.length > 10 ? (
+							<Button
+								size="xs"
+								variant="outline"
+								onClick={() => setRunsExpanded((e) => !e)}
+							>
+								{runsExpanded ? "Collapse" : `Show all (${d.runsUsing.length})`}
+							</Button>
+						) : undefined
+					}
+				>
+					{d.runsUsing.length > 0 ? (
+						<DataTable
+							columns={runColumns}
+							rows={runsExpanded ? d.runsUsing : d.runsUsing.slice(0, 10)}
+							rowKey={(r) => r.runId}
+							size="sm"
+							total={d.runsUsing.length}
+						/>
+					) : (
+						<StateBlock
+							kind="no-runs"
+							hint="No runs reference this dataset yet."
+						/>
+					)}
+				</Section>
+			</div>
+		</div>
+	);
+}

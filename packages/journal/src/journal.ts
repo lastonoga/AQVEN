@@ -1,0 +1,925 @@
+import { randomUUID } from "node:crypto";
+import { contentHash, stableStringify } from "@aqven/core";
+import type { Client } from "@libsql/client";
+import {
+	type ComparableItem,
+	type EqualityFn,
+	compareItems,
+	exactEquality,
+} from "./compare";
+import { GoldenStore } from "./golden";
+
+export type RunStatus = "running" | "evaluating" | "done" | "error" | "aborted";
+export type RunKind = "smoke" | "full";
+export type AttemptStatus = "running" | "ok" | "error" | "retried";
+export type StepStatus = "running" | "success" | "error" | "skipped";
+
+export interface StartRunInput {
+	probeHash: string;
+	probeId: string;
+	kind: RunKind;
+	datasetRef: string;
+	input: unknown;
+	resolvedPolicy: unknown;
+	modelRequested?: string;
+	matrixId?: string;
+	variant?: Record<string, unknown>;
+	gitSha?: string;
+}
+
+export interface StartAttemptInput {
+	runId: string;
+	stepRowId?: string;
+	stage?: string;
+	itemKey?: string;
+	agentName?: string;
+	modelRequested?: string;
+	input?: unknown;
+	prompt?: string;
+	modelMessages?: unknown;
+}
+
+export interface CompleteAttemptInput {
+	rawOutput?: string;
+	parsedOutput?: unknown;
+	finishReason?: string;
+	usage?: unknown;
+	modelObserved?: string;
+	providerObserved?: string;
+}
+
+/** Owner smoke acceptance — a separate append-only entity (owner §8.5,
+ * 24.11): reviewer/acceptedAt/rationale/smokeRunId/probeHash/dataset. The
+ * launch gate reads the latest record; the ui_smoke_accepted event remains
+ * as the audit trail. */
+export interface AcceptanceInput {
+	probeId: string;
+	probeHash: string;
+	datasetRef: string;
+	smokeRunId: string;
+	reviewer: string;
+	rationale: string;
+}
+
+export interface AcceptanceRecord extends AcceptanceInput {
+	acceptanceId: string;
+	acceptedAt: string;
+}
+
+const STEP_PAYLOAD_CAP = 256 * 1024;
+
+function nowIso(): string {
+	return new Date().toISOString();
+}
+
+/** Numeric leafs of a metric payload, keyed by dotted path. */
+function flattenNumbers(
+	value: unknown,
+	prefix: string,
+	out: Map<string, number>,
+): void {
+	if (typeof value === "number" && Number.isFinite(value)) {
+		out.set(prefix, value);
+		return;
+	}
+	if (Array.isArray(value)) {
+		value.forEach((item, index) =>
+			flattenNumbers(item, `${prefix}.${index}`, out),
+		);
+		return;
+	}
+	if (value && typeof value === "object") {
+		for (const [key, child] of Object.entries(value)) {
+			flattenNumbers(child, `${prefix}.${key}`, out);
+		}
+	}
+}
+
+/** Compact definition diff for iteration notes (version, graph steps, keys). */
+function diffDefinitions(
+	prev: Record<string, unknown>,
+	curr: Record<string, unknown>,
+): string {
+	const parts: string[] = [];
+	if (prev.version !== curr.version) {
+		parts.push(`version ${String(prev.version)}→${String(curr.version)}`);
+	}
+	const prevNodes = nodeIdsOf(prev.graph);
+	const currNodes = nodeIdsOf(curr.graph);
+	const added = currNodes.filter((id) => !prevNodes.includes(id));
+	const removed = prevNodes.filter((id) => !currNodes.includes(id));
+	if (added.length > 0) parts.push(`steps added: ${added.join(", ")}`);
+	if (removed.length > 0) parts.push(`steps removed: ${removed.join(", ")}`);
+	const changedKeys = Object.keys(curr).filter(
+		(key) =>
+			key !== "version" &&
+			key !== "graph" &&
+			key !== "description" &&
+			JSON.stringify(prev[key]) !== JSON.stringify(curr[key]),
+	);
+	if (changedKeys.length > 0) {
+		parts.push(`changed: ${changedKeys.join(", ")}`);
+	}
+	return parts.length > 0
+		? parts.join("; ")
+		: "definition changed (content hash differs)";
+}
+
+function nodeIdsOf(graph: unknown): string[] {
+	if (!graph || typeof graph !== "object") return [];
+	const nodes = (graph as { nodes?: unknown }).nodes;
+	if (!Array.isArray(nodes)) return [];
+	return nodes
+		.map((node) =>
+			node && typeof node === "object"
+				? String((node as { id?: unknown }).id)
+				: "",
+		)
+		.filter(Boolean);
+}
+
+/** Куда девать полный payload шага, превышающий DB-кап (файлы = истина,
+ * БД = слой UI): пишется runtime'ом в .aqven/runs/<probe>/<run>.steps/.
+ * Без writer'а маркер остаётся head-only (старые раны). */
+export type StepIoWriter = (args: {
+	runId: string;
+	stepRowId: string;
+	kind: "input" | "output";
+	payloadJson: string;
+}) => Promise<string>; // относительный путь файла
+
+export interface JournalOptions {
+	stepIoWriter?: StepIoWriter;
+}
+
+export class ArtifactExistsError extends Error {
+	constructor(runId: string, name: string) {
+		super(
+			`Artifact "${name}" already exists for run ${runId} — artifacts are append-only. Write a differently named artifact, or start a new run.`,
+		);
+		this.name = "ArtifactExistsError";
+	}
+}
+
+/**
+ * Sole writer to the platform DB (architecture principle 5). All writes are
+ * inserts or lifecycle updates on rows created by this run — content is
+ * never rewritten (append-only).
+ */
+export class Journal {
+	/** Verdicts + golden sets (human-in-the-loop, append-only). */
+	readonly golden: GoldenStore;
+
+	constructor(
+		private readonly client: Client,
+		private readonly options: JournalOptions = {},
+	) {
+		this.golden = new GoldenStore(client);
+	}
+
+	// ---------- definitions ----------
+
+	async registerDefinition(definition: {
+		hash: string;
+		kind: "probe" | "agent";
+		id: string;
+		version: string;
+		content: unknown;
+		graph?: unknown;
+	}): Promise<void> {
+		// Content-addressed: same hash = same probe source. content_json —
+		// детерминированная проекция (включая UI-сводки), поэтому при
+		// конфликте обновляем её: обогащение формата доезжает до текущих
+		// версий проб без смены hash.
+		await this.client.execute({
+			sql: `INSERT INTO definitions (hash, kind, id, version, content_json, graph_json)
+			      VALUES (?, ?, ?, ?, ?, ?)
+			      ON CONFLICT(hash) DO UPDATE SET
+			        content_json = excluded.content_json,
+			        graph_json = excluded.graph_json`,
+			args: [
+				definition.hash,
+				definition.kind,
+				definition.id,
+				definition.version,
+				stableStringify(definition.content),
+				definition.graph === undefined
+					? null
+					: stableStringify(definition.graph),
+			],
+		});
+	}
+
+	// ---------- runs ----------
+
+	async startRun(input: StartRunInput): Promise<string> {
+		const runId = randomUUID();
+		await this.client.batch([
+			{
+				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref,
+				        input_hash, matrix_id, variant_json, model_requested, resolved_policy_json, git_sha)
+				      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+				args: [
+					runId,
+					input.probeHash,
+					input.probeId,
+					input.kind,
+					input.datasetRef,
+					contentHash(input.input),
+					input.matrixId ?? null,
+					input.variant ? stableStringify(input.variant) : null,
+					input.modelRequested ?? null,
+					stableStringify(input.resolvedPolicy),
+					input.gitSha ?? null,
+				],
+			},
+			{
+				sql: "INSERT INTO run_inputs (run_id, input_json) VALUES (?, ?)",
+				args: [runId, stableStringify(input.input)],
+			},
+		]);
+		await this.emit(runId, "run_started", {
+			probeId: input.probeId,
+			kind: input.kind,
+		});
+		return runId;
+	}
+
+	async setRunStatus(runId: string, status: RunStatus): Promise<void> {
+		await this.client.execute({
+			sql: "UPDATE runs SET status = ? WHERE run_id = ?",
+			args: [status, runId],
+		});
+		await this.emit(runId, "run_status", { status });
+	}
+
+	async finishRun(
+		runId: string,
+		status: Exclude<RunStatus, "running" | "evaluating">,
+		options: { stats?: unknown; error?: string } = {},
+	): Promise<void> {
+		await this.client.execute({
+			sql: `UPDATE runs SET status = ?, stats_json = ?, error = ?, finished_at = ?
+			      WHERE run_id = ?`,
+			args: [
+				status,
+				options.stats ? stableStringify(options.stats) : null,
+				options.error ?? null,
+				nowIso(),
+				runId,
+			],
+		});
+		await this.emit(runId, "run_finished", { status, error: options.error });
+	}
+
+	async findDoneSmokeRun(
+		probeHash: string,
+		datasetRef?: string,
+	): Promise<string | null> {
+		const result = await this.client.execute(
+			datasetRef === undefined
+				? {
+						sql: `SELECT run_id FROM runs
+						      WHERE probe_hash = ? AND kind = 'smoke' AND status = 'done'
+						      ORDER BY started_at DESC LIMIT 1`,
+						args: [probeHash],
+					}
+				: {
+						sql: `SELECT run_id FROM runs
+						      WHERE probe_hash = ? AND kind = 'smoke' AND status = 'done' AND dataset_ref = ?
+						      ORDER BY started_at DESC LIMIT 1`,
+						args: [probeHash, datasetRef],
+					},
+		);
+		const row = result.rows[0];
+		return row ? String(row.run_id) : null;
+	}
+
+	// ---------- steps ----------
+
+	private async capStepPayload(
+		runId: string,
+		stepRowId: string,
+		kind: "input" | "output",
+		json: string,
+	): Promise<string> {
+		if (json.length <= STEP_PAYLOAD_CAP) return json;
+		const file = await this.options.stepIoWriter?.({
+			runId,
+			stepRowId,
+			kind,
+			payloadJson: json,
+		});
+		return JSON.stringify({
+			truncated: true,
+			sizeBytes: json.length,
+			head: json.slice(0, STEP_PAYLOAD_CAP),
+			...(file ? { file } : {}),
+		});
+	}
+
+	async startStep(step: {
+		runId: string;
+		stepId: string;
+		stepType: string;
+		name?: string;
+		parentStepRowId?: string;
+		input?: unknown;
+	}): Promise<string> {
+		const stepRowId = randomUUID();
+		await this.client.execute({
+			sql: `INSERT INTO steps (step_row_id, run_id, step_id, step_type, name, parent_step_row_id, status, input_json)
+			      VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`,
+			args: [
+				stepRowId,
+				step.runId,
+				step.stepId,
+				step.stepType,
+				step.name ?? null,
+				step.parentStepRowId ?? null,
+				step.input === undefined
+					? null
+					: await this.capStepPayload(
+							step.runId,
+							stepRowId,
+							"input",
+							stableStringify(step.input),
+						),
+			],
+		});
+		await this.emit(step.runId, "step_started", { stepId: step.stepId });
+		return stepRowId;
+	}
+
+	async finishStep(
+		stepRowId: string,
+		status: Exclude<StepStatus, "running">,
+		options: { output?: unknown; error?: string } = {},
+	): Promise<void> {
+		const stepRow = await this.client.execute({
+			sql: "SELECT run_id FROM steps WHERE step_row_id = ?",
+			args: [stepRowId],
+		});
+		const runId = String(stepRow.rows[0]?.run_id ?? "");
+		await this.client.execute({
+			sql: `UPDATE steps SET status = ?, output_json = ?, error = ?, finished_at = ?
+			      WHERE step_row_id = ?`,
+			args: [
+				status,
+				options.output === undefined
+					? null
+					: await this.capStepPayload(
+							runId,
+							stepRowId,
+							"output",
+							stableStringify(options.output),
+						),
+				options.error ?? null,
+				nowIso(),
+				stepRowId,
+			],
+		});
+	}
+
+	// ---------- attempts ----------
+
+	/**
+	 * Written BEFORE the provider answers (from onPrepareModelMessages) —
+	 * an attempt row must exist even if the process dies mid-request.
+	 */
+	async startAttempt(input: StartAttemptInput): Promise<string> {
+		const attemptId = randomUUID();
+		const seq = await this.nextAttemptSeq(input.runId);
+		await this.client.execute({
+			sql: `INSERT INTO attempts (attempt_id, run_id, step_row_id, stage, item_key, agent_name,
+			        model_requested, attempt_seq, status, input_json, prompt, model_messages, started_at)
+			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
+			args: [
+				attemptId,
+				input.runId,
+				input.stepRowId ?? null,
+				input.stage ?? null,
+				input.itemKey ?? null,
+				input.agentName ?? null,
+				input.modelRequested ?? null,
+				seq,
+				input.input === undefined ? null : stableStringify(input.input),
+				input.prompt ?? null,
+				input.modelMessages === undefined
+					? null
+					: stableStringify(input.modelMessages),
+				nowIso(),
+			],
+		});
+		return attemptId;
+	}
+
+	private async nextAttemptSeq(runId: string): Promise<number> {
+		const result = await this.client.execute({
+			sql: "SELECT COALESCE(MAX(attempt_seq), 0) + 1 AS seq FROM attempts WHERE run_id = ?",
+			args: [runId],
+		});
+		return Number(result.rows[0]?.seq ?? 1);
+	}
+
+	async completeAttempt(
+		attemptId: string,
+		outcome: CompleteAttemptInput,
+	): Promise<void> {
+		await this.client.execute({
+			sql: `UPDATE attempts SET status = 'ok', raw_output = ?, parsed_output = ?,
+			        finish_reason = ?, usage_json = ?, model_observed = ?, provider_observed = ?,
+			        duration_ms = CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER)
+			      WHERE attempt_id = ?`,
+			args: [
+				outcome.rawOutput ?? null,
+				outcome.parsedOutput === undefined
+					? null
+					: stableStringify(outcome.parsedOutput),
+				outcome.finishReason ?? null,
+				outcome.usage === undefined ? null : stableStringify(outcome.usage),
+				outcome.modelObserved ?? null,
+				outcome.providerObserved ?? null,
+				nowIso(),
+				attemptId,
+			],
+		});
+	}
+
+	async failAttempt(
+		attemptId: string,
+		status: "error" | "retried",
+		error: string,
+		errorDetailsJson?: string,
+	): Promise<void> {
+		await this.client.execute({
+			sql: `UPDATE attempts SET status = ?, error = ?, error_details_json = COALESCE(?, error_details_json),
+			        duration_ms = CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER)
+			      WHERE attempt_id = ?`,
+			args: [status, error, errorDetailsJson ?? null, nowIso(), attemptId],
+		});
+		if (status === "error") {
+			const run = await this.client.execute({
+				sql: "SELECT run_id, item_key, stage FROM attempts WHERE attempt_id = ?",
+				args: [attemptId],
+			});
+			const row = run.rows[0];
+			if (row) {
+				await this.emit(String(row.run_id), "attempt_failed", {
+					stage: row.stage,
+					itemKey: row.item_key,
+					error,
+				});
+			}
+		}
+	}
+
+	// ---------- artifacts / metrics / checks ----------
+
+	/** Append-only: writing the same artifact name twice in one run throws.
+	 * result_hash is the contentHash of the stored json — a write-time
+	 * invariant (owner @669/@676) so freshness reads never re-hash the blob. */
+	async addArtifact(
+		runId: string,
+		name: string,
+		value: unknown,
+	): Promise<void> {
+		const json = stableStringify(value);
+		try {
+			await this.client.execute({
+				sql: "INSERT INTO artifacts (run_id, name, json, result_hash) VALUES (?, ?, ?, ?)",
+				args: [runId, name, json, contentHash(json)],
+			});
+		} catch (error) {
+			if (
+				error instanceof Error &&
+				error.message.includes("UNIQUE constraint")
+			) {
+				throw new ArtifactExistsError(runId, name);
+			}
+			throw error;
+		}
+	}
+
+	async getArtifact(runId: string, name: string): Promise<unknown> {
+		const result = await this.client.execute({
+			sql: "SELECT json FROM artifacts WHERE run_id = ? AND name = ?",
+			args: [runId, name],
+		});
+		const row = result.rows[0];
+		return row ? JSON.parse(String(row.json)) : undefined;
+	}
+
+	/**
+	 * Compare a run's items against an approved golden set; writes the
+	 * `golden-comparison` artifact and the `golden_match` metric.
+	 */
+	async runGoldenComparison(options: {
+		runId: string;
+		goldenRef: { goldenId?: string; name?: string; version?: number };
+		actualItems: ComparableItem[];
+		equals?: EqualityFn;
+	}) {
+		const golden = await this.golden.getGoldenSet(options.goldenRef);
+		if (!golden) {
+			throw new Error(
+				`Golden set not found: ${JSON.stringify(options.goldenRef)}`,
+			);
+		}
+		const goldenItems: ComparableItem[] = golden.items.map((item) => ({
+			key: item.itemKey,
+			payload: item.payload,
+		}));
+		const { rows, summary } = compareItems(
+			goldenItems,
+			options.actualItems,
+			options.equals ?? exactEquality,
+		);
+		await this.addArtifact(options.runId, "golden-comparison", {
+			golden: {
+				goldenId: golden.goldenId,
+				name: golden.name,
+				version: golden.version,
+			},
+			summary,
+			rows,
+		});
+		await this.setMetric(options.runId, "golden_match", {
+			...summary,
+			goldenId: golden.goldenId,
+			goldenName: golden.name,
+			goldenVersion: golden.version,
+		});
+		await this.emit(options.runId, "golden_comparison", summary);
+		return summary;
+	}
+
+	async setMetric(runId: string, name: string, value: unknown): Promise<void> {
+		await this.client.execute({
+			sql: `INSERT INTO metrics (run_id, name, value_json) VALUES (?, ?, ?)
+			      ON CONFLICT (run_id, name) DO UPDATE SET value_json = excluded.value_json`,
+			args: [runId, name, stableStringify(value)],
+		});
+	}
+
+	async addCheck(
+		runId: string,
+		name: string,
+		status: "passed" | "failed" | "skipped",
+		details?: unknown,
+	): Promise<void> {
+		await this.client.execute({
+			sql: `INSERT INTO checks (check_id, run_id, name, status, details_json)
+			      VALUES (?, ?, ?, ?, ?)`,
+			args: [
+				randomUUID(),
+				runId,
+				name,
+				status,
+				details === undefined ? null : stableStringify(details),
+			],
+		});
+		await this.emit(runId, "check", { name, status });
+	}
+
+	async listChecks(
+		runId: string,
+	): Promise<Array<{ name: string; status: string }>> {
+		const result = await this.client.execute({
+			sql: "SELECT name, status FROM checks WHERE run_id = ? ORDER BY created_at",
+			args: [runId],
+		});
+		return result.rows.map((row) => ({
+			name: String(row.name),
+			status: String(row.status),
+		}));
+	}
+
+	// ---------- events ----------
+
+	async emit(runId: string, type: string, payload: unknown): Promise<void> {
+		await this.client.execute({
+			sql: "INSERT INTO run_events (run_id, type, payload_json) VALUES (?, ?, ?)",
+			args: [runId, type, stableStringify(payload)],
+		});
+	}
+
+	// ---------- iteration notes (run conclusions) ----------
+
+	async addNote(
+		runId: string,
+		kind: "auto" | "human",
+		text: string,
+	): Promise<string> {
+		const noteId = randomUUID();
+		await this.client.execute({
+			sql: "INSERT INTO run_notes (note_id, run_id, kind, text) VALUES (?, ?, ?, ?)",
+			args: [noteId, runId, kind, text],
+		});
+		return noteId;
+	}
+
+	async listNotes(
+		runId: string,
+	): Promise<Array<{ kind: string; text: string; createdAt: string }>> {
+		const result = await this.client.execute({
+			sql: "SELECT kind, text, created_at FROM run_notes WHERE run_id = ? ORDER BY created_at",
+			args: [runId],
+		});
+		return result.rows.map((row) => ({
+			kind: String(row.kind),
+			text: String(row.text),
+			createdAt: String(row.created_at),
+		}));
+	}
+
+	/**
+	 * Iteration delta: compares this run's metrics, check statuses AND the
+	 * probe definition (revision diff) with the previous done run of the SAME
+	 * probe (by id — probe_hash changes on every edit, the chain must survive
+	 * versions) and records an auto note.
+	 */
+	async recordIterationDelta(
+		runId: string,
+		probeId: string,
+		probeHash: string,
+	): Promise<void> {
+		const previous = await this.client.execute({
+			sql: `SELECT run_id FROM runs
+			      WHERE probe_id = ? AND status = 'done' AND run_id != ?
+			      ORDER BY started_at DESC LIMIT 1`,
+			args: [probeId, runId],
+		});
+		const previousRunId = previous.rows[0]?.run_id;
+		if (!previousRunId) {
+			await this.addNote(
+				runId,
+				"auto",
+				"first done run in this probe's iteration chain",
+			);
+			return;
+		}
+		const metricValues = async (id: string) => {
+			const rows = (
+				await this.client.execute({
+					sql: "SELECT name, value_json FROM metrics WHERE run_id = ?",
+					args: [id],
+				})
+			).rows;
+			const values = new Map<string, number>();
+			for (const row of rows) {
+				try {
+					flattenNumbers(
+						JSON.parse(String(row.value_json)),
+						String(row.name),
+						values,
+					);
+				} catch {
+					// malformed metric payload must not break the note
+				}
+			}
+			return values;
+		};
+		const checkStatuses = async (id: string) => {
+			const rows = (
+				await this.client.execute({
+					sql: "SELECT name, status FROM checks WHERE run_id = ?",
+					args: [id],
+				})
+			).rows;
+			return new Map(rows.map((row) => [String(row.name), String(row.status)]));
+		};
+		const [prevMetrics, currMetrics, prevChecks, currChecks] =
+			await Promise.all([
+				metricValues(String(previousRunId)),
+				metricValues(runId),
+				checkStatuses(String(previousRunId)),
+				checkStatuses(runId),
+			]);
+
+		const changes: string[] = [];
+		for (const [name, value] of currMetrics) {
+			const before = prevMetrics.get(name);
+			if (before === undefined) {
+				changes.push(`${name}: —→${value}`);
+			} else if (before !== value) {
+				changes.push(`${name}: ${before}→${value}`);
+			}
+		}
+		const flips: string[] = [];
+		for (const [name, status] of currChecks) {
+			const before = prevChecks.get(name);
+			if (before !== undefined && before !== status) {
+				flips.push(`${name}: ${before}→${status}`);
+			}
+		}
+		const metricPart =
+			changes.length > 0 ? changes.join(", ") : "no metric changes";
+		const checkPart =
+			flips.length > 0 ? `; checks flips: ${flips.join(", ")}` : "";
+
+		// Revision diff: изменилось ли определение между соседними ранами
+		// (hash/version/шаги) — UI показывает «что именно поменяли».
+		let defPart = "";
+		const prevRunRow = (
+			await this.client.execute({
+				sql: "SELECT probe_hash FROM runs WHERE run_id = ?",
+				args: [previousRunId],
+			})
+		).rows[0];
+		const prevHash = prevRunRow?.probe_hash
+			? String(prevRunRow.probe_hash)
+			: null;
+		if (prevHash && prevHash !== probeHash) {
+			const [prevDef, currDef] = await Promise.all([
+				this.client.execute({
+					sql: "SELECT content_json FROM definitions WHERE hash = ?",
+					args: [prevHash],
+				}),
+				this.client.execute({
+					sql: "SELECT content_json FROM definitions WHERE hash = ?",
+					args: [probeHash],
+				}),
+			]);
+			const prevContent = prevDef.rows[0]
+				? (JSON.parse(String(prevDef.rows[0].content_json)) as Record<
+						string,
+						unknown
+					>)
+				: {};
+			const currContent = currDef.rows[0]
+				? (JSON.parse(String(currDef.rows[0].content_json)) as Record<
+						string,
+						unknown
+					>)
+				: {};
+			defPart = `; definition: ${diffDefinitions(prevContent, currContent)}`;
+		}
+		await this.addNote(
+			runId,
+			"auto",
+			`vs ${String(previousRunId).slice(0, 8)}: ${metricPart}${checkPart}${defPart}`,
+		);
+	}
+
+	/** Iteration chain of one probe for `aqven history`. */
+	async getRunChain(
+		probeId: string,
+		limit = 20,
+	): Promise<
+		Array<{
+			runId: string;
+			kind: string;
+			status: string;
+			probeHash: string;
+			modelRequested: string | null;
+			startedAt: string;
+		}>
+	> {
+		const result = await this.client.execute({
+			sql: `SELECT run_id, kind, status, probe_hash, model_requested, started_at
+			      FROM runs WHERE probe_id = ? ORDER BY started_at DESC LIMIT ?`,
+			args: [probeId, limit],
+		});
+		return result.rows.map((row) => ({
+			runId: String(row.run_id),
+			kind: String(row.kind),
+			status: String(row.status),
+			probeHash: String(row.probe_hash),
+			modelRequested:
+				row.model_requested === null ? null : String(row.model_requested),
+			startedAt: String(row.started_at),
+		}));
+	}
+
+	// ---------- owner acceptance (§8.5) ----------
+
+	/** Append-only: every acceptance is a new record; the gate reads the
+	 * latest one for the probe_hash + dataset. */
+	async recordAcceptance(input: AcceptanceInput): Promise<AcceptanceRecord> {
+		const acceptanceId = randomUUID();
+		const acceptedAt = nowIso();
+		await this.client.execute({
+			sql: `INSERT INTO acceptance
+			        (acceptance_id, probe_id, probe_hash, dataset_ref, smoke_run_id, reviewer, rationale, accepted_at)
+			      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			args: [
+				acceptanceId,
+				input.probeId,
+				input.probeHash,
+				input.datasetRef,
+				input.smokeRunId,
+				input.reviewer,
+				input.rationale,
+				acceptedAt,
+			],
+		});
+		return { acceptanceId, acceptedAt, ...input };
+	}
+
+	async latestAcceptance(
+		probeId: string,
+		probeHash: string,
+		datasetRef: string,
+	): Promise<AcceptanceRecord | null> {
+		const result = await this.client.execute({
+			sql: `SELECT acceptance_id, probe_id, probe_hash, dataset_ref, smoke_run_id,
+			             reviewer, rationale, accepted_at
+			      FROM acceptance
+			      WHERE probe_id = ? AND probe_hash = ? AND dataset_ref = ?
+			      ORDER BY accepted_at DESC, acceptance_id DESC LIMIT 1`,
+			args: [probeId, probeHash, datasetRef],
+		});
+		const row = result.rows[0];
+		if (!row) return null;
+		return {
+			acceptanceId: String(row.acceptance_id),
+			probeId: String(row.probe_id),
+			probeHash: String(row.probe_hash),
+			datasetRef: String(row.dataset_ref),
+			smokeRunId: String(row.smoke_run_id),
+			reviewer: String(row.reviewer),
+			rationale: String(row.rationale),
+			acceptedAt: String(row.accepted_at),
+		};
+	}
+
+	// ---------- aggregates ----------
+
+	async runStats(runId: string): Promise<{
+		attempts: {
+			total: number;
+			ok: number;
+			retried: number;
+			error: number;
+			/** Дегенеративная генерация до капа (finish_reason=length) —
+			 * runaway-метрика (инцидент 2026-11-20: 2×131K tok). */
+			runaway: number;
+		};
+		usage: { inputTokens: number; outputTokens: number; cost: number };
+	}> {
+		const attempts = await this.client.execute({
+			sql: "SELECT status, COUNT(*) AS count FROM attempts WHERE run_id = ? GROUP BY status",
+			args: [runId],
+		});
+		const runawayRow = await this.client.execute({
+			sql: "SELECT COUNT(*) AS n FROM attempts WHERE run_id = ? AND finish_reason = 'length'",
+			args: [runId],
+		});
+		const runaway = Number(runawayRow.rows[0]?.n ?? 0);
+		const counts = { total: 0, ok: 0, retried: 0, error: 0, running: 0 };
+		for (const row of attempts.rows) {
+			const status = String(row.status) as keyof typeof counts;
+			counts[status] = Number(row.count);
+			counts.total += Number(row.count);
+		}
+		const usageRows = await this.client.execute({
+			sql: "SELECT usage_json FROM attempts WHERE run_id = ? AND usage_json IS NOT NULL",
+			args: [runId],
+		});
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let cost = 0;
+		for (const row of usageRows.rows) {
+			try {
+				const usage = JSON.parse(String(row.usage_json)) as Record<
+					string,
+					unknown
+				>;
+				if (typeof usage.inputTokens === "number")
+					inputTokens += usage.inputTokens;
+				if (typeof usage.outputTokens === "number")
+					outputTokens += usage.outputTokens;
+				// Cost writer fix (owner §8.9, data-reconciliation §1.2): the
+				// per-attempt provider cost lives in usage_json.raw.cost — the
+				// run summary is its Σ, never a hardcoded 0.
+				const raw = usage.raw as { cost?: unknown } | undefined;
+				if (raw && typeof raw.cost === "number") cost += raw.cost;
+			} catch {
+				// malformed usage snapshot must not break the run summary
+			}
+		}
+		return {
+			attempts: {
+				total: counts.total,
+				ok: counts.ok,
+				retried: counts.retried,
+				error: counts.error,
+				runaway,
+			},
+			usage: { inputTokens, outputTokens, cost },
+		};
+	}
+
+	async countAttempts(runId: string, status: AttemptStatus): Promise<number> {
+		const result = await this.client.execute({
+			sql: "SELECT COUNT(*) AS count FROM attempts WHERE run_id = ? AND status = ?",
+			args: [runId, status],
+		});
+		return Number(result.rows[0]?.count ?? 0);
+	}
+
+	async close(): Promise<void> {
+		this.client.close();
+	}
+}

@@ -1,0 +1,845 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import { contentHash, stableStringify } from "@aqven/core";
+import { createPlatformDb } from "@aqven/db";
+import { matchingImplementationHash } from "@aqven/matching";
+import { createClient } from "@libsql/client";
+import type { Client } from "@libsql/client";
+import type { AqvenConfig, EmbeddingAdapterLike } from "./config";
+import {
+	BUILTIN_STABILITY_HOOK_ID,
+	type LifecycleContext,
+	type MatrixInput,
+	type StoredMatrixItemAnalysis,
+	buildReportPayload,
+	createLifecycleRegistry,
+	diffFingerprintInputs,
+	fieldGoldenAxes,
+	readStabilityReport,
+	readStoredReportRow,
+	recomputeStabilityReport,
+	stabilityFingerprintBase,
+	withCanonicalFlakyCounts,
+} from "./lifecycle";
+import type { ProbeDefinition } from "./runtime";
+import type { StabilityReport } from "./stability";
+
+const execFileAsync = promisify(execFile);
+
+function embedderWithModel(model: string, calls?: string[][]) {
+	return Object.assign(
+		async (texts: string[]): Promise<number[][]> => {
+			calls?.push(texts);
+			return texts.map((text) => [text.length, text.startsWith("a") ? 1 : 0]);
+		},
+		{ model },
+	);
+}
+
+function definition(overrides: Partial<ProbeDefinition> = {}): ProbeDefinition {
+	return {
+		id: "probe",
+		version: 1,
+		sourceHash: "probe-source-v1",
+		stability: {
+			items: (result) =>
+				(result as { ids: string[] }).ids.map((name) => ({ name })),
+		},
+		...overrides,
+	};
+}
+
+async function seedMatrix(
+	client: Client,
+	options: { result?: unknown; probeHash?: string } = {},
+): Promise<void> {
+	const probeHash = options.probeHash ?? "probe-hash-v1";
+	await client.execute({
+		sql: "INSERT INTO definitions (hash, kind, id, version, content_json) VALUES (?, 'probe', 'probe', '1', '{}')",
+		args: [probeHash],
+	});
+	for (const [index, runId] of ["run-1", "run-2"].entries()) {
+		await client.execute({
+			sql: `INSERT INTO runs (
+				run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash,
+				matrix_id, model_requested, resolved_policy_json
+			) VALUES (?, ?, 'probe', 'full', 'done', 'dataset', 'input', 'matrix-1', 'model-v1', '{}')`,
+			args: [runId, probeHash],
+		});
+		await client.execute({
+			sql: "INSERT INTO artifacts (run_id, name, json) VALUES (?, 'result', ?)",
+			args: [
+				runId,
+				JSON.stringify(
+					options.result ?? { ids: index === 0 ? ["alpha"] : ["alpha"] },
+				),
+			],
+		});
+	}
+}
+
+function context(
+	client: Client,
+	probe: ProbeDefinition = definition(),
+	config: AqvenConfig = {},
+): LifecycleContext {
+	return {
+		client,
+		probes: new Map([["probe", { definition: probe }]]),
+		config,
+	};
+}
+
+test("lifecycle registry keeps built-ins first and rejects project overrides", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		const events: string[] = [];
+		const registry = createLifecycleRegistry([
+			{
+				id: "project.audit",
+				goldenChanged: (goldenId) => {
+					events.push(`project:${goldenId}`);
+				},
+			},
+		]);
+		assert.equal(registry.ids()[0], BUILTIN_STABILITY_HOOK_ID);
+		assert.throws(
+			() =>
+				createLifecycleRegistry([
+					{ id: BUILTIN_STABILITY_HOOK_ID, matrixCompleted: async () => {} },
+				]),
+			/reserved|built-in/,
+		);
+		await registry.goldenChanged("missing-golden", context(client));
+		assert.deepEqual(events, ["project:missing-golden"]);
+	} finally {
+		client.close();
+	}
+});
+
+test("matrixCompleted persists a report and page reads do not invoke embeddings", async () => {
+	const client = await createPlatformDb(":memory:");
+	const calls: string[][] = [];
+	const config: AqvenConfig = {
+		resources: { embedder: embedderWithModel("embed-v1", calls) },
+		config: { embeddingThreshold: 0.8 },
+	};
+	const probe = definition({
+		stability: {
+			items: definition().stability?.items ?? (() => []),
+			fields: { name: { type: "embedding", threshold: 0.8 } },
+		},
+	});
+	try {
+		await seedMatrix(client);
+		const missing = await readStabilityReport(
+			"matrix-1",
+			context(client, probe, config),
+		);
+		assert.equal(missing.state, "not_computed");
+		assert.equal(calls.length, 0, "a report miss must not start live work");
+		const registry = createLifecycleRegistry(config.hooks);
+		await registry.matrixCompleted("matrix-1", context(client, probe, config));
+		const storedResult = await readStabilityReport(
+			"matrix-1",
+			context(client, probe, config),
+		);
+		assert.equal(storedResult.state, "fresh");
+		if (storedResult.state !== "fresh") throw new Error("report not stored");
+		const stored = storedResult.stored;
+		assert.equal(stored.matrixId, "matrix-1");
+		assert.equal(stored.payload.report.infra.done, 2);
+		assert.equal(stored.payload.report.fieldPresence?.[0]?.field, "name");
+		const presentCells = stored.payload.itemAnalysis[0]?.cells.filter(
+			(cell) => cell.state === "present",
+		);
+		assert.deepEqual(
+			presentCells?.map((cell) => Object.keys(cell.fieldScores ?? {})),
+			[["name"], ["name"]],
+			"matched cells persist per-field scores for render-time heat",
+		);
+		for (const cell of presentCells ?? []) {
+			assert.ok(
+				Math.abs((cell.fieldScores?.name ?? 0) - 1) < 1e-12,
+				"embedding score should be approximately identical",
+			);
+		}
+		assert.equal(calls.length, 1);
+
+		const fresh = await readStabilityReport(
+			"matrix-1",
+			context(client, probe, config),
+		);
+		assert.equal(fresh.state, "fresh");
+		assert.equal(
+			calls.length,
+			1,
+			"fingerprint/read must not call the embedder",
+		);
+		assert.equal(
+			fresh.state === "fresh" ? fresh.stored.fingerprint : "",
+			stored.fingerprint,
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("fingerprint invalidates on embedder model and stability spec changes", async () => {
+	const client = await createPlatformDb(":memory:");
+	const config: AqvenConfig = {
+		resources: { embedder: embedderWithModel("embed-v1") },
+	};
+	const probe = definition({
+		stability: {
+			items: definition().stability?.items ?? (() => []),
+			fields: { name: "embedding" },
+		},
+	});
+	try {
+		await seedMatrix(client);
+		await recomputeStabilityReport("matrix-1", context(client, probe, config));
+		config.resources = { embedder: embedderWithModel("embed-v2") };
+		assert.equal(
+			(await readStabilityReport("matrix-1", context(client, probe, config)))
+				.state,
+			"stale",
+		);
+
+		config.resources = { embedder: embedderWithModel("embed-v1") };
+		assert.equal(
+			(await readStabilityReport("matrix-1", context(client, probe, config)))
+				.state,
+			"fresh",
+		);
+		probe.stability = {
+			...probe.stability,
+			fields: { name: { type: "embedding", threshold: 0.95 } },
+			items: definition().stability?.items ?? (() => []),
+		};
+		assert.equal(
+			(await readStabilityReport("matrix-1", context(client, probe, config)))
+				.state,
+			"stale",
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("golden version change marks related matrix stale and goldenChanged recomputes it", async () => {
+	const client = await createPlatformDb(":memory:");
+	const probe = definition({ golden: { set: "gold" } });
+	try {
+		await seedMatrix(client);
+		for (const [version, name] of [
+			[1, "alpha"],
+			[2, "beta"],
+		] as const) {
+			const goldenId = `golden-${version}`;
+			await client.execute({
+				sql: "INSERT INTO golden_sets (golden_id, name, version, status) VALUES (?, 'gold', ?, 'approved')",
+				args: [goldenId, version],
+			});
+			await client.execute({
+				sql: "INSERT INTO golden_items (golden_id, item_key, payload_json) VALUES (?, ?, ?)",
+				args: [goldenId, name, JSON.stringify({ name })],
+			});
+			if (version === 1) {
+				await recomputeStabilityReport("matrix-1", context(client, probe));
+			}
+		}
+		assert.equal(
+			(await readStabilityReport("matrix-1", context(client, probe))).state,
+			"stale",
+		);
+		await createLifecycleRegistry().goldenChanged(
+			"golden-2",
+			context(client, probe),
+		);
+		const fresh = await readStabilityReport("matrix-1", context(client, probe));
+		assert.equal(fresh.state, "fresh");
+		assert.equal(
+			fresh.state === "fresh"
+				? fresh.stored.payload.goldenReport?.items[0]?.text
+				: undefined,
+			"beta",
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("runCompleted resolves matrix_id from the journal and updates the store", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await seedMatrix(client);
+		await createLifecycleRegistry().runCompleted(
+			{ runId: "run-2" },
+			context(client),
+		);
+		const state = await readStabilityReport("matrix-1", context(client));
+		assert.equal(state.state, "fresh");
+	} finally {
+		client.close();
+	}
+});
+
+test("recompute persists partitionReport and its declarative fingerprint", async () => {
+	const client = await createPlatformDb(":memory:");
+	const probe = definition({
+		stability: {
+			items: definition().stability?.items ?? (() => []),
+			partition: {
+				declaration: { fixture: "all-singleton-v1" },
+				extract: (result: unknown) => ({
+					universe: (result as { decisionUniverse: string[] }).decisionUniverse,
+					assignments: new Map<string, string>(),
+				}),
+			},
+		},
+	});
+	try {
+		await seedMatrix(client, {
+			result: {
+				ids: ["alpha"],
+				decisionUniverse: ["zone-1", "zone-2"],
+			},
+		});
+		const stored = await recomputeStabilityReport(
+			"matrix-1",
+			context(client, probe),
+		);
+		const partition = stored.payload.report.partitionReport;
+		assert.equal(partition?.status, "ok");
+		if (partition?.status !== "ok") return;
+		assert.equal(partition.universeSize, 2);
+		assert.equal(partition.ari.mean, 1);
+		assert.deepEqual(partition.runIds, ["run-1", "run-2"]);
+		assert.ok(
+			partition.entities.every((entity) => entity.exactNeighborhoodAllRuns),
+		);
+
+		const current = probe.stability?.partition;
+		assert.ok(current && "extract" in current);
+		current.declaration = { fixture: "all-singleton-v2" };
+		assert.equal(
+			(await readStabilityReport("matrix-1", context(client, probe))).state,
+			"stale",
+			"changing only declarative partition fields must invalidate the report",
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("pre-scope stability_reports are rebuilt into the kind-scoped model, reports preserved", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "stability-migrate-"));
+	const dbUrl = `file:${path.join(dir, "platform.db")}`;
+	const legacy = createClient({ url: dbUrl });
+	try {
+		await legacy.execute(`CREATE TABLE stability_reports (
+			matrix_id TEXT PRIMARY KEY, probe_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+			report_json TEXT NOT NULL, computed_at TEXT NOT NULL DEFAULT '2026-11-20T00:00:00.000Z')`);
+		await legacy.execute({
+			sql: "INSERT INTO stability_reports (matrix_id, probe_id, fingerprint, report_json) VALUES ('matrix-old', 'probe', 'fp-old', '{\"schemaVersion\":1}')",
+		});
+	} finally {
+		legacy.close();
+	}
+	const client = await createPlatformDb(dbUrl);
+	try {
+		const row = await client.execute(
+			"SELECT scope_id, report_kind, probe_id, fingerprint, report_json, computed_at FROM stability_reports",
+		);
+		assert.equal(row.rows.length, 1);
+		assert.deepEqual(
+			{
+				scopeId: String(row.rows[0]?.scope_id),
+				kind: String(row.rows[0]?.report_kind),
+				fingerprint: String(row.rows[0]?.fingerprint),
+			},
+			{ scopeId: "matrix-old", kind: "matrix", fingerprint: "fp-old" },
+			"the stored matrix report survives the scope rebuild",
+		);
+		// The generalized layer reads the migrated row through the matrix scope.
+		const stored = await readStoredReportRow(client, {
+			kind: "matrix",
+			id: "matrix-old",
+		});
+		assert.equal(stored?.fingerprint, "fp-old");
+	} finally {
+		client.close();
+	}
+});
+
+test("fingerprint v2 pins the shared matching implementation hash", () => {
+	const probe = definition();
+	const inputs = stabilityFingerprintBase({
+		definition: probe,
+		probeHash: "probe-hash-v1",
+		spec: probe.stability,
+		golden: { items: [], fingerprint: "none" },
+	});
+	assert.equal(inputs.fingerprintVersion, 2);
+	assert.equal(inputs.matchingImplementationHash, matchingImplementationHash);
+	assert.equal(
+		"matchingImplementationHash" in (inputs.stability as object),
+		false,
+	);
+});
+
+test("matching implementation staleness has an explicit reason even when the old key is absent", () => {
+	const current = {
+		fingerprintVersion: 2,
+		matchingImplementationHash,
+	};
+	assert.deepEqual(diffFingerprintInputs({ fingerprintVersion: 2 }, current), [
+		"matching implementation changed after computation",
+	]);
+	assert.deepEqual(diffFingerprintInputs(current, current), []);
+});
+
+test("hash-only fingerprint migration preserves matrix payload bytes and never rewrites the old stored report on read", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await seedMatrix(client);
+		const ctx = context(client);
+		const first = await recomputeStabilityReport("matrix-1", ctx);
+		const payloadBytes = JSON.stringify(first.payload);
+		assert.equal(
+			createHash("sha256").update(payloadBytes).digest("hex"),
+			"f505a9c3ff4c3bd9d546ab763f91b0c18e667272e05caa151da16704b92f3a5e",
+			"the v2 hash change must not alter the pre-v2 payload fixture",
+		);
+		const row = await readStoredReportRow(client, {
+			kind: "matrix",
+			id: "matrix-1",
+		});
+		assert.ok(row?.fingerprintInputsJson);
+		const currentInputs = JSON.parse(row.fingerprintInputsJson) as Record<
+			string,
+			unknown
+		>;
+		const legacyInputs: Record<string, unknown> = {
+			...Object.fromEntries(
+				Object.entries(currentInputs).filter(
+					([key]) => key !== "matchingImplementationHash",
+				),
+			),
+			fingerprintVersion: 1,
+		};
+		await client.execute({
+			sql: `UPDATE stability_reports
+			      SET fingerprint = ?, fingerprint_inputs_json = ?
+			      WHERE scope_id = 'matrix-1' AND report_kind = 'matrix'`,
+			args: [contentHash(legacyInputs), stableStringify(legacyInputs)],
+		});
+
+		const stale = await readStabilityReport("matrix-1", ctx);
+		assert.equal(stale.state, "stale");
+		assert.equal(stale.currentFingerprint, first.fingerprint);
+		if (stale.state === "stale") {
+			assert.ok(stale.storedInputs);
+			assert.ok(
+				diffFingerprintInputs(stale.storedInputs, stale.currentInputs).some(
+					(reason) => reason.includes("matching implementation changed"),
+				),
+			);
+		}
+		const untouched = await readStoredReportRow(client, {
+			kind: "matrix",
+			id: "matrix-1",
+		});
+		assert.equal(untouched?.reportJson, payloadBytes);
+		assert.equal(untouched?.fingerprint, contentHash(legacyInputs));
+
+		const recomputed = await recomputeStabilityReport("matrix-1", ctx);
+		assert.equal(JSON.stringify(recomputed.payload), payloadBytes);
+		assert.equal(recomputed.fingerprint, first.fingerprint);
+	} finally {
+		client.close();
+	}
+});
+
+test("stability recompute CLI computes a missing report without a page load", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "stability-cli-"));
+	const dbUrl = `file:${path.join(dir, ".aqven", "platform.db")}`;
+	const client = await createPlatformDb(dbUrl);
+	try {
+		await seedMatrix(client);
+	} finally {
+		client.close();
+	}
+	const probesDir = path.join(dir, "probes");
+	const { mkdir, writeFile } = await import("node:fs/promises");
+	await mkdir(path.join(probesDir, "probe"), { recursive: true });
+	await writeFile(
+		path.join(probesDir, "probe", "probe.ts"),
+		`export const probe = {
+			id: "probe", version: 1, build: () => { throw new Error("not run"); },
+			stability: { items: (result: { ids: string[] }) => result.ids.map((name) => ({ name })) }
+		};`,
+	);
+	const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
+	const cli = path.resolve("packages/runtime/src/cli.ts");
+	const { stdout } = await execFileAsync(
+		process.execPath,
+		[tsx, cli, "stability", "recompute", "matrix-1"],
+		{ cwd: dir, env: { ...process.env, PROBE_DIR: probesDir } },
+	);
+	assert.match(stdout, /stability report/);
+	const verify = await createPlatformDb(dbUrl);
+	try {
+		const row = await verify.execute(
+			"SELECT scope_id, report_json FROM stability_reports WHERE scope_id = 'matrix-1'",
+		);
+		assert.equal(row.rows.length, 1);
+		const payload = JSON.parse(String(row.rows[0]?.report_json)) as {
+			report: { infra: { done: number } };
+		};
+		assert.equal(payload.report.infra.done, 2);
+	} finally {
+		verify.close();
+	}
+});
+
+test("offline payload observer wraps the prepared matcher without changing the report", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		const probe = definition({
+			stability: {
+				items: definition().stability?.items ?? (() => []),
+				fields: { name: "exact" },
+			},
+		});
+		const outcomes = ["run-1", "run-2"].map((runId) => ({
+			runId,
+			status: "done",
+			result: { ids: ["alpha"] },
+		}));
+		const input: MatrixInput = {
+			runs: outcomes.map((outcome) => ({
+				run_id: outcome.runId,
+				probe_id: "probe",
+				probe_hash: "probe-hash-v1",
+				status: outcome.status,
+				started_at: "2026-01-01T00:00:00.000Z",
+				variant_json: null,
+				resumed_from: null,
+			})),
+			outcomes,
+			probeId: "probe",
+			definition: probe,
+			spec: probe.stability,
+			golden: { items: [], fingerprint: "none" },
+			fingerprint: "offline-fixture",
+			fingerprintInputs: {},
+		};
+		const ctx = context(client, probe);
+		const baseline = await buildReportPayload(input, ctx);
+		const stages: string[] = [];
+		let wrapped = 0;
+		const observed = await buildReportPayload(input, ctx, {
+			wrapDerived: (derived) => {
+				wrapped += 1;
+				return derived;
+			},
+			stage: (stage) => stages.push(stage),
+		});
+		assert.equal(wrapped, 1);
+		assert.deepEqual(stages, [
+			"matrix",
+			"golden",
+			"item-analysis-alignment",
+			"item-analysis",
+			"fields-presence",
+			"canonical-counts",
+			"golden-axes",
+			"between-values",
+		]);
+		assert.deepEqual(observed, baseline);
+		assert.equal(observed.itemAnalysis.length, 1);
+		assert.equal(observed.fieldsPresence?.alpha?.name?.fraction, 1);
+	} finally {
+		client.close();
+	}
+});
+
+test("resources.embedder supports EmbeddingAdapterLike with canonical identity (no [object Object] collision) and spec.embedder precedence", async () => {
+	const makeAdapter = (
+		model: string,
+		calls: string[][],
+		dimsRef: { value: number | undefined } = { value: undefined },
+	): EmbeddingAdapterLike => ({
+		embed: async (text) => {
+			calls.push([text]);
+			dimsRef.value = 2;
+			return [text.length, 1];
+		},
+		embedBatch: async (texts) => {
+			calls.push([...texts]);
+			dimsRef.value = 2;
+			return texts.map((text) => [text.length, text.startsWith("a") ? 1 : 0]);
+		},
+		getDimensions: () => dimsRef.value,
+		getModelName: () => model,
+	});
+
+	const callsA: string[][] = [];
+	const callsSpec: string[][] = [];
+	const dims = { value: undefined as number | undefined };
+	const adapterA = makeAdapter("adapter-model-a", callsA, dims);
+	const adapterB = makeAdapter("adapter-model-b", []);
+	const specOverride = embedderWithModel("spec-override-model", callsSpec);
+
+	// Verify two EmbeddingAdapterLike instances produce distinct canonical identities, never "[object Object]".
+	const baseA = stabilityFingerprintBase({
+		definition: definition(),
+		probeHash: "probe-hash-v1",
+		embedder: adapterA,
+		golden: { items: [], fingerprint: "none" },
+	});
+	const baseB = stabilityFingerprintBase({
+		definition: definition(),
+		probeHash: "probe-hash-v1",
+		embedder: adapterB,
+		golden: { items: [], fingerprint: "none" },
+	});
+	assert.equal(baseA.embeddingModel, "adapter-model-a");
+	assert.equal(baseB.embeddingModel, "adapter-model-b");
+	assert.notEqual(baseA.embeddingImplementation, "[object Object]");
+	assert.notEqual(baseA.embeddingImplementation, baseB.embeddingImplementation);
+
+	const client = await createPlatformDb(":memory:");
+	const probe = definition({
+		stability: {
+			items: definition().stability?.items ?? (() => []),
+			fields: { name: { type: "embedding", threshold: 0.8 } },
+		},
+	});
+	try {
+		await seedMatrix(client);
+		const config: AqvenConfig = {
+			resources: { embedder: adapterA },
+			config: { embeddingThreshold: 0.8 },
+		};
+		const stored = await recomputeStabilityReport(
+			"matrix-1",
+			context(client, probe, config),
+		);
+		assert.equal(stored.payload.display.embeddingModel, "adapter-model-a");
+		assert.equal(callsA.length, 1, "resources.embedder was invoked");
+		// getDimensions() became 2 during embedBatch; report must stay fresh.
+		assert.equal(dims.value, 2);
+		assert.equal(
+			(await readStabilityReport("matrix-1", context(client, probe, config)))
+				.state,
+			"fresh",
+		);
+		// Switching to adapterB with different model must invalidate the report.
+		const changedConfig: AqvenConfig = {
+			resources: { embedder: adapterB },
+			config: { embeddingThreshold: 0.8 },
+		};
+		assert.equal(
+			(
+				await readStabilityReport(
+					"matrix-1",
+					context(client, probe, changedConfig),
+				)
+			).state,
+			"stale",
+		);
+		// spec.embedder takes precedence over config.resources.embedder.
+		const probeWithSpecEmbedder = definition({
+			stability: {
+				items: definition().stability?.items ?? (() => []),
+				fields: { name: { type: "embedding", threshold: 0.8 } },
+				embedder: specOverride,
+			},
+		});
+		const specStored = await recomputeStabilityReport(
+			"matrix-1",
+			context(client, probeWithSpecEmbedder, config),
+		);
+		assert.equal(
+			specStored.payload.display.embeddingModel,
+			"spec-override-model",
+		);
+		assert.equal(callsSpec.length, 1, "spec.embedder was invoked");
+		assert.equal(
+			callsA.length,
+			1,
+			"spec.embedder takes precedence over resources.embedder",
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("fieldGoldenAxes skips gate.notApplicable === true from pass rate and mean score", () => {
+	const item = { id: "g1", fields: { kind: "group", group: null } };
+	const entries: StoredMatrixItemAnalysis[] = [
+		{
+			id: "g1",
+			text: "Group 1",
+			kind: "blind",
+			target: item,
+			present: 2,
+			runs: 2,
+			cells: [
+				{
+					runId: "r1",
+					state: "present",
+					item,
+					golden: {
+						kind: { score: 1, passed: true },
+						group: { score: null, passed: true, notApplicable: true },
+					},
+				},
+				{
+					runId: "r2",
+					state: "present",
+					item,
+					golden: {
+						kind: { score: 0, passed: false },
+						group: { score: null, passed: true, notApplicable: true },
+					},
+				},
+			],
+		},
+		{
+			id: "z1",
+			text: "Zone 1",
+			kind: "blind",
+			target: { id: "z1", fields: { kind: "zone", group: "Group 1" } },
+			present: 2,
+			runs: 2,
+			cells: [
+				{
+					runId: "r1",
+					state: "present",
+					golden: {
+						kind: { score: 1, passed: true },
+						group: { score: 0.2, passed: false },
+					},
+				},
+				{
+					runId: "r2",
+					state: "present",
+					golden: {
+						kind: { score: 1, passed: true },
+						group: { score: null, passed: true, notApplicable: true },
+					},
+				},
+			],
+		},
+	];
+	const axes = fieldGoldenAxes(entries, ["kind", "group"]);
+	assert.deepEqual(axes.get("kind"), {
+		goldenPassRate: 0.75,
+		goldenMeanScore: 0.75,
+	});
+	// 3 gates are notApplicable: true -> only 1 applicable gate (0.2, passed: false)
+	assert.deepEqual(axes.get("group"), {
+		goldenPassRate: 0,
+		goldenMeanScore: 0.2,
+	});
+	// 0 applicable gates -> both null
+	const allNa = fieldGoldenAxes([entries[0]], ["group"]);
+	assert.deepEqual(allNa.get("group"), {
+		goldenPassRate: null,
+		goldenMeanScore: null,
+	});
+});
+
+test("withCanonicalFlakyCounts computes passAt1 over canonical states so gap never goes negative", () => {
+	const baseReport: StabilityReport = {
+		passAt1: 0.5,
+		passAtM: 0,
+		gap: 0.5,
+		itemsTotal: 2,
+		stableCount: 0,
+		flakyCount: 2,
+		neverCount: 0,
+		flaky: [],
+		meanPairwiseSimilarity: 0.5,
+		identicalPairs: 0,
+		totalPairs: 1,
+		infra: {
+			done: 3,
+			error: 0,
+			retries: 0,
+			errorAttempts: 0,
+			runawayAttempts: 0,
+			totalCost: 0,
+			durationMs: null,
+		},
+	};
+	const targetA = { id: "a", fields: { name: "Alpha", group: "G1" } };
+	const targetB = { id: "b", fields: { name: "Beta", group: "G2" } };
+	const entries: StoredMatrixItemAnalysis[] = [
+		// Presence-only cluster without diagnosed field issue -> canonical stable
+		{
+			id: "a",
+			text: "Alpha",
+			kind: "flaky",
+			target: targetA,
+			present: 2,
+			runs: 3,
+			cells: [
+				{ runId: "r1", state: "present", item: targetA },
+				{ runId: "r2", state: "present", item: targetA },
+				{ runId: "r3", state: "absent" },
+			],
+		},
+		// Multi-field flaky item (2 fields disagreeing) -> expands to 2 flaky rows
+		{
+			id: "b",
+			text: "Beta",
+			kind: "flaky",
+			target: targetB,
+			present: 1,
+			runs: 3,
+			cells: [
+				{ runId: "r1", state: "present", item: targetB },
+				{ runId: "r2", state: "absent" },
+				{ runId: "r3", state: "absent" },
+			],
+		},
+	];
+	const fieldsPresence = {
+		a: {
+			name: { fraction: 1, majority: "Alpha" },
+			group: { fraction: 1, majority: "G1" },
+		},
+		b: {
+			name: { fraction: 1 / 3, majority: "Beta" },
+			group: { fraction: 1 / 3, majority: "G2" },
+		},
+	};
+	const updated = withCanonicalFlakyCounts(baseReport, entries, fieldsPresence);
+	assert.equal(updated.itemsTotal, 3);
+	assert.equal(updated.stableCount, 1);
+	assert.equal(updated.flakyCount, 2);
+	assert.ok(Math.abs(updated.passAtM - 1 / 3) < 1e-12);
+	assert.ok(Math.abs(updated.passAt1 - (1 + 1 / 3 + 1 / 3) / 3) < 1e-12);
+	assert.ok(updated.gap >= 0, `expected non-negative gap, got ${updated.gap}`);
+
+	// Single presence-only stable entry: previously passAt1=0.5, passAtM=1 -> gap=-0.5
+	const singleStable = withCanonicalFlakyCounts(
+		baseReport,
+		[entries[0]],
+		fieldsPresence,
+	);
+	assert.equal(singleStable.passAtM, 1);
+	assert.equal(singleStable.passAt1, 1);
+	assert.equal(singleStable.gap, 0);
+});

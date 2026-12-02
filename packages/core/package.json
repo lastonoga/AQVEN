@@ -1,0 +1,31 @@
+{
+	"name": "@aqven/core",
+	"version": "0.1.0",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"description": "Core hashing, canonical serialization, scope, and policy primitives for AQVEN.",
+	"homepage": "https://aqvenstudio.com",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/lastonoga/AQVEN.git",
+		"directory": "packages/core"
+	},
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"@aqven/source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"files": ["dist", "LICENSE"],
+	"scripts": {
+		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
+	},
+	"engines": {
+		"node": ">=20.19.0"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

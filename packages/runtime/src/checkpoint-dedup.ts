@@ -1,0 +1,741 @@
+/**
+ * Checkpoint dedup for the VoltAgent workflow-state storage adapter.
+ *
+ * VoltAgent 2.11.1 with checkpointInterval:1 rewrites the WHOLE
+ * voltagent_memory_workflow_states row after every step: events carry each
+ * step's input/output, and metadata.__voltagent_restart_checkpoint repeats
+ * them again in stepData + completedStepsData + stepExecutionState. The
+ * journal already persists the same I/O (steps.input_json/output_json with
+ * external files above the 256 KB cap, run_inputs.input_json). The rewrite
+ * is O(N²) bytes and holds the SQLite write-lock for seconds (owner @96).
+ *
+ * PlatformMemoryAdapter stores a compact row instead: every large payload
+ * slot becomes a token referencing already-durable data —
+ *   { $cp:2, t:"j", k:"si"|"so"|"ri", r:<step_row_id|run_id>, h:<sha256> }
+ *       → journal steps/run_inputs (external step-io files followed);
+ *   { $cp:2, t:"s", h:<sha256> }
+ *       → voltagent_checkpoint_payloads, a runtime-owned content-addressed
+ *         store written ONCE per unique payload that the journal does not
+ *         hold (e.g. foreach aggregate outputs, raw non-journaled steps).
+ * Small values stay inline. Reads reconstruct the exact legacy state shape
+ * (journal + store + inline delta); every resolved payload is hash-verified,
+ * so a lost or swapped reference fails loudly instead of corrupting resume.
+ * Rows without the format marker are legacy full-format and pass through
+ * unchanged (backward compat; settled runs keep their old rows until prune).
+ *
+ * Reference invariant: tokenized snapshot payloads (stepData/event I/O) are
+ * the immutable completion snapshots VoltAgent keeps in
+ * executionContext.stepData / collectedEvents — core never mutates a
+ * completed step's recorded input/output. Hashes of those are cached by
+ * object identity across checkpoints; mutable-risk slots (workflowState,
+ * stepExecutionState, context) are re-serialized every pass, and references
+ * repeated within one pass reuse the first token.
+ */
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { stableStringify } from "@aqven/core";
+import type { Client } from "@libsql/client";
+import type { WorkflowStateEntry } from "@voltagent/core";
+import { LibSQLMemoryAdapter } from "@voltagent/libsql";
+
+export const CHECKPOINT_PAYLOADS_TABLE = "voltagent_checkpoint_payloads";
+export const RESTART_CHECKPOINT_KEY = "__voltagent_restart_checkpoint";
+const FORMAT_KEY = "__aqven_checkpoint_format";
+/** Payloads at or below this serialized size stay inline in the row. */
+const INLINE_MAX = 4096;
+/** Bound the cross-read payload cache by approximated serialized bytes. */
+const RESOLVE_CACHE_BYTES = 256 * 1024 * 1024;
+
+type RecordValue = Record<string, unknown>;
+
+interface JournalToken {
+	$cp: 2;
+	t: "j";
+	k: "si" | "so" | "ri";
+	r: string;
+	h: string;
+}
+interface StoreToken {
+	$cp: 2;
+	t: "s";
+	h: string;
+}
+type Token = JournalToken | StoreToken;
+
+function isRecord(value: unknown): value is RecordValue {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isToken(value: unknown): value is Token {
+	return (
+		isRecord(value) &&
+		value.$cp === 2 &&
+		typeof value.h === "string" &&
+		(value.t === "s" ||
+			(value.t === "j" &&
+				typeof value.r === "string" &&
+				(value.k === "si" || value.k === "so" || value.k === "ri")))
+	);
+}
+
+function sha256(text: string | Buffer): string {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+interface StepRef {
+	rowId: string;
+	si: string | null;
+	so: string | null;
+}
+
+interface RunIndex {
+	probeId?: string;
+	runInputHash?: string | null;
+	steps: Map<string, StepRef>;
+	fileHashes: Map<string, string>;
+}
+
+interface SlotHint {
+	kind: "si" | "so" | "ri";
+	stepId?: string;
+}
+
+/**
+ * Journal payload hashes are taken over the STORED canonical text
+ * (stableStringify), so they equal sha256(stableStringify(value)) for any
+ * deep-equal value without parsing. Truncated markers hash the external
+ * file bytes, which are the same canonical text.
+ */
+function isTruncatedMarker(parsed: unknown): parsed is { file: string } {
+	return (
+		isRecord(parsed) &&
+		parsed.truncated === true &&
+		typeof parsed.file === "string"
+	);
+}
+
+export interface PlatformMemoryAdapterOptions {
+	url: string;
+	tablePrefix?: string;
+	/** Runtime journal client (steps/run_inputs/runs reads). */
+	journalClient: Client;
+}
+
+export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
+	private readonly journal: Client;
+	private readonly dbDir: string | null;
+	private payloadsReady = false;
+	private readonly runs = new Map<string, RunIndex>();
+	private readonly hashCache = new WeakMap<
+		object,
+		{ json: string; hash: string }
+	>();
+	private readonly resolveCache = new Map<
+		string,
+		{ value: unknown; bytes: number }
+	>();
+	private resolveCacheBytes = 0;
+
+	constructor(options: PlatformMemoryAdapterOptions) {
+		super({ url: options.url, tablePrefix: options.tablePrefix });
+		this.journal = options.journalClient;
+		this.dbDir = options.url.startsWith("file:")
+			? path.dirname(options.url.slice("file:".length))
+			: null;
+	}
+
+	protected override async initialize(): Promise<void> {
+		await super.initialize();
+		if (this.payloadsReady) return;
+		await this.client.execute(`
+			CREATE TABLE IF NOT EXISTS ${CHECKPOINT_PAYLOADS_TABLE} (
+				hash TEXT PRIMARY KEY,
+				payload TEXT NOT NULL,
+				created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+			)`);
+		this.payloadsReady = true;
+	}
+
+	override async setWorkflowState(
+		executionId: string,
+		state: WorkflowStateEntry,
+	): Promise<void> {
+		await this.initialize();
+		const pending = new Map<string, string>();
+		const compacted = await this.compactState(executionId, state, pending);
+		if (pending.size > 0) {
+			// Content-addressed: one INSERT per unique payload, ever. Must be
+			// durable BEFORE the referencing row so readers can always resolve.
+			await this.client.batch(
+				[...pending].map(([hash, json]) => ({
+					sql: `INSERT OR IGNORE INTO ${CHECKPOINT_PAYLOADS_TABLE} (hash, payload) VALUES (?, ?)`,
+					args: [hash, json],
+				})),
+				"write",
+			);
+		}
+		await super.setWorkflowState(executionId, compacted);
+	}
+
+	override async getWorkflowState(
+		executionId: string,
+	): Promise<WorkflowStateEntry | null> {
+		const state = await super.getWorkflowState(executionId);
+		if (!state || !isCompact(state)) return state;
+		return this.resolveState(executionId, state);
+	}
+
+	override async updateWorkflowState(
+		executionId: string,
+		updates: Partial<WorkflowStateEntry>,
+	): Promise<void> {
+		// Merge on the COMPACT row: core's checkpoint updates replace whole
+		// fields (events/metadata/output), so tokens pass through untouched
+		// and no payload is re-read or re-hashed on the per-step write path.
+		const existing = await super.getWorkflowState(executionId);
+		if (!existing) {
+			throw new Error(`Workflow state ${executionId} not found`);
+		}
+		const merged = {
+			...existing,
+			...updates,
+			updatedAt: new Date(),
+		} as WorkflowStateEntry;
+		await this.setWorkflowState(executionId, merged);
+	}
+
+	override async queryWorkflowRuns(
+		query: Parameters<LibSQLMemoryAdapter["queryWorkflowRuns"]>[0],
+	): Promise<WorkflowStateEntry[]> {
+		const states = await super.queryWorkflowRuns(query);
+		return Promise.all(
+			states.map((state) =>
+				isCompact(state) ? this.resolveState(state.id, state) : state,
+			),
+		);
+	}
+
+	override async getSuspendedWorkflowStates(
+		workflowId: string,
+	): Promise<WorkflowStateEntry[]> {
+		const states = await super.getSuspendedWorkflowStates(workflowId);
+		return Promise.all(
+			states.map((state) =>
+				isCompact(state) ? this.resolveState(state.id, state) : state,
+			),
+		);
+	}
+
+	// ---------- compaction ----------
+
+	private runIndex(runId: string): RunIndex {
+		let index = this.runs.get(runId);
+		if (!index) {
+			index = { steps: new Map(), fileHashes: new Map() };
+			this.runs.set(runId, index);
+		}
+		return index;
+	}
+
+	private async probeIdOf(runId: string): Promise<string> {
+		const index = this.runIndex(runId);
+		if (index.probeId === undefined) {
+			const row = await this.journal.execute({
+				sql: "SELECT probe_id FROM runs WHERE run_id = ?",
+				args: [runId],
+			});
+			index.probeId = String(row.rows[0]?.probe_id ?? "_unknown");
+		}
+		return index.probeId;
+	}
+
+	/** External step-io body: DB-relative runs dir first (the writer resolves
+	 * .aqven against ITS cwd — the DB location is the cwd-independent anchor),
+	 * then cwd probe-relative, then cwd (pitfall
+	 * journal-steps--external-io-relative-path). */
+	private async stepIoText(
+		runId: string,
+		file: string,
+	): Promise<string | null> {
+		const probeId = await this.probeIdOf(runId);
+		const candidates = path.isAbsolute(file)
+			? [file]
+			: [
+					...(this.dbDir ? [path.join(this.dbDir, "runs", probeId, file)] : []),
+					path.resolve(".aqven", "runs", probeId, file),
+					path.resolve(file),
+				];
+		for (const candidate of candidates) {
+			try {
+				return await readFile(candidate, "utf8");
+			} catch {
+				// try next candidate
+			}
+		}
+		return null;
+	}
+
+	private async columnHash(
+		runId: string,
+		text: unknown,
+	): Promise<string | null> {
+		if (text === null || text === undefined) return null;
+		const raw = String(text);
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return sha256(raw);
+		}
+		if (isTruncatedMarker(parsed)) {
+			const index = this.runIndex(runId);
+			const cached = index.fileHashes.get(parsed.file);
+			if (cached !== undefined) return cached;
+			const body = await this.stepIoText(runId, parsed.file);
+			if (body === null) return null;
+			const hash = sha256(body);
+			index.fileHashes.set(parsed.file, hash);
+			return hash;
+		}
+		return sha256(raw);
+	}
+
+	private async stepRef(
+		runId: string,
+		stepId: string,
+		force: boolean,
+	): Promise<StepRef | null> {
+		const index = this.runIndex(runId);
+		if (!force) {
+			const cached = index.steps.get(stepId);
+			if (cached) return cached;
+		}
+		const row = await this.journal.execute({
+			sql: `SELECT step_row_id, input_json, output_json FROM steps
+			      WHERE run_id = ? AND step_id = ? ORDER BY rowid DESC LIMIT 1`,
+			args: [runId, stepId],
+		});
+		const found = row.rows[0];
+		if (!found) {
+			index.steps.delete(stepId);
+			return null;
+		}
+		const ref: StepRef = {
+			rowId: String(found.step_row_id),
+			si: await this.columnHash(runId, found.input_json),
+			so: await this.columnHash(runId, found.output_json),
+		};
+		index.steps.set(stepId, ref);
+		return ref;
+	}
+
+	private async runInputHash(runId: string): Promise<string | null> {
+		const index = this.runIndex(runId);
+		if (index.runInputHash === undefined) {
+			const row = await this.journal.execute({
+				sql: "SELECT input_json FROM run_inputs WHERE run_id = ?",
+				args: [runId],
+			});
+			index.runInputHash = await this.columnHash(
+				runId,
+				row.rows[0]?.input_json,
+			);
+		}
+		return index.runInputHash;
+	}
+
+	private cachedHash(value: object): { json: string; hash: string } {
+		let entry = this.hashCache.get(value);
+		if (!entry) {
+			const json = stableStringify(value);
+			entry = { json, hash: sha256(json) };
+			this.hashCache.set(value, entry);
+		}
+		return entry;
+	}
+
+	private readonly stringHashes = new Map<
+		string,
+		{ json: string; hash: string }
+	>();
+	private stringHashBytes = 0;
+
+	private cachedStringHash(value: string): { json: string; hash: string } {
+		let entry = this.stringHashes.get(value);
+		if (!entry) {
+			const json = stableStringify(value);
+			entry = { json, hash: sha256(json) };
+			this.stringHashes.set(value, entry);
+			this.stringHashBytes += value.length;
+			while (this.stringHashBytes > RESOLVE_CACHE_BYTES) {
+				const oldest = this.stringHashes.keys().next().value;
+				if (oldest === undefined) break;
+				this.stringHashes.delete(oldest);
+				this.stringHashBytes -= oldest.length;
+			}
+		}
+		return entry;
+	}
+
+	private cacheResolved(hash: string, value: unknown, bytes: number): void {
+		if (this.resolveCache.has(hash)) return;
+		this.resolveCache.set(hash, { value, bytes });
+		this.resolveCacheBytes += bytes;
+		while (this.resolveCacheBytes > RESOLVE_CACHE_BYTES) {
+			const oldest = this.resolveCache.keys().next().value;
+			if (oldest === undefined) break;
+			const entry = this.resolveCache.get(oldest);
+			this.resolveCache.delete(oldest);
+			this.resolveCacheBytes -= entry?.bytes ?? 0;
+		}
+	}
+
+	private async compactState(
+		executionId: string,
+		state: WorkflowStateEntry,
+		pending: Map<string, string>,
+	): Promise<WorkflowStateEntry> {
+		// Within one pass, the same object reference always yields the same
+		// compacted value (stepExecutionState === last step output, events
+		// reuse stepData references, completedStepsData reuse outputs).
+		const pass = new Map<object, unknown>();
+		const slot = async (
+			value: unknown,
+			hint: SlotHint | undefined,
+			snapshot: boolean,
+		): Promise<unknown> => {
+			if (value === null || value === undefined) return value;
+			if (isToken(value)) return value;
+			if (typeof value === "string") {
+				if (value.length <= INLINE_MAX) return value;
+				const { json, hash } = this.cachedStringHash(value);
+				const result = await this.referenceFor(
+					executionId,
+					json,
+					hash,
+					hint,
+					pending,
+				);
+				return result;
+			}
+			if (typeof value !== "object") {
+				return value;
+			}
+			const seen = pass.get(value);
+			if (seen !== undefined) return seen;
+			const { json, hash } = snapshot
+				? this.cachedHash(value)
+				: (() => {
+						const text = stableStringify(value);
+						return { json: text, hash: sha256(text) };
+					})();
+			let result: unknown;
+			if (json.length <= INLINE_MAX) {
+				result = value;
+			} else {
+				result = await this.referenceFor(
+					executionId,
+					json,
+					hash,
+					hint,
+					pending,
+				);
+			}
+			pass.set(value, result);
+			return result;
+		};
+
+		const compactEvent = async (event: unknown): Promise<unknown> => {
+			if (!isRecord(event)) return event;
+			const stepId =
+				typeof event.name === "string"
+					? event.name
+					: typeof event.from === "string"
+						? event.from
+						: undefined;
+			const out = { ...event };
+			// Preserve key presence: JSON.stringify drops undefined values, so
+			// adding an absent key would diverge from the legacy parsed shape.
+			if ("input" in event) {
+				out.input = await slot(
+					event.input,
+					stepId ? { kind: "si", stepId } : undefined,
+					true,
+				);
+			}
+			if ("output" in event) {
+				out.output = await slot(
+					event.output,
+					stepId ? { kind: "so", stepId } : undefined,
+					true,
+				);
+			}
+			return out;
+		};
+
+		const metadata = isRecord(state.metadata) ? { ...state.metadata } : {};
+		const checkpoint = metadata[RESTART_CHECKPOINT_KEY];
+		if (isRecord(checkpoint)) {
+			const stepData = isRecord(checkpoint.stepData)
+				? checkpoint.stepData
+				: undefined;
+			const compactStepData: RecordValue | undefined = stepData
+				? {}
+				: undefined;
+			if (stepData && compactStepData) {
+				for (const [stepId, entry] of Object.entries(stepData)) {
+					if (!isRecord(entry)) {
+						compactStepData[stepId] = entry;
+						continue;
+					}
+					const compacted = { ...entry };
+					if ("input" in entry) {
+						compacted.input = await slot(
+							entry.input,
+							{ kind: "si", stepId },
+							true,
+						);
+					}
+					if ("output" in entry) {
+						compacted.output = await slot(
+							entry.output,
+							{ kind: "so", stepId },
+							true,
+						);
+					}
+					compactStepData[stepId] = compacted;
+				}
+			}
+			const completed = checkpoint.completedStepsData;
+			const compactCheckpoint = { ...checkpoint };
+			if ("stepExecutionState" in checkpoint) {
+				compactCheckpoint.stepExecutionState = await slot(
+					checkpoint.stepExecutionState,
+					undefined,
+					false,
+				);
+			}
+			if ("workflowState" in checkpoint) {
+				compactCheckpoint.workflowState = await slot(
+					checkpoint.workflowState,
+					undefined,
+					false,
+				);
+			}
+			if (compactStepData) compactCheckpoint.stepData = compactStepData;
+			if (Array.isArray(completed)) {
+				compactCheckpoint.completedStepsData = await Promise.all(
+					completed.map(async (entry) => {
+						if (!isRecord(entry) || !("output" in entry)) return entry;
+						return {
+							...entry,
+							output: await slot(
+								entry.output,
+								typeof entry.stepId === "string"
+									? { kind: "so", stepId: entry.stepId }
+									: undefined,
+								true,
+							),
+						};
+					}),
+				);
+			}
+			metadata[RESTART_CHECKPOINT_KEY] = compactCheckpoint;
+		}
+		const hadMetadata = state.metadata !== undefined && state.metadata !== null;
+		metadata[FORMAT_KEY] = { v: 2, m: hadMetadata ? 1 : 0 };
+
+		return {
+			...state,
+			input: await slot(state.input, { kind: "ri" }, false),
+			output: await slot(state.output, undefined, false),
+			workflowState: isRecord(state.workflowState)
+				? ((await slot(state.workflowState, undefined, false)) as Record<
+						string,
+						unknown
+					>)
+				: state.workflowState,
+			events: Array.isArray(state.events)
+				? ((await Promise.all(
+						state.events.map(compactEvent),
+					)) as typeof state.events)
+				: state.events,
+			metadata: metadata as typeof state.metadata,
+		};
+	}
+
+	private async referenceFor(
+		runId: string,
+		json: string,
+		hash: string,
+		hint: SlotHint | undefined,
+		pending: Map<string, string>,
+	): Promise<Token> {
+		if (hint?.kind === "ri") {
+			if ((await this.runInputHash(runId)) === hash) {
+				this.cacheResolved(hash, JSON.parse(json), json.length);
+				return { $cp: 2, t: "j", k: "ri", r: runId, h: hash };
+			}
+		} else if (hint && hint.stepId !== undefined) {
+			let ref = await this.stepRef(runId, hint.stepId, false);
+			if (ref && ref[hint.kind] !== hash) {
+				// A newer row may exist (restart recomputation) — refresh once.
+				ref = await this.stepRef(runId, hint.stepId, true);
+			}
+			if (ref && ref[hint.kind] === hash) {
+				this.cacheResolved(hash, JSON.parse(json), json.length);
+				return { $cp: 2, t: "j", k: hint.kind, r: ref.rowId, h: hash };
+			}
+		}
+		pending.set(hash, json);
+		this.cacheResolved(hash, JSON.parse(json), json.length);
+		return { $cp: 2, t: "s", h: hash };
+	}
+
+	// ---------- resolution ----------
+
+	private async resolveToken(
+		executionId: string,
+		token: Token,
+	): Promise<unknown> {
+		const cached = this.resolveCache.get(token.h);
+		if (cached) return cached.value;
+		let text: string | null = null;
+		if (token.t === "s") {
+			const row = await this.client.execute({
+				sql: `SELECT payload FROM ${CHECKPOINT_PAYLOADS_TABLE} WHERE hash = ?`,
+				args: [token.h],
+			});
+			text = row.rows[0] ? String(row.rows[0].payload) : null;
+			if (text === null) {
+				throw new Error(
+					`Checkpoint payload missing for execution ${executionId}: hash ${token.h}`,
+				);
+			}
+		} else if (token.k === "ri") {
+			const row = await this.journal.execute({
+				sql: "SELECT input_json FROM run_inputs WHERE run_id = ?",
+				args: [token.r],
+			});
+			text = row.rows[0] ? String(row.rows[0].input_json) : null;
+		} else {
+			const column = token.k === "si" ? "input_json" : "output_json";
+			const row = await this.journal.execute({
+				sql: `SELECT ${column} AS body FROM steps WHERE step_row_id = ?`,
+				args: [token.r],
+			});
+			const body = row.rows[0]?.body;
+			text = body === null || body === undefined ? null : String(body);
+			if (text !== null) {
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(text);
+				} catch {
+					parsed = undefined;
+				}
+				if (isTruncatedMarker(parsed)) {
+					text = await this.stepIoText(executionId, parsed.file);
+				}
+			}
+		}
+		if (text === null) {
+			throw new Error(
+				`Checkpoint journal reference missing for execution ${executionId}: ${JSON.stringify(token)}`,
+			);
+		}
+		if (sha256(text) !== token.h) {
+			throw new Error(
+				`Checkpoint payload hash mismatch for execution ${executionId}: expected ${token.h}`,
+			);
+		}
+		const value = JSON.parse(text);
+		this.cacheResolved(token.h, value, text.length);
+		return value;
+	}
+
+	private async resolveState(
+		executionId: string,
+		state: WorkflowStateEntry,
+	): Promise<WorkflowStateEntry> {
+		const slot = async (value: unknown): Promise<unknown> =>
+			isToken(value) ? this.resolveToken(executionId, value) : value;
+
+		const resolveEvent = async (event: unknown): Promise<unknown> => {
+			if (!isRecord(event)) return event;
+			const out = { ...event };
+			if ("input" in event) out.input = await slot(event.input);
+			if ("output" in event) out.output = await slot(event.output);
+			return out;
+		};
+
+		const metadata = isRecord(state.metadata) ? { ...state.metadata } : {};
+		const format = metadata[FORMAT_KEY] as { m?: number } | undefined;
+		delete metadata[FORMAT_KEY];
+		const checkpoint = metadata[RESTART_CHECKPOINT_KEY];
+		if (isRecord(checkpoint)) {
+			const stepData = isRecord(checkpoint.stepData)
+				? checkpoint.stepData
+				: undefined;
+			const resolvedStepData: RecordValue | undefined = stepData
+				? {}
+				: undefined;
+			if (stepData && resolvedStepData) {
+				for (const [stepId, entry] of Object.entries(stepData)) {
+					if (!isRecord(entry)) {
+						resolvedStepData[stepId] = entry;
+						continue;
+					}
+					const resolved = { ...entry };
+					if ("input" in entry) resolved.input = await slot(entry.input);
+					if ("output" in entry) resolved.output = await slot(entry.output);
+					resolvedStepData[stepId] = resolved;
+				}
+			}
+			const completed = checkpoint.completedStepsData;
+			const resolvedCheckpoint = { ...checkpoint };
+			if ("stepExecutionState" in checkpoint) {
+				resolvedCheckpoint.stepExecutionState = await slot(
+					checkpoint.stepExecutionState,
+				);
+			}
+			if ("workflowState" in checkpoint) {
+				resolvedCheckpoint.workflowState = await slot(checkpoint.workflowState);
+			}
+			if (resolvedStepData) resolvedCheckpoint.stepData = resolvedStepData;
+			if (Array.isArray(completed)) {
+				resolvedCheckpoint.completedStepsData = await Promise.all(
+					completed.map(async (entry) => {
+						if (!isRecord(entry) || !("output" in entry)) return entry;
+						return { ...entry, output: await slot(entry.output) };
+					}),
+				);
+			}
+			metadata[RESTART_CHECKPOINT_KEY] = resolvedCheckpoint;
+		}
+
+		return {
+			...state,
+			input: await slot(state.input),
+			output: await slot(state.output),
+			workflowState: isRecord(state.workflowState)
+				? ((await slot(state.workflowState)) as Record<string, unknown>)
+				: state.workflowState,
+			events: Array.isArray(state.events)
+				? ((await Promise.all(
+						state.events.map(resolveEvent),
+					)) as typeof state.events)
+				: state.events,
+			metadata:
+				format?.m === 0 ? undefined : (metadata as typeof state.metadata),
+		};
+	}
+}
+
+function isCompact(state: WorkflowStateEntry): boolean {
+	return (
+		isRecord(state.metadata) &&
+		isRecord(state.metadata[FORMAT_KEY]) &&
+		state.metadata[FORMAT_KEY].v === 2
+	);
+}

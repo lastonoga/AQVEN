@@ -1,0 +1,7 @@
+# Provider credentials (never commit .env)
+OPENROUTER_API_KEY=
+
+# Optional direct provider keys if used in agents/
+# OPENAI_API_KEY=
+# ANTHROPIC_API_KEY=
+# GOOGLE_GENERATIVE_AI_API_KEY=
