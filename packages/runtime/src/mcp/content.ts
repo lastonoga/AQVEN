@@ -4,6 +4,7 @@ import path from "node:path";
 import { createPlatformReadDb } from "@aqven/db";
 import type { Client } from "@libsql/client";
 import { loadAqvenConfig } from "../config";
+import { PROBE_DIR_CANDIDATES } from "../journal-read/commands";
 import {
 	type BodyDescriptor,
 	bodyBytes,
@@ -24,7 +25,10 @@ import {
 	getArtifact,
 	getAttempt,
 	getAttemptBodies,
+	getStoredStabilityReport,
+	listSteps,
 } from "../journal-read/model";
+import { resolveJournalId } from "../journal-read/prefix";
 import {
 	type ValidateProbeOptions,
 	validateProbeDefinition,
@@ -85,6 +89,22 @@ export interface RunTraceOptions {
 	runId: string;
 	includeAttempts: boolean;
 	limit: number;
+	offset?: number;
+}
+
+export type MatrixContentPart =
+	| "full"
+	| "report"
+	| "goldenReport"
+	| "items"
+	| "betweenValues";
+
+export interface MatrixContentOptions {
+	dbUrl?: string;
+	matrixId: string;
+	part?: MatrixContentPart;
+	byteOffset: number;
+	maxBytes: number;
 }
 
 export interface ProbeValidateOptions {
@@ -226,11 +246,54 @@ export async function readStepContent(options: StepContentOptions) {
 /** Read hierarchical run execution trace with step tree, retries, fallbacks, costs, and errors. */
 export async function readRunTrace(options: RunTraceOptions) {
 	return withReadDb(options.dbUrl, async (client) => {
+		const offset = options.offset ?? 0;
 		const trace = await getRunTrace(client, options.runId, {
 			includeAttempts: options.includeAttempts,
 			stepLimit: options.limit,
+			stepOffset: offset,
 		});
-		return envelope(trace);
+		const page =
+			trace.stepsPage ??
+			(await listSteps(client, trace.runId, options.limit, offset)).page;
+		return envelope(trace, offset > 0 || page.hasMore ? page : null);
+	});
+}
+
+/** Read bounded byte ranges of a stored matrix stability report (or a named sub-part). */
+export async function readMatrixContent(options: MatrixContentOptions) {
+	return withReadDb(options.dbUrl, async (client) => {
+		const matrixId = await resolveJournalId(client, "matrix", options.matrixId);
+		const stored = await getStoredStabilityReport(client, matrixId);
+		const part: MatrixContentPart = options.part ?? "full";
+		let serialized: unknown;
+		if (part === "full") {
+			serialized = stored.raw;
+		} else {
+			const payload =
+				stored.payload && typeof stored.payload === "object"
+					? (stored.payload as unknown as Record<string, unknown>)
+					: {};
+			const partMap: Record<Exclude<MatrixContentPart, "full">, unknown> = {
+				report: payload.report ?? null,
+				goldenReport: payload.goldenReport ?? null,
+				items: payload.itemAnalysis ?? null,
+				betweenValues: payload.betweenValues ?? null,
+			};
+			serialized = JSON.stringify(partMap[part]);
+		}
+		const bytes = bodyBytes(serialized);
+		const chunk = byteRange(bytes, options.byteOffset, options.maxBytes);
+		return envelope(
+			{
+				matrixId,
+				part,
+				fingerprint: stored.fingerprint,
+				computedAt: stored.computedAt,
+				body: hashedDescriptor(serialized, true),
+				chunk: chunk.dto,
+			},
+			chunk.page,
+		);
 	});
 }
 
@@ -327,17 +390,13 @@ function resolveMcpProbesDir(explicit?: string): string {
 		}
 		return dir;
 	}
-	for (const candidate of [
-		"probes",
-		"packages/boilerplate/template/probes",
-		"src/probes",
-	]) {
+	for (const candidate of PROBE_DIR_CANDIDATES) {
 		const dir = path.resolve(candidate);
 		if (existsSync(dir)) return dir;
 	}
 	throw new JournalCliError(
 		"not_found",
-		"No probe directory found (tried: probes, packages/boilerplate/template/probes, src/probes). Set PROBE_DIR explicitly.",
+		`No probe directory found (tried: ${PROBE_DIR_CANDIDATES.join(", ")}). Set PROBE_DIR explicitly.`,
 	);
 }
 

@@ -29,6 +29,7 @@ import { cors } from "hono/cors";
 import type { RecomputeExecutor } from "../recompute-executor";
 import { acceptanceOf, recordAcceptanceViaApi } from "./acceptance";
 import { compareOf } from "./compare";
+import { probeOf } from "./context";
 import type { ApiContext } from "./context";
 import { runControlStatuses, settleOrphanedRuns } from "./control";
 import { datasetCatalog, datasetDetailOf, filterDatasets } from "./datasets";
@@ -39,10 +40,12 @@ import {
 	type RunRecord,
 	loadRunIndex,
 	paginate,
+	resolveCoverageThreshold,
 	toRunSummary,
 } from "./journal";
 import { launchRunViaApi, launchStabilizeViaApi } from "./launch";
 import { stabilityReportOf } from "./matrix";
+import { mountMediaRoutes } from "./media";
 import { probeDetailOf, probeSummariesOf, probeVersionsOf } from "./probes";
 import { recomputeReportViaApi } from "./recompute";
 import {
@@ -157,11 +160,29 @@ function runFilters(url: URL): {
 	};
 }
 
-/** Platform quality target (the KPI meter threshold): a run below 95%
- *  coverage is a regression candidate (Phase A filter convention). */
-const COVERAGE_TARGET = 0.95;
+function declaredCoverageThresholdOf(
+	ctx: ApiContext,
+	run: RunRecord,
+): number | undefined {
+	const liveGolden = probeOf(ctx, run.probeId)?.golden as
+		| { targets?: { recall?: unknown } }
+		| undefined;
+	const liveRecall =
+		typeof liveGolden?.targets?.recall === "number" &&
+		Number.isFinite(liveGolden.targets.recall)
+			? liveGolden.targets.recall
+			: undefined;
+	return (
+		liveRecall ??
+		resolveCoverageThreshold({
+			goldenTargets: run.goldenTargets,
+			contractChecks: run.contractChecks,
+		})
+	);
+}
 
 function filterRuns(
+	ctx: ApiContext,
 	runs: RunRecord[],
 	filters: ReturnType<typeof runFilters>,
 ): RunRecord[] {
@@ -179,11 +200,32 @@ function filterRuns(
 		);
 	}
 	if (filters.regressionsOnly) {
-		out = out.filter(
-			(run) =>
-				run.coverage != null &&
-				run.coverage.matched < run.coverage.total * COVERAGE_TARGET,
-		);
+		const coverageRunsByProbe = new Map<string, RunRecord[]>();
+		for (const run of runs) {
+			if (run.coverage != null && run.coverage.total > 0) {
+				const list = coverageRunsByProbe.get(run.probeId) ?? [];
+				list.push(run);
+				coverageRunsByProbe.set(run.probeId, list);
+			}
+		}
+		out = out.filter((run) => {
+			if (run.coverage != null && run.coverage.total > 0) {
+				const threshold = declaredCoverageThresholdOf(ctx, run);
+				if (threshold !== undefined) {
+					return run.coverage.matched < run.coverage.total * threshold;
+				}
+				const series = coverageRunsByProbe.get(run.probeId) ?? [];
+				const idx = series.findIndex((r) => r.id === run.id);
+				const prev = idx >= 0 ? series[idx + 1] : undefined;
+				if (prev?.coverage && prev.coverage.total > 0) {
+					return (
+						run.coverage.matched / run.coverage.total <
+						prev.coverage.matched / prev.coverage.total
+					);
+				}
+			}
+			return run.checks.some((c) => c.status === "failed");
+		});
 	}
 	if (filters.sort === "quality") {
 		out = [...out].sort((a, b) => {
@@ -213,7 +255,14 @@ export function createApiApp(
 		cors({
 			origin: (origin) => (origins.includes(origin) ? origin : null),
 			// POST: acceptance (§8.5) + recompute (gap #13) write paths only.
-			allowMethods: ["GET", "POST", "OPTIONS"],
+			allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
+			allowHeaders: ["Content-Type", "Range", "If-None-Match"],
+			exposeHeaders: [
+				"Accept-Ranges",
+				"Content-Range",
+				"Content-Length",
+				"ETag",
+			],
 		}),
 	);
 
@@ -255,10 +304,10 @@ export function createApiApp(
 			5,
 			"datasetsLimit",
 		);
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const probes = await probeSummariesOf(ctx, index);
 		const filters = runFilters(url);
-		const runs = filterRuns(index, filters);
+		const runs = filterRuns(ctx, index, filters);
 		const datasets = await datasetCatalog(ctx.client);
 		const overview: OverviewData = {
 			attention: {
@@ -279,7 +328,7 @@ export function createApiApp(
 	});
 
 	app.get("/api/probes/:id", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const detail = await probeDetailOf(ctx, c.req.param("id"), index);
 		if (!detail)
 			throw new ApiError(404, `Probe "${c.req.param("id")}" not found`);
@@ -295,12 +344,12 @@ export function createApiApp(
 			"perPage",
 		);
 		const probeId = c.req.param("id");
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const probeRuns = index.filter((run) => run.probeId === probeId);
 		if (probeRuns.length === 0 && !ctx.probes.has(probeId)) {
 			throw new ApiError(404, `Probe "${probeId}" not found`);
 		}
-		const filtered = filterRuns(probeRuns, runFilters(url));
+		const filtered = filterRuns(ctx, probeRuns, runFilters(url));
 		const result: Paginated<RunSummary> = paginate(
 			filtered.map(toRunSummary),
 			page,
@@ -459,9 +508,9 @@ export function createApiApp(
 	});
 
 	app.get("/api/runs/:id", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const record = resolveRun(index, c.req.param("id"));
-		const detail = await runDetailOf(ctx, record);
+		const detail = await runDetailOf(ctx, record, index);
 		return c.json(detail satisfies RunDetail);
 	});
 
@@ -469,7 +518,7 @@ export function createApiApp(
 	// markers; the full step IO / attempt bodies / result / input load here on
 	// demand. Reads never launch runs and never call the embedder.
 	app.get("/api/runs/:id/steps/:stepId/io", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const record = resolveRun(index, c.req.param("id"));
 		const url = new URL(c.req.url);
 		const body = await stepIoOf(
@@ -482,26 +531,26 @@ export function createApiApp(
 	});
 
 	app.get("/api/runs/:id/attempts/:attemptId/io", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const record = resolveRun(index, c.req.param("id"));
 		const body = await attemptIoOf(ctx, record, c.req.param("attemptId"));
 		return c.json(body);
 	});
 
 	app.get("/api/runs/:id/result", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const record = resolveRun(index, c.req.param("id"));
 		return c.json(await runResultOf(ctx, record));
 	});
 
 	app.get("/api/runs/:id/input", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const record = resolveRun(index, c.req.param("id"));
 		return c.json(await runInputOf(ctx, record));
 	});
 
 	app.get("/api/runs/:id/golden", async (c) => {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const record = resolveRun(index, c.req.param("id"));
 		const view = await readRunGoldenView(
 			ctx,
@@ -535,7 +584,7 @@ export function createApiApp(
 			dbUrl: ctx.dbUrl,
 			cwd: ctx.cwd,
 		});
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const report = await stabilityReportOf(ctx, c.req.param("id"), index);
 		if (!report)
 			throw new ApiError(404, `Matrix "${c.req.param("id")}" not found`);
@@ -548,7 +597,7 @@ export function createApiApp(
 		const b = url.searchParams.get("b");
 		if (!a || !b)
 			throw new ApiError(400, "compare requires ?a=<run-id>&b=<run-id>");
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const result = await compareOf(ctx, a, b, index);
 		if (!result) throw new ApiError(404, `Run "${a}" or "${b}" not found`);
 		return c.json(result satisfies CompareResult);
@@ -624,11 +673,13 @@ export function createApiApp(
 	app.get("/api/datasets/*", async (c) => {
 		const ref = decodeURIComponent(c.req.path.slice("/api/datasets/".length));
 		if (!ref) throw new ApiError(400, "dataset ref is required");
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const detail = await datasetDetailOf(ctx.client, ref, index);
 		if (!detail) throw new ApiError(404, `Dataset "${ref}" not found`);
 		return c.json(detail satisfies DatasetDetail);
 	});
+
+	mountMediaRoutes(app, ctx);
 
 	return app;
 }

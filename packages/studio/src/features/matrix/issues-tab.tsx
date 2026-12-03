@@ -4,22 +4,20 @@ import {
 	FilterChips,
 	ScoreBar,
 	Segmented,
+	StatusBadge,
 	Toolbar,
 	ToolbarSpacer,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { PresenceStrip } from "@/components/viz";
 import { itemPresenceLabels } from "@/features/shared/item-drawer";
-import { cn } from "@/lib/utils";
-import type { IssueItem, StabilityReport } from "@aqven/shared";
+import { statusMeta } from "@/lib/tones";
+import { ISSUE_KINDS, isOneOf } from "@aqven/db/enums";
+import type { IssueItem, StabilityReport, Tone } from "@aqven/shared";
 /**
- * Matrix Issues tab (§1.5): problem items with blind-spot/flaky badges,
- * k-of-n presence strip, likely mismatch field, closest-candidate ScoreBar.
- * Filter counts from data; sort Presence/Score/Name; top-N display +
- * R68 (owner @52): «Show all (N)» INLINE expand (RunOnlyTable pattern),
- * no drawer. R85: row → Fields, with exact entity id + problem field in URL.
+ * Matrix Issues tab (§1.5): problem items with blind-spot/flaky badges (with
+ * neutral raw fallback for unknown issue kinds), k-of-n presence strip, likely
+ * mismatch field, closest-candidate ScoreBar, and deep link to Fields.
  */
 import { useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -27,20 +25,24 @@ import { issueFieldsQuery } from "./issues-navigation";
 
 const PREVIEW_N = 6;
 
+export function issueKindMeta(kind: string): { tone: Tone; label: string } {
+	const { tone, label } = statusMeta("issueKind", kind);
+	return { tone, label };
+}
+
 export function IssuesTable({ report }: { report: StabilityReport }) {
 	const [sort, setSort] = useState("presence");
 	const [expanded, setExpanded] = useState(false);
 	const location = useLocation();
 	const navigate = useNavigate();
-	/* R87: KPI debug links are shareable URLs, not one-off local clicks. Accept
-	   only kinds present in this report; unknown filters degrade to All. */
 	const queryKind = new URLSearchParams(location.search).get("kind");
-	const kind = report.issues.some((issue) => issue.kind === queryKind)
-		? (queryKind as IssueItem["kind"])
-		: null;
+	const kind =
+		queryKind && report.issues.some((issue) => String(issue.kind) === queryKind)
+			? queryKind
+			: null;
 
 	const rows = useMemo(() => {
-		let out = report.issues.filter((i) => !kind || i.kind === kind);
+		let out = report.issues.filter((i) => !kind || String(i.kind) === kind);
 		out = [...out].sort((a, b) =>
 			sort === "presence"
 				? a.present - b.present || a.nearestScore - b.nearestScore
@@ -64,15 +66,7 @@ export function IssuesTable({ report }: { report: StabilityReport }) {
 			key: "kind",
 			label: "Type",
 			render: (i) => (
-				<Badge
-					variant="outline"
-					className={cn(
-						"h-5 px-2 text-[11px]",
-						TONE_BADGE_SOFT[i.kind === "blind" ? "warning" : "info"],
-					)}
-				>
-					{i.kind === "blind" ? "blind spot" : "flaky"}
-				</Badge>
+				<StatusBadge domain="issueKind" value={String(i.kind)} size="xs" soft />
 			),
 		},
 		{
@@ -104,16 +98,24 @@ export function IssuesTable({ report }: { report: StabilityReport }) {
 		},
 	];
 
-	const blind = report.issues.filter((i) => i.kind === "blind").length;
-	const flaky = report.issues.length - blind;
-	/* no-golden honesty (owner @106): the blind side is reference-side. With no
-	   reference measurement it is absent (not «0 blind spots») + a plain note. */
 	const noReference = report.goldenRepeatability == null;
+	const knownKindChips = ISSUE_KINDS.flatMap((k) => {
+		if (noReference && k === ISSUE_KINDS[0]) return [];
+		const count = report.issues.filter((i) => String(i.kind) === k).length;
+		const rawLabel = statusMeta("issueKind", k).label;
+		const label = `${rawLabel.charAt(0).toUpperCase()}${rawLabel.slice(1)}`;
+		return [{ id: k, label: `${label} (${count})` }];
+	});
+	const extraKinds = [
+		...new Set(
+			report.issues
+				.map((i) => String(i.kind))
+				.filter((k) => !isOneOf(ISSUE_KINDS, k)),
+		),
+	];
 
 	return (
 		<div className="space-y-[var(--sp-4)]">
-			{/* R48: counts live once, in the filter chips — no duplicate summary
-			    line, no stale sort hint (the Segmented shows the active sort). */}
 			<h2 className="text-base font-semibold">Issues</h2>
 			<Toolbar>
 				<FilterChips
@@ -124,10 +126,11 @@ export function IssuesTable({ report }: { report: StabilityReport }) {
 							single: true,
 							items: [
 								{ id: "all", label: `All (${report.issues.length})` },
-								...(noReference
-									? []
-									: [{ id: "blind", label: `Blind spots (${blind})` }]),
-								{ id: "flaky", label: `Flaky (${flaky})` },
+								...knownKindChips,
+								...extraKinds.map((ek) => ({
+									id: ek,
+									label: `${ek} (${report.issues.filter((i) => String(i.kind) === ek).length})`,
+								})),
 							],
 						},
 					]}

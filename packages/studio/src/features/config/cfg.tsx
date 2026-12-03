@@ -10,9 +10,9 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
+import { useAcceptSmoke } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
-import { type AcceptanceRecordView, useAcceptSmoke } from "@/mocks";
-import type { RunConfigOptions } from "@aqven/shared";
+import type { AcceptanceRecordView, RunConfigOptions } from "@aqven/shared";
 /**
  * Config form primitives (§1.5 CfgRow/CfgSelect/CfgCheck) + the two launch
  * gates as DATA alerts: smoke gate (full requires a done smoke of the same

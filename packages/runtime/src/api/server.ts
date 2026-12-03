@@ -19,6 +19,7 @@ export async function startApiServer(options?: {
 	port?: number;
 	probeDir?: string;
 	dbUrl?: string;
+	cwd?: string;
 }): Promise<{ port: number; close: () => void }> {
 	const port =
 		options?.port ?? Number(process.env.API_PORT ?? DEFAULT_API_PORT);
@@ -28,6 +29,7 @@ export async function startApiServer(options?: {
 	const ctx = await createApiContext({
 		probeDir: options?.probeDir,
 		dbUrl: options?.dbUrl,
+		cwd: options?.cwd,
 	});
 	// No response cache to pre-warm (owner @669/@676): createApiContext already
 	// preloads the golden invariants; the run index + freshness are cheap live
@@ -45,7 +47,12 @@ export async function startApiServer(options?: {
 				if (typeof value === "string") headers.set(key, value);
 			}
 			const method = req.method ?? "GET";
-			const hasBody = method !== "GET" && method !== "HEAD";
+			const hasBody =
+				method !== "GET" &&
+				method !== "HEAD" &&
+				(req.headers["transfer-encoding"] !== undefined ||
+					(req.headers["content-length"] !== undefined &&
+						req.headers["content-length"] !== "0"));
 			const init: RequestInit & { duplex?: "half" } = {
 				method,
 				headers,
@@ -61,14 +68,35 @@ export async function startApiServer(options?: {
 				response.status,
 				Object.fromEntries(response.headers) as Record<string, string>,
 			);
-			res.end(Buffer.from(await response.arrayBuffer()));
+			if (!response.body || method === "HEAD") {
+				res.end();
+			} else {
+				const bodyStream = Readable.fromWeb(
+					response.body as import("node:stream/web").ReadableStream,
+				);
+				const cleanup = () => {
+					if (!bodyStream.destroyed) bodyStream.destroy();
+				};
+				req.on("close", cleanup);
+				res.on("close", cleanup);
+				bodyStream.on("error", () => {
+					if (!res.destroyed) res.destroy();
+				});
+				bodyStream.pipe(res);
+			}
 		} catch (error) {
-			res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
-			res.end(
-				JSON.stringify({
-					error: error instanceof Error ? error.message : String(error),
-				}),
-			);
+			if (!res.headersSent) {
+				res.writeHead(500, {
+					"content-type": "application/json; charset=utf-8",
+				});
+				res.end(
+					JSON.stringify({
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			} else if (!res.destroyed) {
+				res.destroy();
+			}
 		}
 	});
 	await new Promise<void>((resolve, reject) => {
@@ -92,6 +120,7 @@ export async function startApiServer(options?: {
 	return {
 		port: boundPort,
 		close: () => {
+			server.closeAllConnections?.();
 			server.close();
 			closeApiContext(ctx);
 		},

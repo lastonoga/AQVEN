@@ -26,13 +26,18 @@ Lookup order:
 |---|---|---|
 | Architecture, Probes vs Workflows, VoltAgent boundary | `start/architecture.md`, `start/mental-model.md` | `aqven-loop` |
 | Quickstart, `$0` validation, first iteration | `start/quickstart.md`, `start/first-iteration.md` | `aqven-loop` |
-| Zod contracts (`promptedEnum`, `allowedField`, `withCompleteness`) | `core/schemas.md`, `core/llm-failure-modes.md` | `aqven-build` |
-| Agents, prompts, inferences, multimodal `messages` | `core/agents-prompts-inferences.md` | `aqven-models`, `aqven-build` |
-| Custom matchers (images, PDFs, JSON) & custom checks | `core/extensibility.md`, `workflows/matching-and-merge.md` | `aqven-build` |
+| Zod contracts (`promptedEnum`, `allowedField`, `withCompleteness`, `mediaPath`/`mediaUrl`/`mediaBase64`/`contentText`/`withContent`) | `core/schemas.md`, `core/llm-failure-modes.md` | `aqven-build` |
+| Agents, prompts, inferences, `buildInterleavedMediaMessages` | `core/agents-prompts-inferences.md` | `aqven-models`, `aqven-build` |
+| Matchers (`identifierSafeEmbeddingMatcher`, `aliasField`) & L3 merge/shard/schedule helpers (`validateMergeGraph`, `resolveMergeGraph`, `packMergeShards`, `validateScheduleSlots`) | `core/extensibility.md`, `workflows/matching-and-merge.md` | `aqven-build` |
 | Escalation ladder (`andAgent`, `andForEach`, `andMerge`, `andCriticLoop`, `andDivergent`) | `workflows/index.md`, `workflows/batching.md`, `workflows/critic-loop.md`, `workflows/divergent.md` | `aqven-build` |
 | Production pipeline assembly | `workflows/assembling-pipelines.md` | `aqven-build` |
-| Golden benchmarks, `pass^m` stability, `--matrix` experiments | `evaluate/golden-datasets.md`, `evaluate/stability.md`, `evaluate/experiments-and-gates.md` | `aqven-evaluate` |
-| `aqven.config.ts`, concurrency/rate-limit lanes, CLI & MCP | `tooling/config-and-queues.md`, `reference/cli.md`, `reference/mcp.md`, `reference/diagnostics.md` | `aqven-models`, `aqven-debug` |
+| Relational `check.*` & `metric.*` algebras, Golden benchmarks, `pass^m` stability, `--matrix` | `evaluate/golden-datasets.md`, `evaluate/stability.md`, `evaluate/experiments-and-gates.md` | `aqven-evaluate` |
+| `aqven.config.ts`, concurrency/rate-limit lanes, CLI & MCP (`aqven_matrix_content`, `offset`) | `tooling/config-and-queues.md`, `reference/cli.md`, `reference/mcp.md`, `reference/diagnostics.md` | `aqven-models`, `aqven-debug` |
+
+### First-Stop `@aqven/*` Native Exports (Check Before Hand-Rolling!)
+- **`@aqven/patterns`:** `promptedEnum`, `allowedField`, `withCompleteness`, `mediaPath`, `mediaUrl`, `mediaBase64`, `contentText`, `withContent`, `buildInterleavedMediaMessages`, `validateMergeGraph`, `resolveMergeGraph`, `packMergeShards`, `selectCrossShardGroups`, `uniqueByKey`, `pickMostFrequent`, `parseHhMmToMinute`, `formatMinuteToHhMm`, `validateScheduleSlots`.
+- **`@aqven/matching`:** `identifierSafeEmbeddingMatcher`, `aliasField`, `surfaceFormsOf`, `features`, `by`, `withNullish`, `arrayMatcher`, `exactMatcher`, `normalizedMatcher`, `embeddingMatcher`.
+- **`@aqven/runtime`:** `defineProbe`, `check` (`coverage`, `everyItem`, `cardinality`, `uniqueBy`, `foreignKey`, `functionalDependency`, `setCover`, `attempts`), `metric` (`errorRate`, `scalar`, `ratio`, `distribution`, `funnel`, `stats`).
 
 ---
 

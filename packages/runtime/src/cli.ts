@@ -14,6 +14,7 @@ import {
 } from "./checkpoint-retention";
 import { type AqvenConfig, loadAqvenConfig, projectEmbedderOf } from "./config";
 import { executeJournalCommand } from "./journal-read";
+import { PROBE_DIR_CANDIDATES } from "./journal-read/commands";
 import { createLifecycleRegistry, readStabilityReport } from "./lifecycle";
 import { startPlatformMcp } from "./mcp/stdio";
 import { type ParsedArgs, parseArgs } from "./parse-args";
@@ -32,11 +33,6 @@ process.stdout.on("error", (error: NodeJS.ErrnoException) => {
  *  the silent legacy src/probes fallback (pitfall ui-server--silent-legacy-
  *  probe-dir). No candidate exists → loud error, same as the JSON API.
  *  Memoized: one resolution (and one announcement) per process. */
-const PROBE_DIR_CANDIDATES = [
-	"probes",
-	"packages/boilerplate/template/probes",
-	"src/probes",
-];
 let resolvedProbesDir: string | undefined;
 function resolveProbesDir(): string {
 	if (resolvedProbesDir) return resolvedProbesDir;
@@ -74,7 +70,7 @@ const USAGE = `Usage:
   aqven probe test <id> --dataset <path> [--limit N] [--chaos N] [--keep-db]
   aqven probe validate <id>
   aqven note --run <run-id> <conclusion text>
-  aqven history <probe-id>
+  aqven history <probe-id> [--limit N]
   aqven compare --run <run-id> --golden <name> [--version N] [--artifact result]
   aqven golden queue --run <run-id> [--artifact result] [--kind item]
   aqven golden ingest --file <review.jsonl> [--kind item] [--run <run-id>]
@@ -330,8 +326,8 @@ async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 }
 
 /** aqven stabilize <id> --dataset <p> [-n 10] — stability run:
- * N идентичных full-ранов одной версии + cross-run отчёт
- * (.aqven/stability/<probe>/<matrix>.json). Дизайн: docs/stability-run.md. */
+ * N identical full runs of one version + cross-run report
+ * (.aqven/stability/<probe>/<matrix>.json). Design: docs/stability-run.md. */
 async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 	const probeId = parsed.positionals[0];
 	const dataset = parsed.flags.get("--dataset");
@@ -342,7 +338,7 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 	const n = parsed.flags.get("-n") ? Number(parsed.flags.get("-n")) : 10;
 	if (!Number.isInteger(n) || n < 2 || n > 100) {
 		console.error(
-			"-n must be an integer 2..100 (сходимость ICC: 8–16 для структурных задач)",
+			"-n must be an integer 2..100 (ICC convergence: 8–16 for structured tasks)",
 		);
 		return 1;
 	}
@@ -570,18 +566,31 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 			console.log(
 				`  golden (${loaded.definition.golden.set ?? loaded.definition.golden.file}): all-runs ${goldenReport.allRunsRate.toFixed(3)} · coverage avg ${goldenReport.meanCoverage.toFixed(3)} · min ${goldenReport.minCoverage.toFixed(3)} · max ${goldenReport.maxCoverage.toFixed(3)}`,
 			);
-			for (const item of goldenReport.flaky.slice(0, 5)) {
+			const goldenPreview = goldenReport.flaky.slice(0, 5);
+			if (goldenPreview.length > 0) {
 				console.log(
-					`    flaky golden ${item.present}/${item.runs} ${item.text.slice(0, 70)}`,
+					`    flaky golden (showing ${goldenPreview.length} of ${goldenReport.flaky.length}):`,
 				);
+			}
+			for (const item of goldenPreview) {
+				const text =
+					item.text.length > 70 ? `${item.text.slice(0, 70)}…` : item.text;
+				console.log(`    flaky golden ${item.present}/${item.runs} ${text}`);
 			}
 		}
 		console.log(
 			`  infra: done ${report.infra.done} error ${report.infra.error} retries ${report.infra.retries} runaway ${report.infra.runawayAttempts} cost $${report.infra.totalCost.toFixed(3)}`,
 		);
-		if (report.flaky.length > 0) console.log("  flaky items:");
-		for (const item of report.flaky.slice(0, 10)) {
-			console.log(`    ${item.present}/${item.runs} ${item.text.slice(0, 80)}`);
+		const flakyPreview = report.flaky.slice(0, 10);
+		if (flakyPreview.length > 0) {
+			console.log(
+				`  flaky items (showing ${flakyPreview.length} of ${report.flaky.length}):`,
+			);
+		}
+		for (const item of flakyPreview) {
+			const text =
+				item.text.length > 80 ? `${item.text.slice(0, 80)}…` : item.text;
+			console.log(`    ${item.present}/${item.runs} ${text}`);
 		}
 		return report.infra.error > 0 ? 1 : 0;
 	} finally {
@@ -880,8 +889,20 @@ async function noteCommand(parsed: ParsedArgs): Promise<number> {
 async function historyCommand(parsed: ParsedArgs): Promise<number> {
 	const probeId = parsed.positionals[0];
 	if (!probeId) {
-		console.error("history <probe-id> — iteration chain: runs, deltas, notes");
+		console.error(
+			"history <probe-id> [--limit N] — iteration chain: runs, deltas, notes",
+		);
 		return 1;
+	}
+	const limitRaw = parsed.flags.get("--limit");
+	let limit: number | undefined;
+	if (limitRaw !== undefined) {
+		const parsedLimit = Number(limitRaw);
+		if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+			console.error(`Invalid --limit value: ${limitRaw}`);
+			return 1;
+		}
+		limit = parsedLimit;
 	}
 	const client = await createPlatformDb();
 	const journal = new Journal(client);
@@ -891,7 +912,14 @@ async function historyCommand(parsed: ParsedArgs): Promise<number> {
 			console.log(`no runs for probe "${probeId}"`);
 			return 0;
 		}
-		for (const run of [...chain].reverse()) {
+		// chain is newest-first from Journal.getRunChain; keep newest N and display chronologically.
+		const selected = limit !== undefined ? chain.slice(0, limit) : chain;
+		if (selected.length < chain.length) {
+			console.log(
+				`showing ${selected.length} of ${chain.length} runs (use --limit to adjust)`,
+			);
+		}
+		for (const run of [...selected].reverse()) {
 			console.log(
 				`${run.startedAt}  ${run.runId.slice(0, 8)}  ${run.kind.padEnd(5)} ${run.status.padEnd(10)} hash=${run.probeHash.slice(0, 8)} ${run.modelRequested ?? ""}`,
 			);
@@ -1005,7 +1033,12 @@ async function concludeCommand(parsed: ParsedArgs): Promise<number> {
 		}
 
 		if (failedAttempts.length > 0) {
-			console.log("\nFAILED ATTEMPTS (inspect first):");
+			const totalFailed = stats.attempts.error + stats.attempts.retried;
+			const countLabel =
+				totalFailed > failedAttempts.length
+					? `showing ${failedAttempts.length} of ${totalFailed}, inspect first`
+					: "inspect first";
+			console.log(`\nFAILED ATTEMPTS (${countLabel}):`);
 			for (const attempt of failedAttempts) {
 				console.log(`  item=${attempt.item_key}`);
 				console.log(`    error: ${attempt.error}`);
@@ -1060,8 +1093,8 @@ function itemKeyOf(item: unknown, index: number): string {
 function artifactItems(
 	value: unknown,
 ): Array<{ key: string; payload: unknown }> {
-	// Массив — напрямую; объект результата — ищем массив items внутри
-	// (предпочтение itemKey-форме, иначе первый массив объектов).
+	// Direct array, or look for an items array inside an object result
+	// (preferring the itemKey shape, otherwise the first array of objects).
 	const raw = Array.isArray(value)
 		? value
 		: value && typeof value === "object"
@@ -1298,7 +1331,7 @@ async function apiCommand(parsed: ParsedArgs): Promise<number> {
 async function uiCommand(parsed: ParsedArgs): Promise<number> {
 	const port = Number(parsed.flags.get("--port") ?? 4173);
 	const { startUiServer } = await import("./ui");
-	// Реестр проб (stability-спеки на matrix-странице) + проектный embedder.
+	// Probe registry (stability specs on matrix page) + project embedder.
 	const discovered = await discoverProbes(resolveProbesDir());
 	const config = await loadAqvenConfig(resolveProbesDir());
 	const server = await startUiServer({
@@ -1306,7 +1339,7 @@ async function uiCommand(parsed: ParsedArgs): Promise<number> {
 		probes: discovered.probes,
 		stabilityEmbedder: projectEmbedderOf(config),
 	});
-	console.log(`UI: http://localhost:${server.port}  (Ctrl+C — стоп)`);
+	console.log(`UI: http://localhost:${server.port}  (Ctrl+C to stop)`);
 	await new Promise<void>((resolve) => {
 		process.on("SIGINT", () => {
 			server.close();
@@ -1362,7 +1395,7 @@ async function compareCommand(parsed: ParsedArgs): Promise<number> {
 				toStabilityItem,
 			} = await import("./stability");
 			const config = await loadAqvenConfig(resolveProbesDir());
-			const embedder = projectEmbedderOf(config);
+			const embedder = projectEmbedderOf(config, stability?.embedder);
 			// Write-through vector cache (owner WRITE-perf): recompute reuses
 			// persisted embeddings instead of paying the embedder again.
 			const { createDbEmbeddingCache } = await import("./embedding-cache");

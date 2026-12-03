@@ -73,14 +73,13 @@ async function fixture() {
 	const root = mkdtempSync(path.join(tmpdir(), "api-probe-validation-"));
 	const dbUrl = `file:${path.join(root, "platform.db")}`;
 	const writer = await createPlatformDb(dbUrl);
-	// An approved golden set whose item LACKS the declared compare field
-	// "kind" — the default adapter keeps name only (2026-11-21 defect shape).
+	// An approved golden set whose item LACKS the declared compare field "kind".
 	await writer.execute({
 		sql: "INSERT INTO golden_sets (golden_id, name, version, status) VALUES ('gs-1', 'validation-golden', 1, 'approved')",
 	});
 	await writer.execute({
 		sql: "INSERT INTO golden_items (golden_id, item_key, payload_json) VALUES ('gs-1', '0', ?)",
-		args: [JSON.stringify({ name: "Zone A", kind: "pool" })],
+		args: [JSON.stringify({ name: "Item A" })],
 	});
 	writer.close();
 	const client = await createPlatformReadDb(dbUrl);

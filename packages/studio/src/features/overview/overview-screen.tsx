@@ -11,8 +11,8 @@ import { Button } from "@/components/ui/button";
 import { ProbeTable } from "@/features/shared/probe-table";
 import { RunCardList } from "@/features/shared/run-card";
 import { ScreenError } from "@/features/shared/screen";
-import { fmtDateTime } from "@/lib/format";
-import { datasetCardForLabel, useOverview } from "@/mocks";
+import { useOverview } from "@/lib/api";
+import { datasetCardOf, fmtDateTime } from "@/lib/format";
 import type { DatasetSummary } from "@aqven/shared";
 import { ArrowRight } from "lucide-react";
 /**
@@ -43,7 +43,7 @@ export default function OverviewScreen() {
 			key: "label",
 			label: "Dataset",
 			render: (d) => {
-				const card = datasetCardForLabel(d.label);
+				const card = datasetCardOf(d);
 				return (
 					<div className="min-w-40">
 						<Link

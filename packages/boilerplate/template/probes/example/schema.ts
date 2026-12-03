@@ -74,25 +74,31 @@ export const batchClassifyOutputSchema = z
 	.strict();
 export type BatchClassifyOutput = z.infer<typeof batchClassifyOutputSchema>;
 
-export const incidentClusterSummarySchema = z.object({
-	incidentGroup: z.string(),
-	queue: queueEnum.schema,
-	highestPriority: priorityEnum.schema,
-	ticketIds: z.array(z.string()),
-});
+export const incidentClusterSummarySchema = z
+	.object({
+		incidentGroup: z.string(),
+		queue: queueEnum.schema,
+		highestPriority: priorityEnum.schema,
+		ticketIds: z.array(z.string()),
+	})
+	.strict();
 
-export const exampleConfigSchema = z.object({
-	labelThreshold: z.number().min(0).max(1).default(0.6),
-});
+export const exampleConfigSchema = z
+	.object({
+		labelThreshold: z.number().min(0).max(1).default(0.6),
+	})
+	.strict();
 export type ExampleConfig = z.infer<typeof exampleConfigSchema>;
 
 export const exampleInputSchema = batchClassifyInputSchema;
 export type ExampleInput = z.infer<typeof exampleInputSchema>;
 
-export const exampleResultSchema = z.object({
-	universe: z.array(z.string()),
-	records: z.array(recordDecisionSchema),
-	clusters: z.array(incidentClusterSummarySchema),
-	labelThreshold: z.number().min(0).max(1),
-});
+export const exampleResultSchema = z
+	.object({
+		universe: z.array(z.string()),
+		records: z.array(recordDecisionSchema),
+		clusters: z.array(incidentClusterSummarySchema),
+		labelThreshold: z.number().min(0).max(1),
+	})
+	.strict();
 export type ExampleResult = z.infer<typeof exampleResultSchema>;

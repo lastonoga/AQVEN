@@ -11,8 +11,8 @@
  *   export default defineAqvenConfig({
  *     providers: {
  *       "deepinfra/fp8": {
- *         capacity: 8,                      // одновременных вызовов суммарно
- *         ratePerMinute: 240,               // потолок запросов/мин (опц.)
+ *         capacity: 8,                      // max concurrent calls overall
+ *         ratePerMinute: 240,               // max requests/min (optional)
  *         models: {
  *           "deepseek/deepseek-v4.1-flash-1017": { capacity: 4 },
  *         },
@@ -106,7 +106,7 @@ export async function loadAqvenConfig(
 	return undefined;
 }
 
-/** Queue options из проектного конфига (shape совпадает). */
+/** Extract queue options from the project config (matching shape). */
 export function queueOptionsOf(config: AqvenConfig): LlmQueueOptions {
 	return {
 		defaultLimit: config.defaultLimit,

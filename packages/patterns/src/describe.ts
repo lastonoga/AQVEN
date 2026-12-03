@@ -1,16 +1,17 @@
 import { z } from "zod";
 
 /**
- * promptedEnum — enum первого класса: значения с описаниями, из которых
- * рождаются zod-схема (union описанных литералов) и секция промпта.
- * Схема несёт маркер (x-prompted-enum в JSON Schema), поэтому defineInference
- * автоматически дописывает все promptedEnums из input/output-схем в КОНЕЦ
- * промпта — руками в шаблоне ничего не указывается.
+ * promptedEnum — first-class enum declaration pairing literal values with
+ * human descriptions, generating both a Zod schema (union of described literals)
+ * and an auto-appended prompt section.
+ * The schema carries an `x-prompted-enum` JSON Schema marker so `defineInference`
+ * automatically appends all promptedEnums from input/output schemas to the end
+ * of the prompt without manual duplication in prompt templates.
  */
 
 export interface PromptedEnumEntry<V extends string = string> {
 	value: V;
-	/** Описание значения — идёт и в схему (подсказка модели), и в промпт. */
+	/** Value description included in both the JSON Schema and the rendered prompt. */
 	description: string;
 }
 

@@ -9,9 +9,9 @@ import { z } from "zod";
  * (resolveAllowedSets rebuilds the schema graph, preserving strict/check/min).
  *
  *   // schema.ts
- *   zoneId: allowedField("zoneId"),
+ *   itemId: allowedField("itemId"),
  *   // inference.ts
- *   allowedSets: { zoneId: (input) => input.zones.map((z) => z.zoneId) },
+ *   allowedSets: { itemId: (input) => input.items.map((item) => item.itemId) },
  */
 
 /** JSON Schema metadata key emitted by allowedField via Zod's global registry. */

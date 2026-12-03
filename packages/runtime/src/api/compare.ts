@@ -7,19 +7,29 @@
  * is the ±1-jitter artifact, §0.1).
  */
 import { contentHash, stableStringify } from "@aqven/core";
-import type { CompareResult } from "@aqven/shared";
+import type {
+	CheckStatus,
+	CompareResult,
+	ContentDescriptor,
+	MetricContract,
+	MetricPolarity,
+} from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import { bodyValue, decodeStoredBody, storedJson } from "../journal-read/dto";
 import { getArtifact } from "../journal-read/model";
 import type { RunGoldenComparisonDto, RunGoldenRowDto } from "../run-golden";
 import { probeOf } from "./context";
 import type { ApiContext } from "./context";
+import { contentDescriptorsOf } from "./definition";
 import {
 	type RunRecord,
 	diffCount,
+	displayOfFields,
+	metricSegment,
 	msBetween,
 	numericMetricLeaves,
 	round4,
+	selectPrimaryMetricName,
 	toRunSummary,
 } from "./journal";
 
@@ -33,11 +43,74 @@ function formatClusterFields(
 	const parts = keys
 		.map((key) => fields[key])
 		.filter((value) => value !== undefined && value !== null)
-		.map(String);
+		.map((value) =>
+			typeof value === "string" ||
+			typeof value === "number" ||
+			typeof value === "boolean"
+				? String(value)
+				: stableStringify(value),
+		);
 	return parts.length > 0 ? parts.join(", ") : "—";
 }
 
-function inferComparisonKeys(
+const KEY_CANDIDATE_RE = /(?:Id|_id|Key|_key)$/;
+
+function isNonEmptyKeyScalar(value: unknown): value is string | number {
+	return (
+		(typeof value === "string" && value.length > 0) ||
+		(typeof value === "number" && Number.isFinite(value))
+	);
+}
+
+/** Require candidate `keyField` values to be present and unique across EACH array
+ *  before aligning; otherwise returns `null` (never falsely aligns duplicate keys). */
+export function inferUniqueKeyField(
+	arrayA: readonly Record<string, unknown>[],
+	arrayB: readonly Record<string, unknown>[],
+	explicitCandidates?: readonly string[],
+): string | null {
+	if (arrayA.length === 0 || arrayB.length === 0) return null;
+	const sampleKeys: string[] = [];
+	const seenSampleKeys = new Set<string>();
+	for (const item of [...arrayA, ...arrayB]) {
+		for (const key of Object.keys(item ?? {})) {
+			if (!seenSampleKeys.has(key)) {
+				seenSampleKeys.add(key);
+				sampleKeys.push(key);
+			}
+		}
+	}
+	const candidates = explicitCandidates ?? [
+		"itemKey",
+		"id",
+		"key",
+		...sampleKeys.filter((k) => KEY_CANDIDATE_RE.test(k)),
+		...sampleKeys,
+	];
+	const checked = new Set<string>();
+	for (const candidate of candidates) {
+		if (checked.has(candidate)) continue;
+		checked.add(candidate);
+		const valsA = arrayA.map((item) => item[candidate]);
+		const valsB = arrayB.map((item) => item[candidate]);
+		if (
+			!valsA.every(isNonEmptyKeyScalar) ||
+			!valsB.every(isNonEmptyKeyScalar)
+		) {
+			continue;
+		}
+		if (
+			new Set(valsA.map(String)).size !== arrayA.length ||
+			new Set(valsB.map(String)).size !== arrayB.length
+		) {
+			continue;
+		}
+		return candidate;
+	}
+	return null;
+}
+
+export function inferComparisonKeys(
 	pairs: Array<{ ra: RunGoldenRowDto; rb: RunGoldenRowDto }>,
 	clusterBy?: string | readonly string[],
 ): string[] {
@@ -70,12 +143,26 @@ function inferComparisonKeys(
 		}
 	}
 	if (changed.length > 0) return changed;
+	const matchedA = pairs
+		.map((p) => p.ra.candidateFields)
+		.filter((f): f is Record<string, unknown> => !!f);
+	const matchedB = pairs
+		.map((p) => p.rb.candidateFields)
+		.filter((f): f is Record<string, unknown> => !!f);
 	for (const { ra, rb } of pairs) {
 		const sample = ra.candidateFields ?? rb.candidateFields;
 		if (!sample) continue;
-		const fallbackKeys = Object.keys(sample).filter(
-			(key) => String(sample[key] ?? "") !== ra.goldenText,
-		);
+		const fallbackKeys = Object.keys(sample).filter((key) => {
+			if (String(sample[key] ?? "") === ra.goldenText) return false;
+			if (
+				(matchedA.length > 1 || matchedB.length > 1) &&
+				KEY_CANDIDATE_RE.test(key) &&
+				inferUniqueKeyField(matchedA, matchedB, [key]) === key
+			) {
+				return false;
+			}
+			return true;
+		});
 		if (fallbackKeys.length > 0) {
 			return [fallbackKeys[fallbackKeys.length - 1] as string];
 		}
@@ -83,11 +170,17 @@ function inferComparisonKeys(
 	return [];
 }
 
+export interface ItemDiffOptions {
+	identityField?: string;
+	contentByField?: Readonly<Record<string, ContentDescriptor>>;
+}
+
 /** Item-level diff aligned by goldenId (Phase A realItemDiff mechanic). */
 export function itemDiffOf(
 	a: RunGoldenComparisonDto,
 	b: RunGoldenComparisonDto,
 	clusterBy?: string | readonly string[],
+	options?: ItemDiffOptions,
 ): CompareResult["itemDiff"] {
 	const rows: CompareResult["itemDiff"]["rows"] = [];
 	let added = 0;
@@ -101,6 +194,12 @@ export function itemDiffOf(
 		else queueByIdB.set(row.goldenId, [row]);
 	}
 	const pairs: Array<{ ra: RunGoldenRowDto; rb: RunGoldenRowDto }> = [];
+	const initialKeys =
+		clusterBy !== undefined
+			? typeof clusterBy === "string"
+				? [clusterBy]
+				: [...clusterBy]
+			: [];
 	for (const ra of a.rows) {
 		const list = queueByIdB.get(ra.goldenId);
 		const rb = list?.shift();
@@ -108,14 +207,7 @@ export function itemDiffOf(
 			pairs.push({ ra, rb });
 		} else if (ra.matched) {
 			removed += 1;
-			const ga = formatClusterFields(
-				ra.candidateFields,
-				clusterBy !== undefined
-					? typeof clusterBy === "string"
-						? [clusterBy]
-						: [...clusterBy]
-					: [],
-			);
+			const ga = formatClusterFields(ra.candidateFields, initialKeys);
 			rows.push({ name: ra.goldenText, change: "removed", a: ga, b: null });
 		}
 	}
@@ -123,14 +215,7 @@ export function itemDiffOf(
 		for (const rb of remaining) {
 			if (!rb.matched) continue;
 			added += 1;
-			const gb = formatClusterFields(
-				rb.candidateFields,
-				clusterBy !== undefined
-					? typeof clusterBy === "string"
-						? [clusterBy]
-						: [...clusterBy]
-					: [],
-			);
+			const gb = formatClusterFields(rb.candidateFields, initialKeys);
 			rows.push({ name: rb.goldenText, change: "added", a: null, b: gb });
 		}
 	}
@@ -147,7 +232,7 @@ export function itemDiffOf(
 			rows.push({ name: ra.goldenText, change: "removed", a: ga, b: null });
 		} else if (!ra.matched && rb.matched) {
 			added += 1;
-			rows.push({ name: ra.goldenText, change: "added", a: null, b: gb });
+			rows.push({ name: rb.goldenText, change: "added", a: null, b: gb });
 		} else if (ra.matched && rb.matched && ga !== gb) {
 			moved += 1;
 			rows.push({ name: ra.goldenText, change: "moved", a: ga, b: gb });
@@ -185,7 +270,169 @@ export function itemDiffOf(
 			}
 		}
 	}
-	return { removed, added, moved, unchanged, rows };
+
+	const valueLabel = keys.length > 0 ? keys.join(", ") : undefined;
+	const identityContent = options?.identityField
+		? options.contentByField?.[options.identityField]
+		: undefined;
+	const clusterContent =
+		keys.length === 1 && keys[0]
+			? options?.contentByField?.[keys[0]]
+			: undefined;
+
+	return {
+		removed,
+		added,
+		moved,
+		unchanged,
+		...(valueLabel ? { valueLabel } : {}),
+		...(identityContent ? { identityContent } : {}),
+		...(clusterContent ? { clusterContent } : {}),
+		rows,
+	};
+}
+
+function extractResultItemArray(
+	result: unknown,
+	itemizer?: (res: unknown) => Array<Record<string, unknown>>,
+): Record<string, unknown>[] | null {
+	if (itemizer) {
+		try {
+			const items = itemizer(result);
+			if (Array.isArray(items)) return items;
+		} catch {
+			/* fall back to structural array extraction */
+		}
+	}
+	if (
+		Array.isArray(result) &&
+		result.every((el) => !!el && typeof el === "object" && !Array.isArray(el))
+	) {
+		return result as Record<string, unknown>[];
+	}
+	if (result && typeof result === "object" && !Array.isArray(result)) {
+		const rec = result as Record<string, unknown>;
+		for (const val of Object.values(rec)) {
+			if (
+				Array.isArray(val) &&
+				val.every((el) => !!el && typeof el === "object" && !Array.isArray(el))
+			) {
+				return val as Record<string, unknown>[];
+			}
+		}
+	}
+	return null;
+}
+
+export function itemDiffFromArrays(
+	arrayA: readonly Record<string, unknown>[],
+	arrayB: readonly Record<string, unknown>[],
+	options?: {
+		identityField?: string;
+		clusterBy?: string | readonly string[];
+		contentByField?: Readonly<Record<string, ContentDescriptor>>;
+	},
+): { keyField: string | null; diff: CompareResult["itemDiff"] } {
+	const explicitCandidates = options?.identityField
+		? [options.identityField]
+		: undefined;
+	const keyField =
+		inferUniqueKeyField(arrayA, arrayB, explicitCandidates) ??
+		(explicitCandidates ? inferUniqueKeyField(arrayA, arrayB) : null);
+	if (!keyField) {
+		return {
+			keyField: null,
+			diff: { removed: 0, added: 0, moved: 0, unchanged: 0, rows: [] },
+		};
+	}
+	const mapA = new Map(arrayA.map((item) => [String(item[keyField]), item]));
+	const mapB = new Map(arrayB.map((item) => [String(item[keyField]), item]));
+	const clusterKeys =
+		options?.clusterBy !== undefined
+			? typeof options.clusterBy === "string"
+				? [options.clusterBy]
+				: [...options.clusterBy]
+			: (() => {
+					const changed: string[] = [];
+					const seen = new Set<string>();
+					for (const [k, ia] of mapA) {
+						const ib = mapB.get(k);
+						if (!ib) continue;
+						for (const prop of new Set([
+							...Object.keys(ia),
+							...Object.keys(ib),
+						])) {
+							if (prop === keyField || seen.has(prop)) continue;
+							if (stableStringify(ia[prop]) !== stableStringify(ib[prop])) {
+								seen.add(prop);
+								changed.push(prop);
+							}
+						}
+					}
+					if (changed.length > 0) return changed;
+					const sample = arrayA[0] ?? arrayB[0] ?? {};
+					const rest = Object.keys(sample).filter((p) => p !== keyField);
+					return rest.length > 0 ? [rest[0] as string] : [];
+				})();
+
+	const rows: CompareResult["itemDiff"]["rows"] = [];
+	let added = 0;
+	let removed = 0;
+	let moved = 0;
+	let unchanged = 0;
+	const nameOf = (item: Record<string, unknown>, k: string) =>
+		displayOfFields(item, k, [keyField]);
+	for (const [k, ia] of mapA) {
+		const ib = mapB.get(k);
+		if (!ib) {
+			removed += 1;
+			rows.push({
+				name: nameOf(ia, k),
+				change: "removed",
+				a: formatClusterFields(ia, clusterKeys),
+				b: null,
+			});
+			continue;
+		}
+		const va = formatClusterFields(ia, clusterKeys);
+		const vb = formatClusterFields(ib, clusterKeys);
+		if (va !== vb) {
+			moved += 1;
+			rows.push({ name: nameOf(ib, k), change: "moved", a: va, b: vb });
+		} else {
+			unchanged += 1;
+		}
+	}
+	for (const [k, ib] of mapB) {
+		if (mapA.has(k)) continue;
+		added += 1;
+		rows.push({
+			name: nameOf(ib, k),
+			change: "added",
+			a: null,
+			b: formatClusterFields(ib, clusterKeys),
+		});
+	}
+	const valueLabel =
+		clusterKeys.length > 0 ? clusterKeys.join(", ") : undefined;
+	const identityContent = options?.contentByField?.[keyField];
+	const clusterContent =
+		clusterKeys.length === 1 && clusterKeys[0]
+			? options?.contentByField?.[clusterKeys[0]]
+			: undefined;
+	return {
+		keyField,
+		diff: {
+			removed,
+			added,
+			moved,
+			unchanged,
+			...(valueLabel ? { valueLabel } : {}),
+			...(identityContent ? { identityContent } : {}),
+			...(clusterContent ? { clusterContent } : {}),
+			rows,
+		},
+	};
 }
 
 interface StepIo {
@@ -222,6 +469,39 @@ async function stepIos(client: Client, runId: string): Promise<StepIo[]> {
 			output: storedJson(outputRaw),
 		};
 	});
+}
+
+async function checkDetailsByRun(
+	client: Client,
+	runId: string,
+	fallback: ReadonlyArray<{ name: string; status: string }>,
+): Promise<Map<string, { status: string; details?: unknown }>> {
+	const map = new Map<string, { status: string; details?: unknown }>();
+	for (const c of fallback) {
+		map.set(c.name, { status: c.status });
+	}
+	try {
+		const rows = (
+			await client.execute({
+				sql: `SELECT name, status, CAST(details_json AS BLOB) AS details_json,
+				             typeof(details_json) AS details_json_storage
+				      FROM checks WHERE run_id = ? ORDER BY created_at, check_id`,
+				args: [runId],
+			})
+		).rows as unknown as Row[];
+		for (const row of rows) {
+			const details = storedJson(
+				decodeStoredBody(row.details_json, row.details_json_storage),
+			);
+			map.set(String(row.name), {
+				status: String(row.status),
+				...(details !== undefined && details !== null ? { details } : {}),
+			});
+		}
+	} catch {
+		/* keep fallback checks from RunRecord */
+	}
+	return map;
 }
 
 async function resultOf(client: Client, runId: string): Promise<unknown> {
@@ -280,33 +560,75 @@ export async function compareOf(
 	if (!rgB)
 		guards.push(`no persisted run_golden report for B (${b.id.slice(0, 8)})`);
 
-	/* metrics A/B/Δ — generic flattening + cost/duration (invert: down = good). */
-	const metricsA = numericMetricLeaves(a.metrics);
-	const metricsB = numericMetricLeaves(b.metrics);
+	const contractMetrics: readonly MetricContract[] =
+		b.contractMetrics ?? a.contractMetrics ?? [];
+	const contractByName = new Map(contractMetrics.map((c) => [c.name, c]));
+
+	/* metrics A/B/Δ — structured v0.1.1 flattening + polarity/unit/primary + infrastructure. */
+	const metricsA = numericMetricLeaves(a.metrics, a.contractMetrics);
+	const metricsB = numericMetricLeaves(b.metrics, b.contractMetrics);
+	const presentMetricNames = new Set(
+		[...metricsA, ...metricsB]
+			.map((m) => m.metricName)
+			.filter((n): n is string => Boolean(n)),
+	);
+	const primaryMetricName = selectPrimaryMetricName(
+		presentMetricNames,
+		contractMetrics,
+	);
 	const names = [
 		...new Set([...metricsA, ...metricsB].map((m) => m.name)),
 	].sort();
-	const metricsAB: CompareResult["metricsAB"] = names.map((name) => {
-		const va = metricsA.find((m) => m.name === name)?.value ?? null;
-		const vb = metricsB.find((m) => m.name === name)?.value ?? null;
+	const userMetricsAB: CompareResult["metricsAB"] = names.map((name) => {
+		const leafA = metricsA.find((m) => m.name === name);
+		const leafB = metricsB.find((m) => m.name === name);
+		const va = leafA?.value ?? null;
+		const vb = leafB?.value ?? null;
+		const metricName = leafB?.metricName ?? leafA?.metricName;
+		const leafKey = leafB?.key ?? leafA?.key;
+		const contract = metricName ? contractByName.get(metricName) : undefined;
+		const seg = metricName ? metricSegment(metricName) : "";
+		const isPrimary =
+			primaryMetricName !== undefined &&
+			metricName === primaryMetricName &&
+			(!contract?.headlineKey
+				? name === seg ||
+					name === `${seg}.value` ||
+					name === `${seg}.mean` ||
+					name === `${seg}.total`
+				: leafKey === contract.headlineKey);
+		const polarity = contract?.polarity;
+		const unit = contract?.unit;
 		return {
 			name,
 			a: va,
 			b: vb,
 			delta: va == null || vb == null ? null : round4(vb - va),
+			...(isPrimary ? { primary: true } : {}),
+			...(polarity !== undefined
+				? { polarity, invert: polarity === "lower" }
+				: {}),
+			...(unit !== undefined ? { unit } : {}),
 		};
 	});
+	userMetricsAB.sort(
+		(x, y) => Number(Boolean(y.primary)) - Number(Boolean(x.primary)),
+	);
+
 	const costA = round4(a.costUsd);
 	const costB = round4(b.costUsd);
 	const durA = round4(msBetween(a.startedAt, a.finishedAt) / 1000);
 	const durB = round4(msBetween(b.startedAt, b.finishedAt) / 1000);
-	metricsAB.push(
+	const metricsAB: CompareResult["metricsAB"] = [
+		...userMetricsAB,
 		{
 			name: "infrastructure.cost",
 			a: costA,
 			b: costB,
 			delta: round4(costB - costA),
 			invert: true,
+			polarity: "lower",
+			unit: "usd",
 			origin: "infrastructure",
 		},
 		{
@@ -315,47 +637,116 @@ export async function compareOf(
 			b: durB,
 			delta: round4(durB - durA),
 			invert: true,
+			polarity: "lower",
+			unit: "s",
 			origin: "infrastructure",
 		},
-	);
+	];
 
 	const goldenAB: CompareResult["goldenAB"] = [];
 	if (rgA && rgB) {
-		const push = (measure: string, va: number, vb: number): void => {
-			goldenAB.push({ measure, a: va, b: vb, delta: round4(vb - va) });
+		const push = (
+			measure: string,
+			va: number,
+			vb: number,
+			invert: boolean,
+		): void => {
+			goldenAB.push({
+				measure,
+				a: va,
+				b: vb,
+				delta: round4(vb - va),
+				invert,
+			});
 		};
-		push("matched", rgA.totals.matched, rgB.totals.matched);
-		push("missing", rgA.totals.missing, rgB.totals.missing);
-		push("run-only", rgA.totals.runOnlyClusters, rgB.totals.runOnlyClusters);
+		push("matched", rgA.totals.matched, rgB.totals.matched, false);
+		push("missing", rgA.totals.missing, rgB.totals.missing, true);
+		push(
+			"run-only",
+			rgA.totals.runOnlyClusters,
+			rgB.totals.runOnlyClusters,
+			true,
+		);
 		push(
 			"run-only near-misses",
 			rgA.totals.runOnlyLinked,
 			rgB.totals.runOnlyLinked,
+			true,
 		);
 		if (rgA.partition?.status === "ok" && rgB.partition?.status === "ok") {
-			push("partition ARI", rgA.partition.ari, rgB.partition.ari);
-			push("partition F1", rgA.partition.f1, rgB.partition.f1);
+			push("partition ARI", rgA.partition.ari, rgB.partition.ari, false);
+			push("partition F1", rgA.partition.f1, rgB.partition.f1, false);
 		}
 	}
-	const partition = probeOf(ctx, a.probeId)?.stability?.partition;
+
+	const probeDef = probeOf(ctx, b.probeId) ?? probeOf(ctx, a.probeId);
+	const partition = probeDef?.stability?.partition;
 	const clusterBy =
 		partition && !("extract" in partition) ? partition.clusterBy : undefined;
-	const itemDiff =
-		rgA && rgB
-			? itemDiffOf(rgA, rgB, clusterBy)
-			: { removed: 0, added: 0, moved: 0, unchanged: 0, rows: [] };
+	const identityField =
+		typeof probeDef?.stability?.identity === "string"
+			? probeDef.stability.identity
+			: undefined;
+	const contentByField = contentDescriptorsOf(undefined, probeDef);
 
-	/* checks flips + step diffs + full result diff (no cap). */
-	const checksBByName = new Map(b.checks.map((c) => [c.name, c.status]));
-	const checkFlips = a.checks.filter(
-		(c) => checksBByName.has(c.name) && checksBByName.get(c.name) !== c.status,
+	/* checks diffs + step diffs + full result diff (no cap). */
+	const [stepsA, stepsB, resultA, resultB, checksMapA, checksMapB] =
+		await Promise.all([
+			stepIos(ctx.client, a.id),
+			stepIos(ctx.client, b.id),
+			resultOf(ctx.client, a.id),
+			resultOf(ctx.client, b.id),
+			checkDetailsByRun(ctx.client, a.id, a.checks),
+			checkDetailsByRun(ctx.client, b.id, b.checks),
+		]);
+
+	const allCheckNames = [
+		...new Set([...checksMapA.keys(), ...checksMapB.keys()]),
+	];
+	const checkDiffs: NonNullable<CompareResult["checkDiffs"]> =
+		allCheckNames.map((name) => {
+			const ca = checksMapA.get(name);
+			const cb = checksMapB.get(name);
+			const statusA = (ca?.status ?? null) as CheckStatus | null;
+			const statusB = (cb?.status ?? null) as CheckStatus | null;
+			return {
+				name,
+				statusA,
+				statusB,
+				changed:
+					statusA !== statusB ||
+					stableStringify(ca?.details ?? null) !==
+						stableStringify(cb?.details ?? null),
+				...(ca?.details !== undefined ? { detailsA: ca.details } : {}),
+				...(cb?.details !== undefined ? { detailsB: cb.details } : {}),
+			};
+		});
+	const checkFlips = checkDiffs.filter(
+		(c) => c.statusA !== null && c.statusB !== null && c.statusA !== c.statusB,
 	).length;
-	const [stepsA, stepsB, resultA, resultB] = await Promise.all([
-		stepIos(ctx.client, a.id),
-		stepIos(ctx.client, b.id),
-		resultOf(ctx.client, a.id),
-		resultOf(ctx.client, b.id),
-	]);
+
+	const itemDiff: CompareResult["itemDiff"] =
+		rgA && rgB
+			? itemDiffOf(rgA, rgB, clusterBy, { identityField, contentByField })
+			: (() => {
+					const itemsA =
+						resultA != null
+							? extractResultItemArray(resultA, probeDef?.stability?.items)
+							: null;
+					const itemsB =
+						resultB != null
+							? extractResultItemArray(resultB, probeDef?.stability?.items)
+							: null;
+					if (!itemsA || !itemsB) {
+						return { removed: 0, added: 0, moved: 0, unchanged: 0, rows: [] };
+					}
+					return itemDiffFromArrays(itemsA, itemsB, {
+						identityField,
+						clusterBy,
+						contentByField,
+					}).diff;
+				})();
+
 	const stepIds = [...new Set([...stepsA, ...stepsB].map((s) => s.stepId))];
 	const stepDiffs: CompareResult["stepDiffs"] = stepIds.map((stepId) => {
 		const sa = stepsA.find((s) => s.stepId === stepId);
@@ -373,7 +764,7 @@ export async function compareOf(
 	const resultDiffCount =
 		resultA != null && resultB != null ? diffCount(resultA, resultB) : 0;
 
-	/* verdict from the REAL deltas (no invented narrative). */
+	/* verdict from the REAL deltas (no invented narrative), rounding delta with round4 and respecting polarity. */
 	const covA = rgA?.totals.matched ?? null;
 	const covB = rgB?.totals.matched ?? null;
 	const coverageClause =
@@ -384,13 +775,32 @@ export async function compareOf(
 			: "no persisted coverage comparison";
 	const headlineA = a.headline.value;
 	const headlineB = b.headline.value;
+	const headlineDelta =
+		headlineA != null && headlineB != null
+			? round4(headlineB - headlineA)
+			: null;
+	const headlineMetricRow = userMetricsAB.find(
+		(m) => m.name === b.headline.source || m.primary === true,
+	);
+	const headlinePolarity: MetricPolarity | undefined =
+		headlineMetricRow?.polarity;
+	const headlineDirectionWord =
+		headlineDelta != null && headlineDelta !== 0
+			? headlinePolarity === "lower"
+				? headlineDelta < 0
+					? "Lower"
+					: "Higher"
+				: headlineDelta > 0
+					? "More"
+					: "Fewer"
+			: "";
 	const headlineClause =
 		headlineA == null || headlineB == null
 			? "Headline metric unavailable for comparison"
 			: a.headline.source !== b.headline.source
 				? `Headline metric changed: ${a.headline.label} ${headlineA} (${a.headline.source}) → ${b.headline.label} ${headlineB} (${b.headline.source})`
-				: headlineA !== headlineB
-					? `${headlineB > headlineA ? "More" : "Fewer"} ${b.headline.label.toLowerCase()} (${headlineA} → ${headlineB}, ${headlineB > headlineA ? "+" : ""}${headlineB - headlineA})`
+				: headlineDelta !== null && headlineDelta !== 0
+					? `${headlineDirectionWord} ${b.headline.label.toLowerCase()} (${headlineA} → ${headlineB}, ${headlineDelta > 0 ? "+" : ""}${headlineDelta})`
 					: `${summaryB.headline.label} unchanged (${headlineB})`;
 	const costClause =
 		costB < costA
@@ -398,6 +808,18 @@ export async function compareOf(
 			: costB > costA
 				? `costlier: ${usd(costA)} → ${usd(costB)}`
 				: `same cost ${usd(costB)}`;
+	const headlineTone =
+		headlineDelta == null || headlineDelta === 0 || !headlinePolarity
+			? "neutral"
+			: headlinePolarity === "lower"
+				? headlineDelta < 0
+					? "success"
+					: "warning"
+				: headlinePolarity === "higher"
+					? headlineDelta > 0
+						? "success"
+						: "warning"
+					: "neutral";
 	const verdict: CompareResult["verdict"] = !sameHash
 		? {
 				tone: "warning",
@@ -414,7 +836,7 @@ export async function compareOf(
 								: costB <= costA
 									? "success"
 									: "warning"
-						: "neutral",
+						: headlineTone,
 				sentence: `${headlineClause} at ${coverageClause} — ${costClause}, ${durA}s → ${durB}s.`,
 			};
 
@@ -428,6 +850,7 @@ export async function compareOf(
 		changedSteps,
 		metricsAB,
 		goldenAB,
+		checkDiffs,
 		itemDiff,
 		stepDiffs,
 		resultDiffCount,

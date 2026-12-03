@@ -17,14 +17,24 @@
  * panic guard (pitfall libsql--invalid-utf8-text-native-panic).
  */
 import type {
+	GoldenTargets,
+	MetricContract,
+	MetricKind,
+	MetricPolarity,
+	MetricTarget,
 	MetricValue,
 	Paginated,
 	RunHeadline,
 	RunSummary,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import {
+	type ProbeContractSnapshot,
+	probeContractSnapshot,
+} from "../contract-snapshot";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
 import type { RunGoldenComparisonDto } from "../run-golden";
+import type { ProbeDefinition as RuntimeProbeDefinition } from "../runtime";
 
 type Row = Record<string, unknown>;
 
@@ -71,7 +81,265 @@ export const datasetLabelOf = (ref: string): string => {
 	return `${m.label} · ${m.note}`;
 };
 
-/* ---------- headline metric (generic, no probe literals) ---------- */
+/* ---------- contract metadata extraction ---------- */
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export interface PersistedCheckContract {
+	name: string;
+	desc?: string;
+	rule?: string;
+	threshold?: string;
+}
+
+export function parseContractMetrics(content: unknown): MetricContract[] {
+	if (!isPlainRecord(content)) return [];
+	const contract = isPlainRecord(content.contract)
+		? content.contract
+		: undefined;
+	const raw = Array.isArray(contract?.metrics) ? contract.metrics : [];
+	const out: MetricContract[] = [];
+	for (const entry of raw) {
+		if (!isPlainRecord(entry) || typeof entry.name !== "string" || !entry.name)
+			continue;
+		let target: number | MetricTarget | undefined;
+		if (typeof entry.target === "number" && Number.isFinite(entry.target)) {
+			target = entry.target;
+		} else if (isPlainRecord(entry.target)) {
+			const min =
+				typeof entry.target.min === "number" &&
+				Number.isFinite(entry.target.min)
+					? entry.target.min
+					: undefined;
+			const max =
+				typeof entry.target.max === "number" &&
+				Number.isFinite(entry.target.max)
+					? entry.target.max
+					: undefined;
+			if (min !== undefined || max !== undefined) {
+				target = {
+					...(min !== undefined ? { min } : {}),
+					...(max !== undefined ? { max } : {}),
+				};
+			}
+		}
+		out.push({
+			name: entry.name,
+			...(typeof entry.desc === "string" ? { desc: entry.desc } : {}),
+			...(typeof entry.formula === "string" ? { formula: entry.formula } : {}),
+			...(typeof entry.kind === "string"
+				? { kind: entry.kind as MetricKind }
+				: {}),
+			...(typeof entry.unit === "string" ? { unit: entry.unit } : {}),
+			...(typeof entry.polarity === "string"
+				? { polarity: entry.polarity as MetricPolarity }
+				: {}),
+			...(target !== undefined ? { target } : {}),
+			...(entry.primary === true ? { primary: true } : {}),
+			...(typeof entry.headlineKey === "string" && entry.headlineKey.length > 0
+				? { headlineKey: entry.headlineKey }
+				: {}),
+		});
+	}
+	return out;
+}
+
+export function parseContractChecks(
+	content: unknown,
+): PersistedCheckContract[] {
+	if (!isPlainRecord(content)) return [];
+	const contract = isPlainRecord(content.contract)
+		? content.contract
+		: undefined;
+	const raw = Array.isArray(contract?.checks) ? contract.checks : [];
+	return raw
+		.filter(
+			(entry): entry is Record<string, unknown> =>
+				isPlainRecord(entry) && typeof entry.name === "string",
+		)
+		.map((entry) => ({
+			name: String(entry.name),
+			...(typeof entry.desc === "string" ? { desc: entry.desc } : {}),
+			...(typeof entry.rule === "string" ? { rule: entry.rule } : {}),
+			...(typeof entry.threshold === "string"
+				? { threshold: entry.threshold }
+				: {}),
+		}));
+}
+
+export function selectPrimaryMetricName(
+	presentNames: ReadonlySet<string>,
+	contractMetrics?: readonly MetricContract[],
+): string | undefined {
+	if (!contractMetrics) return undefined;
+	for (const c of contractMetrics) {
+		if (c.primary === true && presentNames.has(c.name)) {
+			return c.name;
+		}
+	}
+	return undefined;
+}
+
+export function enforceSinglePrimaryMetric<
+	T extends { name: string; primary?: boolean },
+>(items: readonly T[], preferredPrimaryName?: string): T[] {
+	const chosen =
+		preferredPrimaryName !== undefined &&
+		items.some((item) => item.name === preferredPrimaryName)
+			? preferredPrimaryName
+			: items.find((item) => item.primary === true)?.name;
+	return items.map((item) => {
+		if (chosen !== undefined && item.name === chosen) {
+			return item.primary === true ? item : { ...item, primary: true };
+		}
+		if (item.primary === undefined) return item;
+		const { primary: _dropped, ...rest } = item;
+		return rest as T;
+	});
+}
+
+/** Merge persisted snapshot metrics with live probe contract + hash-safe
+ *  `checks.json` (`contractMeta`), so sidecar edits and auto-derived `desc` /
+ *  `formula` apply immediately on existing historical runs without re-running. */
+export function mergeContractMetrics(
+	persisted: readonly MetricContract[] | undefined,
+	liveProbe?: RuntimeProbeDefinition,
+	liveSnapshot?: ProbeContractSnapshot,
+): MetricContract[] {
+	const base = persisted ?? [];
+	const snap =
+		liveSnapshot ?? (liveProbe ? probeContractSnapshot(liveProbe) : undefined);
+	const liveList = snap?.metrics ?? [];
+	const sidecarList = liveProbe?.contractMeta?.metrics ?? [];
+	if (base.length === 0 && liveList.length === 0 && sidecarList.length === 0) {
+		return [];
+	}
+	const persistedByName = new Map(base.map((m) => [m.name, m]));
+	const liveByName = new Map(liveList.map((m) => [m.name, m]));
+	const sidecarByName = new Map(sidecarList.map((m) => [m.name, m]));
+	const names: string[] = [];
+	const addName = (name: string) => {
+		if (!names.includes(name)) names.push(name);
+	};
+	for (const m of liveList) addName(m.name);
+	for (const m of sidecarList) addName(m.name);
+	for (const m of base) addName(m.name);
+
+	return names.map((name) => {
+		const p = persistedByName.get(name);
+		const live = liveByName.get(name) ?? sidecarByName.get(name);
+		const src = live ?? p;
+		const kind = live?.kind ?? p?.kind;
+		return {
+			name,
+			...(src?.desc !== undefined ? { desc: src.desc } : {}),
+			...(src?.formula !== undefined ? { formula: src.formula } : {}),
+			...(kind !== undefined ? { kind } : {}),
+			...(src?.unit !== undefined ? { unit: src.unit } : {}),
+			...(src?.polarity !== undefined ? { polarity: src.polarity } : {}),
+			...(src?.target !== undefined ? { target: src.target } : {}),
+			...(src?.primary === true ? { primary: true } : {}),
+			...(src?.headlineKey !== undefined
+				? { headlineKey: src.headlineKey }
+				: {}),
+		};
+	});
+}
+
+export function mergeContractChecks(
+	persisted: readonly PersistedCheckContract[] | undefined,
+	liveProbe?: RuntimeProbeDefinition,
+	liveSnapshot?: ProbeContractSnapshot,
+): PersistedCheckContract[] {
+	const base = persisted ?? [];
+	const snap =
+		liveSnapshot ?? (liveProbe ? probeContractSnapshot(liveProbe) : undefined);
+	const liveList = snap?.checks ?? [];
+	const sidecarList = liveProbe?.contractMeta?.checks ?? [];
+	if (base.length === 0 && liveList.length === 0 && sidecarList.length === 0) {
+		return [];
+	}
+	const persistedByName = new Map(base.map((c) => [c.name, c]));
+	const liveByName = new Map(liveList.map((c) => [c.name, c]));
+	const sidecarByName = new Map(sidecarList.map((c) => [c.name, c]));
+	const names: string[] = [];
+	const addName = (name: string) => {
+		if (!names.includes(name)) names.push(name);
+	};
+	for (const c of liveList) addName(c.name);
+	for (const c of sidecarList) addName(c.name);
+	for (const c of base) addName(c.name);
+
+	return names.map((name) => {
+		const p = persistedByName.get(name);
+		const live = liveByName.get(name) ?? sidecarByName.get(name);
+		const src = live ?? p;
+		return {
+			name,
+			...(src?.desc !== undefined ? { desc: src.desc } : {}),
+			...(src?.rule !== undefined ? { rule: src.rule } : {}),
+			...(src?.threshold !== undefined ? { threshold: src.threshold } : {}),
+		};
+	});
+}
+
+export function parseContractGoldenTargets(
+	content: unknown,
+): GoldenTargets | undefined {
+	if (!isPlainRecord(content)) return undefined;
+	const contract = isPlainRecord(content.contract)
+		? content.contract
+		: undefined;
+	const golden = isPlainRecord(contract?.golden) ? contract.golden : undefined;
+	const raw = isPlainRecord(golden?.targets)
+		? golden.targets
+		: isPlainRecord(contract?.goldenTargets)
+			? contract.goldenTargets
+			: undefined;
+	if (!raw) return undefined;
+	const targets: GoldenTargets = {};
+	for (const key of ["recall", "precision", "f1", "ari"] as const) {
+		const v = raw[key];
+		if (typeof v === "number" && Number.isFinite(v)) {
+			targets[key] = v;
+		}
+	}
+	return Object.keys(targets).length > 0 ? targets : undefined;
+}
+
+export function parseNumericThreshold(
+	raw: string | undefined,
+): number | undefined {
+	if (!raw) return undefined;
+	const pctMatch = /([0-9]+(?:\.[0-9]+)?)\s*%/.exec(raw);
+	if (pctMatch) {
+		const n = Number(pctMatch[1]);
+		if (Number.isFinite(n)) return n / 100;
+	}
+	const numMatch = /([0-9]+(?:\.[0-9]+)?)/.exec(raw);
+	if (numMatch) {
+		const n = Number(numMatch[1]);
+		if (Number.isFinite(n) && n >= 0 && n <= 1) return n;
+	}
+	return undefined;
+}
+
+export function resolveCoverageThreshold(opts: {
+	goldenTargets?: GoldenTargets;
+	contractChecks?: readonly PersistedCheckContract[];
+}): number | undefined {
+	if (
+		typeof opts.goldenTargets?.recall === "number" &&
+		Number.isFinite(opts.goldenTargets.recall)
+	) {
+		return opts.goldenTargets.recall;
+	}
+	return undefined;
+}
+
+/* ---------- headline metric (data-first, contract-driven, zero domain hardcodes) ---------- */
 
 export type Headline = RunHeadline;
 
@@ -83,65 +351,370 @@ const humanizeKey = (key: string): string => {
 	return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-export type NumericMetricLeaf = { name: string; key: string; value: number };
+export type NumericMetricLeaf = {
+	name: string;
+	key: string;
+	value: number;
+	metricName?: string;
+};
 
-const metricSegment = (key: string): string =>
+export const metricSegment = (key: string): string =>
 	key.replace(/\\/g, "\\\\").replace(/\./g, "\\.");
 const ordinal = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-/** Finite numeric values from the PUBLIC key-value metric surface: top-level
- *  numbers and numeric fields of one-level records. Deeper objects and arrays
- *  are unsupported, never promoted into headlines/compare rows. Path segments
- *  escape backslashes/dots so literal dotted keys cannot collide with a flat
- *  record path. errorRate keeps its existing vacuum/real semantics. */
+function isRatioLikeObject(
+	val: Record<string, unknown>,
+	kind?: MetricKind,
+): boolean {
+	if (kind === "ratio") return true;
+	if (
+		"value" in val &&
+		typeof val.numerator === "number" &&
+		typeof val.denominator === "number"
+	) {
+		return true;
+	}
+	if (
+		"value" in val &&
+		typeof val.total === "number" &&
+		!isPlainRecord(val.counts) &&
+		("failed" in val || "succeeded" in val || "passed" in val)
+	) {
+		return true;
+	}
+	return false;
+}
+
+function isFunnelLikeObject(
+	val: Record<string, unknown>,
+	kind?: MetricKind,
+): boolean {
+	return kind === "funnel" || Array.isArray(val.stages);
+}
+
+function isDistributionLikeObject(
+	val: Record<string, unknown>,
+	kind?: MetricKind,
+): boolean {
+	return (
+		kind === "distribution" ||
+		(typeof val.total === "number" && isPlainRecord(val.counts))
+	);
+}
+
+function isStatsLikeObject(
+	val: Record<string, unknown>,
+	kind?: MetricKind,
+): boolean {
+	return (
+		kind === "stats" ||
+		(typeof val.count === "number" &&
+			"mean" in val &&
+			"p50" in val &&
+			"p95" in val)
+	);
+}
+
+/** Finite numeric values from the public metric surface, supporting all 5
+ *  canonical v0.1.1 metric shapes (scalar, ratio, distribution, funnel, stats)
+ *  plus 1-level flat records. Deep arbitrary JSON blobs remain excluded. */
 export function numericMetricLeaves(
 	metrics: Array<{ name: string; value: unknown }>,
+	contractMetrics?: readonly MetricContract[],
 ): NumericMetricLeaf[] {
+	const contractByName = new Map(
+		(contractMetrics ?? []).map((c) => [c.name, c]),
+	);
 	const out: NumericMetricLeaf[] = [];
-	const consider = (value: unknown, name: string, key: string): void => {
+	const consider = (
+		value: unknown,
+		name: string,
+		key: string,
+		metricName: string,
+	): void => {
 		if (typeof value !== "number" || !Number.isFinite(value)) return;
-		out.push({ name, key, value });
-	};
-	const considerMetric = (value: unknown, name: string, key: string): void => {
-		if (typeof value === "number") {
-			consider(value, name, key);
-			return;
-		}
-		if (!value || typeof value !== "object" || Array.isArray(value)) return;
-		for (const [childKey, child] of Object.entries(
-			value as Record<string, unknown>,
-		)) {
-			consider(child, `${name}.${metricSegment(childKey)}`, childKey);
-		}
+		out.push({ name, key, value, metricName });
 	};
 	for (const metric of metrics) {
 		const value = metric.value;
-		if (metric.name === "errorRate") {
-			const rate = value as { total?: unknown; value?: unknown } | null;
-			if (typeof rate?.total === "number" && rate.total > 0) {
-				consider(rate.value, "errorRate.value", "errorRate");
+		const seg = metricSegment(metric.name);
+		const contract = contractByName.get(metric.name);
+		if (typeof value === "number") {
+			consider(value, seg, metric.name, metric.name);
+			continue;
+		}
+		if (!isPlainRecord(value)) continue;
+		if (isRatioLikeObject(value, contract?.kind)) {
+			const denom =
+				typeof value.denominator === "number"
+					? value.denominator
+					: typeof value.total === "number"
+						? value.total
+						: 1;
+			if (denom > 0 && typeof value.value === "number") {
+				consider(value.value, `${seg}.value`, metric.name, metric.name);
 			}
 			continue;
 		}
-		considerMetric(value, metricSegment(metric.name), metric.name);
+		if (isFunnelLikeObject(value, contract?.kind)) {
+			const stages = Array.isArray(value.stages) ? value.stages : [];
+			for (const s of stages) {
+				if (isPlainRecord(s) && typeof s.stage === "string") {
+					consider(
+						s.value,
+						`${seg}.${metricSegment(s.stage)}`,
+						s.stage,
+						metric.name,
+					);
+				}
+			}
+			continue;
+		}
+		if (isDistributionLikeObject(value, contract?.kind)) {
+			consider(value.total, `${seg}.total`, "total", metric.name);
+			if (isPlainRecord(value.counts)) {
+				for (const [ck, cv] of Object.entries(value.counts)) {
+					consider(cv, `${seg}.counts.${metricSegment(ck)}`, ck, metric.name);
+				}
+			}
+			continue;
+		}
+		if (isStatsLikeObject(value, contract?.kind)) {
+			for (const sk of [
+				"count",
+				"sum",
+				"mean",
+				"min",
+				"p50",
+				"p95",
+				"max",
+			] as const) {
+				consider(value[sk], `${seg}.${sk}`, sk, metric.name);
+			}
+			continue;
+		}
+		for (const [childKey, child] of Object.entries(value)) {
+			consider(
+				child,
+				`${seg}.${metricSegment(childKey)}`,
+				childKey,
+				metric.name,
+			);
+		}
 	}
 	return out.sort((a, b) => ordinal(a.name, b.name) || b.value - a.value);
 }
 
-/** Headline = the largest numeric leaf among the run's metrics. */
+function extractHeadlineFromMetric(
+	metric: { name: string; value: unknown },
+	contract?: MetricContract,
+): Headline | null {
+	const seg = metricSegment(metric.name);
+	const val = metric.value;
+	if (typeof val === "number") {
+		return Number.isFinite(val)
+			? { label: humanizeKey(metric.name), value: val, source: seg }
+			: null;
+	}
+	if (val === null) {
+		return { label: humanizeKey(metric.name), value: null, source: seg };
+	}
+	if (!isPlainRecord(val)) return null;
+
+	const hk = contract?.headlineKey;
+	if (typeof hk === "string" && hk.length > 0) {
+		if (isFunnelLikeObject(val, contract?.kind)) {
+			const stages = Array.isArray(val.stages) ? val.stages : [];
+			const found = stages.find(
+				(s): s is Record<string, unknown> => isPlainRecord(s) && s.stage === hk,
+			);
+			if (
+				found &&
+				typeof found.value === "number" &&
+				Number.isFinite(found.value)
+			) {
+				return {
+					label: humanizeKey(hk),
+					value: found.value,
+					source: `${seg}.${metricSegment(hk)}`,
+				};
+			}
+			return null;
+		}
+		if (isDistributionLikeObject(val, contract?.kind)) {
+			if (
+				hk === "total" &&
+				typeof val.total === "number" &&
+				Number.isFinite(val.total)
+			) {
+				return {
+					label: humanizeKey(metric.name),
+					value: val.total,
+					source: `${seg}.total`,
+				};
+			}
+			if (isPlainRecord(val.counts)) {
+				const cv = val.counts[hk];
+				if (typeof cv === "number" && Number.isFinite(cv)) {
+					return {
+						label: humanizeKey(hk),
+						value: cv,
+						source: `${seg}.counts.${metricSegment(hk)}`,
+					};
+				}
+			}
+			return null;
+		}
+		if (hk in val) {
+			const kv = val[hk];
+			const label = humanizeKey(hk === "value" ? metric.name : hk);
+			const source = `${seg}.${metricSegment(hk)}`;
+			if (kv === null) return { label, value: null, source };
+			if (typeof kv === "number" && Number.isFinite(kv)) {
+				return { label, value: kv, source };
+			}
+		}
+		return null;
+	}
+
+	if (isRatioLikeObject(val, contract?.kind)) {
+		const denom =
+			typeof val.denominator === "number"
+				? val.denominator
+				: typeof val.total === "number"
+					? val.total
+					: 1;
+		if (denom === 0 || val.value === null) {
+			return contract?.primary
+				? {
+						label: humanizeKey(metric.name),
+						value: null,
+						source: `${seg}.value`,
+					}
+				: null;
+		}
+		if (typeof val.value === "number" && Number.isFinite(val.value)) {
+			return {
+				label: humanizeKey(metric.name),
+				value: val.value,
+				source: `${seg}.value`,
+			};
+		}
+		return null;
+	}
+
+	if (isFunnelLikeObject(val, contract?.kind)) {
+		const stages = Array.isArray(val.stages) ? val.stages : [];
+		const last = stages[stages.length - 1];
+		if (
+			isPlainRecord(last) &&
+			typeof last.stage === "string" &&
+			typeof last.value === "number" &&
+			Number.isFinite(last.value)
+		) {
+			return {
+				label: humanizeKey(last.stage),
+				value: last.value,
+				source: `${seg}.${metricSegment(last.stage)}`,
+			};
+		}
+		return null;
+	}
+
+	if (isStatsLikeObject(val, contract?.kind)) {
+		if (typeof val.mean === "number" && Number.isFinite(val.mean)) {
+			return {
+				label: humanizeKey(metric.name),
+				value: val.mean,
+				source: `${seg}.mean`,
+			};
+		}
+		if (typeof val.count === "number" && Number.isFinite(val.count)) {
+			return {
+				label: humanizeKey(metric.name),
+				value: val.count,
+				source: `${seg}.count`,
+			};
+		}
+		return null;
+	}
+
+	if (isDistributionLikeObject(val, contract?.kind)) {
+		if (typeof val.total === "number" && Number.isFinite(val.total)) {
+			return {
+				label: humanizeKey(metric.name),
+				value: val.total,
+				source: `${seg}.total`,
+			};
+		}
+		return null;
+	}
+
+	if (typeof val.value === "number" && Number.isFinite(val.value)) {
+		return {
+			label: humanizeKey(metric.name),
+			value: val.value,
+			source: `${seg}.value`,
+		};
+	}
+
+	for (const [childKey, child] of Object.entries(val)) {
+		if (typeof child === "number" && Number.isFinite(child)) {
+			return {
+				label: humanizeKey(childKey),
+				value: child,
+				source: `${seg}.${metricSegment(childKey)}`,
+			};
+		}
+	}
+	return null;
+}
+
+/** Headline metric selection (C1):
+ *  1. First declared metric marked `primary: true` (honoring `headlineKey` and ratio `.value`);
+ *  2. First declared metric in declaration order from `contractMetrics` when none is marked `primary`;
+ *  3. First recorded metric in order when no contract metadata is persisted.
+ *  Never hardcodes metric names (like `"errorRate"`) and never takes `Math.max` across unrelated leaves. */
 export function deriveHeadline(
 	metrics: Array<{ name: string; value: unknown }>,
+	contractMetrics?: readonly MetricContract[],
 ): Headline {
-	let best: NumericMetricLeaf | null = null;
-	for (const leaf of numericMetricLeaves(metrics))
-		if (!best || leaf.value > best.value) best = leaf;
-	return best
-		? {
-				label: humanizeKey(best.key),
-				value: best.value,
-				source: best.name,
-			}
-		: { label: "No metric", value: null, source: "no metric" };
+	const recordedByName = new Map(metrics.map((m) => [m.name, m]));
+	const contractByName = new Map(
+		(contractMetrics ?? []).map((c) => [c.name, c]),
+	);
+
+	if (contractMetrics && contractMetrics.length > 0) {
+		const primaries = contractMetrics.filter((c) => c.primary === true);
+		let vacuumPrimary: Headline | null = null;
+		for (const primary of primaries) {
+			const rec = recordedByName.get(primary.name);
+			if (!rec) continue;
+			const extracted = extractHeadlineFromMetric(rec, primary);
+			if (extracted && extracted.value !== null) return extracted;
+			if (extracted && !vacuumPrimary) vacuumPrimary = extracted;
+		}
+		if (primaries.length > 0 && vacuumPrimary) {
+			return vacuumPrimary;
+		}
+
+		for (const declared of contractMetrics) {
+			const rec = recordedByName.get(declared.name);
+			if (!rec) continue;
+			const extracted = extractHeadlineFromMetric(rec, declared);
+			if (extracted && extracted.value !== null) return extracted;
+		}
+	}
+
+	for (const metric of metrics) {
+		const extracted = extractHeadlineFromMetric(
+			metric,
+			contractByName.get(metric.name),
+		);
+		if (extracted && extracted.value !== null) return extracted;
+	}
+
+	return { label: "No metric", value: null, source: "no metric" };
 }
 
 /* ---------- structural helpers (Phase A extraction conventions) ---------- */
@@ -187,17 +760,73 @@ export function diffCount(a: unknown, b: unknown): number {
 	return n;
 }
 
-/** Platform item display derive: first non-empty string field, else id. */
+/** Resolve optional partition discriminator field when `stability.partition` is
+ *  field-based and filters by `partition.of` (`partition.discriminatorField ?? "kind"`). */
+export function discriminatorFieldOf(spec?: {
+	partition?: unknown;
+}): string | undefined {
+	const partition = spec?.partition;
+	if (
+		!partition ||
+		typeof partition !== "object" ||
+		"extract" in partition ||
+		(partition as { of?: unknown }).of === undefined
+	) {
+		return undefined;
+	}
+	const explicit = (partition as { discriminatorField?: unknown })
+		.discriminatorField;
+	return typeof explicit === "string" && explicit.length > 0
+		? explicit
+		: "kind";
+}
+
+/** Platform item display derive: prefers declared identityFields, then first
+ *  non-discriminator string field, then any non-empty string field, else fallback. */
 export function displayOfFields(
 	fields: Record<string, unknown> | undefined,
 	fallback: string,
+	identityFields?: readonly string[],
+	discriminatorField?: string,
 ): string {
 	if (fields) {
+		if (identityFields && identityFields.length > 0) {
+			const parts = identityFields
+				.map((key) => fields[key])
+				.filter(
+					(v): v is string | number =>
+						(typeof v === "string" && v.length > 0) ||
+						(typeof v === "number" && Number.isFinite(v)),
+				)
+				.map(String);
+			if (parts.length > 0) return parts.join(" ");
+		}
+		for (const [key, value] of Object.entries(fields)) {
+			if (discriminatorField !== undefined && key === discriminatorField) {
+				continue;
+			}
+			if (typeof value === "string" && value.length > 0) return value;
+		}
 		for (const value of Object.values(fields)) {
 			if (typeof value === "string" && value.length > 0) return value;
 		}
 	}
 	return fallback;
+}
+
+/** Prefer `item.text` on StabilityItem, falling back to `displayOfFields`. */
+export function displayOfItem(
+	item: { id: string; text?: string; fields?: Record<string, unknown> },
+	identityFields?: readonly string[],
+	discriminatorField?: string,
+): string {
+	if (typeof item.text === "string" && item.text.length > 0) return item.text;
+	return displayOfFields(
+		item.fields,
+		item.id,
+		identityFields,
+		discriminatorField,
+	);
 }
 
 /* ---------- run index ---------- */
@@ -221,6 +850,9 @@ export interface RunRecord {
 	tokensOut: number;
 	metrics: Array<{ name: string; value: unknown }>;
 	checks: Array<{ name: string; status: string }>;
+	contractMetrics?: MetricContract[];
+	contractChecks?: PersistedCheckContract[];
+	goldenTargets?: GoldenTargets;
 	headline: Headline;
 	coverage: { matched: number; total: number } | null;
 	golden: RunGoldenComparisonDto | null;
@@ -237,7 +869,10 @@ const nullableStr = (v: unknown): string | null =>
  * per-row json_extract (that was ~1s on the live journal). Only runs without
  * stats_json (still running, or legacy terminal runs) get a scoped live
  * aggregate over just their own attempts. */
-async function computeRunIndex(client: Client): Promise<RunRecord[]> {
+async function computeRunIndex(
+	client: Client,
+	probes?: ReadonlyMap<string, { definition: RuntimeProbeDefinition }>,
+): Promise<RunRecord[]> {
 	const [runs, checks, metrics, goldenRows] = await Promise.all([
 		client.execute(`
 			SELECT run_id, probe_id, probe_hash, kind, status, dataset_ref, matrix_id,
@@ -252,13 +887,44 @@ async function computeRunIndex(client: Client): Promise<RunRecord[]> {
 		client.execute(`
 			SELECT run_id, name, CAST(value_json AS BLOB) AS value_json,
 			       typeof(value_json) AS value_json_storage
-			FROM metrics ORDER BY name`),
+			FROM metrics ORDER BY rowid`),
 		client.execute(`
 			SELECT scope_id, computed_at, CAST(report_json AS BLOB) AS report_json,
 			       typeof(report_json) AS report_json_storage
 			FROM stability_reports WHERE report_kind = 'run_golden'`),
 	]);
 	const runRows = runs.rows as unknown as Row[];
+	const distinctHashes = [
+		...new Set(runRows.map((row) => str(row.probe_hash)).filter(Boolean)),
+	];
+	const contractByHash = new Map<
+		string,
+		{
+			metrics: MetricContract[];
+			checks: PersistedCheckContract[];
+			goldenTargets?: GoldenTargets;
+		}
+	>();
+	for (let i = 0; i < distinctHashes.length; i += 500) {
+		const chunk = distinctHashes.slice(i, i + 500);
+		const placeholders = chunk.map(() => "?").join(",");
+		const defRows = await client.execute({
+			sql: `SELECT hash, CAST(content_json AS BLOB) AS content_json,
+			             typeof(content_json) AS content_json_storage
+			      FROM definitions WHERE hash IN (${placeholders})`,
+			args: chunk,
+		});
+		for (const row of defRows.rows as unknown as Row[]) {
+			const content = storedJson(
+				decodeStoredBody(row.content_json, row.content_json_storage),
+			);
+			contractByHash.set(str(row.hash), {
+				metrics: parseContractMetrics(content),
+				checks: parseContractChecks(content),
+				goldenTargets: parseContractGoldenTargets(content),
+			});
+		}
+	}
 	const aggBy = new Map<
 		string,
 		{ ok: number; total: number; cost: number; tin: number; tout: number }
@@ -338,10 +1004,36 @@ async function computeRunIndex(client: Client): Promise<RunRecord[]> {
 			computedAt: str(row.computed_at),
 		});
 	}
+	const liveSnapByProbe = new Map<string, ProbeContractSnapshot | undefined>();
+	const liveSnapOf = (
+		probeId: string,
+		liveDef: RuntimeProbeDefinition | undefined,
+	): ProbeContractSnapshot | undefined => {
+		if (!liveDef) return undefined;
+		if (liveSnapByProbe.has(probeId)) return liveSnapByProbe.get(probeId);
+		const snap = probeContractSnapshot(liveDef);
+		liveSnapByProbe.set(probeId, snap);
+		return snap;
+	};
 	return (runs.rows as unknown as Row[]).map((row): RunRecord => {
 		const id = str(row.run_id);
+		const probeId = str(row.probe_id);
+		const probeHash = str(row.probe_hash);
 		const agg = aggBy.get(id);
 		const runMetrics = metricsBy.get(id) ?? [];
+		const persistedContract = contractByHash.get(probeHash);
+		const liveDef = probes?.get(probeId)?.definition;
+		const liveSnap = liveSnapOf(probeId, liveDef);
+		const mergedMetrics = mergeContractMetrics(
+			persistedContract?.metrics,
+			liveDef,
+			liveSnap,
+		);
+		const mergedChecks = mergeContractChecks(
+			persistedContract?.checks,
+			liveDef,
+			liveSnap,
+		);
 		const variantRaw = storedJson(
 			decodeStoredBody(row.variant_json, row.variant_json_storage),
 		);
@@ -353,8 +1045,8 @@ async function computeRunIndex(client: Client): Promise<RunRecord[]> {
 		const errorDecoded = decodeStoredBody(row.error, row.error_storage);
 		return {
 			id,
-			probeId: str(row.probe_id),
-			probeHash: str(row.probe_hash),
+			probeId,
+			probeHash,
 			kind: str(row.kind),
 			status: str(row.status),
 			datasetRef: str(row.dataset_ref),
@@ -376,7 +1068,17 @@ async function computeRunIndex(client: Client): Promise<RunRecord[]> {
 			tokensOut: Number(agg?.tout ?? 0),
 			metrics: runMetrics,
 			checks: checksBy.get(id) ?? [],
-			headline: deriveHeadline(runMetrics),
+			...(mergedMetrics.length > 0 ? { contractMetrics: mergedMetrics } : {}),
+			...(mergedChecks.length > 0 ? { contractChecks: mergedChecks } : {}),
+			...(persistedContract?.goldenTargets
+				? { goldenTargets: persistedContract.goldenTargets }
+				: liveSnap?.goldenTargets
+					? { goldenTargets: liveSnap.goldenTargets }
+					: {}),
+			headline: deriveHeadline(
+				runMetrics,
+				mergedMetrics.length > 0 ? mergedMetrics : undefined,
+			),
 			coverage: golden
 				? {
 						matched: golden.report.totals.matched,
@@ -392,11 +1094,15 @@ async function computeRunIndex(client: Client): Promise<RunRecord[]> {
 /* Perf (owner @669/@676): NO TTL cache. The index is a handful of bulk reads
  * over persisted invariants (stats_json, run_golden reports) — cheap enough to
  * compute live per request. Measurements: docs/ui-review/api-perf-review.md. */
-export async function loadRunIndex(client: Client): Promise<RunRecord[]> {
-	return computeRunIndex(client);
+export async function loadRunIndex(
+	client: Client,
+	probes?: ReadonlyMap<string, { definition: RuntimeProbeDefinition }>,
+): Promise<RunRecord[]> {
+	return computeRunIndex(client, probes);
 }
 
 export function toRunSummary(r: RunRecord): RunSummary {
+	const meta = datasetMeta(r.datasetRef);
 	return {
 		id: r.id,
 		shortId: r.id.slice(0, 8),
@@ -405,7 +1111,9 @@ export function toRunSummary(r: RunRecord): RunSummary {
 		status: r.status as RunSummary["status"],
 		kind: r.kind as RunSummary["kind"],
 		startedAt: r.startedAt,
+		datasetRef: r.datasetRef,
 		datasetLabel: datasetLabelOf(r.datasetRef),
+		datasetNote: meta.note,
 		matrixId: r.matrixId,
 		rep: typeof r.variant?.rep === "number" ? r.variant.rep : null,
 		variant: r.variant,
@@ -423,22 +1131,49 @@ export function toRunSummary(r: RunRecord): RunSummary {
 	};
 }
 
-/** Contract MetricValue: arrays and nested/null sub-values are unsupported n/a. */
+/** Preserve all 5 canonical v0.1.1 metric shapes (scalar, ratio, distribution,
+ *  funnel, stats) AND general nested JSON objects/arrays without turning nested
+ *  values into `"n/a"`, attaching declared ContractMetric metadata when present. */
 export function toMetricValues(
 	metrics: Array<{ name: string; value: unknown }>,
+	contractMetrics?: readonly MetricContract[],
 ): MetricValue[] {
-	return metrics.map(({ name, value }) => ({
-		name,
-		value:
+	const contractByName = new Map(
+		(contractMetrics ?? []).map((c) => [c.name, c]),
+	);
+	const presentNames = new Set(metrics.map((m) => m.name));
+	const primaryName = selectPrimaryMetricName(presentNames, contractMetrics);
+	return metrics.map(({ name, value }) => {
+		const contract = contractByName.get(name);
+		const normalizedValue: MetricValue["value"] =
 			typeof value === "number"
-				? value
-				: value && typeof value === "object" && !Array.isArray(value)
-					? Object.fromEntries(
-							Object.entries(value as Record<string, unknown>).map(([k, v]) => [
-								k,
-								typeof v === "number" || typeof v === "string" ? v : "n/a",
-							]),
-						)
-					: { value: Array.isArray(value) ? "n/a" : String(value ?? "n/a") },
-	}));
+				? Number.isFinite(value)
+					? value
+					: null
+				: value === null || value === undefined
+					? null
+					: Array.isArray(value)
+						? { items: value }
+						: typeof value === "object"
+							? (value as Record<string, unknown>)
+							: { value: String(value) };
+		return {
+			name,
+			value: normalizedValue,
+			...(contract?.desc !== undefined ? { desc: contract.desc } : {}),
+			...(contract?.formula !== undefined ? { formula: contract.formula } : {}),
+			...(contract?.kind !== undefined ? { kind: contract.kind } : {}),
+			...(contract?.unit !== undefined ? { unit: contract.unit } : {}),
+			...(contract?.polarity !== undefined
+				? { polarity: contract.polarity }
+				: {}),
+			...(contract?.target !== undefined ? { target: contract.target } : {}),
+			...(primaryName !== undefined && name === primaryName
+				? { primary: true }
+				: {}),
+			...(contract?.headlineKey !== undefined
+				? { headlineKey: contract.headlineKey }
+				: {}),
+		};
+	});
 }

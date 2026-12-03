@@ -12,10 +12,15 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { contentHash, stableStringify } from "@aqven/core";
 import {
+	ISSUE_KINDS,
+	ITEM_STABILITY_STATES,
+	type IssueKind,
+	type ItemStabilityState,
 	REPORT_KINDS,
 	type ReportKind,
 	type StabilityReportState,
-} from "@aqven/db";
+	isOneOf,
+} from "@aqven/db/enums";
 import { matchingImplementationHash } from "@aqven/matching";
 import type { Client } from "@libsql/client";
 import { type AqvenConfig, type Embedder, projectEmbedderOf } from "./config";
@@ -45,13 +50,16 @@ import {
 	fieldScoreEntryPasses,
 	itemText,
 	loadGoldenItems,
+	matchGoldenToRunBipartite,
 	prepareCompareMatcher,
 	prepareKernel,
 	prepareMatch,
 	projectFieldComparisonDeclaration,
+	readDerivedFieldValue,
 	resolveCompareRules,
 	resolveFeatureExtractor,
 	resolveFieldRule,
+	serializeComparedValue,
 	toStabilityItem,
 } from "./stability";
 
@@ -92,12 +100,10 @@ export interface LifecycleContext {
 	client: Client;
 	probes?: Map<string, { definition: ProbeDefinition }>;
 	config?: AqvenConfig;
-	/** Opt-in worker recompute (owner @96 «Вынести derive в worker»): when the
-	 *  caller knows the DB URL and the on-disk probe registry (live CLI/runtime
-	 *  contexts), the built-in hooks run the heavy derive on a worker thread
-	 *  instead of blocking this process's event loop. Hand-built/test contexts
-	 *  omit it and keep the in-process path — a worker could not see their
-	 *  in-memory DB or programmatic probe functions. */
+	/** Opt-in worker recompute: when the caller knows the DB URL and the
+	 *  on-disk probe registry (live CLI/runtime contexts), the built-in hooks run
+	 *  the heavy derive on a worker thread instead of blocking this process's
+	 *  event loop. Hand-built/test contexts omit it and keep the in-process path. */
 	recomputeWorker?: { dbUrl: string; probeDir: string };
 }
 
@@ -174,7 +180,7 @@ export interface StoredIssueCell {
 export interface StoredMatrixItemAnalysis {
 	id: string;
 	text: string;
-	kind: "blind" | "flaky";
+	kind: IssueKind;
 	target: StabilityItem;
 	present: number;
 	runs: number;
@@ -184,6 +190,14 @@ export interface StoredMatrixItemAnalysis {
 	threshold?: number;
 }
 
+export interface IntraRunSplitEntry {
+	entityId: string;
+	text: string;
+	runsWithDuplicates: number;
+	totalRuns: number;
+	examples: { runId: string; values: string[] }[];
+}
+
 export interface StabilityReportPayload {
 	schemaVersion: 1;
 	report: StabilityReport;
@@ -191,7 +205,7 @@ export interface StabilityReportPayload {
 	itemsByRun: Record<string, StabilityItem[]>;
 	goldenItems: StabilityItem[];
 	itemAnalysis: StoredMatrixItemAnalysis[];
-	/* Between-runs presence heat (owner @278): per analysis entry × field,
+	/* Between-runs presence heat: per analysis entry × field,
 	 * the share of reps whose value is "present" — equal to the majority OR
 	 * passing the field gate against it (cosine ≥ threshold for embedding
 	 * fields, exact for exact fields). Computed in the derive where the
@@ -201,18 +215,15 @@ export interface StabilityReportPayload {
 		string,
 		Record<string, { fraction: number; majority: string | null }>
 	>;
-	/** Between-runs raw VALUE universe (owner @310): per compare field, the
+	/** Between-runs raw VALUE universe: per compare field, the
 	 *  value clusters over the union of per-rep values — INCLUDING run-only
 	 *  values — aligned by the prepared matcher's per-field gate (cosine ≥
 	 *  threshold / features AND-gate; exact for exact fields). Canonical
-	 *  majority display + per-rep surface form; NO golden/entity anchor.
-	 *  The Fields «Between runs» mode renders this, never rawValues.
-	 *  Computed in the derive with the prepared matcher (no new embedder
-	 *  call); absent on old/custom-match payloads → honest recompute hint.
-	 *  Contract additive (fieldsData.betweenValues) is owned by the
-	 *  orchestrator — the mapper passes this through additively meanwhile. */
+	 *  majority display + per-rep surface form; NO golden/entity anchor. */
 	betweenValues?: Record<string, BetweenValueCluster[]>;
-	/** Planned repeat count persisted at launch (owner @52): launch event n,
+	/** Clusters/entities where a single completed run contributed >= 2 items. */
+	intraRunSplits?: IntraRunSplitEntry[];
+	/** Planned repeat count persisted at launch: launch event n,
 	 *  else registry action.n, else runs.length. Absent on pre-fix reports —
 	 *  the API resolves it live for them. */
 	repeatsPlanned?: number;
@@ -253,127 +264,267 @@ function rebasedFieldPresenceFraction(
 		: 1;
 }
 
-/** R85: the canonical issue list. A problem field is part of issue identity,
- *  so two fields of one entity never collapse by display name or entity id. */
+function effectiveEntryPresence(entry: StoredMatrixItemAnalysis): {
+	present: number;
+	runs: number;
+} {
+	const hasResultCells = entry.cells.some((cell) => cell.state !== "no-result");
+	if (!hasResultCells) {
+		return { present: entry.present, runs: entry.runs };
+	}
+	return {
+		present: entry.cells.filter((cell) => cell.state === "present").length,
+		runs: entry.cells.filter((cell) => cell.state !== "no-result").length,
+	};
+}
+
+function buildEntryOccurrenceKeys(
+	entries: ReadonlyArray<StoredMatrixItemAnalysis>,
+): string[] {
+	const counts = new Map<string, number>();
+	for (const entry of entries) {
+		const key = `${entry.kind}\0${entry.id}`;
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	const seen = new Map<string, number>();
+	return entries.map((entry) => {
+		const key = `${entry.kind}\0${entry.id}`;
+		const total = counts.get(key) ?? 1;
+		if (total <= 1) return entry.id;
+		const next = (seen.get(key) ?? 0) + 1;
+		seen.set(key, next);
+		return `${entry.id}#${next}`;
+	});
+}
+
+function lookupEntryFieldsPresence(
+	entry: StoredMatrixItemAnalysis,
+	occurrenceKey: string,
+	fieldsPresence: StabilityReportPayload["fieldsPresence"] | undefined,
+): Record<string, { fraction: number; majority: string | null }> | undefined {
+	if (!fieldsPresence) return undefined;
+	return fieldsPresence[occurrenceKey] ?? fieldsPresence[entry.id];
+}
+
+function diagnoseFlakyEntryIssues(
+	entry: StoredMatrixItemAnalysis,
+	occurrenceKey: string,
+	fieldsPresence?: StabilityReportPayload["fieldsPresence"],
+): StoredMatrixItemAnalysis[] {
+	if (entry.problemField != null) return [entry];
+	if (entry.kind !== "flaky") return [];
+	const { present, runs } = effectiveEntryPresence(entry);
+	if (runs > 0 && present === 0) return [];
+	const persisted = lookupEntryFieldsPresence(
+		entry,
+		occurrenceKey,
+		fieldsPresence,
+	);
+	if (persisted) {
+		const failing = Object.entries(persisted)
+			.map(([field, presence]) => ({
+				field,
+				majority: presence.majority,
+				fraction: presence.fraction,
+				rebased: rebasedFieldPresenceFraction(entry, presence),
+			}))
+			.filter(
+				(item) =>
+					item.majority !== null &&
+					item.fraction < 1 &&
+					item.rebased < 1 - 1e-12,
+			);
+		if (failing.length > 0) {
+			const entityRate = runs > 0 ? present / runs : 1;
+			const hasIntraPresentDisagreement = failing.some(
+				(item) => item.rebased < entityRate - 1e-12,
+			);
+			if (!hasIntraPresentDisagreement && present < runs) {
+				const weakest = [...failing].sort((a, b) => a.rebased - b.rebased)[0];
+				return [{ ...entry, problemField: weakest?.field ?? "item" }];
+			}
+			return failing.map((item) => ({ ...entry, problemField: item.field }));
+		}
+		if (present < runs) {
+			return [{ ...entry, problemField: "item" }];
+		}
+		return [];
+	}
+	const fields = new Set(
+		entry.cells.flatMap((cell) =>
+			cell.state === "present" && cell.item
+				? Object.keys(cell.item.fields)
+				: [],
+		),
+	);
+	const disagreeing = [...fields].filter((field) => {
+		const values = new Set(
+			entry.cells.map((cell) =>
+				cell.state === "present" && cell.item?.fields[field] != null
+					? serializeComparedValue(cell.item.fields[field])
+					: null,
+			),
+		);
+		values.delete(null);
+		return values.size > 1;
+	});
+	if (disagreeing.length > 0) {
+		return disagreeing.map((problemField) => ({ ...entry, problemField }));
+	}
+	if (present < runs) {
+		return [{ ...entry, problemField: "item" }];
+	}
+	return [];
+}
+
+/** R85: the canonical issue list. */
 export function canonicalIssueAnalysis(
 	entries: ReadonlyArray<StoredMatrixItemAnalysis>,
 	fieldsPresence?: StabilityReportPayload["fieldsPresence"],
 ): StoredMatrixItemAnalysis[] {
-	return entries.flatMap((entry) => {
-		if (entry.problemField != null) return [entry];
-		if (entry.kind !== "flaky") return [];
-		// All-present values can still disagree. Use the existing per-field gate
-		// presence (embedding-aware), not raw string inequality: 0801 Кофейня→Кафе
-		// passes its name gate and therefore remains stable.
-		const persisted = fieldsPresence?.[entry.id];
-		if (persisted) {
-			return Object.entries(persisted)
-				.filter(([, presence]) => {
-					if (presence.majority === null || presence.fraction >= 1)
-						return false;
-					return rebasedFieldPresenceFraction(entry, presence) < 1 - 1e-12;
-				})
-				.map(([problemField]) => ({ ...entry, problemField }));
-		}
-		// Legacy payload fallback: retain the old exact-agreement byItem control
-		// when no embedding-aware presence was persisted. Absence alone is not a
-		// field diagnosis; only two distinct present values identify one here.
-		const fields = new Set(
-			entry.cells.flatMap((cell) =>
-				cell.state === "present" && cell.item
-					? Object.keys(cell.item.fields)
-					: [],
-			),
-		);
-		return [...fields]
-			.filter((field) => {
-				const values = new Set(
-					entry.cells.map((cell) =>
-						cell.state === "present" && cell.item?.fields[field] != null
-							? String(cell.item.fields[field])
-							: null,
-					),
-				);
-				values.delete(null);
-				return values.size > 1;
-			})
-			.map((problemField) => ({ ...entry, problemField }));
-	});
+	const occurrenceKeys = buildEntryOccurrenceKeys(entries);
+	return entries.flatMap((entry, index) =>
+		diagnoseFlakyEntryIssues(
+			entry,
+			occurrenceKeys[index] ?? entry.id,
+			fieldsPresence,
+		),
+	);
+}
+
+export interface ClassifiedMatrixEntityState {
+	entry: StoredMatrixItemAnalysis;
+	occurrenceKey: string;
+	state: ItemStabilityState;
+	problemField?: string;
 }
 
 export interface MatrixEntityState {
 	entry: StoredMatrixItemAnalysis;
-	state: "stable" | "flaky";
+	state: Exclude<ItemStabilityState, "never">;
 	problemField?: string;
 }
 
-/** One byItem/KPI row per stable run entity, or per flaky (entity, field).
- *  `kind: "flaky"` is the persisted run-cluster origin tag, not the verdict. */
-export function deriveMatrixEntityStates(
+/** Classify every aligned run entity (`1 entity = 1 state`):
+ *  - `present === 0` (when `runs > 0`) → `"never"`
+ *  - `0 < present < runs` or any field disagreement → `"flaky"`
+ *  - `present === runs` with all fields passing majority gates → `"stable"` */
+export function classifyMatrixEntityStates(
 	entries: ReadonlyArray<StoredMatrixItemAnalysis>,
 	fieldsPresence?: StabilityReportPayload["fieldsPresence"],
-): MatrixEntityState[] {
-	const issuesById = new Map<string, StoredMatrixItemAnalysis[]>();
-	for (const issue of canonicalIssueAnalysis(entries, fieldsPresence)) {
-		if (issue.kind !== "flaky") continue;
-		issuesById.set(issue.id, [...(issuesById.get(issue.id) ?? []), issue]);
-	}
-	const out: MatrixEntityState[] = [];
-	for (const entry of entries) {
-		if (entry.kind !== "flaky") continue;
-		const issues = issuesById.get(entry.id) ?? [];
-		if (issues.length === 0) {
-			out.push({ entry, state: "stable" });
+): ClassifiedMatrixEntityState[] {
+	const occurrenceKeys = buildEntryOccurrenceKeys(entries);
+	const out: ClassifiedMatrixEntityState[] = [];
+	for (const [index, entry] of entries.entries()) {
+		if (!isOneOf(ISSUE_KINDS, entry.kind) || entry.kind !== "flaky") continue;
+		const occurrenceKey = occurrenceKeys[index] ?? entry.id;
+		const { present, runs } = effectiveEntryPresence(entry);
+		if (runs > 0 && present === 0) {
+			out.push({ entry, occurrenceKey, state: ITEM_STABILITY_STATES[2] });
 			continue;
 		}
-		for (const issue of issues)
-			out.push({
-				entry,
-				state: "flaky",
-				...(issue.problemField !== undefined
-					? { problemField: issue.problemField }
-					: {}),
-			});
+		const issues = diagnoseFlakyEntryIssues(
+			entry,
+			occurrenceKey,
+			fieldsPresence,
+		);
+		if (issues.length === 0 && present === runs) {
+			out.push({ entry, occurrenceKey, state: ITEM_STABILITY_STATES[0] });
+			continue;
+		}
+		const persisted = lookupEntryFieldsPresence(
+			entry,
+			occurrenceKey,
+			fieldsPresence,
+		);
+		let chosenField = issues[0]?.problemField ?? entry.problemField;
+		if (issues.length > 1 && persisted) {
+			let weakestScore = Number.POSITIVE_INFINITY;
+			for (const issue of issues) {
+				const field = issue.problemField;
+				if (!field) continue;
+				const fieldPresence = persisted[field];
+				const frac = fieldPresence
+					? rebasedFieldPresenceFraction(entry, fieldPresence)
+					: present / Math.max(1, runs);
+				if (frac < weakestScore) {
+					weakestScore = frac;
+					chosenField = field;
+				}
+			}
+		}
+		out.push({
+			entry,
+			occurrenceKey,
+			state: ITEM_STABILITY_STATES[1],
+			...(chosenField !== undefined ? { problemField: chosenField } : {}),
+		});
 	}
 	return out;
 }
 
-/** Keep every flaky-facing aggregate on the canonical entity/field rows.
- *  Presence-only clusters without a diagnosed issue (0801 «Кофейня») are
- *  stable here instead of inflating an independently computed KPI. */
+/** One `byItem` row per present aligned run entity (`1 entity = 1 state`). */
+export function deriveMatrixEntityStates(
+	entries: ReadonlyArray<StoredMatrixItemAnalysis>,
+	fieldsPresence?: StabilityReportPayload["fieldsPresence"],
+): MatrixEntityState[] {
+	return classifyMatrixEntityStates(entries, fieldsPresence)
+		.filter(
+			(
+				item,
+			): item is ClassifiedMatrixEntityState & {
+				state: Exclude<ItemStabilityState, "never">;
+			} => isOneOf(ITEM_STABILITY_STATES, item.state) && item.state !== "never",
+		)
+		.map(({ entry, state, problemField }) => ({
+			entry,
+			state,
+			...(problemField !== undefined ? { problemField } : {}),
+		}));
+}
+
+/** Keep every flaky-facing aggregate on the `1 entity = 1 state` universe so
+ *  `itemsTotal` equals the aligned entity universe count and `gap >= 0`. */
 export function withCanonicalFlakyCounts(
 	report: StabilityReport,
 	entries: ReadonlyArray<StoredMatrixItemAnalysis>,
 	fieldsPresence?: StabilityReportPayload["fieldsPresence"],
 ): StabilityReport {
-	const states = deriveMatrixEntityStates(entries, fieldsPresence);
-	const flaky = states.filter((state) => state.state === "flaky");
-	const stableCount = states.length - flaky.length;
-	const passAtM = states.length === 0 ? 1 : stableCount / states.length;
-	// Compute passAt1 over the same canonical states denominator as passAtM so
-	// gap = passAt1 - passAtM never turns negative from denominator skew.
+	const classified = classifyMatrixEntityStates(entries, fieldsPresence);
+	const stableCount = classified.filter(
+		(item) => item.state === "stable",
+	).length;
+	const flaky = classified.filter((item) => item.state === "flaky");
+	const neverCount = classified.filter((item) => item.state === "never").length;
+	const passAtM = classified.length === 0 ? 1 : stableCount / classified.length;
 	const passAt1 =
-		states.length === 0
+		classified.length === 0
 			? 1
-			: states.reduce((sum, item) => {
+			: classified.reduce((sum, item) => {
+					if (item.state === "never") return sum;
 					if (item.state === "stable") return sum + 1;
-					const { entry, problemField } = item;
+					const { entry, occurrenceKey, problemField } = item;
+					const persisted = lookupEntryFieldsPresence(
+						entry,
+						occurrenceKey,
+						fieldsPresence,
+					);
 					const presence =
-						problemField !== undefined
-							? fieldsPresence?.[entry.id]?.[problemField]
-							: undefined;
+						problemField !== undefined ? persisted?.[problemField] : undefined;
+					const { present, runs } = effectiveEntryPresence(entry);
 					const rate = presence
 						? rebasedFieldPresenceFraction(entry, presence)
-						: entry.runs > 0
-							? entry.present / entry.runs
+						: runs > 0
+							? present / runs
 							: 0;
 					return sum + Math.max(0, Math.min(1, rate));
-				}, 0) / states.length;
+				}, 0) / classified.length;
 	return {
 		...report,
-		itemsTotal: states.length,
+		itemsTotal: classified.length,
 		stableCount,
 		flakyCount: flaky.length,
+		neverCount,
 		passAt1,
 		passAtM,
 		gap: passAt1 - passAtM,
@@ -478,14 +629,9 @@ export interface LineageRun {
 	resumedFrom: string | null;
 }
 
-/** Supersession (owner @245 «Сделать supersession-исключение»): a replay
- *  REPLACES the rep it resumed from — it is not an extra rep. A run is
- *  superseded when a LATER descendant along the resumed_from chain (same
- *  matrix — callers scope the input — and same variant.rep) reached the
- *  terminal-success status "done". Returns runId → the latest such
- *  successor. Superseded runs are excluded from every matrix aggregate but
- *  stay listed honestly (MatrixRunRow.supersededBy badge). No lineage →
- *  empty map: replay-free matrices derive byte-identically. */
+/** Supersession: a replay replaces the rep it resumed from — it is not an extra
+ *  rep. A run is superseded when a later descendant along the resumed_from chain
+ *  (same matrix and same variant.rep) reached terminal-success status "done". */
 export function supersededByOf(
 	runs: readonly LineageRun[],
 ): Map<string, string> {
@@ -566,7 +712,7 @@ function resolveConfiguredEmbedder(
 	return projectEmbedderOf(config, spec?.embedder);
 }
 
-function projectEmbeddingThresholdOf(
+export function projectEmbeddingThresholdOf(
 	config: AqvenConfig | undefined,
 ): number | undefined {
 	const value = config?.config?.embeddingThreshold;
@@ -636,6 +782,9 @@ function specFingerprint(
 					}
 				: {
 						of: spec.partition.of,
+						...(spec.partition.discriminatorField !== undefined
+							? { discriminatorField: spec.partition.discriminatorField }
+							: {}),
 						clusterBy: Array.isArray(spec.partition.clusterBy)
 							? [...spec.partition.clusterBy]
 							: spec.partition.clusterBy,
@@ -708,8 +857,8 @@ function storedScoreRule(
 		| ((a: StabilityItem, b: StabilityItem) => number),
 	threshold: number,
 ): string {
-	// Persisted composite type без исходной декларации: пер-feature правила
-	// лежат в display.fieldRules; здесь — короткая честная пометка.
+	// Persisted composite type without the source declaration: per-feature rules
+	// live in display.fieldRules; keep a concise summary label here.
 	if (type === "features") return "features AND (per-feature rules)";
 	return fieldRuleText({ type, threshold }).rule;
 }
@@ -724,13 +873,6 @@ function itemSetup(spec: StabilitySpec | undefined): {
 			id: "normalizeText(String(fields.itemKey))",
 		};
 	}
-	const compareRules = resolveCompareRules(spec);
-	const gateField = Object.entries(compareRules ?? {}).find(
-		([, comparison]) => {
-			const { type } = resolveFieldRule(comparison);
-			return type === "exact" || type === "normalized";
-		},
-	)?.[0];
 	return {
 		item: "StabilitySpec.items(result) → bare fields objects",
 		id:
@@ -738,9 +880,7 @@ function itemSetup(spec: StabilitySpec | undefined): {
 				? `normalizeText(String(fields.${spec.identity}))`
 				: typeof spec.identity === "function"
 					? "normalizeText(identity(fields))"
-					: gateField
-						? `normalizeText(String(fields.${gateField})) (first gate)`
-						: "normalizeText(String(first string field))",
+					: "join of all fields (runtime default)",
 	};
 }
 
@@ -1029,7 +1169,8 @@ export function stabilityFingerprintBase(input: {
 		stability: {
 			...specFingerprint(input.spec),
 			goldenAdapter: functionSource(
-				input.definition.golden?.stabilityItemAdapter,
+				input.definition.golden?.stabilityItemAdapter ??
+					(input.definition.golden as { adapt?: unknown } | undefined)?.adapt,
 			),
 		},
 		embeddingModel: modelOf(input.embedder),
@@ -1548,16 +1689,19 @@ export async function resolveParallelReps(
 	return 1;
 }
 
-/** Per-rep golden gate cells joined from the PERSISTED run_golden reports
- *  (owner @52): runId → goldenId → gates + candidate. No embedder call,
- *  no recompute — reads exactly what the run finalize persisted. A rep without
- *  a stored report (old runs, non-done runs) yields no entry → the cell keeps
- *  no golden field (honest no-data). */
+interface StoredRunGoldenLookup {
+	rows: Array<{ goldenId: string; cell?: StoredRunGoldenCell }>;
+	byId: Map<string, StoredRunGoldenCell>;
+}
+
+/** Per-rep golden gate cells joined from the PERSISTED run_golden reports:
+ *  indexed by `goldenIndex` (preserving duplicate `goldenId`s in reference order)
+ *  with a `byId` fallback for partial/legacy stored reports. */
 async function loadRunGoldenGates(
 	client: Client,
 	runIds: string[],
-): Promise<Map<string, Map<string, StoredRunGoldenCell>>> {
-	const out = new Map<string, Map<string, StoredRunGoldenCell>>();
+): Promise<Map<string, StoredRunGoldenLookup>> {
+	const out = new Map<string, StoredRunGoldenLookup>();
 	if (runIds.length === 0) return out;
 	const placeholders = runIds.map(() => "?").join(",");
 	const rows = await client.execute({
@@ -1572,32 +1716,28 @@ async function loadRunGoldenGates(
 		} catch {
 			continue;
 		}
-		const byGolden = new Map<string, StoredRunGoldenCell>();
+		const byIndex: Array<{ goldenId: string; cell?: StoredRunGoldenCell }> = [];
+		const byId = new Map<string, StoredRunGoldenCell>();
 		for (const goldenRow of dto.rows ?? []) {
 			if (
 				!Array.isArray(goldenRow.fieldScores) ||
 				goldenRow.fieldScores.length === 0
 			) {
+				byIndex.push({ goldenId: goldenRow.goldenId });
 				continue;
 			}
-			/* Owner @318: the model's output is NEVER hidden — carry the
-			 * matched item / nearest candidate surface + raw fields alongside
-			 * the gates, so a failed cell still shows what the model returned. */
 			const candidate =
 				goldenRow.candidateText != null
 					? {
 							value: goldenRow.candidateText,
 							fields: Object.fromEntries(
 								Object.entries(goldenRow.candidateFields ?? {}).map(
-									([field, value]) => [
-										field,
-										value == null ? null : String(value),
-									],
+									([field, value]) => [field, serializeComparedValue(value)],
 								),
 							),
 						}
 					: undefined;
-			byGolden.set(goldenRow.goldenId, {
+			const cell: StoredRunGoldenCell = {
 				gates: Object.fromEntries(
 					goldenRow.fieldScores.map((entry) => [
 						entry.field,
@@ -1608,18 +1748,22 @@ async function loadRunGoldenGates(
 					]),
 				),
 				...(candidate ? { candidate } : {}),
-			});
+			};
+			byIndex.push({ goldenId: goldenRow.goldenId, cell });
+			if (!byId.has(goldenRow.goldenId)) {
+				byId.set(goldenRow.goldenId, cell);
+			}
 		}
-		out.set(String(row.scope_id), byGolden);
+		out.set(String(row.scope_id), { rows: byIndex, byId });
 	}
 	return out;
 }
 
-/** Between-runs presence fraction per entry × field (owner @278): the heat
- *  is "in how many of N reps is this value present", where present = the rep
- *  value passes the field gate against the row's majority value (cosine ≥
- *  threshold for embedding/features fields, exact equality for exact fields)
- *  — NOT a golden gate. Uses the prepared matcher (no new embedder call). */
+/** Between-runs presence fraction per entry × field: the share of reps whose
+ *  field value passes the field gate against the row's majority value.
+ *  Uses `readDerivedFieldValue` (`RuntimeRule.select` + `stableStringify`) and
+ *  disambiguates colliding same-kind `entry.id`s with `entry.id#occurrence`
+ *  so duplicate display identities never overwrite each other. */
 export function computeFieldsPresence(
 	entries: ReadonlyArray<StoredMatrixItemAnalysis>,
 	derived: DerivedComparison,
@@ -1631,7 +1775,12 @@ export function computeFieldsPresence(
 		string,
 		Record<string, { fraction: number; majority: string | null }>
 	> = {};
-	for (const entry of entries) {
+	const occurrenceKeys = buildEntryOccurrenceKeys(entries);
+	const flakyIds = new Set(
+		entries.filter((e) => e.kind === "flaky").map((e) => e.id),
+	);
+	for (const [entryIndex, entry] of entries.entries()) {
+		const occurrenceKey = occurrenceKeys[entryIndex] ?? entry.id;
 		const items = entry.cells.map((cell) =>
 			cell.state === "present" && cell.item ? cell.item : null,
 		);
@@ -1640,9 +1789,10 @@ export function computeFieldsPresence(
 			string,
 			{ fraction: number; majority: string | null }
 		> = {};
-		for (const { field } of derived.fields) {
+		for (const fieldEntry of derived.fields) {
+			const { field } = fieldEntry;
 			const values = items.map((item) =>
-				item && item.fields[field] != null ? String(item.fields[field]) : null,
+				readDerivedFieldValue(fieldEntry, item),
 			);
 			const counts = new Map<string, number>();
 			for (const value of values)
@@ -1658,7 +1808,9 @@ export function computeFieldsPresence(
 				majority == null
 					? null
 					: (items.find(
-							(item) => item != null && String(item.fields[field]) === majority,
+							(item) =>
+								item != null &&
+								readDerivedFieldValue(fieldEntry, item) === majority,
 						) ?? null);
 			let present = 0;
 			for (const item of items) {
@@ -1673,7 +1825,13 @@ export function computeFieldsPresence(
 				majority,
 			};
 		}
-		out[entry.id] = perField;
+		if (entry.kind === "blind" && flakyIds.has(entry.id)) {
+			if (occurrenceKey !== entry.id) {
+				out[occurrenceKey] = perField;
+			}
+			continue;
+		}
+		out[occurrenceKey] = perField;
 	}
 	return out;
 }
@@ -1706,7 +1864,9 @@ export function fieldGoldenAxes(
 		for (const entry of fieldUniverse) {
 			for (const cell of entry.cells) {
 				const gate = cell.golden?.[field];
-				if (!gate || gate.notApplicable === true) continue;
+				if (!gate || gate.notApplicable === true) {
+					continue;
+				}
 				total += 1;
 				if (gate.passed) passed += 1;
 				if (gate.score != null) {
@@ -1816,6 +1976,10 @@ export async function buildReportPayload(
 		...(kernel ? { kernel } : {}),
 	});
 	observer.stage?.("golden");
+	const nearestKernel =
+		derived?.kernel ??
+		kernel ??
+		((a: StabilityItem, b: StabilityItem) => (a.id === b.id ? 1 : 0));
 	const goldenReport =
 		input.definition.golden && golden.items.length > 0
 			? computeGoldenStability(outcomes, golden.items, {
@@ -1823,41 +1987,139 @@ export async function buildReportPayload(
 					...(spec?.identity ? { identity: spec.identity } : {}),
 					...(spec?.compare ? { compare: spec.compare } : {}),
 					...(spec?.fields ? { fields: spec.fields } : {}),
+					...(derived ? { derived } : {}),
+					kernel: nearestKernel,
 					match,
 				})
 			: undefined;
-	const nearestKernel =
-		derived?.kernel ??
-		kernel ??
-		((a: StabilityItem, b: StabilityItem) => (a.id === b.id ? 1 : 0));
 	const doneRuns = runs.filter((run) => String(run.status) === "done");
 	observer.stage?.("item-analysis-alignment");
-	const clusters: Array<{ rep: StabilityItem; runMask: boolean[] }> = [];
+	const entityMatch: (a: StabilityItem, b: StabilityItem) => boolean = (() => {
+		if (
+			!spec?.partition ||
+			"extract" in spec.partition ||
+			!derived ||
+			!spec.identity
+		) {
+			return match;
+		}
+		const clusterBySet = new Set(
+			Array.isArray(spec.partition.clusterBy)
+				? spec.partition.clusterBy
+				: [spec.partition.clusterBy],
+		);
+		const hasEntityFields = derived.fields.some(
+			(entry) => !clusterBySet.has(entry.field),
+		);
+		if (!hasEntityFields) return match;
+		return (a, b) => {
+			const entries = derived
+				.fieldScores(a, b)
+				.filter((entry) => !clusterBySet.has(entry.field));
+			let applicable = 0;
+			for (const entry of entries) {
+				if (entry.notApplicable) continue;
+				applicable += 1;
+				if (!fieldScoreEntryPasses(entry)) return false;
+			}
+			return applicable > 0;
+		};
+	})();
+	const clusters: Array<{
+		rep: StabilityItem;
+		runMask: boolean[];
+		itemsByRun: StabilityItem[][];
+	}> = [];
 	for (const [runIndex, run] of doneRuns.entries()) {
 		for (const item of itemsByRun[String(run.run_id)] ?? []) {
-			const found = clusters.find((cluster) => match(item, cluster.rep));
-			if (found) found.runMask[runIndex] = true;
-			else {
+			const found = clusters.find((cluster) => entityMatch(item, cluster.rep));
+			if (found) {
+				found.runMask[runIndex] = true;
+				found.itemsByRun[runIndex]?.push(item);
+			} else {
 				const runMask = doneRuns.map(() => false);
 				runMask[runIndex] = true;
-				clusters.push({ rep: item, runMask });
+				const perRun = doneRuns.map(() => [] as StabilityItem[]);
+				perRun[runIndex] = [item];
+				clusters.push({ rep: item, runMask, itemsByRun: perRun });
 			}
 		}
 	}
+	const disambiguateIds = (rawIds: readonly string[]): string[] => {
+		const counts = new Map<string, number>();
+		for (const id of rawIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+		const seen = new Map<string, number>();
+		return rawIds.map((id) => {
+			if ((counts.get(id) ?? 1) <= 1) return id;
+			const next = (seen.get(id) ?? 0) + 1;
+			seen.set(id, next);
+			return `${id}#${next}`;
+		});
+	};
+	const blindEntryIds = disambiguateIds(golden.items.map((item) => item.id));
+	const flakyEntryIds = disambiguateIds(
+		clusters.map((cluster) => cluster.rep.id),
+	);
+	const intraRunSplits: IntraRunSplitEntry[] = clusters
+		.flatMap((cluster, clusterIndex) => {
+			const examples: { runId: string; values: string[] }[] = [];
+			for (const [runIndex, run] of doneRuns.entries()) {
+				const runClusterItems = cluster.itemsByRun[runIndex] ?? [];
+				if (runClusterItems.length >= 2) {
+					examples.push({
+						runId: String(run.run_id),
+						values: runClusterItems.map((item) => itemText(item)),
+					});
+				}
+			}
+			if (examples.length === 0) return [];
+			return [
+				{
+					entityId: flakyEntryIds[clusterIndex] ?? cluster.rep.id,
+					text: itemText(cluster.rep),
+					runsWithDuplicates: examples.length,
+					totalRuns: doneRuns.length,
+					examples,
+				},
+			];
+		})
+		.sort((a, b) => b.runsWithDuplicates - a.runsWithDuplicates);
+
+	const goldenMatchByRun = new Map<string, number[]>();
+	if (golden.items.length > 0) {
+		for (const run of doneRuns) {
+			const runId = String(run.run_id);
+			const candidates = itemsByRun[runId] ?? [];
+			goldenMatchByRun.set(
+				runId,
+				matchGoldenToRunBipartite(
+					golden.items,
+					candidates,
+					match,
+					nearestKernel,
+				),
+			);
+		}
+	}
+
 	const targets: Array<{
+		entryId: string;
+		goldenIndex?: number;
 		target: StabilityItem;
-		kind: "blind" | "flaky";
+		kind: IssueKind;
 		present: number;
 	}> = [
-		...golden.items.map((target) => ({
+		...golden.items.map((target, goldenIndex) => ({
+			entryId: blindEntryIds[goldenIndex] ?? target.id,
+			goldenIndex,
 			target,
-			kind: "blind" as const,
-			present:
-				goldenReport?.items.find((item) => item.id === target.id)?.present ?? 0,
+			kind: ISSUE_KINDS[0],
+			present: goldenReport?.items[goldenIndex]?.present ?? 0,
 		})),
-		...clusters.map((cluster) => ({
+		...clusters.map((cluster, clusterIndex) => ({
+			entryId: flakyEntryIds[clusterIndex] ?? cluster.rep.id,
 			target: cluster.rep,
-			kind: "flaky" as const,
+			kind: ISSUE_KINDS[1],
 			present: cluster.runMask.filter(Boolean).length,
 		})),
 	];
@@ -1866,89 +2128,104 @@ export async function buildReportPayload(
 		runs.map((run) => String(run.run_id)),
 	);
 	observer.stage?.("item-analysis");
-	const itemAnalysis = targets.map(({ target, kind, present }) => {
-		let nearest: { score: number; fieldScores: StoredFieldScore[] } | undefined;
-		const cells = runs.map((run): StoredIssueCell => {
-			const runId = String(run.run_id);
-			// Per-rep gate vs the GOLDEN value, joined by goldenId from the
-			// persisted run_golden report (absent → honest no-data cell).
-			// Owner @318: the SAME row carries the model's candidate output —
-			// a failed gate never hides what the model returned.
-			const runGolden = runGoldenGates.get(runId)?.get(target.id);
-			const goldenPart = runGolden
-				? {
-						golden: runGolden.gates,
-						...(runGolden.candidate ? { candidate: runGolden.candidate } : {}),
+	const itemAnalysis = targets.map(
+		({ entryId, goldenIndex, target, kind, present }) => {
+			let nearest:
+				| { score: number; fieldScores: StoredFieldScore[] }
+				| undefined;
+			const cells = runs.map((run): StoredIssueCell => {
+				const runId = String(run.run_id);
+				const lookup = kind === "blind" ? runGoldenGates.get(runId) : undefined;
+				const indexedEntry =
+					goldenIndex !== undefined ? lookup?.rows[goldenIndex] : undefined;
+				const runGolden =
+					indexedEntry && indexedEntry.goldenId === target.id
+						? indexedEntry.cell
+						: lookup?.byId.get(target.id);
+				const goldenPart = runGolden
+					? {
+							golden: runGolden.gates,
+							...(runGolden.candidate
+								? { candidate: runGolden.candidate }
+								: {}),
+						}
+					: {};
+				const items = itemsByRun[runId];
+				if (String(run.status) !== "done" || items === undefined) {
+					return { runId, state: "no-result", ...goldenPart };
+				}
+				const presentItem =
+					kind === "blind" && goldenIndex !== undefined
+						? (() => {
+								const matchedIdx =
+									goldenMatchByRun.get(runId)?.[goldenIndex] ?? -1;
+								return matchedIdx >= 0 ? items[matchedIdx] : undefined;
+							})()
+						: items.find((item) => entityMatch(target, item));
+				if (presentItem) {
+					const fieldScores = derived
+						? Object.fromEntries(
+								derived
+									.fieldScores(target, presentItem)
+									.map((entry) => [entry.field, entry.score]),
+							)
+						: undefined;
+					return {
+						runId,
+						state: "present",
+						item: presentItem,
+						...(fieldScores ? { fieldScores } : {}),
+						...goldenPart,
+					};
+				}
+				let best: StoredIssueCell["best"];
+				for (const candidate of items) {
+					const score = nearestKernel(target, candidate);
+					if (!best || score > best.score) {
+						const fieldScores = (
+							derived?.fieldScores(target, candidate) ?? []
+						).map((entry) => ({
+							field: entry.field,
+							score: entry.score,
+							threshold: entry.threshold,
+							rule: storedScoreRule(entry.type, entry.threshold),
+							...(entry.notApplicable ? { notApplicable: true } : {}),
+						}));
+						best = { score, item: candidate, fieldScores };
 					}
-				: {};
-			const items = itemsByRun[runId];
-			if (String(run.status) !== "done" || items === undefined) {
-				return { runId, state: "no-result", ...goldenPart };
-			}
-			const presentItem = items.find((item) => match(target, item));
-			if (presentItem) {
-				const fieldScores = derived
-					? Object.fromEntries(
-							derived
-								.fieldScores(target, presentItem)
-								.map((entry) => [entry.field, entry.score]),
-						)
-					: undefined;
+				}
+				if (best && (!nearest || best.score > nearest.score)) {
+					nearest = { score: best.score, fieldScores: best.fieldScores };
+				}
 				return {
 					runId,
-					state: "present",
-					item: presentItem,
-					...(fieldScores ? { fieldScores } : {}),
+					state: "absent",
+					...(best ? { best } : {}),
 					...goldenPart,
 				};
-			}
-			let best: StoredIssueCell["best"];
-			for (const candidate of items) {
-				const score = nearestKernel(target, candidate);
-				if (!best || score > best.score) {
-					const fieldScores = (
-						derived?.fieldScores(target, candidate) ?? []
-					).map((entry) => ({
-						field: entry.field,
-						score: entry.score,
-						threshold: entry.threshold,
-						rule: storedScoreRule(entry.type, entry.threshold),
-						...(entry.notApplicable ? { notApplicable: true } : {}),
-					}));
-					best = { score, item: candidate, fieldScores };
-				}
-			}
-			if (best && (!nearest || best.score > nearest.score)) {
-				nearest = { score: best.score, fieldScores: best.fieldScores };
-			}
+			});
+			const problem = nearest?.fieldScores
+				? [...nearest.fieldScores].sort((a, b) => a.score - b.score)[0]
+				: undefined;
 			return {
-				runId,
-				state: "absent",
-				...(best ? { best } : {}),
-				...goldenPart,
+				id: entryId,
+				text: itemText(target),
+				kind,
+				target,
+				present,
+				runs: doneRuns.length,
+				cells,
+				...(nearest ? { nearestScore: nearest.score } : {}),
+				problemField:
+					problem?.field ?? (nearest && !derived ? "item" : undefined),
+				threshold: problem
+					? problem.threshold
+					: nearest && !derived
+						? 1
+						: undefined,
 			};
-		});
-		const problem = nearest?.fieldScores
-			? [...nearest.fieldScores].sort((a, b) => a.score - b.score)[0]
-			: undefined;
-		return {
-			id: target.id,
-			text: itemText(target),
-			kind,
-			target,
-			present,
-			runs: doneRuns.length,
-			cells,
-			...(nearest ? { nearestScore: nearest.score } : {}),
-			problemField:
-				problem?.field ?? (nearest && !derived ? "item" : undefined),
-			threshold: problem
-				? problem.threshold
-				: nearest && !derived
-					? 1
-					: undefined,
-		};
-	});
+		},
+	);
 	// Canonical R85 issues/counts use the same embedding-aware field presence
 	// as the heat, including all-present value disagreement without nearest.
 	observer.stage?.("fields-presence");
@@ -1985,8 +2262,8 @@ export async function buildReportPayload(
 	// clusters per field over ALL reps (run-only values included), aligned by
 	// the prepared matcher's per-field gate. Rep grid = the same active-run
 	// order as the itemAnalysis cells (no-result reps carry empty items → null
-	// cells). Universe = EVERY output entity the probe itemizer emits (zone,
-	// group, any future kind) — NO hardcoded kind filter; the partition.of
+	// cells). Universe = EVERY output entity the probe itemizer emits (any
+	// declared entity kind) — NO hardcoded kind filter; the partition.of
 	// declaration governs the Partition tab, never this value universe. No
 	// golden input — by construction.
 	observer.stage?.("between-values");
@@ -2012,6 +2289,7 @@ export async function buildReportPayload(
 		itemAnalysis,
 		...(fieldsPresence ? { fieldsPresence } : {}),
 		...(betweenValues ? { betweenValues } : {}),
+		...(intraRunSplits.length > 0 ? { intraRunSplits } : {}),
 		...(superseded.size > 0
 			? { supersededRuns: Object.fromEntries(superseded) }
 			: {}),

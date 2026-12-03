@@ -29,23 +29,58 @@ export const probeInputSchema = z.object({
 
 export type ProbeInput = z.infer<typeof probeInputSchema>;
 
+function defaultItemKey(item: unknown, index: number): string {
+	if (typeof item === "string" || typeof item === "number") {
+		return String(item);
+	}
+	if (item && typeof item === "object" && !Array.isArray(item)) {
+		const record = item as Record<string, unknown>;
+		for (const key of ["id", "key", "itemId", "slug", "uuid"]) {
+			const val = record[key];
+			if (
+				(typeof val === "string" && val.length > 0) ||
+				typeof val === "number"
+			) {
+				return String(val);
+			}
+		}
+		for (const [key, val] of Object.entries(record)) {
+			if (
+				/(?:Id|_id|-id|Key|_key|-key)$/.test(key) &&
+				((typeof val === "string" && val.length > 0) || typeof val === "number")
+			) {
+				return String(val);
+			}
+		}
+	}
+	return String(index);
+}
+
 /**
  * prepareInput for plain-JSON datasets: reads ref.datasetPath, selects the
- * item array, applies the smoke limit. Returns pure workflow input.
- * Other dataset shapes are probe-domain knowledge and live with the probe
- * (its input.ts).
+ * item array, filters by ref.only when supplied, and applies the smoke limit.
+ * Returns pure workflow input.
  */
 export function prepareJsonItems<
 	TDataset = Record<string, unknown>,
 	TItem = unknown,
 >(config: {
 	select: (dataset: TDataset) => TItem[];
+	keyOf?: (item: TItem, index: number) => string;
 }): (ref: DatasetRef) => Promise<{ items: TItem[] }> {
 	return async (ref) => {
 		const dataset = JSON.parse(
 			await readFile(ref.datasetPath, "utf8"),
 		) as TDataset;
-		const selected = config.select(dataset);
+		const rawSelected = config.select(dataset);
+		const onlySet = ref.only !== undefined ? new Set(ref.only) : undefined;
+		const selected = onlySet
+			? rawSelected.filter((item, index) => {
+					const key =
+						config.keyOf?.(item, index) ?? defaultItemKey(item, index);
+					return onlySet.has(key);
+				})
+			: rawSelected;
 		return {
 			items: ref.limit === undefined ? selected : selected.slice(0, ref.limit),
 		};

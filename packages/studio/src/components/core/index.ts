@@ -63,3 +63,19 @@ export { CopyButton, UuidCopy } from "./copy";
 export { JsonViewer } from "./json-viewer";
 export { FieldStructure, type FieldStructureData } from "./field-structure";
 export { NoteCard } from "./note-card";
+export {
+	MediaValue,
+	ContentRenderer,
+	StructuredContentView,
+	resolveMediaSource,
+	parseMediaFragments,
+	buildMediaFragmentHash,
+	containsMediaBlobRef,
+	hasSchemaMedia,
+	extractTabularMediaPreview,
+	type MediaValueProps,
+	type ResolvedMediaSource,
+	type ResolveMediaOptions,
+	type ParsedMediaFragments,
+	type TabularMediaPreview,
+} from "./content-renderer";

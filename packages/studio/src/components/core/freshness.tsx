@@ -18,10 +18,10 @@ import {
 /**
  * Report freshness + reference binding + headline verdict
  * (component-architecture §1.2).
- * FreshnessStrip: минимальная report-карточка (R86):
- *   status + computed + Recompute; stale-причина отдельным блоком ниже.
- *   Reference binding живёт в Reference-карточке owning screen, не дублируется.
- * GoldenIndicator: карточка reference (filename + status + поля asOf/items).
+ * FreshnessStrip: compact report card (R86):
+ *   status + computed + Recompute; stale reason rendered as a separate block below.
+ *   Reference binding lives in the owning screen's Reference card and is not duplicated.
+ * GoldenIndicator: reference card (filename + status + asOf/items fields).
  * VerdictBanner: headline verdict in words, 5 tones, links.
  */
 import type * as React from "react";
@@ -115,7 +115,7 @@ export function FreshnessStrip({
 				)}
 			</div>
 
-			{/* stale reason — отдельный блок, не inline */}
+			{/* stale reason — separate block below, not inline */}
 			{state === "stale" &&
 				staleReasons &&
 				staleReasons.length > 0 &&

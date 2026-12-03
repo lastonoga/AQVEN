@@ -204,22 +204,31 @@ test("M3 target: golden FILE alignment — a golden item missing a compare field
 	);
 });
 
-test("M3 target: the DEFAULT adapter dropping a compare field is caught (2026-11-21 defect)", async () => {
+test("M3 target: default adapter preserves payload fields (C6) while missing golden compare field is caught", async () => {
 	const root = mkdtempSync(path.join(tmpdir(), "probe-validate-"));
-	const goldenFile = path.join(root, "golden.json");
-	writeFileSync(goldenFile, JSON.stringify([{ name: "Zone A", kind: "pool" }]));
+	const completeFile = path.join(root, "golden-complete.json");
+	writeFileSync(
+		completeFile,
+		JSON.stringify([{ name: "Zone A", kind: "pool" }]),
+	);
 	const def = healthyDef();
 	def.stability = {
 		items: () => [],
 		fields: { name: "normalized", kind: "exact" },
 		compare: { name: {}, kind: {} },
 	};
-	def.golden = { file: goldenFile }; // defaultGoldenItem keeps name/groupId/zoneId only
+	def.golden = { file: completeFile };
+	const okResult = await validateProbeDefinition(def);
+	assert.deepEqual(okResult.issues, []);
+
+	const missingFile = path.join(root, "golden-missing.json");
+	writeFileSync(missingFile, JSON.stringify([{ name: "Zone A" }]));
+	def.golden = { file: missingFile };
 	const result = await validateProbeDefinition(def);
 	assert.equal(result.issues.length, 1);
 	assert.ok(
 		result.issues[0].message.includes('has no compare field "kind"'),
-		"the adapter-lost field must surface as a golden-alignment issue",
+		"a missing compare field under the default adapter must surface as a golden-alignment issue",
 	);
 });
 
@@ -1311,4 +1320,167 @@ test("divergent-writers-check covers all 4 branches (0 writers, 1 writer, duplic
 				w.message.includes("identical (model, instructions, prompt)"),
 		),
 	);
+});
+
+test("H4 fix: partition without `of` does not require `kind`, and `discriminatorField` overrides `kind`", async () => {
+	const root = mkdtempSync(path.join(tmpdir(), "probe-validate-h4-"));
+	const goldenFile = path.join(root, "golden-h4.json");
+	writeFileSync(
+		goldenFile,
+		JSON.stringify([
+			{ label: "A", clusterId: "c1", entityType: "room" },
+			{ label: "B", clusterId: "c2", entityType: "room" },
+		]),
+	);
+
+	// 1. Homogeneous partition `{ clusterBy }` without `of` or `kind`
+	const homogeneous = defineProbe({
+		version: 1,
+		workflow: modernWorkflow(),
+		prepareInput: async () => ({ items: [] }),
+		stability: {
+			items: () => [{ label: "A", clusterId: "c1" }],
+			fields: {
+				label: exactMatcher(),
+				clusterId: exactMatcher(),
+			},
+			partition: { clusterBy: "clusterId" },
+		},
+		golden: {
+			file: goldenFile,
+			adapt: (p: { label: string; clusterId: string }) => ({
+				label: p.label,
+				clusterId: p.clusterId,
+			}),
+		},
+		evaluate: {
+			checks: [{ name: "ok", run: () => true }],
+			metrics: [{ name: "count", primary: true, run: () => 1 }],
+		},
+	});
+	const resHomog = await validateProbeDefinition(homogeneous);
+	assert.deepEqual(resHomog.issues, []);
+	assert.deepEqual(resHomog.warnings, []);
+
+	// 2. Heterogeneous partition with custom `discriminatorField`
+	const customDisc = defineProbe({
+		version: 1,
+		workflow: modernWorkflow(),
+		prepareInput: async () => ({ items: [] }),
+		stability: {
+			items: () => [{ label: "A", clusterId: "c1", entityType: "suite" }],
+			fields: {
+				label: exactMatcher(),
+				clusterId: exactMatcher(),
+				entityType: exactMatcher(),
+			},
+			partition: {
+				of: "suite",
+				discriminatorField: "entityType",
+				clusterBy: "clusterId",
+			},
+		},
+		golden: {
+			file: goldenFile,
+			adapt: (p: { label: string; clusterId: string; entityType: string }) => p,
+		},
+		evaluate: {
+			checks: [{ name: "ok", run: () => true }],
+			metrics: [{ name: "count", primary: true, run: () => 1 }],
+		},
+	});
+	const resDisc = await validateProbeDefinition(customDisc);
+	assert.deepEqual(resDisc.issues, []);
+	assert.ok(
+		resDisc.warnings.some(
+			(w) =>
+				w.code === "golden-alignment" &&
+				w.message.includes(
+					'no golden item has entityType "suite" required by stability.partition.of',
+				),
+		),
+	);
+});
+
+test("H5 & ambiguous-primary-metric: non-ASCII/malformed {{var}} placeholders and multi-number primary metric warning", async () => {
+	const wf = modernWorkflow({
+		inferences: {
+			unicodeOk: {
+				agent: baseAgent,
+				input: z.object({ имя: z.string() }),
+				prompt: {
+					template: "Проверь {{имя}} и {{допПоле}}",
+					vars: { допПоле: () => "ok" },
+				},
+				output: z.object({ ok: z.boolean() }).strict(),
+			},
+			unicodeMissing: {
+				agent: baseAgent,
+				input: z.object({ x: z.string() }),
+				prompt: {
+					template: "Используй {{x}} и {{неизвестнаяПеременная}}",
+				},
+				output: z.object({ ok: z.boolean() }).strict(),
+			},
+		},
+		build: (deps, { chain }) =>
+			chain.andThen({
+				id: "step",
+				execute: async () => {
+					void deps.unicodeOk;
+					void deps.unicodeMissing;
+					return { items: [] };
+				},
+			}),
+	});
+	const def = defineProbe({
+		version: 1,
+		workflow: wf,
+		prepareInput: async () => ({ items: [] }),
+		evaluate: {
+			checks: [{ name: "ok", run: () => true }],
+			metrics: [
+				{
+					name: "ambiguousCounts",
+					primary: true,
+					run: ({ result }) => ({
+						kept: (result as { items: unknown[] }).items.length,
+						dropped: 0,
+					}),
+				},
+			],
+		},
+	});
+
+	const res = await validateProbeDefinition(def);
+	assert.equal(res.issues.length, 1);
+	assert.equal(res.issues[0]?.code, "prompt-missing-var");
+	assert.ok(res.issues[0]?.message.includes("неизвестнаяПеременная"));
+	assert.ok(
+		res.warnings.some(
+			(w) =>
+				w.code === "ambiguous-primary-metric" &&
+				w.message.includes("kept, dropped"),
+		),
+	);
+
+	// Setting headlineKey clears ambiguous-primary-metric
+	const resolvedDef = defineProbe({
+		version: 1,
+		workflow: modernWorkflow(),
+		prepareInput: async () => ({ items: [] }),
+		evaluate: {
+			checks: [{ name: "ok", run: () => true }],
+			metrics: [
+				{
+					name: "countsWithKey",
+					primary: true,
+					headlineKey: "kept",
+					run: () => ({ kept: 5, dropped: 2 }),
+				},
+			],
+		},
+	});
+	const resClean = await validateProbeDefinition(resolvedDef);
+	assert.deepEqual(resClean.warnings, []);
 });

@@ -26,16 +26,25 @@ import {
 	type MatchRule,
 	type RunOutcome,
 	type StabilityItem,
+	computeBetweenValueClusters,
+	computeGoldenStability,
 	computeStability,
 	cosineKernel,
+	defaultGoldenItem,
 	deriveFromCompare,
 	exactKernel,
+	fieldInCompareUniverse,
+	fieldScoreEntryPasses,
+	goldenAlignmentIssues,
 	itemText,
+	loadGoldenItems,
 	matchFeatures,
 	normalizeText,
 	normalizedKernel,
 	prepareCompareMatcher,
 	prepareKernel,
+	projectFieldComparisonDeclaration,
+	resolveFieldRule,
 	toStabilityItem,
 } from "./stability";
 
@@ -785,33 +794,45 @@ test("loadGoldenItems reads case-based golden files through the probe adapter", 
 	}
 });
 
-test("defaultGoldenItem: singular sourceId feeds the evidence set gate", async () => {
+test("defaultGoldenItem is pure structural passthrough and explicit adapt maps custom golden schemas", async () => {
 	const { defaultGoldenItem, prepareCompareMatcher } = await import(
 		"./stability"
 	);
-	const fields = defaultGoldenItem(
-		{
-			serviceId: "svc-1",
-			sourceId: "page:diag",
-			canonicalName: "Выдача спортивного инвентаря",
-		},
-		"svc-1",
-	);
-	// Дефект 2026-11-21 (Б): поле файла — sourceId (строка), адаптер ждал
-	// sourceIds (массив) → evidence пропадал, set-гейт обнулял матчинг.
+	assert.deepEqual(defaultGoldenItem("raw-scalar", "k0"), {
+		value: "raw-scalar",
+	});
+	assert.deepEqual(defaultGoldenItem({}, "empty-key"), {
+		value: "empty-key",
+	});
+	assert.deepEqual(defaultGoldenItem(null, "null-key"), {
+		value: "null-key",
+	});
+	const rawRecord = {
+		serviceId: "svc-1",
+		sourceId: "page:diag",
+		label: "Выдача спортивного инвентаря",
+	};
+	assert.deepEqual(defaultGoldenItem(rawRecord, "svc-1"), rawRecord);
+
+	const adapt = (
+		payload: Record<string, unknown>,
+	): Record<string, unknown> => ({
+		name: String(payload.name ?? payload.label),
+		evidence: Array.isArray(payload.sources)
+			? payload.sources.map(String)
+			: typeof payload.sourceId === "string"
+				? [payload.sourceId]
+				: [],
+	});
+	const fields = adapt(rawRecord);
 	assert.equal("id" in fields, false, "golden adapter returns bare fields");
 	assert.equal("fields" in fields, false);
 	assert.deepEqual(fields.evidence, ["page:diag"]);
 	assert.equal(fields.name, "Выдача спортивного инвентаря");
-	// Массивная форма тоже живёт.
-	const plural = defaultGoldenItem(
-		{ name: "Зона", sourceIds: ["page:a", "page:b"] },
-		"k",
-	);
+	const plural = adapt({ name: "Зона", sources: ["page:a", "page:b"] });
 	assert.deepEqual(plural.evidence, ["page:a", "page:b"]);
 	const compare = { name: "embedding" as const, evidence: "set" as const };
 	const item = toStabilityItem(fields, { fields: compare }, "golden");
-	// End-to-end: golden с evidence проходит derived-гейты (embedding + set).
 	const embedder = async (texts: string[]): Promise<number[][]> =>
 		texts.map((text) => (text.includes("инвентар") ? [1, 0] : [0, 1]));
 	const runItem: StabilityItem = {
@@ -841,7 +862,10 @@ test("computeGoldenStability honors the probe's derived match (paraphrase counts
 	const compare = { name: "embedding" as const, evidence: "set" as const };
 	const golden = [
 		defaultGoldenItem(
-			{ sourceId: "page:diag", canonicalName: "Выдача спортивного инвентаря" },
+			{
+				evidence: ["page:diag"],
+				name: "Выдача спортивного инвентаря",
+			},
 			"svc-1",
 		),
 	].map((fields) =>
@@ -1286,4 +1310,251 @@ test("similarityMatrix records 0-similarity observations in fieldStability inste
 		(report.fieldStability ?? []).map((f) => [f.field, f.mean]),
 	);
 	assert.deepEqual(byField, { name: 0, groupId: 0 });
+});
+
+test("C3: notApplicable pairs never dilute fieldStability.mean or fake 100% fieldPresence", () => {
+	const optionalField = withNullish("skip", exactMatcher<string>());
+	const entry = {
+		field: "optionalCode",
+		type: "exact" as const,
+		threshold: 1,
+		score: 1,
+		notApplicable: true,
+	};
+	assert.equal(
+		fieldScoreEntryPasses(entry),
+		false,
+		"notApplicable entry must return false in fieldScoreEntryPasses",
+	);
+
+	// 8 items with null optionalCode + 2 items with mismatching optionalCode:
+	// applicable mean on optionalCode is 0, NOT 0.8 from 8 fake 1.0s!
+	// And in fieldPresence: only the 2 clusters with non-null optionalCode are in
+	// the denominator; in r2 where an unrelated candidate has optionalCode=null,
+	// that null candidate must NEVER satisfy presence for cluster "c1"!
+	const report = computeStability(
+		[
+			{
+				runId: "r1",
+				status: "done",
+				result: {
+					items: [
+						{ id: "null-1", optionalCode: null },
+						{ id: "null-2", optionalCode: null },
+						{ id: "real-1", optionalCode: "c1" },
+					],
+				},
+			},
+			{
+				runId: "r2",
+				status: "done",
+				result: {
+					items: [
+						{ id: "null-1", optionalCode: null },
+						{ id: "null-2", optionalCode: null },
+						{ id: "real-1", optionalCode: "c2" },
+					],
+				},
+			},
+		],
+		{
+			items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+			identity: "id",
+			fields: {
+				id: exactMatcher(),
+				optionalCode: optionalField,
+			},
+		},
+	);
+	const optMean = report.fieldStability?.find(
+		(f) => f.field === "optionalCode",
+	)?.mean;
+	assert.equal(optMean, 0, "skipped null pairs must not dilute mean with 1.0s");
+	const optPresence = report.fieldPresence?.find(
+		(f) => f.field === "optionalCode",
+	);
+	assert.ok(optPresence);
+	// Two distinct clusters have non-null optionalCode: (real-1, c1) in r1 and
+	// (real-1, c2) in r2 -> 2 clusters * 2 runs = 4 runs, each present in 1 run -> 2/4 = 0.5.
+	// Null-only clusters (null-1, null-2) are excluded from the denominator!
+	assert.equal(optPresence.runs, 4);
+	assert.equal(optPresence.present, 2);
+	assert.equal(optPresence.rate, 0.5);
+});
+
+test("C4: computeGoldenStability enforces 1-to-1 bipartite matching instead of many-to-one", () => {
+	const golden: StabilityItem[] = [
+		{
+			id: "g1",
+			text: "Building 1",
+			fields: { name: "Building 1" },
+			source: "golden",
+		},
+		{
+			id: "g2",
+			text: "Building 2",
+			fields: { name: "Building 2" },
+			source: "golden",
+		},
+	];
+	// Broad matcher where one run item ("Building") matches both golden items.
+	const broadMatch = (a: StabilityItem, b: StabilityItem) =>
+		String(a.fields.name).startsWith("Building") &&
+		String(b.fields.name).startsWith("Building");
+	const report = computeGoldenStability(
+		[
+			{
+				runId: "r1",
+				status: "done",
+				result: { items: [{ name: "Building" }] },
+			},
+		],
+		golden,
+		{
+			items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+			match: broadMatch,
+		},
+	);
+	// 1 run item can satisfy at most 1 golden item -> coverage = 0.5, allRunsRate = 0.5!
+	assert.equal(report.meanCoverage, 0.5);
+	assert.equal(report.allRunsRate, 0.5);
+	assert.deepEqual(
+		report.items.map((item) => item.present),
+		[1, 0],
+	);
+});
+
+test("C6 & M6: defaultGoldenItem is domain-agnostic, loadGoldenItems supports binding.adapt & single-array wrappers, goldenAlignmentIssues does not clip text", async () => {
+	const agnostic = defaultGoldenItem(
+		{ imagePath: "images/01.jpg", label: "interior", confidence: 0.98 },
+		"0",
+	);
+	assert.deepEqual(agnostic, {
+		imagePath: "images/01.jpg",
+		label: "interior",
+		confidence: 0.98,
+	});
+	assert.equal("groupId" in agnostic, false);
+	assert.equal("zoneId" in agnostic, false);
+
+	const directory = await mkdtemp(path.join(tmpdir(), "aqven-golden-generic-"));
+	try {
+		const file = path.join(directory, "custom-wrapper.json");
+		await writeFile(
+			file,
+			JSON.stringify({
+				version: 2,
+				observations: [
+					{ sampleId: "s-1", category: "audio" },
+					{ sampleId: "s-2", category: "video" },
+				],
+			}),
+		);
+		const rawLoaded = await loadGoldenItems({ file }, undefined, {
+			identity: "sampleId",
+		});
+		assert.equal(rawLoaded.length, 2);
+		assert.deepEqual(rawLoaded[0]?.fields, {
+			sampleId: "s-1",
+			category: "audio",
+		});
+
+		const adapted = await loadGoldenItems(
+			{
+				file,
+				adapt: (payload) => ({
+					code: (payload as { sampleId: string }).sampleId.toUpperCase(),
+				}),
+			},
+			undefined,
+			{ identity: "code" },
+		);
+		assert.equal(adapted[0]?.fields.code, "S-1");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+
+	const longLabel =
+		"A very long golden entity description exceeding sixty characters significantly [TAIL-MARKER]";
+	const issues = goldenAlignmentIssues(
+		[{ id: "long", text: longLabel, fields: { label: longLabel } }],
+		{ label: "exact", requiredField: "exact" },
+	);
+	assert.equal(issues.length, 1);
+	assert.ok(
+		issues[0]?.includes("[TAIL-MARKER]"),
+		"goldenAlignmentIssues must not silently clip itemText at 60 chars",
+	);
+});
+
+test("H3 & H4: readComparedFieldValue supports select + stableStringify, and fieldInCompareUniverse removes magic unknown heuristic", () => {
+	const specWithSelect = {
+		identity: "meta",
+		fields: {
+			meta: {
+				select: (item: Record<string, unknown>) =>
+					(item.nested as { info: Record<string, unknown> })?.info,
+				matcher: exactMatcher(),
+			},
+		},
+	};
+	const itemA = toStabilityItem(
+		{ nested: { info: { b: 2, a: 1 } } },
+		specWithSelect,
+	);
+	assert.equal(itemA.text, '{"a":1,"b":2}');
+	assert.ok(!itemA.id.includes("object"));
+
+	const derived = deriveFromCompare(specWithSelect.fields);
+	const between = computeBetweenValueClusters(
+		[{ rep: 1, items: [itemA] }],
+		derived,
+	);
+	assert.equal(between.meta?.[0]?.value, '{"a":1,"b":2}');
+
+	// fieldInCompareUniverse: "unknown" is treated as a real discriminator value,
+	// not a magic bypass, and custom discriminatorField / omitted `of` work cleanly.
+	assert.equal(
+		fieldInCompareUniverse(
+			{ partition: { of: "zone", clusterBy: "group" } },
+			"name",
+			{ kind: "unknown", name: "X" },
+		),
+		false,
+	);
+	assert.equal(
+		fieldInCompareUniverse({ partition: { clusterBy: "group" } }, "name", {
+			kind: "other",
+			name: "X",
+		}),
+		true,
+	);
+	assert.equal(
+		fieldInCompareUniverse(
+			{
+				partition: {
+					of: "service",
+					discriminatorField: "recordType",
+					clusterBy: "group",
+				},
+			},
+			"recordType",
+			{ recordType: "header", name: "X" },
+		),
+		true,
+	);
+
+	// withNullish({ nullish, threshold }) descriptor options project and resolve cleanly
+	const wrappedRule = withNullish(
+		"skip",
+		by("x", embeddingMatcher({ threshold: 0.9 })),
+	);
+	const projected = projectFieldComparisonDeclaration(wrappedRule) as {
+		type: string;
+		matcher: { factory: string; options: Record<string, unknown> };
+	};
+	assert.equal(projected.type, "factory");
+	assert.equal(projected.matcher.factory, "withNullish");
+	const resolved = resolveFieldRule(wrappedRule);
+	assert.equal(resolved.threshold, 0.9);
 });

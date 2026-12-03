@@ -419,7 +419,7 @@ const CONTROL_SNAPSHOT = {
 		datasetLabel: "dataset",
 	},
 	matchingRules: {
-		identity: "normalizeText(String(fields.name)) (first gate)",
+		identity: "join of all fields (runtime default)",
 		comparison:
 			"match = AND across all declared fields; pairwise = mean applicable-field similarity (both-missing = n/a)",
 		gates: [
@@ -432,6 +432,24 @@ const CONTROL_SNAPSHOT = {
 			},
 		],
 	},
+	probeMetrics: [
+		{
+			name: "counts",
+			evaluatedRuns: 2,
+			recordFields: {
+				numeric: [
+					{
+						key: "zones",
+						mean: 2,
+						min: 2,
+						p50: 2,
+						max: 2,
+					},
+				],
+				categorical: [],
+			},
+		},
+	],
 	repeatsPlanned: 2,
 	runs: [
 		{
@@ -498,8 +516,8 @@ const CONTROL_SNAPSHOT = {
 				state: "stable",
 				present: 2,
 				cells: [
-					{ rep: 1, value: "alpha" },
-					{ rep: 2, value: "alpha" },
+					{ rep: 1, value: "alpha", fields: { name: "alpha" } },
+					{ rep: 2, value: "alpha", fields: { name: "alpha" } },
 				],
 			},
 			{
@@ -508,7 +526,7 @@ const CONTROL_SNAPSHOT = {
 				state: "flaky",
 				present: 1,
 				cells: [
-					{ rep: 1, value: "beta" },
+					{ rep: 1, value: "beta", fields: { name: "beta" } },
 					{ rep: 2, value: null },
 				],
 			},
@@ -519,7 +537,7 @@ const CONTROL_SNAPSHOT = {
 				present: 1,
 				cells: [
 					{ rep: 1, value: null },
-					{ rep: 2, value: "gamma" },
+					{ rep: 2, value: "gamma", fields: { name: "gamma" } },
 				],
 			},
 		],

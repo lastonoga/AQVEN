@@ -65,7 +65,7 @@ html {
 	overflow-x: clip;
 }
 
-/* dense dev-tool: sentence case вместо uppercase на кнопках daisyUI */
+/* dense dev-tool: sentence case instead of uppercase on daisyUI buttons */
 .du-btn {
 	text-transform: none;
 }

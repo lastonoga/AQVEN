@@ -10,10 +10,9 @@ import {
 import { TONE_BADGE_SOFT } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Sparkline } from "@/components/viz";
-import { fmtRatio, fmtUsd } from "@/lib/format";
-import { ariWord, ratioTone } from "@/lib/tones";
+import { datasetCardOf, fmtRatio, fmtUsd } from "@/lib/format";
+import { ariWord, ratioTone, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
-import { datasetCardForLabel } from "@/mocks";
 import type { ProbeSummary } from "@aqven/shared";
 /**
  * ProbeTable — Overview/Probes probe rows (ProbeRow composition, §1.5):
@@ -27,7 +26,22 @@ import { Link } from "react-router-dom";
 export function ProbeTable({
 	probes,
 	attention,
-}: { probes: ProbeSummary[]; attention?: string | null }) {
+	coverageThresholds,
+}: {
+	probes: ProbeSummary[];
+	attention?: string | null;
+	coverageThresholds?: ReadonlyMap<string, number> | Record<string, number>;
+}) {
+	const thresholdOf = (probeId: string): number | undefined => {
+		if (!coverageThresholds) return undefined;
+		if (
+			"get" in coverageThresholds &&
+			typeof coverageThresholds.get === "function"
+		) {
+			return coverageThresholds.get(probeId);
+		}
+		return (coverageThresholds as Record<string, number>)[probeId];
+	};
 	const [search, setSearch] = useState("");
 	const [sort, setSort] = useState("regressions");
 
@@ -36,7 +50,11 @@ export function ProbeTable({
 		if (attention === "regressions") out = out.filter((p) => p.regression);
 		if (attention === "stale") out = out.filter((p) => p.stale);
 		if (attention === "error")
-			out = out.filter((p) => p.latestRun?.status === "error");
+			out = out.filter(
+				(p) =>
+					p.latestRun != null &&
+					statusMeta("run", p.latestRun.status).tone === "error",
+			);
 		if (search) {
 			const q = search.toLowerCase();
 			out = out.filter(
@@ -102,12 +120,19 @@ export function ProbeTable({
 			key: "datasets",
 			label: "Dataset(s)",
 			render: (p) => {
-				const card = p.datasets[0]
-					? datasetCardForLabel(p.datasets[0].label)
-					: null;
+				const card = p.datasets[0] ? datasetCardOf(p.datasets[0]) : null;
 				return (
 					<span className="text-xs">
-						{card?.name ?? "—"}
+						{card?.ref ? (
+							<Link
+								to={`/datasets/${encodeURIComponent(card.ref)}`}
+								className="text-accent underline-offset-3 hover:underline"
+							>
+								{card.name}
+							</Link>
+						) : (
+							(card?.name ?? "—")
+						)}
 						{card?.source && (
 							<span className="block text-[10px] text-muted-foreground">
 								{card.source}
@@ -116,9 +141,7 @@ export function ProbeTable({
 						{p.datasets.length > 1 && (
 							<span
 								className="ml-1 text-muted-foreground"
-								title={p.datasets
-									.map((d) => datasetCardForLabel(d.label).name)
-									.join(", ")}
+								title={p.datasets.map((d) => datasetCardOf(d).name).join(", ")}
 							>
 								+{p.datasets.length - 1}
 							</span>
@@ -155,7 +178,10 @@ export function ProbeTable({
 								className={cn(
 									"h-5 px-2 text-xs tabular-nums",
 									TONE_BADGE_SOFT[
-										ratioTone(p.coverage.matched / p.coverage.total)
+										ratioTone(
+											p.coverage.matched / p.coverage.total,
+											thresholdOf(p.id),
+										)
 									],
 								)}
 							>

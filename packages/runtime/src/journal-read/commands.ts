@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -123,6 +124,38 @@ const DEFAULT_LIST_LIMIT = 50;
 const DEFAULT_DETAIL_LIMIT = 100;
 const MAX_LIMIT = 1000;
 
+export const PROBE_DIR_CANDIDATES = [
+	"probes",
+	"packages/boilerplate/template/probes",
+	"src/probes",
+	"example/probes",
+] as const;
+
+export function resolveProbesDir(
+	explicit?: string,
+	cwd: string = process.cwd(),
+): string {
+	const envOrExplicit = explicit ?? process.env.PROBE_DIR;
+	if (envOrExplicit) {
+		const dir = path.resolve(cwd, envOrExplicit);
+		if (!existsSync(dir)) {
+			throw new JournalCliError(
+				"not_found",
+				`PROBE_DIR "${dir}" does not exist. Set PROBE_DIR to a readable probes directory.`,
+			);
+		}
+		return dir;
+	}
+	for (const candidate of PROBE_DIR_CANDIDATES) {
+		const dir = path.resolve(cwd, candidate);
+		if (existsSync(dir)) return dir;
+	}
+	throw new JournalCliError(
+		"not_found",
+		`No probe directory found (tried: ${PROBE_DIR_CANDIDATES.join(", ")}). Set PROBE_DIR explicitly.`,
+	);
+}
+
 export async function executeJournalCommand(
 	command: JournalCommand,
 	parsed: JournalCommandArgs,
@@ -136,7 +169,7 @@ export async function executeJournalCommand(
 		case "runs":
 			return runsCommand(parsed, options.dbUrl, io);
 		case "run":
-			return runReadCommand(parsed, options.dbUrl, io);
+			return runReadCommand(parsed, options.dbUrl, io, options.cwd);
 		case "attempt":
 			return attemptCommand(parsed, options.dbUrl, io);
 		case "artifact":
@@ -144,7 +177,7 @@ export async function executeJournalCommand(
 		case "matrices":
 			return matricesCommand(parsed, options.dbUrl, io);
 		case "matrix":
-			return matrixCommand(parsed, options.dbUrl, io);
+			return matrixCommand(parsed, options.dbUrl, io, options.cwd);
 		case "golden-list":
 			return goldenListCommand(parsed, options.dbUrl, io);
 		case "golden-show":
@@ -184,6 +217,7 @@ async function runsCommand(
 	io: Io,
 ): Promise<number> {
 	const limit = readLimit(parsed, DEFAULT_LIST_LIMIT);
+	const offset = readOffset(parsed);
 	await withReadDb(dbUrl, async (client) => {
 		const matrixFlag = optionalValue(parsed, "--matrix");
 		if (parsed.matrixId !== undefined && matrixFlag !== undefined) {
@@ -213,6 +247,7 @@ async function runsCommand(
 				since: sinceFilter(parsed),
 			},
 			limit,
+			offset,
 		);
 		if (isJson(parsed)) {
 			io.log(JSON.stringify(envelope(result.items, result.page), null, 2));
@@ -240,6 +275,7 @@ async function runReadCommand(
 	parsed: JournalCommandArgs,
 	dbUrl: string | undefined,
 	io: Io,
+	cwd?: string,
 ): Promise<number> {
 	const id = parsed.positionals[0];
 	if (!id) throw invalidArgument("run <id> requires a run id or unique prefix");
@@ -247,16 +283,18 @@ async function runReadCommand(
 		throw invalidArgument("--recompute requires --golden");
 	}
 	const limit = readLimit(parsed, DEFAULT_DETAIL_LIMIT);
+	const offset = readOffset(parsed);
 	await withReadDb(dbUrl, async (client) => {
 		const run = await getRun(client, id);
 		const runId = run.runId;
 		if (parsed.flags.has("--steps")) {
-			run.steps = await listSteps(client, runId, limit);
+			run.steps = await listSteps(client, runId, limit, offset);
 		}
 		if (parsed.flags.has("--trace")) {
 			const traceLimit = parsed.flags.has("--limit") ? limit : 500;
 			run.trace = await getRunTrace(client, runId, {
 				stepLimit: traceLimit,
+				stepOffset: offset,
 			});
 		}
 		if (parsed.flags.has("--attempts")) {
@@ -269,19 +307,20 @@ async function runReadCommand(
 					stage: optionalValue(parsed, "--stage"),
 				},
 				limit,
+				offset,
 			);
 		}
 		if (parsed.flags.has("--checks")) {
-			run.checks = await listChecks(client, runId, limit);
+			run.checks = await listChecks(client, runId, limit, offset);
 		}
 		if (parsed.flags.has("--metrics")) {
-			run.metrics = await listMetrics(client, runId, limit);
+			run.metrics = await listMetrics(client, runId, limit, offset);
 		}
 		if (parsed.flags.has("--notes")) {
-			run.notes = await listNotes(client, runId, limit);
+			run.notes = await listNotes(client, runId, limit, offset);
 		}
 		if (parsed.flags.has("--artifacts")) {
-			run.artifacts = await listArtifacts(client, runId, limit);
+			run.artifacts = await listArtifacts(client, runId, limit, offset);
 		}
 		if (parsed.flags.has("--events")) {
 			run.events = await listEvents(
@@ -289,6 +328,7 @@ async function runReadCommand(
 				runId,
 				stringFilter(parsed, "--event-type"),
 				limit,
+				offset,
 			);
 		}
 		if (parsed.flags.has("--golden")) {
@@ -297,10 +337,16 @@ async function runReadCommand(
 			// write path, mirroring `aqven stability recompute <matrix>`.
 			const recompute = parsed.flags.has("--recompute");
 			try {
+				const probesDir = resolveProbesDir(undefined, cwd);
 				const [discovered, config] = await Promise.all([
-					discoverProbes(path.resolve(process.env.PROBE_DIR ?? "src/probes")),
-					loadAqvenConfig(process.env.PROBE_DIR),
+					discoverProbes(probesDir),
+					loadAqvenConfig(probesDir),
 				]);
+				const probeDef = discovered.probes.get(run.probeId)?.definition;
+				const embedder = projectEmbedderOf(
+					config,
+					probeDef?.stability?.embedder,
+				);
 				const recomputeCommand = `aqven run ${runId} --golden --recompute`;
 				if (recompute) {
 					const writer = await createPlatformJournalWriteDb(dbUrl);
@@ -310,7 +356,7 @@ async function runReadCommand(
 							runId,
 							probeId: run.probeId,
 							probes: discovered.probes,
-							embedder: projectEmbedderOf(config),
+							embedder,
 							recompute: true,
 						});
 						run.golden =
@@ -331,7 +377,7 @@ async function runReadCommand(
 						runId,
 						probeId: run.probeId,
 						probes: discovered.probes,
-						embedder: projectEmbedderOf(config),
+						embedder,
 					});
 					run.golden =
 						report.state === "unavailable"
@@ -855,11 +901,13 @@ async function matricesCommand(
 	io: Io,
 ): Promise<number> {
 	const limit = readLimit(parsed, DEFAULT_LIST_LIMIT);
+	const offset = readOffset(parsed);
 	await withReadDb(dbUrl, async (client) => {
 		const result = await listMatrices(
 			client,
 			optionalValue(parsed, "--probe"),
 			limit,
+			offset,
 		);
 		if (isJson(parsed)) {
 			io.log(JSON.stringify(envelope(result.items, result.page), null, 2));
@@ -879,10 +927,14 @@ async function matrixCommand(
 	parsed: JournalCommandArgs,
 	dbUrl: string | undefined,
 	io: Io,
+	cwd?: string,
 ): Promise<number> {
 	const id = parsed.positionals[0];
 	if (!id) throw invalidArgument("matrix <id> requires an id or unique prefix");
 	const limit = readLimit(parsed, DEFAULT_DETAIL_LIMIT);
+	const offset = readOffset(parsed);
+	const explicitSlice =
+		parsed.flags.has("--limit") || parsed.flags.has("--offset");
 	await withReadDb(dbUrl, async (client) => {
 		const matrixId = await resolveJournalId(client, "matrix", id);
 		const summary = await getMatrixSummary(client, matrixId);
@@ -907,9 +959,10 @@ async function matrixCommand(
 					"No runs remain for this matrix; showing the saved report without a current fingerprint";
 			} else {
 				try {
+					const probesDir = resolveProbesDir(undefined, cwd);
 					const [discovered, config] = await Promise.all([
-						discoverProbes(path.resolve(process.env.PROBE_DIR ?? "src/probes")),
-						loadAqvenConfig(process.env.PROBE_DIR),
+						discoverProbes(probesDir),
+						loadAqvenConfig(probesDir),
 					]);
 					const stored = await readStabilityReport(matrixId, {
 						client,
@@ -931,10 +984,23 @@ async function matrixCommand(
 				detail.report = payload.report;
 				detail.goldenReport = payload.goldenReport ?? null;
 			}
-			if (parsed.flags.has("--items")) detail.items = payload.itemAnalysis;
+			if (parsed.flags.has("--items")) {
+				if (Array.isArray(payload.itemAnalysis) && explicitSlice) {
+					const sliced = payload.itemAnalysis.slice(offset, offset + limit);
+					detail.items = sliced;
+					detail.itemsPage = {
+						limit,
+						...(offset > 0 ? { offset } : {}),
+						returned: sliced.length,
+						hasMore: offset + sliced.length < payload.itemAnalysis.length,
+					};
+				} else {
+					detail.items = payload.itemAnalysis;
+				}
+			}
 		}
 		if (parsed.flags.has("--runs")) {
-			detail.runs = await listRuns(client, { matrix: matrixId }, limit);
+			detail.runs = await listRuns(client, { matrix: matrixId }, limit, offset);
 		}
 		if (isJson(parsed)) io.log(JSON.stringify(envelope(detail), null, 2));
 		else printMatrix(detail, io);
@@ -1134,6 +1200,16 @@ function readLimit(parsed: JournalCommandArgs, fallback: number): number {
 	const value = Number(raw);
 	if (!Number.isInteger(value) || value < 1 || value > MAX_LIMIT) {
 		throw invalidArgument(`--limit must be an integer 1..${MAX_LIMIT}`);
+	}
+	return value;
+}
+
+function readOffset(parsed: JournalCommandArgs): number {
+	const raw = parsed.flags.get("--offset");
+	if (raw === undefined) return 0;
+	const value = Number(raw);
+	if (!Number.isInteger(value) || value < 0) {
+		throw invalidArgument("--offset must be a non-negative integer");
 	}
 	return value;
 }

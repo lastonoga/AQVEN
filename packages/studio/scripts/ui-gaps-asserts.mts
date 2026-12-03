@@ -24,27 +24,29 @@ const ok = (cond: boolean, msg: string) => {
 
 /* ---- R75: probe validation scenario (marked reconstruction) ---- */
 const validation = probeDetailScenario(PROBE_ID, "validation");
-ok(validation != null, "validation scenario resolves");
-const v = validation!.validation;
-ok(v != null, "validation scenario carries the validation field");
-ok(v!.issues.length === 3, "3 issues (content-hash / inference / golden)");
-ok(v!.warnings.length === 1, "1 warning");
+assert.ok(validation != null, "validation scenario resolves");
+checks++;
+const v = validation.validation;
+assert.ok(v != null, "validation scenario carries the validation field");
+checks++;
+ok(v.issues.length === 3, "3 issues (content-hash / inference / golden)");
+ok(v.warnings.length === 1, "1 warning");
 ok(
-	v!.issues.every((i) => i.code && i.message && i.path && i.section),
+	v.issues.every((i) => i.code && i.message && i.path && i.section),
 	"every issue is data-first: code + message + path + section",
 );
 ok(
-	v!.issues.some((i) => i.section === "golden"),
+	v.issues.some((i) => i.section === "golden"),
 	"golden-alignment routes to the Review tab",
 );
 ok(
-	v!.issues.some((i) => i.code === "content-hash-coverage"),
+	v.issues.some((i) => i.code === "content-hash-coverage"),
 	"content-hash coverage issue present",
 );
 
 /* M2 mutant: issues dropped → the strip would render nothing for a broken
  * probe (the exact fault the UI line must catch). */
-const m2 = { ...v!, issues: [] };
+const m2 = { ...v, issues: [] };
 let m2Red = false;
 try {
 	assert.ok(m2.issues.length === 3, "M2: issues must survive");
@@ -56,9 +58,10 @@ ok(m2Red, "M2 mutant kills the issues-count assert");
 /* M3 mutant: healthy scenarios must NOT carry validation. */
 for (const scenario of ["done-fresh", "running", "error", "no-runs"] as const) {
 	const p = probeDetailScenario(PROBE_ID, scenario);
-	ok(p != null, `probe scenario ${scenario} resolves`);
+	assert.ok(p != null, `probe scenario ${scenario} resolves`);
+	checks++;
 	ok(
-		!("validation" in p!),
+		!("validation" in p),
 		`M3: healthy probe scenario ${scenario} carries NO validation key`,
 	);
 }
@@ -70,9 +73,10 @@ ok(
 	"error scenario: resume available (terminal durable, marked reconstruction)",
 );
 const failedStep = errorRun.steps.find((s) => s.id === "group");
-ok(failedStep != null, "error scenario has the failed group step");
+assert.ok(failedStep != null, "error scenario has the failed group step");
+checks++;
 ok(
-	failedStep!.replayDisabledReason === undefined,
+	failedStep.replayDisabledReason === undefined,
 	"failed top-level step is replayable (no disabled reason)",
 );
 const siblings = errorRun.steps.filter((s) => s.id !== "group");

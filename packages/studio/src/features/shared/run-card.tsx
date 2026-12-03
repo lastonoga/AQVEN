@@ -6,17 +6,16 @@ import {
 	StateBlock,
 	StatusBadge,
 } from "@/components/core";
-import { LegendRow } from "@/components/core";
 import { Button } from "@/components/ui/button";
-import { PRESENCE_LEGEND_ITEMS, PresenceStrip } from "@/components/viz";
+import { useRun } from "@/lib/api";
 import {
+	datasetCardOf,
 	fmtDateTime,
 	fmtDuration,
 	fmtNumber,
 	fmtRatio,
 	fmtUsd,
 } from "@/lib/format";
-import { datasetCardForLabel, useRun } from "@/mocks";
 import type { RunSummary } from "@aqven/shared";
 import { ArrowRight, FileText } from "lucide-react";
 /**
@@ -35,14 +34,17 @@ export function MatrixGroupTag({ matrixId }: { matrixId: string | null }) {
 			<span className="text-[11px] text-muted-foreground">not in a matrix</span>
 		);
 	}
+	const displayId =
+		matrixId.length > 22 ? `${matrixId.slice(0, 22)}…` : matrixId;
 	return (
 		<Link
 			to={`/matrix/${encodeURIComponent(matrixId)}`}
+			title={matrixId}
 			className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-accent underline-offset-3 hover:underline"
 		>
 			matrix group
 			<span className="font-mono text-[10px] text-secondary-foreground">
-				{matrixId.slice(0, 22)}…
+				{displayId}
 			</span>
 			<ArrowRight aria-hidden className="size-3" />
 		</Link>
@@ -82,9 +84,7 @@ export function RunCard({
 					{run.shortId}
 				</Link>
 				<StatusBadge domain="run" value={run.status} size="xs" />
-				<span className="rounded border border-border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-secondary-foreground">
-					{run.kind}
-				</span>
+				<StatusBadge domain="runKind" value={run.kind} size="xs" soft />
 				<Link
 					to={`/probes/${run.probeId}`}
 					className="text-xs text-secondary-foreground underline-offset-3 hover:text-foreground hover:underline"
@@ -137,7 +137,13 @@ export function RunCardDrawer({
 }) {
 	const run = useRun(runId ?? "");
 	const detail = run.data;
-	const dsCard = detail ? datasetCardForLabel(detail.datasetLabel) : null;
+	const dsCard = detail
+		? datasetCardOf({
+				ref: detail.datasetRef,
+				label: detail.datasetLabel,
+				note: detail.datasetNote,
+			})
+		: null;
 	return (
 		<Drawer
 			open={open}
@@ -151,6 +157,7 @@ export function RunCardDrawer({
 				<>
 					<div className="flex flex-wrap items-center gap-2">
 						<StatusBadge domain="run" value={detail.status} />
+						<StatusBadge domain="runKind" value={detail.kind} size="xs" soft />
 						<KeyValue>
 							Probe:{" "}
 							<b className="font-mono text-foreground">{detail.probeId}</b>
@@ -162,10 +169,26 @@ export function RunCardDrawer({
 					</div>
 					<div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
 						<KeyValue>
-							Kind: <b className="text-foreground">{detail.kind}</b>
+							Kind:{" "}
+							<StatusBadge
+								domain="runKind"
+								value={detail.kind}
+								size="xs"
+								soft
+							/>
 						</KeyValue>
 						<KeyValue>
-							Dataset: <b className="text-foreground">{dsCard?.name}</b>
+							Dataset:{" "}
+							{dsCard?.ref ? (
+								<Link
+									to={`/datasets/${encodeURIComponent(dsCard.ref)}`}
+									className="font-semibold text-accent underline-offset-3 hover:underline"
+								>
+									{dsCard.name}
+								</Link>
+							) : (
+								<b className="text-foreground">{dsCard?.name}</b>
+							)}
 							{dsCard?.source && (
 								<span className="block text-[10px] text-muted-foreground">
 									{dsCard.source}
@@ -216,7 +239,7 @@ export function RunCardDrawer({
 							</KeyValue>
 							{detail.goldenReport && (
 								<KeyValue>
-									Grouping ARI:{" "}
+									Cluster ARI:{" "}
 									<b className="text-foreground tabular-nums">
 										{detail.goldenReport.partition?.ari ?? "—"}
 									</b>
@@ -224,16 +247,14 @@ export function RunCardDrawer({
 							)}
 						</div>
 					)}
-					{detail.notes
-						.filter((n) => n.kind === "human")
-						.map((n) => (
-							<NoteCard
-								key={n.at}
-								kind={n.kind}
-								text={n.text}
-								meta={fmtDateTime(n.at)}
-							/>
-						))}
+					{detail.notes.map((n, idx) => (
+						<NoteCard
+							key={`${n.at}-${idx}`}
+							kind={n.kind}
+							text={n.text}
+							meta={fmtDateTime(n.at)}
+						/>
+					))}
 					{detail.steps.length > 0 && (
 						<div>
 							<div className="mb-1.5 text-xs font-medium">
@@ -245,22 +266,10 @@ export function RunCardDrawer({
 										<span className="w-28 truncate font-mono text-[11px]">
 											{s.id}
 										</span>
-										<PresenceStrip
-											states={[
-												s.status === "success"
-													? "present"
-													: s.status === "error"
-														? "error"
-														: s.status === "running"
-															? "running"
-															: "no-result",
-											]}
-											labels={[s.id]}
-										/>
+										<StatusBadge domain="step" value={s.status} size="xs" />
 									</div>
 								))}
 							</div>
-							<LegendRow className="mt-2" items={PRESENCE_LEGEND_ITEMS} />
 						</div>
 					)}
 					{detail.files.length > 0 && (

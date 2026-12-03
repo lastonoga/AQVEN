@@ -8,25 +8,42 @@
  * versions/items — the studio renders the journal-set section only for set
  * bindings. Full access, no caps (owner rule 2026-11-23).
  */
-import {
-	GOLDEN_SET_STATUSES,
-	type GoldenSetStatus,
-	VERDICTS,
-	type Verdict,
-	isOneOf,
-} from "@aqven/db";
 import type { GoldenSetItem, GoldenSetVersion } from "@aqven/shared";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
+import { toStabilityItem } from "../stability";
 import { type ApiContext, probeOf } from "./context";
+import { discriminatorFieldOf, displayOfItem } from "./journal";
 
 export interface GoldenSetView {
 	versions: GoldenSetVersion[];
 	items: GoldenSetItem[];
 }
 
-/** Item display text: item_key + the payload's label when present (same
- *  derivation as the studio fixture — UI is the source of truth). */
-function itemText(itemKey: string, payload: unknown): string {
+/** Item display text: uses the probe's golden adapter when available; otherwise
+ *  item_key + the payload's label when present. */
+function itemText(
+	itemKey: string,
+	payload: unknown,
+	definition: ReturnType<typeof probeOf>,
+): string {
+	const adapter =
+		definition?.golden?.adapt ?? definition?.golden?.stabilityItemAdapter;
+	if (adapter) {
+		try {
+			const adapted = adapter(payload, itemKey);
+			if (adapted && typeof adapted === "object" && !Array.isArray(adapted)) {
+				const spec = definition?.stability;
+				const item = toStabilityItem(adapted, spec, "golden");
+				const identityFields =
+					typeof spec?.identity === "string" ? [spec.identity] : undefined;
+				const discriminatorField = discriminatorFieldOf(spec);
+				const display = displayOfItem(item, identityFields, discriminatorField);
+				return display === itemKey ? itemKey : `${itemKey}: ${display}`;
+			}
+		} catch {
+			/* fall back to raw payload display */
+		}
+	}
 	const p = (payload ?? {}) as {
 		label?: unknown;
 		output?: { label?: unknown };
@@ -73,12 +90,9 @@ export async function goldenSetOf(
 				args: [String(set.golden_id)],
 			})
 		).rows[0];
-		const status = String(set.status);
 		versions.push({
 			version: Number(set.version),
-			status: (isOneOf(GOLDEN_SET_STATUSES, status)
-				? status
-				: "draft") as GoldenSetStatus,
+			status: String(set.status),
 			itemsCount: Number(count?.n ?? 0),
 		});
 	}
@@ -103,8 +117,8 @@ export async function goldenSetOf(
 		);
 		const verdict = row.verdict == null ? "" : String(row.verdict);
 		return {
-			text: itemText(itemKey, payload),
-			verdict: isOneOf(VERDICTS, verdict) ? (verdict as Verdict) : "unreviewed",
+			text: itemText(itemKey, payload, definition),
+			verdict: verdict.length > 0 ? verdict : "unreviewed",
 			rationale: row.rationale == null ? "" : String(row.rationale),
 			sourceRunId: row.run_id == null ? "" : String(row.run_id),
 		};

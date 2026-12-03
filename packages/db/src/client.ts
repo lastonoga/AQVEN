@@ -31,7 +31,7 @@ export async function createPlatformDb(
 	await client.execute("PRAGMA foreign_keys = ON");
 	// Two concurrent runs are two writers in one file: without busy_timeout
 	// the second fails with SQLITE_BUSY instead of waiting its turn
-	// (incident 2026-11-20: parallel images-full + service-smoke).
+	// (incident 2026-11-20: parallel full + smoke runs).
 	await client.execute("PRAGMA busy_timeout = 30000");
 	await client.executeMultiple(PLATFORM_DDL);
 	await migrateVerdictsCandidateColumn(client);

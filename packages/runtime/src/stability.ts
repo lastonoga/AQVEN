@@ -2,15 +2,13 @@
  * Stability computation — shared by the stabilize CLI and the matrix page
  * (docs/stability-run.md). Three layers: infra / structural / semantic.
  *
- * Comparison is PLUGGABLE (owner 2026-11-20: «каждая ниша — свои задачи и
- * понятия сверки; фразы могут быть перефразированы при одном смысле —
- * embedding»): the probe declares how to extract comparable items from its
- * result and which similarity kernel to use. Kernels provided by the
+ * Comparison is pluggable: the probe declares how to extract comparable items
+ * from its result and which similarity kernel to use. Kernels provided by the
  * library: exact, normalized text (NFKC), embedding-cosine (project supplies
- * the embedder via aqven.config), evidence-set Jaccard. A project may also
- * pass its own kernel function — U-statistics works over any symmetric
- * kernel k(a,b) ∈ [0,1] (arXiv 2605.10516).
+ * the embedder via aqven.config), set Jaccard. A project may also pass its own
+ * kernel function — U-statistics works over any symmetric kernel k(a,b) ∈ [0,1].
  */
+import { stableStringify } from "@aqven/core";
 import {
 	type AnyFieldExtractor,
 	type AnyFieldMatcher,
@@ -34,6 +32,7 @@ import {
 	hasDeferredMatcher,
 	identifierStemExtractor,
 	identifiersExtractor,
+	maxWeightBipartiteMatch,
 	normalizeText,
 	normalizedMatcher,
 	numbersExtractor,
@@ -46,30 +45,25 @@ import { computePartitionReport } from "./partition";
 import type { PartitionReport, StabilityPartitionSpec } from "./partition";
 
 /**
- * Тип сравнения поля (owner 2026-11-20: «поля по типам, match/kernel
- * выводятся сами, метрики генерятся»). Или КАСТОМНАЯ функция скорера
- * (a, b) → [0..1] — «закинуть можно что угодно»: она получает оба айтема
- * целиком (любые поля/логика), для match порог ≥ 0.5, в kernel идёт само
- * значение.
+ * Field comparison kind or custom scorer function `(a, b) => [0..1]`.
+ * Custom functions receive both items in full, default to threshold >= 0.5 for
+ * match, and contribute their raw score to the pairwise kernel.
  */
 export type FieldComparisonKind = "exact" | "normalized" | "embedding" | "set";
 
 export type FieldComparisonFn = (a: StabilityItem, b: StabilityItem) => number;
 
 /**
- * Встроенные extractor'ы признаков (owner 2026-11-24: feature-based
- * matching — generic, «чтобы настраивать по-разному для любых задач»).
- * Канон: Fellegi–Sunter per-attribute comparators — поле раскладывается на
- * признаки, каждый со своим правилом; числовые дискриминаторы — ВЕТО-уровень
- * (AND-гейт), не аддитивный признак (numeric blindness эмбеддеров
- * системный: «Корпус № 1»~«№ 2» = 0.970 при пороге 0.85).
- * - "numbers"/"stem": числовые и буквенно-числовые токены / значение без них;
- * - "identifiers": generic Unicode siblings-маркеры — numbers, одиночные буквы
- *   любого алфавита и римские номера, канонизированные к числам («IV» → 4);
- * - "identifierStem": значение без generic identifiers;
- * - "tokens": множество слов normalizeText-формы.
- * Языковые ординалы и доменные словари сюда НЕ добавляются: probe объявляет их
- * через custom extractor-функцию и композицию с generic identifiers.
+ * Built-in generic feature extractors (Fellegi–Sunter per-attribute comparators:
+ * decompose a field into features, each with its own rule; numeric/identifier
+ * discriminators act as an AND-gate veto against embedding numeric blindness):
+ * - "numbers"/"stem": numeric and alphanumeric tokens / value without them;
+ * - "identifiers": generic Unicode sibling markers — numbers, standalone
+ *   identifier letters, and Roman numerals canonicalized to integers;
+ * - "identifierStem": value without generic identifiers;
+ * - "tokens": word set of the normalizeText form.
+ * Language- or domain-specific dictionaries belong in probe configuration via
+ * custom extractor functions composed with generic extractors.
  */
 export type FeatureExtractorName =
 	| "numbers"
@@ -103,20 +97,16 @@ export interface LegacyFieldFeatureRule {
 	threshold?: number;
 }
 
-/** Один признак составного поля: extractor + своё правило со своим порогом. */
+/** One feature of a composite field: extractor + comparison rule and threshold. */
 export type FieldFeatureRule =
 	| LegacyFieldFeatureRule
 	| FactoryFieldRule
 	| BrandedStabilityMatcher;
 
 /**
- * Составной режим сравнения поля: поле = набор признаков, match — AND-гейт
- * (все признаки обязаны пройти свои пороги — вето), score поля = min
- * признаковых. Объявляется объектной формой, согласованной с
- * FieldComparisonRule:
- *   { type: "features", features: {
- *       stem:    { extract: "stem",    rule: "embedding" },
- *       numbers: { extract: "numbers", rule: "exact" } } }
+ * Composite field comparison mode: a field is decomposed into named features,
+ * match is an AND-gate (every applicable feature must pass its threshold), and
+ * the field score is the minimum applicable feature score.
  */
 export interface FieldFeaturesRule {
 	type: "features";
@@ -129,7 +119,7 @@ export type ResolvedFieldType =
 	| FieldComparisonFn
 	| "features";
 
-/** Резолв extractor'а: built-in имя или custom fn → {name, apply}. */
+/** Resolve an extractor name or custom function into `{ name, apply }`. */
 export function resolveFeatureExtractor(extract: FeatureExtractor): {
 	name: string;
 	apply: (value: unknown) => unknown;
@@ -162,10 +152,9 @@ export function resolveFeatureExtractor(extract: FeatureExtractor): {
 }
 
 /**
- * Декларативное правило сверки поля (owner 2026-11-21: «скореры
- * настраиваются — коэффициенты, модели, per-case»): короткая форма —
- * имя механизма ("embedding"), полная — объект с явным порогом.
- * Пороги по умолчанию: embedding 0.85, set (Jaccard) 0.5, fn 0.5.
+ * Declarative field comparison rule: shorthand mechanism name ("embedding") or
+ * object form with an explicit threshold override.
+ * Mechanism defaults: embedding 0.85, set (Jaccard) 0.5, custom fn 0.5, exact/normalized 1.
  */
 export interface FieldComparisonRule {
 	type: FieldComparisonKind | FieldComparisonFn;
@@ -194,22 +183,28 @@ export type FieldComparison<Item = unknown> =
 /** Factory-first field rule alias accepted in `StabilitySpec.fields`. */
 export type MatchRule<Item = unknown> = FieldComparison<Item>;
 
-/** R84 (@418/@422): reuse the probe's existing partition declaration as the
- *  golden compare universe. No partition/custom extraction = no filtering.
- *  The kind discriminator itself always spans every kind; name/group/other
- *  measured fields include only `partition.of`. Missing/unknown kind stays
- *  visible instead of being silently discarded. */
+/** Reuse the probe's partition declaration as the golden compare universe.
+ *  No partition, custom extraction, or omitted `partition.of` = no filtering.
+ *  The configured discriminator field (`discriminatorField ?? "kind"`) spans
+ *  all discriminator values; other measured fields include only `partition.of`.
+ *  Missing/empty discriminator values stay visible rather than being dropped. */
 export function fieldInCompareUniverse(
 	spec: Pick<StabilitySpec, "partition"> | undefined,
 	field: string,
 	fields: Record<string, unknown>,
 ): boolean {
-	if (!spec?.partition || "extract" in spec.partition || field === "kind") {
+	if (
+		!spec?.partition ||
+		"extract" in spec.partition ||
+		spec.partition.of === undefined
+	) {
 		return true;
 	}
-	const kind = fields.kind;
-	if (kind == null || kind === "" || kind === "unknown") return true;
-	return kind === spec.partition.of;
+	const discriminatorField = spec.partition.discriminatorField ?? "kind";
+	if (field === discriminatorField) return true;
+	const discriminator = fields[discriminatorField];
+	if (discriminator == null || discriminator === "") return true;
+	return discriminator === spec.partition.of;
 }
 
 /** Optional compare-time threshold override. `"reference"` is accepted only as
@@ -230,16 +225,44 @@ export interface StabilityItem {
 	/** Display text derived from the identity field. NOT the embedding input —
 	 * embedding fields vectorize their own fields[field] values. */
 	text?: string;
-	/** Поля сравнения для декларативной спеки compare (name, zone, groupId…).
-	 * set-поля — массивы строк (mergedIds/evidence). */
+	/** Declared fields for stability comparison (scalars, objects, or string arrays for set rules). */
 	fields: Record<string, unknown>;
 	/**
-	 * Origin tag (best practice 2026-11-20: match ОДНА, направление — тегом):
-	 * "golden" у golden-айтемов, иначе "run" (или что проба выставит). Пробе,
-	 * которой нужна golden-строгость сверх run-vs-run, НЕ нужна вторая
-	 * функция: match(a, b) ветвится по a.source/b.source.
+	 * Origin tag: "golden" on golden items, otherwise "run" (or a probe-supplied
+	 * tag), allowing a single `match(a, b)` function to inspect `a.source` / `b.source`.
 	 */
 	source?: string;
+}
+
+/** Serialize a raw field value into a deterministic string, or null if nullish. */
+export function serializeComparedValue(raw: unknown): string | null {
+	if (raw === undefined || raw === null) return null;
+	if (typeof raw === "string") return raw;
+	if (
+		typeof raw === "number" ||
+		typeof raw === "boolean" ||
+		typeof raw === "bigint"
+	) {
+		return String(raw);
+	}
+	return stableStringify(raw);
+}
+
+/** Read a compared field value from an item, applying `runtimeRule.select` when
+ *  present and serializing non-primitives via `stableStringify` instead of
+ *  `"[object Object]"`. */
+export function readComparedFieldValue(
+	item: Pick<StabilityItem, "fields"> | null | undefined,
+	field: string,
+	runtimeRule?: { select?: (fields: unknown) => unknown },
+): string | null {
+	if (!item?.fields) return null;
+	const raw = runtimeRule?.select
+		? runtimeRule.select(item.fields)
+		: Object.hasOwn(item.fields, field)
+			? item.fields[field]
+			: undefined;
+	return serializeComparedValue(raw);
 }
 
 /** Display text of an item: explicit text → first string compare field → id. */
@@ -281,10 +304,8 @@ export interface StabilitySpec<
 	 * embedder instead of aqven.config resources.embedder. */
 	embedder?: EmbedderInput;
 	match?: (a: StabilityItem, b: StabilityItem) => boolean;
-	/** @deprecated pairwise kernel выводится из compare (среднее сходств
-	 * полей); embedding-поля автоматически используют проектный embedder —
-	 * отдельный kernel указывать не надо. Оставлено для обратной
-	 * совместимости. */
+	/** @deprecated Pairwise kernel is derived automatically from `fields` (mean
+	 * applicable field similarity); kept for backward compatibility. */
 	kernel?: SimilarityKernel | "exact" | "normalized" | "embedding";
 }
 
@@ -299,30 +320,29 @@ export function toStabilityItem(
 	if (typeof spec.identity === "function") {
 		identityValue = spec.identity(fields);
 	} else {
-		// Default identity (owner 2026-11-24): join ВСЕХ полей — ключ по
-		// умолчанию. Identity — bookkeeping/display-ключ (presence-строки,
-		// drawer ids, journal refs); матчинг и partition идут через matcher,
-		// не через identity. Пробы с длинными полями могут задать более
-		// короткий ключ явно (identity: "name" и т.п.).
+		// Default identity joins all field values as a deterministic bookkeeping
+		// and display key; matching and partition alignment run through the
+		// configured matcher rather than raw identity equality.
 		if (typeof spec.identity === "string") {
 			identityField = spec.identity;
-			identityValue = fields[spec.identity];
+			const ruleDecl = spec.fields?.[spec.identity];
+			const selectFn =
+				ruleDecl && isFactoryDeclaration(ruleDecl)
+					? (toFactoryDeclarationRecord(ruleDecl).select as
+							| ((item: unknown) => unknown)
+							| undefined)
+					: undefined;
+			identityValue = selectFn ? selectFn(fields) : fields[spec.identity];
 		} else {
 			identityValue = Object.values(fields)
-				.map((value) =>
-					typeof value === "string" ? value : String(value ?? ""),
-				)
+				.map((value) => serializeComparedValue(value) ?? "")
 				.join(" ");
 		}
 	}
-	const text =
-		identityField === undefined
-			? undefined
-			: typeof identityValue === "string"
-				? identityValue
-				: String(identityValue ?? "");
+	const serialized = serializeComparedValue(identityValue) ?? "";
+	const text = identityField === undefined ? undefined : serialized;
 	return {
-		id: normalizeText(String(identityValue ?? "")),
+		id: normalizeText(serialized),
 		...(text === undefined ? {} : { text }),
 		fields,
 		...(source === undefined ? {} : { source }),
@@ -362,7 +382,7 @@ export interface FieldScoreEntry {
 	 * `arrayMatcher` / explicit threshold) differ from unweighted AND over `features`. */
 	passed?: boolean;
 	/** Composite mode: per-feature scores (field score = min of these;
-	 * match = every feature passes its own threshold — AND-гейт/вето). */
+	 * match = every feature passes its own threshold — AND-gate/veto). */
 	features?: FieldFeatureScoreEntry[];
 }
 
@@ -376,7 +396,7 @@ export interface DerivedComparison {
 		threshold: number;
 		features?: ResolvedFieldFeature[];
 	}>;
-	/** Per-field similarity a↔b — per-field диагностика нестабильности. */
+	/** Per-field similarity a↔b for per-field instability diagnostics. */
 	fieldScores: (a: StabilityItem, b: StabilityItem) => FieldScoreEntry[];
 }
 
@@ -431,7 +451,17 @@ function evaluateResolvedFeature(
 	const { type } = feature;
 	const runtime = runtimeRuleOf(feature);
 	if (runtime) {
-		return evaluateRuntimeRule(runtime, av, bv, a, b, embeddingKernel);
+		const selectedAv = runtime.select ? runtime.select(av) : av;
+		const selectedBv = runtime.select ? runtime.select(bv) : bv;
+		return evaluateRuntimeRule(
+			runtime,
+			selectedAv,
+			selectedBv,
+			a,
+			b,
+			embeddingKernel,
+			feature.threshold,
+		);
 	}
 	if (typeof type === "function") {
 		const score = type(a, b);
@@ -454,7 +484,7 @@ function evaluateResolvedFeature(
 
 /** Verdict of the reusable feature-based matcher (see matchFeatures). */
 export interface FeatureMatchVerdict {
-	/** AND-гейт: every applicable feature passed its own threshold (veto semantics). */
+	/** AND-gate: every applicable feature passed its own threshold (veto semantics). */
 	match: boolean;
 	/** Field score = MIN of applicable per-feature scores (weakest feature). */
 	score: number;
@@ -463,14 +493,11 @@ export interface FeatureMatchVerdict {
 }
 
 /**
- * ЭКСПОРТИРУЕМАЯ feature-based сверка двух сырых значений (owner 2026-11-24:
- * «вынести этот алгоритм в ФУНКЦИЮ и переиспользовать в workflow-коде»).
- * Тот же источник, что и composite-режим stability fields: extractors,
- * AND-гейт, score = min. fn-правила получают minimal wrapper-айтемы со
- * значением в fields.value. Embedding-признаки — через
- * options.embeddingFeatures[feature] kernel над ИЗВЛЕЧЁННЫМИ значениями
- * (например cosine по заранее посчитанным векторам стемов); без kernel —
- * честный fallback normalized equality.
+ * Reusable feature-based comparison of two raw values, sharing the same
+ * extractors, AND-gate semantics, and `score = min` aggregation as composite
+ * stability fields. Function rules receive minimal wrapper items with `{ value }`;
+ * embedding features use `options.embeddingFeatures[feature]` over extracted
+ * values, falling back to normalized equality when omitted.
  */
 export function matchFeatures(
 	a: unknown,
@@ -482,7 +509,7 @@ export function matchFeatures(
 		setThreshold?: number;
 	},
 ): FeatureMatchVerdict {
-	// Wrapper-айтемы для fn-правил: значение доступно как fields.value.
+	// Wrapper items for fn rules: raw value is exposed as fields.value.
 	const wrap = (value: unknown): StabilityItem => ({
 		id: normalizeText(String(value ?? "")),
 		fields: { value },
@@ -526,25 +553,8 @@ export function matchFeatures(
 	};
 }
 
-/** Выводит match/kernel/fieldScores из декларативной спеки полей.
- * AND по полям для match (embedding-поле: cosine ≥ threshold), kernel —
- * среднее сходств полей. */
-/**
- * Единое место настройки (owner 2026-11-20: «поля + тип — дальше само»).
- * Семантика типов с дефолт-порогами, больше ничего настраивать не надо:
- * - exact / normalized: поле-гейт (must equal) — по ER-практике это
- *   blocking-поля: сначала гейт, потом сходство;
- * - set: Jaccard ≥ 0.5 (частичное пересечение — норма между ранами;
- *   требовать 1.0 было нашей ошибкой дизайна);
- * - embedding: cosine >= threshold (from aqven.config resources.embedder,
- *   default 0.85; текст для эмбеддинга — СЫРОЙ, не нормализованный).
- * match = гейт exact-полей + каждое остальное поле выше своего порога;
- * kernel = среднее сходств полей (pairwise-метрика); golden-матчинг — тем же
- * derived matcher'ом (одна декларация на всё).
- */
-/** Резолв одной записи compare в {type, threshold} с дефолтами механизма
- * (embedding 0.85 / set 0.5 / fn 0.5 / гейты 1). Единственное место, где
- * живут дефолтные пороги — UI обязан брать их отсюда, а не хардкодить. */
+/** Resolve one compare rule into `{ type, threshold }` using mechanism defaults
+ *  (embedding 0.85 / set 0.5 / custom fn 0.5 / exact & normalized gates 1). */
 export interface ResolvedFieldFeature {
 	feature: string;
 	extract: FeatureExtractor;
@@ -587,9 +597,11 @@ interface DirectFeatureMeta {
 
 interface RuntimeRule {
 	kind: FieldComparisonKind | "custom" | "combinator";
+	select?: (item: unknown) => unknown;
 	extractor: RuntimeExtractor;
 	matcher: RuntimeMatcher;
 	factory: boolean;
+	resolvedThreshold: number;
 	descriptor?: FactoryDescriptor;
 	explicitNullish?: NullishPolicy;
 	thresholdOverride?: number;
@@ -664,9 +676,15 @@ function makeRuntimeRule(
 	matcher: AnyFieldMatcher,
 	extractor: RuntimeExtractor,
 	factory: boolean,
+	resolvedThreshold: number,
 	extra?: Omit<
 		RuntimeRule,
-		"kind" | "matcher" | "extractor" | "factory" | "context"
+		| "kind"
+		| "matcher"
+		| "extractor"
+		| "factory"
+		| "resolvedThreshold"
+		| "context"
 	>,
 ): RuntimeRule {
 	return {
@@ -674,6 +692,7 @@ function makeRuntimeRule(
 		extractor,
 		matcher: asRuntimeMatcher(matcher),
 		factory,
+		resolvedThreshold,
 		...(extra ?? {}),
 		context: { prepared: undefined, values: [] },
 	};
@@ -683,7 +702,9 @@ function legacyRuntimeRule(
 	kind: FieldComparisonKind,
 	feature: boolean,
 	extract?: FeatureExtractor,
+	resolvedThreshold?: number,
 ): RuntimeRule {
+	const threshold = resolvedThreshold ?? mechanismDefaultThreshold(kind);
 	const extractor: RuntimeExtractor = feature
 		? (value) =>
 				resolveFeatureExtractor(extract as FeatureExtractor).apply(value)
@@ -695,13 +716,26 @@ function legacyRuntimeRule(
 				feature ? featureExact : strictTopLevelExact,
 				extractor,
 				false,
+				threshold,
 			);
 		case "normalized":
-			return makeRuntimeRule(kind, featureNormalized, extractor, false);
+			return makeRuntimeRule(
+				kind,
+				featureNormalized,
+				extractor,
+				false,
+				threshold,
+			);
 		case "set":
-			return makeRuntimeRule(kind, featureSet, extractor, false);
+			return makeRuntimeRule(kind, featureSet, extractor, false, threshold);
 		case "embedding":
-			return makeRuntimeRule(kind, legacyDeferredEmbedding, extractor, false);
+			return makeRuntimeRule(
+				kind,
+				legacyDeferredEmbedding,
+				extractor,
+				false,
+				threshold,
+			);
 	}
 }
 
@@ -1029,10 +1063,12 @@ function resolveDescriptorSummary(
 			const threshold =
 				explicitThreshold ??
 				(descriptor.factory === "array"
-					? typeof descriptor.options.threshold === "number" &&
-						Number.isFinite(descriptor.options.threshold)
-						? descriptor.options.threshold
-						: 0.5
+					? descriptor.options.mode === "any" && flattened.length > 0
+						? Math.min(...flattened.map((feature) => feature.threshold))
+						: typeof descriptor.options.threshold === "number" &&
+								Number.isFinite(descriptor.options.threshold)
+							? descriptor.options.threshold
+							: 0.5
 					: descriptor.options.weighted === true
 						? 0.5
 						: flattened.length === 0
@@ -1127,13 +1163,7 @@ function resolveFactoryParts(
 	) {
 		throw new Error("factory field extractor prepare must be a function");
 	}
-	const baseExtractor = (extractor ?? identityValue) as RuntimeExtractor;
-	const runtimeExtractor: RuntimeExtractor = select
-		? Object.assign(
-				(value: unknown) => baseExtractor(select(value)),
-				baseExtractor.prepare ? { prepare: baseExtractor.prepare } : {},
-			)
-		: baseExtractor;
+	const runtimeExtractor = (extractor ?? identityValue) as RuntimeExtractor;
 	const declaredThreshold = declaration.threshold;
 	if (
 		declaredThreshold !== undefined &&
@@ -1151,18 +1181,26 @@ function resolveFactoryParts(
 			? extractorForLabel(summary.extractLabel)
 			: factoryExtractorDisplay(runtimeExtractor),
 		...(summary.features !== undefined ? { features: summary.features } : {}),
-		runtime: makeRuntimeRule(summary.kind, matcher, runtimeExtractor, true, {
-			descriptor,
-			explicitNullish: explicitNullishOf(descriptor),
-			...(declaredThreshold !== undefined
-				? { thresholdOverride: declaredThreshold }
-				: {}),
-			isComposite: summary.isComposite,
-			needsExplicitPassed: summary.needsExplicitPassed,
-			...(summary.directFeatureMeta
-				? { directFeatureMeta: summary.directFeatureMeta }
-				: {}),
-		}),
+		runtime: makeRuntimeRule(
+			summary.kind,
+			matcher,
+			runtimeExtractor,
+			true,
+			summary.threshold,
+			{
+				...(select === undefined ? {} : { select }),
+				descriptor,
+				explicitNullish: explicitNullishOf(descriptor),
+				...(declaredThreshold !== undefined
+					? { thresholdOverride: declaredThreshold }
+					: {}),
+				isComposite: summary.isComposite,
+				needsExplicitPassed: summary.needsExplicitPassed,
+				...(summary.directFeatureMeta
+					? { directFeatureMeta: summary.directFeatureMeta }
+					: {}),
+			},
+		),
 	};
 }
 
@@ -1198,7 +1236,8 @@ function evaluateRuntimeRule(
 ): DetailedMatchResult {
 	const xv = runtime.extractor(av);
 	const yv = runtime.extractor(bv);
-	const threshold = overrideThreshold ?? runtime.thresholdOverride ?? 0.85;
+	const threshold =
+		overrideThreshold ?? runtime.thresholdOverride ?? runtime.resolvedThreshold;
 	if (runtime.kind === "embedding" && embeddingKernel) {
 		const nullish = resolveLocalNullish(
 			xv,
@@ -1303,14 +1342,16 @@ function resolveFieldFeature(
 			threshold: legacy.threshold ?? mechanismDefaultThreshold(type, options),
 		};
 	}
+	const resolvedThreshold =
+		legacy.threshold ?? mechanismDefaultThreshold(type, options);
 	return withRuntimeRule(
 		{
 			feature,
 			extract: legacy.extract,
 			type,
-			threshold: legacy.threshold ?? mechanismDefaultThreshold(type, options),
+			threshold: resolvedThreshold,
 		},
-		legacyRuntimeRule(type, true, legacy.extract),
+		legacyRuntimeRule(type, true, legacy.extract, resolvedThreshold),
 	);
 }
 
@@ -1369,7 +1410,10 @@ export function resolveFieldRule(
 			? ((comparison as FieldComparisonRule).threshold ?? defaultThreshold)
 			: defaultThreshold;
 	if (typeof type === "function") return { type, threshold };
-	return withRuntimeRule({ type, threshold }, legacyRuntimeRule(type, false));
+	return withRuntimeRule(
+		{ type, threshold },
+		legacyRuntimeRule(type, false, undefined, threshold),
+	);
 }
 
 /** Resolve declared field rules plus optional compare-time threshold overrides. */
@@ -1406,8 +1450,8 @@ export function resolveCompareRules(
 		}
 		const base = resolveFieldRule(declaration);
 		if (base.type === "features") {
-			// Составной режим: пороги живут per-feature в декларации; общий
-			// override порога не имеет смысла (AND-гейт разных механизмов).
+			// Composite mode declares per-feature thresholds individually; a single
+			// field-level threshold override does not apply across heterogeneous gates.
 			if (override.threshold !== undefined) {
 				throw new Error(
 					`compare override for field "${field}": composite "features" rules declare thresholds per feature`,
@@ -1441,6 +1485,7 @@ type DescriptorCarrier = {
 type FactoryDeclarationProjection = {
 	type: "factory";
 	matcher: Record<string, unknown>;
+	selectSource?: string;
 	extractor?: Record<string, unknown>;
 	threshold?: number;
 };
@@ -1589,7 +1634,7 @@ const ALLOWED_OPTIONS_BY_FACTORY: Record<string, ReadonlySet<string>> = {
 	object: new Set(["threshold", "nullish", "weighted"]),
 	array: new Set(["mode", "threshold", "nullish", "emptyMatch"]),
 	anyOf: new Set(["threshold"]),
-	withNullish: new Set(["nullish"]),
+	withNullish: new Set(["nullish", "threshold"]),
 };
 
 const ALLOWED_EXTRACTOR_OPTIONS_BY_FACTORY: Record<
@@ -1732,6 +1777,7 @@ function projectCustomExtractor(
  * JSON-safe factory declaration. */
 function projectFactoryRule(declaration: Record<string, unknown>): unknown {
 	const matcher = declaration.matcher as AnyFieldMatcher;
+	const select = declaration.select as ((item: unknown) => unknown) | undefined;
 	const extractor = declaration.extractor as RuntimeExtractor | undefined;
 	const matcherDescriptor =
 		matcher && typeof matcher === "object" ? descriptorOf(matcher) : undefined;
@@ -1765,6 +1811,7 @@ function projectFactoryRule(declaration: Record<string, unknown>): unknown {
 	const projected: FactoryDeclarationProjection = {
 		type: "factory",
 		matcher: matcherProjection,
+		...(select === undefined ? {} : { selectSource: select.toString() }),
 		...(extractor === undefined
 			? {}
 			: { extractor: projectCustomExtractor(extractor) }),
@@ -1872,8 +1919,7 @@ export function stabilitySpecDiagnostics(
 			);
 		}
 	};
-	// Составной режим: features непусты, extractor — built-in имя или fn,
-	// rule — известный механизм или fn.
+	// Composite mode: features must be non-empty, with a known or custom extractor and rule.
 	for (const [field, declaration] of Object.entries(fields)) {
 		if (isFactoryDeclaration(declaration)) {
 			diagnoseFactory(
@@ -1988,7 +2034,9 @@ export function stabilitySpecDiagnostics(
 		}
 	}
 	if (spec.partition && !("extract" in spec.partition)) {
-		requireField("partition", "kind");
+		if (spec.partition.of !== undefined) {
+			requireField("partition", spec.partition.discriminatorField ?? "kind");
+		}
 		const clusterBy = Array.isArray(spec.partition.clusterBy)
 			? spec.partition.clusterBy
 			: [spec.partition.clusterBy];
@@ -1997,26 +2045,197 @@ export function stabilitySpecDiagnostics(
 	return { issues, warnings: [] };
 }
 
+/** True when any declared compare rule requires an embedder (including factory
+ *  deferred matchers and nested composite feature rules). */
+export function compareRulesNeedEmbedder(
+	compareRules: Record<string, FieldComparison> | undefined,
+): boolean {
+	if (!compareRules) return false;
+	const ruleUsesEmbedding = (
+		rule: FieldComparison | FieldFeatureRule,
+	): boolean => {
+		if (isFactoryDeclaration(rule)) {
+			const record = toFactoryDeclarationRecord(rule);
+			const matcher = record.matcher as AnyFieldMatcher | undefined;
+			if (!matcher) return false;
+			return (
+				hasDeferredMatcher(matcher) ||
+				descriptorHasFactory(descriptorOf(matcher), "embedding")
+			);
+		}
+		if (
+			typeof rule === "object" &&
+			rule !== null &&
+			"type" in rule &&
+			rule.type === "features"
+		) {
+			return Object.values(rule.features ?? {}).some((feature) =>
+				ruleUsesEmbedding(feature),
+			);
+		}
+		if (typeof rule === "object" && rule !== null && "rule" in rule) {
+			return (rule as LegacyFieldFeatureRule).rule === "embedding";
+		}
+		const resolved = resolveFieldRule(rule as FieldComparison);
+		return (
+			resolved.type === "embedding" ||
+			(resolved.features ?? []).some((feature) => feature.type === "embedding")
+		);
+	};
+	return Object.values(compareRules).some(ruleUsesEmbedding);
+}
+
+/** Human-readable `{ rule, method }` description for a resolved compare rule. */
+export function describeFieldRule(
+	comparison: FieldComparison,
+	options?: {
+		embeddingThreshold?: number;
+		setThreshold?: number;
+		embeddingModel?: string | null;
+	},
+): { rule: string; method: string } {
+	const resolved = resolveFieldRule(comparison, options);
+	const modelLabel = options?.embeddingModel ?? "project config";
+	if (resolved.type === "features") {
+		const parts = (resolved.features ?? []).map((feature) => {
+			const extractName = resolveFeatureExtractor(feature.extract).name;
+			const label =
+				extractName === feature.feature
+					? feature.feature
+					: `${feature.feature} (${extractName})`;
+			const ruleText =
+				typeof feature.type === "function"
+					? `custom fn ≥ ${feature.threshold}`
+					: feature.type === "exact" || feature.type === "normalized"
+						? feature.type
+						: feature.type === "embedding"
+							? `embedding ≥ ${feature.threshold}`
+							: `set Jaccard ≥ ${feature.threshold}`;
+			return `${label} ${ruleText}`;
+		});
+		const declaration = projectFieldComparisonDeclaration(comparison);
+		let factory: string | undefined;
+		let declOptions: Record<string, unknown> | undefined;
+		let current =
+			declaration &&
+			typeof declaration === "object" &&
+			"type" in declaration &&
+			(declaration as { type?: unknown }).type === "factory"
+				? (declaration as { matcher?: unknown }).matcher
+				: undefined;
+		while (current && typeof current === "object") {
+			const rec = current as {
+				factory?: unknown;
+				options?: unknown;
+				children?: unknown;
+			};
+			factory = typeof rec.factory === "string" ? rec.factory : undefined;
+			if (
+				(factory === "by" || factory === "withNullish") &&
+				Array.isArray(rec.children) &&
+				rec.children[0]
+			) {
+				current = rec.children[0];
+				continue;
+			}
+			declOptions =
+				rec.options &&
+				typeof rec.options === "object" &&
+				!Array.isArray(rec.options)
+					? (rec.options as Record<string, unknown>)
+					: undefined;
+			break;
+		}
+		if (factory === "anyOf") {
+			return {
+				rule: `${parts.join(" OR ")} (disjunctive max)`,
+				method: `disjunctive max over branches (score = max); embedding model ${modelLabel}`,
+			};
+		}
+		if (declOptions?.weighted === true) {
+			const target = factory === "object" ? "object fields" : "features";
+			return {
+				rule: `${parts.join(" + ")} (weighted sum ≥ ${resolved.threshold})`,
+				method: `weighted sum over ${target} (threshold ${resolved.threshold}); embedding model ${modelLabel}`,
+			};
+		}
+		if (factory === "object") {
+			return {
+				rule: `${parts.join(" AND ")} (structural object fields)`,
+				method: `structural object fields (AND-gate, score = min); embedding model ${modelLabel}`,
+			};
+		}
+		if (factory === "array") {
+			const mode =
+				typeof declOptions?.mode === "string" ? declOptions.mode : "bipartite";
+			return {
+				rule: `${parts.join(", ")} (array elements, mode=${mode}, ≥ ${resolved.threshold})`,
+				method: `array elements w/ mode=${mode} (threshold ${resolved.threshold}); embedding model ${modelLabel}`,
+			};
+		}
+		return {
+			rule: `${parts.join(" AND ")} (AND-gate, veto)`,
+			method: `AND-gate over extracted features (score = min); embedding model ${modelLabel}`,
+		};
+	}
+	if (typeof resolved.type === "function") {
+		const name = resolved.type.name || "anonymous";
+		return {
+			rule: `custom fn ${name} ≥ ${resolved.threshold}`,
+			method: `custom fn ${name}(a, b) → number`,
+		};
+	}
+	switch (resolved.type) {
+		case "exact":
+			return {
+				rule: "exact string equality",
+				method: "exact",
+			};
+		case "normalized":
+			return {
+				rule: "normalized equality (NFKC + lowercase)",
+				method: "normalizeText",
+			};
+		case "set":
+			return {
+				rule: `set Jaccard ≥ ${resolved.threshold}`,
+				method: "Jaccard over sets (|A ∩ B| / |A ∪ B|)",
+			};
+		case "embedding":
+			return {
+				rule: `embedding ≥ ${resolved.threshold}`,
+				method: `cosineKernel (cosine); model ${modelLabel}`,
+			};
+	}
+}
+
 export interface DerivedComparisonOptions {
-	/** Per-field cosine kernels over field VALUES (prepareCompareMatcher
-	 * builds them: one embedder batch per embedding field). Ключ — имя
-	 * поля; отсутствие ключа → честный fallback normalized equality. */
+	/** Per-field cosine kernels over field values (prepareCompareMatcher
+	 * builds one embedder batch per embedding field). Missing key falls back
+	 * to normalized equality. */
 	embeddingFields?: Record<string, (av: unknown, bv: unknown) => number>;
-	/** Per-(field, feature) cosine kernels over EXTRACTED feature values
-	 * (composite "features" mode; one embedder batch per embedding
-	 * feature in prepareCompareMatcher). Отсутствие ключа → тот же
-	 * normalized-equality fallback по извлечённому значению. */
+	/** Per-(field, feature) cosine kernels over extracted feature values
+	 * (composite "features" mode). Missing key falls back to normalized
+	 * equality over the extracted value. */
 	embeddingFeatures?: Record<
 		string,
 		Record<string, (xv: unknown, yv: unknown) => number>
 	>;
 	embeddingThreshold?: number;
-	/** Порог Jaccard для set-полей (default 0.5 — частичное пересечение
-	 * evidence между ранами — норма). */
+	/** Jaccard threshold for set fields (default 0.5). */
 	setThreshold?: number;
 }
 
 type DerivedFieldEntry = { field: string } & ResolvedFieldRule;
+
+/** Read a field value for a resolved `DerivedComparison["fields"][number]` entry,
+ *  respecting any attached `RuntimeRule.select` and `stableStringify` formatting. */
+export function readDerivedFieldValue(
+	entry: { field: string } & object,
+	item: Pick<StabilityItem, "fields"> | null | undefined,
+): string | null {
+	return readComparedFieldValue(item, entry.field, runtimeRuleOf(entry));
+}
 
 function resolveDerivedFieldEntry(
 	field: string,
@@ -2041,15 +2260,14 @@ function deriveFromCompareEntries(
 	options: DerivedComparisonOptions | undefined,
 	preparedEntries?: DerivedFieldEntry[],
 ): DerivedComparison {
-	// Нормализация записей: строка → {type}, fn → {type: fn}, объект —
-	// явный type + threshold override (owner 2026-11-21: per-field настройка).
+	// Normalize entries: shorthand string → {type}, fn → {type: fn}, object →
+	// explicit type + threshold override.
 	const entries =
 		preparedEntries ??
 		Object.entries(compare).map(([field, comparison]) =>
 			resolveDerivedFieldEntry(field, comparison, options),
 		);
-	// Признак составного поля: extract → сравнение своим механизмом. Общий
-	// источник с matchFeatures (owner 2026-11-24) — scoreResolvedFeature.
+	// Composite feature evaluation shares evaluateResolvedFeature with matchFeatures.
 	const evaluateFeature = (
 		field: string,
 		feature: ResolvedFieldFeature,
@@ -2093,15 +2311,21 @@ function deriveFromCompareEntries(
 	const fieldScores = (a: StabilityItem, b: StabilityItem): FieldScoreEntry[] =>
 		entries.map((entry) => {
 			const { field, type, threshold, features } = entry;
-			const av =
-				a.fields && Object.hasOwn(a.fields, field)
+			const runtime = runtimeRuleOf(entry);
+			const av = runtime?.select
+				? a.fields
+					? runtime.select(a.fields)
+					: undefined
+				: a.fields && Object.hasOwn(a.fields, field)
 					? a.fields[field]
 					: undefined;
-			const bv =
-				b.fields && Object.hasOwn(b.fields, field)
+			const bv = runtime?.select
+				? b.fields
+					? runtime.select(b.fields)
+					: undefined
+				: b.fields && Object.hasOwn(b.fields, field)
 					? b.fields[field]
 					: undefined;
-			const runtime = runtimeRuleOf(entry);
 			if (
 				typeof type !== "function" &&
 				runtime?.explicitNullish === undefined &&
@@ -2210,7 +2434,7 @@ function deriveFromCompareEntries(
 					field,
 					type,
 					threshold,
-					// Score поля — min признаковых (AND-гейт читается и в метрике).
+					// Field score is the minimum applicable feature score (AND-gate).
 					score:
 						applicable.length === 0
 							? 1
@@ -2235,7 +2459,10 @@ function deriveFromCompareEntries(
 				scores.reduce((sum, entry) => sum + entry.score, 0) / scores.length
 			);
 		},
-		match: (a, b) => fieldScores(a, b).every(fieldScoreEntryPasses),
+		match: (a, b) =>
+			fieldScores(a, b).every(
+				(entry) => entry.notApplicable === true || fieldScoreEntryPasses(entry),
+			),
 	};
 }
 
@@ -2318,18 +2545,18 @@ export interface StabilityReport {
 	neverCount: number;
 	/** Flaky items with their per-run presence, most unstable first. */
 	flaky: Array<{ id: string; text: string; present: number; runs: number }>;
-	/** Per-field stability (только при compare-спеке): среднее сходство
-	 * лучших пар по каждому полю — где именно живёт нестабильность. */
+	/** Per-field stability (present when `fields` is declared): mean similarity
+	 * of best-matching item pairs per field, isolating where variance lives. */
 	fieldStability?: Array<{
 		field: string;
 		type: ResolvedFieldType;
 		mean: number;
 		/** Between-runs axis (owner @263): mean share of reps equal to the
 		 *  entity's majority value, over the partition compare universe
-		 *  (zone entities). Absent = no ok field-based partition → n/a. */
+		 *  (partitioned entities). Absent = no ok field-based partition → n/a. */
 		majorityAgreement?: number;
 		/** Vs-golden axis (owner @263): gate pass rate / mean gate score
-		 *  across reps vs the golden reference (zone targets only).
+		 *  across reps vs the golden reference (in-scope partition targets).
 		 *  null = measured-but-no-data; absent = no golden bound. */
 		goldenPassRate?: number | null;
 		goldenMeanScore?: number | null;
@@ -2412,9 +2639,11 @@ function similarityMatrix(
 							bestPartner = y;
 						}
 					}
-					// Per-field диагностика: сходство лучшей пары по полям.
+					// Per-field diagnostics: record only applicable field scores so
+					// skipped / both-null pairs never dilute fieldStability.mean with 1.0s.
 					if (fieldScores && bestPartner) {
 						for (const entry of fieldScores(x, bestPartner)) {
+							if (entry.notApplicable) continue;
 							recordField(entry.field, entry.type, entry.score);
 						}
 					}
@@ -2439,12 +2668,12 @@ function similarityMatrix(
 	};
 }
 
-/** Entry-level pass: единая точка семантики гейта (match в deriveFromCompare
- * и presence в computeFieldPresence обязаны согласовываться). Composite —
- * AND-гейт по признакам; остальные — score ≥ threshold (гейты с threshold 1
- * сводятся к score === 1). */
+/** Entry-level gate pass check for an applicable field comparison: returns
+ *  `false` when `entry.notApplicable === true` so unrelated nullish candidates
+ *  never satisfy field presence for a non-null target value. Composite entries
+ *  require every applicable feature to pass; scalar entries check `score >= threshold`. */
 export function fieldScoreEntryPasses(entry: FieldScoreEntry): boolean {
-	if (entry.notApplicable) return true;
+	if (entry.notApplicable) return false;
 	if (typeof entry.passed === "boolean") return entry.passed;
 	if (entry.features !== undefined) {
 		const applicable = entry.features.filter(
@@ -2480,17 +2709,25 @@ function computeFieldPresence(
 		]),
 	);
 	for (const cluster of clusters) {
+		const selfApplicable = new Set(
+			derived
+				.fieldScores(cluster.rep, cluster.rep)
+				.filter((entry) => !entry.notApplicable)
+				.map((entry) => entry.field),
+		);
 		for (const candidates of runItems) {
 			const passes = new Map<string, boolean>();
 			for (const candidate of candidates) {
 				for (const entry of derived.fieldScores(cluster.rep, candidate)) {
+					if (!selfApplicable.has(entry.field)) continue;
 					passes.set(
 						entry.field,
 						(passes.get(entry.field) ?? false) || fieldScoreEntryPasses(entry),
 					);
 				}
 			}
-			for (const { field, threshold } of derived.fields) {
+			for (const { field } of derived.fields) {
+				if (!selfApplicable.has(field)) continue;
 				const total = totals.get(field);
 				if (!total) continue;
 				total.runs += 1;
@@ -2551,30 +2788,33 @@ export function buildAlignedItemClusters(
 	return clusters;
 }
 
-/** Between-runs majority agreement per field (owner @263): over the
- *  partition compare universe (entities of the partition `of` kind — zones,
- *  never group reference rows), each entity's per-rep value is the first
- *  matched item's field value (the same convention as itemAnalysis cells);
- *  agreement = share of reps equal to the entity's majority value, averaged
- *  over entities with a measurable value. Data-first: the universe kind is
- *  the probe's partition.of, never a hardcoded literal. */
+/** Between-runs majority agreement per field over the partition compare universe:
+ *  each entity's per-rep value is the first matched item's field value (read via
+ *  `readComparedFieldValue` with `RuntimeRule.select` and `stableStringify`), and
+ *  agreement is the share of reps matching the entity's majority value, averaged
+ *  over entities with at least one measurable value. */
 export function computeMajorityAgreement(
 	clusters: ReadonlyArray<AlignedStabilityCluster>,
 	fields: DerivedComparison["fields"],
-	partitionOf: string,
+	partitionOf?: string,
+	discriminatorField = "kind",
 ): Map<string, number> {
-	const universe = clusters.filter(
-		(cluster) => cluster.rep.fields.kind === partitionOf,
-	);
+	const universe =
+		partitionOf === undefined
+			? clusters
+			: clusters.filter(
+					(cluster) => cluster.rep.fields?.[discriminatorField] === partitionOf,
+				);
 	const out = new Map<string, number>();
-	for (const { field } of fields) {
+	for (const fieldEntry of fields) {
+		const { field } = fieldEntry;
+		const runtime = runtimeRuleOf(fieldEntry);
 		let sum = 0;
 		let entities = 0;
 		for (const cluster of universe) {
-			const values = cluster.itemsByRun.map((items) => {
-				const value = items[0]?.fields[field];
-				return value == null ? null : String(value);
-			});
+			const values = cluster.itemsByRun.map((items) =>
+				readComparedFieldValue(items[0], field, runtime),
+			);
 			const counts = new Map<string, number>();
 			for (const value of values)
 				if (value != null) counts.set(value, (counts.get(value) ?? 0) + 1);
@@ -2603,36 +2843,26 @@ export interface BetweenValueCluster {
 	cells: { rep: number; value: string | null }[];
 }
 
-/** Between-runs raw value universe (owner @310: «в between runs мы показываем
- *  все значения … и относительно этого смотрим»; @341/@344 R81: ALL output
- *  entities, NO hardcoded kind filter): per compare field, cluster the UNION
- *  of per-rep field values — INCLUDING run-only values — with the prepared
- *  matcher's per-field gate (cosine ≥ threshold for embedding fields,
- *  AND-gate over features, exact equality for exact fields). One row per
- *  value cluster: two entities sharing a name value in different groups are
- *  ONE name row (the entity instability lives in By item / Partition).
- *  Greedy first-match in run order — the same alignment convention as
- *  buildAlignedItemClusters, reusing the prepared matcher (no embedder call).
- *  The universe is EVERY item the probe itemizer emits (zone, group, any
- *  future kind) — data-first from the probe declaration; the partition.of
- *  kind governs the Partition tab + majorityAgreement axis, never this value
- *  universe. A missing field contributes nothing (never an empty value).
- *  Rows sort by presence desc, then first-seen order (deterministic). */
+/** Between-runs raw value universe across all output entities: per compare field,
+ *  cluster the union of per-rep field values (including run-only values) with
+ *  the prepared matcher's per-field gate. Rows sort by presence desc, then
+ *  first-seen order (deterministic). */
 export function computeBetweenValueClusters(
 	reps: ReadonlyArray<{ rep: number; items: readonly StabilityItem[] }>,
 	derived: DerivedComparison,
 ): Record<string, BetweenValueCluster[]> {
 	const out: Record<string, BetweenValueCluster[]> = {};
-	for (const { field } of derived.fields) {
+	for (const fieldEntry of derived.fields) {
+		const { field } = fieldEntry;
+		const runtime = runtimeRuleOf(fieldEntry);
 		const clusters: Array<{
 			rep: StabilityItem;
 			members: Array<{ rep: number; value: string }>;
 		}> = [];
 		for (const { rep, items } of reps) {
 			for (const item of items) {
-				const raw = item.fields[field];
-				if (raw == null) continue;
-				const value = String(raw);
+				const value = readComparedFieldValue(item, field, runtime);
+				if (value == null) continue;
 				const found = clusters.find((cluster) => {
 					const entry = derived
 						.fieldScores(item, cluster.rep)
@@ -2684,10 +2914,8 @@ export function computeStability(
 	outcomes: RunOutcome[],
 	spec: StabilitySpec & { derived?: DerivedComparison },
 ): StabilityReport {
-	// Приоритет: pre-derived matcher (единая проводка через
-	// prepareCompareMatcher — embedding-поля уже на батч-косинусе) →
-	// compare (поля, derive без embedder'а — честный fallback) →
-	// match (кастом) → дефолт id.
+	// Precedence: pre-derived matcher (embedding fields already batch-prepared) →
+	// compare rules derived synchronously → custom match fn → default id equality.
 	const compareRules = spec.fields ? resolveCompareRules(spec) : undefined;
 	const derived =
 		spec.derived ??
@@ -2705,20 +2933,15 @@ export function computeStability(
 		spec.items(outcome.result).map((fields) => toStabilityItem(fields, spec)),
 	);
 
-	// Кластеры «тот же айтем» по пробовой match-функции (owner 2026-11-20:
-	// «у каждого случая своя проверка — одна функция, остальное само»):
-	// жадно, в порядке ранов — айтем присоединяется к кластеру, если match
-	// его представителю; presence кластера = число ранов, где он встретился.
-	// Представитель кластера — ПОЛНЫЙ айтем (с fields): match сравнивает по
-	// полям, усечённый {id, text} ломал бы field-правила (баг, пойман тестом).
+	// Align items across completed runs greedily in run order using the probe's
+	// match function. Cluster representatives retain their full `fields` object.
 	const clusters = buildAlignedItemClusters(itemLists, match, done.length);
 	const universe = new Map<
 		string,
 		{ repId: string; text: string; present: number }
 	>();
-	// Ключ — индекс кластера, НЕ rep.id: два разных aligned-кластера с
-	// одинаковым rep.id (одно имя, разные группы) перезаписывали друг друга
-	// и завышали pass@1 (вскрылось при identity join-all 2026-11-24).
+	// Key by cluster index rather than `rep.id` so distinct aligned clusters
+	// sharing a display identity never overwrite each other.
 	for (const [index, cluster] of clusters.entries()) {
 		universe.set(String(index), {
 			repId: cluster.rep.id,
@@ -2751,15 +2974,52 @@ export function computeStability(
 
 	const matrix = similarityMatrix(itemLists, kernel, derived?.fieldScores);
 	const fieldPresence = computeFieldPresence(clusters, itemLists, derived);
+	// Entity alignment for field-based partitions excludes `clusterBy` fields so
+	// an entity that moves between groups across runs stays one row with changing
+	// cluster labels instead of splitting into two rows with false `null` cells.
+	const partitionClusters = (() => {
+		if (
+			!spec.partition ||
+			"extract" in spec.partition ||
+			!derived ||
+			!spec.identity
+		) {
+			return clusters;
+		}
+		const clusterBySet = new Set(
+			Array.isArray(spec.partition.clusterBy)
+				? spec.partition.clusterBy
+				: [spec.partition.clusterBy],
+		);
+		const hasEntityFields = derived.fields.some(
+			(entry) => !clusterBySet.has(entry.field),
+		);
+		if (!hasEntityFields) return clusters;
+		return buildAlignedItemClusters(
+			itemLists,
+			(a, b) => {
+				const entries = derived
+					.fieldScores(a, b)
+					.filter((entry) => !clusterBySet.has(entry.field));
+				let applicable = 0;
+				for (const entry of entries) {
+					if (entry.notApplicable) continue;
+					applicable += 1;
+					if (!fieldScoreEntryPasses(entry)) return false;
+				}
+				return applicable > 0;
+			},
+			done.length,
+		);
+	})();
 	const partitionReport = spec.partition
 		? computePartitionReport(done, spec.partition, {
-				alignedClusters: clusters,
+				alignedClusters: partitionClusters,
 				declaredFields: new Set(Object.keys(spec.fields ?? {})),
-				// Crisp-разрешение many-to-one (owner 2026-11-24): scorer — тот же
-				// kernel, что и pairwise-метрика; события — данные partitionReport.
+				// Deterministic many-to-one crisp resolution uses the pairwise kernel;
+				// resolution events are recorded as data in partitionReport.
 				itemScore: kernel,
-				// Display-слой entity — общий itemText-derive платформы, никогда
-				// bookkeeping composite identity (owner 2026-11-24).
+				// Entity display uses the shared itemText helper rather than raw composite ids.
 				entityDisplay: itemText,
 			})
 		: undefined;
@@ -2767,15 +3027,19 @@ export function computeStability(
 	const durations = outcomes
 		.map((outcome) => outcome.durationMs)
 		.filter((d): d is number => d !== undefined);
-	// Dual-axis per-field stability (owner @263): the between-runs majority
-	// axis is measured over the ok partition universe only — without a field
-	// partition there is no declared compare universe → axis absent (n/a).
+	// Dual-axis per-field stability: the between-runs majority axis is measured
+	// over the ok field-based partition universe; absent otherwise.
 	const majorityAgreement =
 		derived &&
 		spec.partition &&
-		"of" in spec.partition &&
+		!("extract" in spec.partition) &&
 		partitionReport?.status === "ok"
-			? computeMajorityAgreement(clusters, derived.fields, spec.partition.of)
+			? computeMajorityAgreement(
+					partitionClusters,
+					derived.fields,
+					spec.partition.of,
+					spec.partition.discriminatorField ?? "kind",
+				)
 			: undefined;
 	return {
 		passAt1,
@@ -2785,8 +3049,7 @@ export function computeStability(
 		stableCount: stable,
 		flakyCount: flaky.length,
 		neverCount: never,
-		// Полный список — отчёт хранится как есть; top-N делает только
-		// UI/CLI (owner rule 2026-11-23: никаких обрезок на уровне report).
+		// Full untruncated flaky list; top-N presentation belongs strictly to UI/CLI.
 		flaky,
 		...(derived
 			? {
@@ -2835,58 +3098,48 @@ export function computeStability(
 }
 
 /**
- * Kernel resolution: name → built-in. Legacy embedding kernel делает один
- * батч-вызов по itemText() группы; compare-спеки используют per-field batching
- * в prepareCompareMatcher.
+ * Pure structural default golden payload adapter: passes through non-empty
+ * plain objects (`{ ...record }`) unchanged, and wraps primitive/array/empty
+ * values as `{ value: String(payload ?? itemKey) }`.
  */
-/** Default golden payload → the same bare fields object as stability.items. */
 export function defaultGoldenItem(
 	payload: unknown,
 	itemKey: string,
 ): Record<string, unknown> {
-	const record =
-		payload && typeof payload === "object"
-			? (payload as Record<string, unknown>)
-			: {};
-	const text = String(
-		record.name ?? record.canonicalName ?? record.text ?? record.id ?? itemKey,
-	);
-	// Evidence источника: принимаем ОБЕ формы — sourceIds (массив) и
-	// sourceId (одиночная строка, формат service-definition-golden.json).
-	// Без этого set-гейт compare-спеки получает пустое множество у golden
-	// и обнуляет матчинг (дефект 2026-11-21).
-	const evidence = Array.isArray(record.sourceIds)
-		? record.sourceIds.map(String)
-		: typeof record.sourceId === "string"
-			? [record.sourceId]
-			: undefined;
-	return {
-		name: record.name ?? record.canonicalName ?? text,
-		groupId: record.groupId ?? null,
-		zoneId: record.zoneId ?? null,
-		...(evidence ? { evidence } : {}),
-	};
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		return { value: String(payload ?? itemKey) };
+	}
+	const record = payload as Record<string, unknown>;
+	if (Object.keys(record).length === 0) {
+		return { value: itemKey };
+	}
+	return { ...record };
 }
 
-/** Golden-эталон пробы (привязка на уровне пробы): имя сета в журнальной
- * БД или golden-файл. */
+/** Probe-level golden reference binding: an approved journal set name or a JSON file. */
 export interface GoldenBinding {
 	set?: string;
 	file?: string;
-	/** Golden payload → bare fields той же формы, что stability.items. */
+	/** Optional target metrics for UI/CLI evaluation gauges. */
+	targets?: {
+		recall?: number;
+		precision?: number;
+		f1?: number;
+		ari?: number;
+	};
+	/** Golden payload → bare fields object matching `stability.items`. */
 	stabilityItemAdapter?: (
 		payload: unknown,
 		itemKey: string,
 	) => Record<string, unknown>;
+	/** Alias for `stabilityItemAdapter`. */
+	adapt?: (payload: unknown, itemKey: string) => Record<string, unknown>;
 }
 
 /**
- * Инвариант выравнивания golden ↔ compare-спека (owner 2026-11-21: «такого
- * быть не должно — это должно быть на чеке»): каждое поле, по которому проба
- * сверяет айтемы, обязано существовать у КАЖДОГО golden-айтема; для set-полей
- * — непустым массивом. Ловит рассогласование формата golden-файла и спеки
- * (дефект 2026-11-21: адаптер молча терял evidence, гейт обнулял матчинг).
- * fn-поля сравнивают айтемы целиком и поэтому не проверяются.
+ * Alignment invariant between golden items and declared compare rules: every
+ * non-fn, non-skip compare field must exist on every golden item, and `set`
+ * fields must be non-empty arrays.
  */
 export function goldenAlignmentIssues(
 	items: readonly StabilityItem[],
@@ -2895,28 +3148,33 @@ export function goldenAlignmentIssues(
 	const issues: string[] = [];
 	const fields = Object.entries(compare).map(([field, comparison]) => {
 		const resolved = resolveFieldRule(comparison);
+		const runtime = runtimeRuleOf(resolved);
 		return {
 			field,
 			...resolved,
-			skipNullish: runtimeRuleOf(resolved)?.explicitNullish === "skip",
+			select: runtime?.select,
+			skipNullish: runtime?.explicitNullish === "skip",
 		};
 	});
-	for (const { field, type, skipNullish } of fields) {
+	for (const { field, type, select, skipNullish } of fields) {
 		if (typeof type === "function" || skipNullish) continue;
 		for (const item of items) {
-			const value =
-				item.fields && Object.hasOwn(item.fields, field)
+			const value = select
+				? item.fields
+					? select(item.fields)
+					: undefined
+				: item.fields && Object.hasOwn(item.fields, field)
 					? item.fields[field]
 					: undefined;
 			if (value === undefined || value === null) {
 				issues.push(
-					`golden item "${itemText(item).slice(0, 60)}" has no compare field "${field}" (${type}) — the field gate would silently zero matching`,
+					`golden item "${itemText(item)}" has no compare field "${field}" (${type}) — the field gate would silently zero matching`,
 				);
 				continue;
 			}
 			if (type === "set" && (!Array.isArray(value) || value.length === 0)) {
 				issues.push(
-					`golden item "${itemText(item).slice(0, 60)}" has empty set field "${field}" — Jaccard would be 0 against every run item`,
+					`golden item "${itemText(item)}" has empty set field "${field}" — Jaccard would be 0 against every run item`,
 				);
 			}
 		}
@@ -2924,8 +3182,19 @@ export function goldenAlignmentIssues(
 	return issues;
 }
 
-/** Загрузка golden-айтемов по привязке: БД (approved-сет по имени) или файл
- * (массив | {services|items|cases: [...]}), через адаптер (defaultGoldenItem). */
+function extractGoldenList(parsed: unknown): unknown[] {
+	if (Array.isArray(parsed)) return parsed;
+	if (!parsed || typeof parsed !== "object") return [];
+	const record = parsed as Record<string, unknown>;
+	for (const key of ["items", "cases", "records", "entities"]) {
+		if (Array.isArray(record[key])) return record[key] as unknown[];
+	}
+	const arrayProperties = Object.values(record).filter(Array.isArray);
+	if (arrayProperties.length === 1) return arrayProperties[0] as unknown[];
+	return [];
+}
+
+/** Load golden items from an approved DB set or a JSON file through the configured adapter. */
 export async function loadGoldenItems(
 	binding: GoldenBinding,
 	loadDbRows?: (
@@ -2933,7 +3202,10 @@ export async function loadGoldenItems(
 	) => Promise<Array<{ item_key: string; payload_json: unknown }>>,
 	spec: Pick<StabilitySpec, "identity" | "compare" | "fields"> = {},
 ): Promise<StabilityItem[]> {
-	const adapt = binding.stabilityItemAdapter ?? defaultGoldenItem;
+	const adapt =
+		binding.stabilityItemAdapter ??
+		(binding as { adapt?: typeof defaultGoldenItem }).adapt ??
+		defaultGoldenItem;
 	const wrap = (payload: unknown, itemKey: string): StabilityItem =>
 		toStabilityItem(adapt(payload, itemKey), spec, "golden");
 	if (binding.set && loadDbRows) {
@@ -2945,53 +3217,131 @@ export async function loadGoldenItems(
 	if (binding.file) {
 		const { readFile } = await import("node:fs/promises");
 		const parsed = JSON.parse(await readFile(binding.file, "utf8")) as unknown;
-		const list: unknown[] = Array.isArray(parsed)
-			? parsed
-			: ((
-					parsed as {
-						services?: unknown[];
-						items?: unknown[];
-						cases?: unknown[];
-					}
-				).services ??
-				(parsed as { items?: unknown[] }).items ??
-				(parsed as { cases?: unknown[] }).cases ??
-				[]);
+		const list = extractGoldenList(parsed);
 		return list.map((payload, index) => wrap(payload, String(index)));
 	}
 	return [];
 }
 
 export interface GoldenReport {
-	/** Per golden item: в скольких done-ранах нашёлся матч (presence). */
+	/** Per golden item: number of completed runs where a 1-to-1 match was found. */
 	items: Array<{ id: string; text: string; present: number; runs: number }>;
-	/** Доля golden-айтемов, найденных во ВСЕХ ранах. */
+	/** Fraction of golden items matched across all completed runs. */
 	allRunsRate: number;
-	/** Средняя доля покрытия golden по ранам (mean per-run match rate). */
+	/** Mean per-run golden recall across completed runs. */
 	meanCoverage: number;
 	minCoverage: number;
 	maxCoverage: number;
-	/** Flaky golden-айтемы (0 < presence < runs) — слепые зоны пробы. */
+	/** Flaky golden items (`0 < present < runs`). */
 	flaky: Array<{ id: string; text: string; present: number; runs: number }>;
 }
 
-/** Golden-relative stability: покрытие golden-сета ранами одним match'ем. */
+/** Canonicalize exact-weight ties deterministically in favor of earlier
+ *  golden/run indices without changing the optimal total bipartite weight. */
+export function canonicalizeBipartiteTies(
+	weights: readonly (readonly number[])[],
+	matchedRunByGolden: number[],
+): void {
+	const runCount = weights[0]?.length ?? 0;
+	const matchedGoldenByRun = new Array<number>(runCount).fill(-1);
+	for (let gi = 0; gi < matchedRunByGolden.length; gi += 1) {
+		const ri = matchedRunByGolden[gi] ?? -1;
+		if (ri >= 0) matchedGoldenByRun[ri] = gi;
+	}
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (let g0 = 0; g0 < matchedRunByGolden.length; g0 += 1) {
+			if ((matchedRunByGolden[g0] ?? -1) >= 0) continue;
+			for (let ri = 0; ri < runCount; ri += 1) {
+				const g1 = matchedGoldenByRun[ri] ?? -1;
+				if (g1 <= g0) continue;
+				const w0 = weights[g0]?.[ri] ?? 0;
+				const w1 = weights[g1]?.[ri] ?? 0;
+				if (w0 > 0 && w0 === w1) {
+					matchedRunByGolden[g0] = ri;
+					matchedRunByGolden[g1] = -1;
+					matchedGoldenByRun[ri] = g0;
+					changed = true;
+					break;
+				}
+			}
+		}
+		for (let gi = 0; gi < matchedRunByGolden.length; gi += 1) {
+			const r1 = matchedRunByGolden[gi] ?? -1;
+			if (r1 < 0) continue;
+			for (let r0 = 0; r0 < r1; r0 += 1) {
+				if ((matchedGoldenByRun[r0] ?? -1) >= 0) continue;
+				const w0 = weights[gi]?.[r0] ?? 0;
+				const w1 = weights[gi]?.[r1] ?? 0;
+				if (w0 > 0 && w0 === w1) {
+					matchedRunByGolden[gi] = r0;
+					matchedGoldenByRun[r1] = -1;
+					matchedGoldenByRun[r0] = gi;
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+}
+
+/** Optimal 1-to-1 bipartite assignment of `goldenItems` to `runItems` using
+ *  `maxWeightBipartiteMatch` + deterministic tie canonicalization. Returns an
+ *  array `matchedRunByGolden` where `matchedRunByGolden[gIdx]` is the matched
+ *  index in `runItems`, or `-1` when unmatched. */
+export function matchGoldenToRunBipartite(
+	goldenItems: readonly StabilityItem[],
+	runItems: readonly StabilityItem[],
+	match: (a: StabilityItem, b: StabilityItem) => boolean,
+	kernel: SimilarityKernel = (a, b) => (match(a, b) ? 1 : 0),
+): number[] {
+	if (goldenItems.length === 0) return [];
+	if (runItems.length === 0) {
+		return new Array<number>(goldenItems.length).fill(-1);
+	}
+	const matchWeights = goldenItems.map((goldenItem) =>
+		runItems.map((candidate) =>
+			match(goldenItem, candidate)
+				? 1 + Math.max(0, kernel(goldenItem, candidate))
+				: 0,
+		),
+	);
+	const matchedRunByGolden: number[] = [];
+	maxWeightBipartiteMatch(matchWeights, matchedRunByGolden);
+	canonicalizeBipartiteTies(matchWeights, matchedRunByGolden);
+	return matchedRunByGolden;
+}
+
+/** Golden-relative stability using 1-to-1 bipartite matching per completed run. */
 export function computeGoldenStability(
 	outcomes: RunOutcome[],
 	goldenItems: StabilityItem[],
 	spec: Pick<
 		StabilitySpec,
-		"items" | "identity" | "compare" | "fields" | "match"
-	>,
+		"items" | "identity" | "compare" | "fields" | "match" | "kernel"
+	> & { derived?: DerivedComparison },
 ): GoldenReport {
-	const match = spec.match ?? ((a, b) => a.id === b.id);
+	const compareRules = spec.fields ? resolveCompareRules(spec) : undefined;
+	const derived =
+		spec.derived ??
+		(compareRules ? deriveFromCompare(compareRules) : undefined);
+	const match = spec.match ?? derived?.match ?? ((a, b) => a.id === b.id);
+	const kernel: SimilarityKernel =
+		derived?.kernel ??
+		(typeof spec.kernel === "function"
+			? spec.kernel
+			: (a, b) => (match(a, b) ? 1 : 0));
 	const done = outcomes.filter((outcome) => outcome.status === "done");
 	const runItems = done.map((outcome) =>
 		spec.items(outcome.result).map((fields) => toStabilityItem(fields, spec)),
 	);
-	const items = goldenItems.map((golden) => {
-		const present = runItems.filter((items) =>
-			items.some((item) => match(golden, item)),
+	const matchesPerRun = runItems.map((candidates) =>
+		matchGoldenToRunBipartite(goldenItems, candidates, match, kernel),
+	);
+	const items = goldenItems.map((golden, goldenIndex) => {
+		const present = matchesPerRun.filter(
+			(matchedRunByGolden) => (matchedRunByGolden[goldenIndex] ?? -1) >= 0,
 		).length;
 		return {
 			id: golden.id,
@@ -3000,12 +3350,11 @@ export function computeGoldenStability(
 			runs: done.length,
 		};
 	});
-	const coverages = runItems.map((items) =>
+	const coverages = matchesPerRun.map((matchedRunByGolden) =>
 		goldenItems.length === 0
 			? 1
-			: goldenItems.filter((golden) =>
-					items.some((item) => match(golden, item)),
-				).length / goldenItems.length,
+			: matchedRunByGolden.filter((runIdx) => runIdx >= 0).length /
+				goldenItems.length,
 	);
 	const allRuns = items.filter((item) => item.present === item.runs).length;
 	return {
@@ -3024,12 +3373,11 @@ export function computeGoldenStability(
 }
 
 /**
- * Готовит sync-matcher для presence-кластеризации (owner 2026-11-20:
- * «зоны и т.д. по имени и через embedding»). Порядок выбора:
- * 1) spec.match (пробовая кастомная функция) — всегда побеждает;
- * 2) spec.kernel === "embedding" + embedder → cosine ≥ threshold по
- *    батч-векторам текстов (перефразы = один айтем);
- * 3) default: равенство id.
+ * Prepare a synchronous item matcher for presence clustering:
+ * 1) `spec.match` (custom probe function) takes precedence;
+ * 2) `spec.kernel === "embedding"` + embedder uses cosine >= threshold over
+ *    batched item texts;
+ * 3) fallback: `id` equality.
  */
 export async function prepareMatch(
 	spec: {
@@ -3093,12 +3441,9 @@ export async function prepareKernel(
 }
 
 /**
- * ЕДИНАЯ точка подготовки derived-matcher'а для compare-спеки
- * (2026-11-21: до этого matrix page и CLI передавали normalizedKernel как
- * «embeddingKernel» — embedding-поле работало только в drawer). По КАЖДОМУ
- * embedding-полю батчит эмбеддинги значений ЭТОГО поля по всем айтемам
- * (run + golden) один раз и возвращает derived, где embedding-поля
- * считаются настоящим cosine по своим векторам.
+ * Single preparation entry point for `fields`-based compare matchers: batches
+ * unique non-null values for every embedding field (and extracted feature values
+ * for composite embedding features) once across all run + golden items.
  */
 export async function prepareCompareMatcher(
 	compare: Record<string, FieldComparison>,
@@ -3167,28 +3512,38 @@ export async function prepareCompareMatcher(
 	};
 	for (const entry of fields) {
 		const { field, type, features } = entry;
+		const runtime = runtimeRuleOf(entry);
 		const rawValues = items.flatMap((item) => {
-			const value =
-				item.fields && Object.hasOwn(item.fields, field)
+			const value = runtime?.select
+				? item.fields
+					? runtime.select(item.fields)
+					: undefined
+				: item.fields && Object.hasOwn(item.fields, field)
 					? item.fields[field]
 					: undefined;
 			return value === undefined || value === null ? [] : [value];
 		});
-		const runtime = runtimeRuleOf(entry);
 		if (runtime) {
 			await prepareRule(runtime, field, rawValues);
 			continue;
 		}
 		if (type !== "features") continue;
-		// Составной режим: embedding-признак векторизует ИЗВЛЕЧЁННОЕ значение
-		// (stem и т.п.) — один батч на (поле, признак), как per-field выше.
+		// Composite mode: each embedding feature vectorizes its extracted values in a single batch.
 		for (const feature of features ?? []) {
 			const featureRuntime = runtimeRuleOf(feature);
 			if (featureRuntime) {
+				const selectedValues = featureRuntime.select
+					? rawValues.flatMap((v) => {
+							const selected = featureRuntime.select?.(v);
+							return selected === undefined || selected === null
+								? []
+								: [selected];
+						})
+					: rawValues;
 				await prepareRule(
 					featureRuntime,
 					`${field}.${feature.feature}`,
-					rawValues,
+					selectedValues,
 				);
 			}
 		}

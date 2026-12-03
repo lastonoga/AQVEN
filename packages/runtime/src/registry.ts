@@ -2,6 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { contentHash } from "@aqven/core";
+import type { MetricKind, MetricPolarity, MetricTarget } from "@aqven/shared";
 import type { ProbeDefinition } from "./runtime";
 
 export interface LoadedProbe {
@@ -57,12 +58,11 @@ export async function discoverProbes(
 				probe?: unknown;
 			};
 			if (isProbeDefinition(module.probe)) {
-				// probe_hash = хэш ВСЕХ .ts файлов папки + МАТЕРИАЛИЗОВАННЫЙ
-				// конфиг агентов из инференсов (модель, инструкции,
-				// providerOptions). Агенты живут в shared-файлах вне папки
-				// пробы — смена модели раньше НЕ меняла hash и разбивала
-				// версионность эксперимента (инцидент 2026-11-20,
-				// zoneImageAgent).
+				// probe_hash = hash of ALL .ts files in the folder + MATERIALIZED
+				// agent configs from inferences (model, instructions, providerOptions).
+				// Agents live in shared files outside the probe folder — changing a
+				// model previously left the hash unchanged and broke experiment
+				// versioning (incident 2026-11-20).
 				const sourceHash = await hashFolderSources(probeDir);
 				const agentConfigs = agentConfigsOf(module.probe);
 				const combinedHash = agentConfigs
@@ -134,15 +134,58 @@ async function readContractMeta(
 		const metrics = Array.isArray(parsed.metrics)
 			? parsed.metrics
 					.filter(
-						(m): m is { name: string; primary?: boolean } =>
+						(m): m is Record<string, unknown> & { name: string } =>
 							!!m &&
 							typeof m === "object" &&
-							typeof (m as { name?: unknown }).name === "string",
+							!Array.isArray(m) &&
+							typeof (m as { name?: unknown }).name === "string" &&
+							(m as { name: string }).name.length > 0,
 					)
-					.map((m) => ({
-						name: m.name,
-						...(m.primary === true ? { primary: true } : {}),
-					}))
+					.map((m) => {
+						let target: number | MetricTarget | undefined;
+						if (typeof m.target === "number" && Number.isFinite(m.target)) {
+							target = m.target;
+						} else if (
+							m.target &&
+							typeof m.target === "object" &&
+							!Array.isArray(m.target)
+						) {
+							const rawTarget = m.target as Record<string, unknown>;
+							const min =
+								typeof rawTarget.min === "number" &&
+								Number.isFinite(rawTarget.min)
+									? rawTarget.min
+									: undefined;
+							const max =
+								typeof rawTarget.max === "number" &&
+								Number.isFinite(rawTarget.max)
+									? rawTarget.max
+									: undefined;
+							if (min !== undefined || max !== undefined) {
+								target = {
+									...(min !== undefined ? { min } : {}),
+									...(max !== undefined ? { max } : {}),
+								};
+							}
+						}
+						return {
+							name: m.name,
+							...(typeof m.desc === "string" ? { desc: m.desc } : {}),
+							...(typeof m.formula === "string" ? { formula: m.formula } : {}),
+							...(typeof m.kind === "string"
+								? { kind: m.kind as MetricKind }
+								: {}),
+							...(typeof m.unit === "string" ? { unit: m.unit } : {}),
+							...(typeof m.polarity === "string"
+								? { polarity: m.polarity as MetricPolarity }
+								: {}),
+							...(target !== undefined ? { target } : {}),
+							...(m.primary === true ? { primary: true } : {}),
+							...(typeof m.headlineKey === "string" && m.headlineKey.length > 0
+								? { headlineKey: m.headlineKey }
+								: {}),
+						};
+					})
 			: undefined;
 		if (!checks && !metrics) return undefined;
 		return { ...(checks ? { checks } : {}), ...(metrics ? { metrics } : {}) };
@@ -172,10 +215,10 @@ async function hashFolderSources(dir: string): Promise<string> {
 }
 
 /**
- * Материализованный конфиг агента каждого инференса (plain object: name,
- * model, instructions, providerOptions…) — входит в probe_hash. Инстанс
- * Agent (с методом generateText) конфигом не считается: он уже создан
- * фабрикой и его параметры приходят из probe-уровня.
+ * Materialized agent config for each inference (plain object: name, model,
+ * instructions, providerOptions…) — included in probe_hash. An already
+ * instantiated Agent (with generateText) is not treated as a config object:
+ * it was constructed by a factory and its parameters come from the probe level.
  */
 function agentConfigsOf(probe: {
 	inferences?: Record<string, unknown>;

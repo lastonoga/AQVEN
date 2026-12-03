@@ -5,20 +5,64 @@
  * `matched` is a per-run report property, NOT a binding property (§7.1).
  */
 import { readFile } from "node:fs/promises";
-import { GOLDEN_SET_STATUSES, type GoldenSetStatus, isOneOf } from "@aqven/db";
-import type { GoldenBinding, GoldenItem } from "@aqven/shared";
+import {
+	type ContentDescriptor,
+	type GoldenBinding,
+	type GoldenItem,
+	type GoldenTargets,
+	collectLeafContentDescriptors,
+} from "@aqven/shared";
+import { z } from "zod";
 import { type StabilityItem, loadGoldenItems } from "../stability";
 import { probeOf } from "./context";
 import type { ApiContext } from "./context";
-import { displayOfFields } from "./journal";
+import { discriminatorFieldOf, displayOfItem } from "./journal";
 
-function toGoldenItem(item: StabilityItem): GoldenItem {
+function toGoldenItem(
+	item: StabilityItem,
+	identityFields?: readonly string[],
+	discriminatorField?: string,
+): GoldenItem {
 	return {
 		id: item.id,
-		name: displayOfFields(item.fields, item.id),
+		name: displayOfItem(item, identityFields, discriminatorField),
 		kind: String(item.fields.kind ?? ""),
 		group: String(item.fields.group ?? ""),
+		fields: item.fields,
 	};
+}
+
+function goldenFieldContentOf(
+	definition: ReturnType<typeof probeOf>,
+): Record<string, ContentDescriptor> | undefined {
+	const resultSchema = definition?.workflow?.result;
+	if (!resultSchema) return undefined;
+	try {
+		const jsonSchema = z.toJSONSchema(resultSchema as z.ZodType);
+		const map = collectLeafContentDescriptors(jsonSchema);
+		const out: Record<string, ContentDescriptor> = {};
+		for (const [key, desc] of map) {
+			if (desc !== "conflict") out[key] = desc;
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function goldenTargetsOf(
+	binding: NonNullable<ReturnType<typeof probeOf>>["golden"],
+): GoldenTargets | undefined {
+	const raw = (binding as { targets?: unknown } | undefined)?.targets;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const targets: GoldenTargets = {};
+	for (const k of ["recall", "precision", "f1", "ari"] as const) {
+		if (typeof rec[k] === "number" && Number.isFinite(rec[k])) {
+			targets[k] = rec[k];
+		}
+	}
+	return Object.keys(targets).length > 0 ? targets : undefined;
 }
 
 export async function goldenBindingOf(
@@ -34,6 +78,15 @@ export async function goldenBindingOf(
 		return { bound: false, kind: "file", deriveStatus: "no_golden_binding" };
 	}
 	const spec = definition.stability;
+	const identityFields =
+		typeof spec?.identity === "string" ? [spec.identity] : undefined;
+	const discriminatorField = discriminatorFieldOf(spec);
+	const targets = goldenTargetsOf(binding);
+	const fieldContent = goldenFieldContentOf(definition);
+	const extraMeta = {
+		...(targets ? { targets } : {}),
+		...(fieldContent ? { fieldContent } : {}),
+	};
 	if (binding.set) {
 		const setRow = (
 			await ctx.client.execute({
@@ -50,6 +103,7 @@ export async function goldenBindingOf(
 				target: `golden_set: ${binding.set}`,
 				itemsCount: 0,
 				items: [],
+				...extraMeta,
 				deriveStatus: "no_golden_items",
 			};
 		}
@@ -67,12 +121,13 @@ export async function goldenBindingOf(
 			bound: true,
 			kind: "set",
 			target: `golden_set: ${binding.set}`,
-			...(isOneOf(GOLDEN_SET_STATUSES, status)
-				? { status: status as GoldenSetStatus }
-				: {}),
+			...(status.length > 0 ? { status } : {}),
 			asOf: `v${Number(setRow.version)}`,
 			itemsCount: items.length,
-			items: items.map(toGoldenItem),
+			items: items.map((item) =>
+				toGoldenItem(item, identityFields, discriminatorField),
+			),
+			...extraMeta,
 		};
 	}
 	if (binding.file) {
@@ -87,6 +142,7 @@ export async function goldenBindingOf(
 				fileAvailable: false,
 				itemsCount: 0,
 				items: [],
+				...extraMeta,
 				deriveStatus: "no_golden_items",
 			};
 		}
@@ -106,13 +162,14 @@ export async function goldenBindingOf(
 				bound: true,
 				kind: "file",
 				target: binding.file,
-				...(isOneOf(GOLDEN_SET_STATUSES, status)
-					? { status: status as GoldenSetStatus }
-					: {}),
+				...(status.length > 0 ? { status } : {}),
 				...(typeof meta.asOf === "string" ? { asOf: meta.asOf } : {}),
 				itemsCount: items.length,
 				fileAvailable: true,
-				items: items.map(toGoldenItem),
+				items: items.map((item) =>
+					toGoldenItem(item, identityFields, discriminatorField),
+				),
+				...extraMeta,
 				...(items.length === 0
 					? { deriveStatus: "no_golden_items" as const }
 					: {}),
@@ -125,6 +182,7 @@ export async function goldenBindingOf(
 				fileAvailable: true,
 				itemsCount: 0,
 				items: [],
+				...extraMeta,
 				deriveStatus: "itemize_error",
 			};
 		}

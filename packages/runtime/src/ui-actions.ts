@@ -14,6 +14,7 @@ import {
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import type { RunKind } from "@aqven/db";
 import { type AcceptanceRecord, Journal } from "@aqven/journal";
 import type { Client } from "@libsql/client";
 import { settleOrphanedRuns } from "./api/control";
@@ -24,7 +25,7 @@ export type PlatformAction =
 	| {
 			type: "run";
 			probeId: string;
-			kind: "smoke" | "full";
+			kind: RunKind;
 			dataset: string;
 			smokeLimit?: number;
 			confirmedSmokeRunId?: string;
@@ -535,7 +536,7 @@ export class UiRunController {
 	async launchRun(input: {
 		probeId: string;
 		probeHash: string;
-		kind: "smoke" | "full";
+		kind: RunKind;
 		dataset: string;
 		smokeLimit?: number;
 		confirm?: boolean;

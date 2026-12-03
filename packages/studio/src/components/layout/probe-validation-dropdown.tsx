@@ -1,7 +1,7 @@
 import { TONE_BADGE_SOFT, TONE_TEXT } from "@/components/core/tone-classes";
 import { Button } from "@/components/ui/button";
+import { useApiMode, useProbe } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { useApiMode, useProbe } from "@/mocks";
 import type { ProbeValidationItem } from "@aqven/shared";
 import {
 	ArrowRight,

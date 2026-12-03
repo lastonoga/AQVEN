@@ -21,6 +21,7 @@ import {
 import {
 	ALLOWED_FIELD_META_KEY,
 	collectAllowedMarkers,
+	collectPromptVariables,
 	createWorkflowChain,
 	defineInference,
 	isWithCompleteness,
@@ -30,6 +31,7 @@ import { componentName } from "./components";
 import { type AqvenConfig, projectEmbedderOf } from "./config";
 import { serializeWorkflowGraph } from "./graph";
 import type { ProbeDefinition } from "./runtime";
+import { sampleFromJsonSchema } from "./selftest/json-schema-sample";
 import {
 	type FieldComparison,
 	type FieldFeatureRule,
@@ -305,11 +307,50 @@ function validateStability(
 	sink: ValidationSink,
 ): { stabilityNeedsEmbedder: boolean } {
 	const stability = definition.stability;
-	const diagnostics = stabilitySpecDiagnostics(stability ?? {});
-	if (diagnostics.issues.length > 0) {
+	const hasDeclarativePartition =
+		Boolean(stability?.partition) &&
+		typeof stability?.partition === "object" &&
+		stability?.partition !== null &&
+		!("extract" in stability.partition);
+	const baseSpec =
+		stability && hasDeclarativePartition
+			? { ...stability, partition: undefined }
+			: (stability ?? {});
+	const diagnostics = stabilitySpecDiagnostics(baseSpec);
+	const specIssues = [...diagnostics.issues];
+
+	if (stability && hasDeclarativePartition) {
+		const part = stability.partition as {
+			of?: string;
+			discriminatorField?: string;
+			clusterBy: string | readonly string[];
+		};
+		const fields = stability.fields ?? {};
+		if (part.of !== undefined) {
+			const discField = part.discriminatorField ?? "kind";
+			if (!Object.hasOwn(fields, discField)) {
+				specIssues.push(
+					`partition field "${discField}" is not declared in stability.fields`,
+				);
+			}
+		}
+		const clusterBy = Array.isArray(part.clusterBy)
+			? part.clusterBy
+			: [part.clusterBy];
+		for (const field of clusterBy) {
+			if (!Object.hasOwn(fields, field)) {
+				specIssues.push(
+					`partition clusterBy field "${field}" is not declared in stability.fields`,
+				);
+			}
+		}
+	}
+
+	const uniqueSpecIssues = [...new Set(specIssues)];
+	if (uniqueSpecIssues.length > 0) {
 		sink.issues.push({
 			code: "stability-fields",
-			message: diagnostics.issues.join("; "),
+			message: uniqueSpecIssues.join("; "),
 			path: "stability.fields",
 			section: "fields",
 		});
@@ -398,6 +439,81 @@ function validateStability(
 		}
 	}
 	return { stabilityNeedsEmbedder };
+}
+
+function createBenignProbeValueProxy(depth = 0): unknown {
+	if (depth > 6) return 0;
+	const base: unknown[] = [];
+	return new Proxy(base, {
+		get(target, prop, receiver) {
+			if (prop === Symbol.toPrimitive) return () => 0;
+			if (prop === "valueOf") return () => 0;
+			if (prop === "toString") return () => "";
+			if (prop in target) {
+				const val = Reflect.get(target, prop, receiver);
+				return typeof val === "function" ? val.bind(target) : val;
+			}
+			if (typeof prop === "symbol") return undefined;
+			return createBenignProbeValueProxy(depth + 1);
+		},
+	});
+}
+
+function sampleSchemaOrProxy(schema: unknown): unknown {
+	if (schema instanceof z.ZodType) {
+		try {
+			const jsonSchema = z.toJSONSchema(schema);
+			return sampleFromJsonSchema(jsonSchema);
+		} catch {
+			// Fall back to benign proxy when schema is not JSON-Schema representable.
+		}
+	}
+	return createBenignProbeValueProxy();
+}
+
+function inspectAmbiguousMetricKeys(
+	entry: unknown,
+	definition: ProbeDefinition,
+): string[] | undefined {
+	const runFn =
+		typeof entry === "function"
+			? (entry as (ctx: unknown) => unknown)
+			: isRecord(entry) && typeof entry.run === "function"
+				? (entry.run as (ctx: unknown) => unknown)
+				: undefined;
+	if (!runFn) return undefined;
+	try {
+		const sampleResult = sampleSchemaOrProxy(definition.workflow?.result);
+		const sampleInput = sampleSchemaOrProxy(definition.workflow?.input);
+		const stubJournal = new Proxy(
+			{},
+			{
+				get() {
+					return () => {
+						throw new Error("journal unavailable during static validation");
+					};
+				},
+			},
+		);
+		const out = runFn({
+			journal: stubJournal,
+			runId: "validate-dry-run",
+			result: sampleResult,
+			input: sampleInput,
+			items: [],
+		});
+		if (out && typeof (out as { then?: unknown }).then === "function") {
+			(out as Promise<unknown>).catch(() => {});
+			return undefined;
+		}
+		if (!isRecord(out)) return undefined;
+		const numericKeys = Object.entries(out)
+			.filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+			.map(([k]) => k);
+		return numericKeys.length > 1 ? numericKeys : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function validateContentAndEvaluate(
@@ -509,6 +625,7 @@ function validateContentAndEvaluate(
 	}
 	const seenMetrics = new Set<string>();
 	let hasPrimary = false;
+	const metaMetrics = definition.contractMeta?.metrics ?? [];
 	for (const [index, entry] of metrics.entries()) {
 		const name = componentName(entry, `custom-metric-${index + 1}`);
 		if (seenMetrics.has(name)) {
@@ -520,14 +637,41 @@ function validateContentAndEvaluate(
 			});
 		}
 		seenMetrics.add(name);
-		if (isRecord(entry) && entry.primary === true) {
+		const entryMeta =
+			entry && (typeof entry === "object" || typeof entry === "function")
+				? (entry as {
+						primary?: unknown;
+						headlineKey?: unknown;
+						kind?: unknown;
+					})
+				: undefined;
+		const sidecar = metaMetrics.find((m) => m.name === name);
+		const isPrimary = entryMeta?.primary === true || sidecar?.primary === true;
+		if (isPrimary) {
 			hasPrimary = true;
+			const hasHeadlineKey =
+				(typeof entryMeta?.headlineKey === "string" &&
+					entryMeta.headlineKey.trim().length > 0) ||
+				(typeof sidecar?.headlineKey === "string" &&
+					sidecar.headlineKey.trim().length > 0);
+			const hasKind =
+				(typeof entryMeta?.kind === "string" &&
+					entryMeta.kind.trim().length > 0) ||
+				(typeof sidecar?.kind === "string" && sidecar.kind.trim().length > 0);
+			if (!hasHeadlineKey && !hasKind) {
+				const ambiguousKeys = inspectAmbiguousMetricKeys(entry, definition);
+				if (ambiguousKeys) {
+					sink.warnings.push({
+						code: "ambiguous-primary-metric",
+						message: `primary metric "${name}" has no headlineKey or kind and returns an object with ${ambiguousKeys.length} numeric properties (${ambiguousKeys.join(", ")}) — declare headlineKey or use metric.scalar / metric.ratio`,
+						path: `evaluate.metrics[${index}]`,
+						section: "checks",
+					});
+				}
+			}
 		}
 	}
-	if (
-		!hasPrimary &&
-		(definition.contractMeta?.metrics ?? []).some((m) => m.primary === true)
-	) {
+	if (!hasPrimary && metaMetrics.some((m) => m.primary === true)) {
 		hasPrimary = true;
 	}
 	if (!hasPrimary) {
@@ -836,12 +980,14 @@ function validateInferences(
 							!isAllowed
 						) {
 							warnedBareEnum = true;
+							const shown = node.options
+								.slice(0, 4)
+								.map((o) => JSON.stringify(o))
+								.join(", ");
+							const enumPreview = `${shown}${node.options.length > 4 ? `, … (+${node.options.length - 4} more)` : ""}`;
 							sink.warnings.push({
 								code: "bare-enum-in-output",
-								message: `inference "${name}" output schema contains a bare z.enum([${node.options
-									.slice(0, 4)
-									.map((o) => JSON.stringify(o))
-									.join(", ")}...]) without .describe() or promptedEnum`,
+								message: `inference "${name}" output schema contains a bare z.enum([${enumPreview}]) without .describe() or promptedEnum`,
 								path: `${infPath}.output`,
 								section: "pipeline",
 							});
@@ -866,12 +1012,7 @@ function validateInferences(
 				});
 			}
 
-			const placeholders = new Set<string>();
-			for (const match of source.matchAll(
-				/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g,
-			)) {
-				if (match[1]) placeholders.add(match[1]);
-			}
+			const placeholders = new Set<string>(collectPromptVariables(source));
 			const varKeys = vars ?? [];
 			const varSet = new Set(varKeys);
 			const inputObject = unwrapZodObject(inputSchema);
@@ -1582,12 +1723,23 @@ async function validateGolden(
 				});
 			}
 		}
-		if (stability.partition && "of" in stability.partition) {
-			const expectedKind = stability.partition.of;
-			if (!goldenItems.some((item) => item.fields?.kind === expectedKind)) {
+		if (
+			stability.partition &&
+			!("extract" in stability.partition) &&
+			stability.partition.of !== undefined
+		) {
+			const part = stability.partition as {
+				of: string;
+				discriminatorField?: string;
+			};
+			const discField = part.discriminatorField ?? "kind";
+			const expectedKind = part.of;
+			if (
+				!goldenItems.some((item) => item.fields?.[discField] === expectedKind)
+			) {
 				sink.warnings.push({
 					code: "golden-alignment",
-					message: `no golden item has kind "${expectedKind}" required by stability.partition.of`,
+					message: `no golden item has ${discField} "${expectedKind}" required by stability.partition.of`,
 					path: goldenPath,
 					section: "golden",
 				});

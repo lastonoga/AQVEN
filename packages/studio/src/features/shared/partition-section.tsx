@@ -8,11 +8,11 @@ import {
 } from "@/components/core";
 import { fmtScore } from "@/lib/format";
 /**
- * PartitionSection — the probe's SINGLE partition spec (0…1, owner decision
- * §8.3): null → honest EmptyState, never a fake card. Data-first EN names.
- * FieldRulesList — item fields as plain rows (field / rule / method),
- * data-first from FieldRule[] (Definition + matching gates); terms come from
- * the UI glossary, NOT from fabricated display metadata (§8.10).
+ * PartitionSection — the probe's SINGLE partition spec (0…1): null → honest
+ * EmptyState, never a fake card. Supports optional `of` / `discriminatorField`
+ * for homogeneous entity universes.
+ * FieldRulesList — item fields as plain rows (field / rule / threshold),
+ * data-first from FieldRule[].
  */
 import type { FieldRule, PartitionSpec } from "@aqven/shared";
 
@@ -25,7 +25,7 @@ export function PartitionSection({
 			<Section title={`Partition — ${probeId}`}>
 				<EmptyState
 					title="Partition not declared"
-					hint="This probe does not declare a partition spec — grouping agreement is not measured for it."
+					hint="This probe does not declare a partition spec — cluster agreement is not measured for it."
 				/>
 			</Section>
 		);
@@ -35,20 +35,33 @@ export function PartitionSection({
 			<Card className="gap-2">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<span className="font-mono text-xs font-semibold">
-						partition (of {partition.of})
+						{partition.of
+							? `partition (of ${partition.of})`
+							: `partition (by ${partition.clusterBy})`}
 					</span>
 					<KeyValue>label-free</KeyValue>
 				</div>
 				<FieldStructure
 					title="spec"
 					rows={[
-						{ key: "of (kind value)", value: partition.of, mono: true },
+						...(partition.discriminatorField
+							? [
+									{
+										key: "discriminatorField",
+										value: partition.discriminatorField,
+										mono: true,
+									},
+								]
+							: []),
+						...(partition.of
+							? [{ key: "of", value: partition.of, mono: true }]
+							: [{ key: "scope", value: "all items (homogeneous)" }]),
 						{ key: "clusterBy", value: partition.clusterBy, mono: true },
 						{
 							key: "method",
 							value: (
 								<GlossaryTerm termKey="partition">
-									label-free grouping agreement: ARI (Hubert–Arabie,
+									label-free cluster agreement: ARI (Hubert–Arabie,
 									chance-corrected) + pairwise co-membership F1; cluster names
 									ignored
 								</GlossaryTerm>

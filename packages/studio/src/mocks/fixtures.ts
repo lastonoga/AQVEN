@@ -69,17 +69,18 @@ import type {
 	Step,
 	StepContract,
 	Variant,
+	VersionDiff,
+	VersionDiffLine,
 } from "@aqven/shared";
-import {
-	DATASET_LABEL,
-	DATASET_REF,
-	datasetCardForLabel,
-	datasetLabelOf,
-	datasetMeta,
-} from "./dataset-card";
+import type {
+	CompareScenario,
+	DatasetScenario,
+	GoldenScenario,
+	MatrixScenario,
+	ProbeScenario,
+	RunScenario,
+} from "../lib/api";
 import realJson from "./real-data.json";
-
-export { DATASET_LABEL, DATASET_REF, datasetCardForLabel, datasetMeta };
 
 /* ============================================================
    Typed view over the extracted real data
@@ -523,6 +524,8 @@ export const MATRIX_ID_3 = "stab-zone.clean-dedup-2026-11-232109";
  *  the real smoke run 99b97091, reps 2–3 marked perturbations. */
 export const MATRIX_ID_NOGOLDEN = "stab-zone.extract-batched-no-golden";
 export const NOGOLDEN_PROBE = "zone.extract-batched";
+export const DATASET_REF =
+	".aqven/runs/zone.extract-batched/e8e76184-c69f-49a7-b856-b479f0301c59.result.json";
 export const GOLDEN_FILE =
 	"example/datasets/golden/zone-clean-dedup-golden.json";
 export const GOLDEN_TARGET = GOLDEN_FILE;
@@ -588,6 +591,55 @@ export function idFromSeed(seed: string): string {
    Datasets — the REAL 7 catalog entries (DISTINCT runs.dataset_ref)
    ============================================================ */
 
+/** Human label/source derived from the real path/structure (not persisted). */
+export function datasetMeta(ref: string): { label: string; note: string } {
+	const known: Record<string, { label: string; note: string }> = {
+		[DATASET_REF]: {
+			label: "Sanatorium Victoria",
+			note: "output of zone.extract-batched",
+		},
+		"datasets/sanatoriy-viktoriya/dataset.json": {
+			label: "Sanatorium Victoria",
+			note: "source dataset",
+		},
+		"example/datasets/image-classification-full.json": {
+			label: "Image classification (full)",
+			note: "example dataset",
+		},
+		"example/datasets/service-catalog-full.json": {
+			label: "Service catalog (full)",
+			note: "example dataset",
+		},
+		"example/datasets/service-catalog-smoke.json": {
+			label: "Service catalog (smoke)",
+			note: "example dataset",
+		},
+		"results/sanatoriy-viktoriya/clean-dedup-smoke/input-v3.json": {
+			label: "Clean-dedup smoke input v3",
+			note: "Sanatorium Victoria",
+		},
+	};
+	if (known[ref]) return known[ref];
+	const artifact = ref.match(/^\.aqven\/runs\/([^/]+)\//);
+	if (artifact)
+		return {
+			label:
+				ref
+					.split("/")
+					.pop()
+					?.replace(/\.result\.json$/, "") ?? ref,
+			note: `output of ${artifact[1]}`,
+		};
+	const file = ref.split("/").pop() ?? ref;
+	return { label: file.replace(/\.[^.]+$/, ""), note: "source file" };
+}
+
+const datasetLabelOf = (ref: string): string => {
+	const m = datasetMeta(ref);
+	return `${m.label} · ${m.note}`;
+};
+export const DATASET_LABEL = datasetLabelOf(DATASET_REF);
+
 /** REAL catalog: 7 refs, usage counts/lastUsed from the runs table. The golden
  *  file is a BINDING, not a dataset_ref — it is not in this list (§5.11). */
 export const DATASETS: DatasetSummary[] = REAL.datasets.map((d) => ({
@@ -601,6 +653,23 @@ export const DATASETS: DatasetSummary[] = REAL.datasets.map((d) => ({
 		? { sourceProbeId: d.ref.split("/")[2] }
 		: {}),
 }));
+
+/** Dataset card fields for probe/run headers (R43/R46): name + source + ref. */
+export function datasetCardForLabel(label: string): {
+	name: string;
+	source?: string;
+	ref?: string;
+} {
+	const d = DATASETS.find((x) => x.label === label);
+	if (d) {
+		const m = datasetMeta(d.ref);
+		return { name: m.label, source: m.note, ref: d.ref };
+	}
+	const split = label.split(" · ");
+	return split.length > 1
+		? { name: split[0], source: split.slice(1).join(" · ") }
+		: { name: label };
+}
 
 /* ============================================================
    Golden — the REAL 68-item file; ids are the REAL report slugs
@@ -637,14 +706,7 @@ export const GOLDEN_BINDING: GoldenBinding = {
 };
 
 /* Golden-binding state variants (DATA scenarios; set = the REAL journal set). */
-export type GoldenScenario =
-	| "file-approved"
-	| "file-draft"
-	| "no-binding"
-	| "file-absent"
-	| "file-empty"
-	| "set-approved"
-	| "set-draft";
+export type { GoldenScenario };
 
 const REAL_SET = REAL.goldenSet.sets[0]; // example-classify-golden v1 approved
 export const GOLDEN_BINDINGS: Record<GoldenScenario, GoldenBinding> = {
@@ -1318,16 +1380,7 @@ export function findRun(id: string): RunSummary | null {
 
 /* ---------- Run state scenarios (RECONSTRUCTION variants, marked) ---------- */
 
-export type RunScenario =
-	| "done-fresh"
-	| "done-stale"
-	| "running"
-	| "evaluating"
-	| "error"
-	| "aborted"
-	| "not_computed"
-	| "no-reference"
-	| "no-data";
+export type { RunScenario };
 
 /** RECONSTRUCTION: retry-429 attempt for the error scenario only. The real
  *  a1a74ab5 has 2 ok attempts, 0 retries — this story is a DATA variant. */
@@ -2367,19 +2420,7 @@ function buildWideReport(): StabilityReport {
 	};
 }
 
-export type MatrixScenario =
-	| "done-fresh"
-	| "done-stale"
-	| "running"
-	| "queued"
-	| "error"
-	| "not_computed"
-	| "no-runs"
-	| "no-data"
-	| "no-golden"
-	| "no-golden-fields"
-	| "parallel-reps"
-	| "wide-20";
+export type { MatrixScenario };
 
 export function matrixScenario(scenario: MatrixScenario): StabilityReport {
 	/* Base = REAL -231835 (owner §8.2: keep the old low-quality showcase).
@@ -2604,7 +2645,7 @@ export const MATRIX_REPORT = buildStabilityReport(MATRIX_ID_10);
    Compare — REAL pair 61751aa0 (A) → a1a74ab5 (B)
    ============================================================ */
 
-export type CompareScenario = "comparable" | "guard";
+export type { CompareScenario };
 
 /** Item-level diff DERIVED from the two persisted reports (aligned by
  *  goldenId) + run-only sets — real data, the backend aggregate is pending
@@ -2786,7 +2827,7 @@ export function compareResult(
    Dataset detail — real preview files (lazy blobs)
    ============================================================ */
 
-export type DatasetScenario = "present" | "run-result" | "absent" | "no-runs";
+export type { DatasetScenario };
 
 export function datasetDetail(
 	ref: string,
@@ -3353,15 +3394,7 @@ export function probeDefinition(id: string): ProbeDefinition {
 
 /* ---------- Probe detail + scenarios ---------- */
 
-export type ProbeScenario =
-	| "done-fresh"
-	| "done-stale"
-	| "running"
-	| "error"
-	| "not_computed"
-	| "no-reference"
-	| "no-runs"
-	| "validation";
+export type { ProbeScenario };
 
 function baseProbeDetail(): ProbeDetail {
 	const st = REAL.probeStats[PROBE_ID];
@@ -3657,23 +3690,7 @@ export const PROBE_VERSIONS: ProbeVersion[] = [
 
 /* ---------- Version diffs (R39) — REAL content_json snapshots ---------- */
 
-export type VersionDiffLine = {
-	kind: "added" | "removed" | "context";
-	text: string;
-};
-export type VersionDiff = {
-	hash: string;
-	label: string;
-	date: string;
-	summary: string;
-	added: number;
-	removed: number;
-	lines: VersionDiffLine[];
-	definition: unknown | null;
-	/** The persisted snapshot lacks stability/golden/checks/metrics contract —
-	 *  the diff is PARTIAL until the backend persists it (gap #5, §5.9). */
-	contractIncomplete: boolean;
-};
+export type { VersionDiff, VersionDiffLine };
 
 /** Classic LCS line diff — context / added / removed, deterministic. */
 function diffLines(oldText: string, newText: string): VersionDiffLine[] {

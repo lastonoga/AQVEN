@@ -38,6 +38,7 @@ import {
 	datasetLabelOf,
 	datasetMeta,
 	msBetween,
+	resolveCoverageThreshold,
 	round4,
 } from "./journal";
 import { readRunGoldenView, runGoldenFreshnessOf } from "./runs";
@@ -62,7 +63,7 @@ export interface ProbeAggregates {
 	};
 	costLatest12Done: number;
 	versions: number;
-	datasets: Array<{ ref: string; label: string }>;
+	datasets: Array<{ ref: string; label: string; note?: string }>;
 	primaryDatasetRef: string;
 	description: string;
 	hash: string;
@@ -99,7 +100,11 @@ export async function probeAggregatesOf(
 			(a, b) =>
 				b[1].count - a[1].count || b[1].lastUsed.localeCompare(a[1].lastUsed),
 		)
-		.map(([ref]) => ({ ref, label: datasetLabelOf(ref) }));
+		.map(([ref]) => ({
+			ref,
+			label: datasetLabelOf(ref),
+			note: datasetMeta(ref).note,
+		}));
 	const content = snapshot?.content ?? {};
 	const inferences = (content.inferences ?? []) as Array<{
 		agent?: { model?: unknown };
@@ -342,6 +347,10 @@ export async function probeDetailOf(
 					: null;
 
 	const qualityKpis: KpiDescriptor[] = [];
+	const coverageThreshold = resolveCoverageThreshold({
+		goldenTargets: definition.goldenTargets ?? golden.targets,
+		contractChecks: definition.checks,
+	});
 	if (report) {
 		qualityKpis.push({
 			label: "Found from reference",
@@ -352,9 +361,14 @@ export async function probeDetailOf(
 				value: report.totals.golden
 					? report.totals.matched / report.totals.golden
 					: 0,
-				threshold: 0.95,
+				...(coverageThreshold !== undefined
+					? { threshold: coverageThreshold }
+					: {}),
 			},
-			secondary: `${report.totals.missing} missing (threshold 95%)`,
+			secondary:
+				coverageThreshold !== undefined
+					? `${report.totals.missing} missing (threshold ${Math.round(coverageThreshold * 100)}%)`
+					: `${report.totals.missing} missing`,
 			link: {
 				label: "open Golden →",
 				to: `/runs/${reportRun?.id ?? ""}?tab=golden`,

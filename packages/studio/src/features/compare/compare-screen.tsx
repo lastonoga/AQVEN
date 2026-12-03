@@ -7,56 +7,109 @@ import {
 	FilterChips,
 	Grid2,
 	KpiStrip,
+	MediaValue,
 	NaBadge,
 	Pagination,
 	StateBlock,
 	StatusBadge,
+	TONE_BADGE_SOFT,
 	Tabs,
 	ToneAlert,
 	VerdictBanner,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DiffChip, DiffSummary } from "@/components/viz";
 import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
-import { fmtDateTime, fmtNumber, fmtRatio, fmtUsd } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { useCompare, useOverview, useProbeRuns, useRun } from "@/lib/api";
 import {
-	datasetCardForLabel,
-	useCompare,
-	useOverview,
-	useProbeRuns,
-	useRun,
-} from "@/mocks";
+	datasetCardOf,
+	fmtDateTime,
+	fmtNumber,
+	fmtPct,
+	fmtRatio,
+	fmtUsd,
+} from "@/lib/format";
+import { fmtBytes } from "@/lib/lazy-body";
+import { metricPolarityMeta } from "@/lib/tones";
+import { cn } from "@/lib/utils";
 import type { CompareResult, RunSummary, Tone } from "@aqven/shared";
 import { ArrowRight } from "lucide-react";
 /**
  * Compare (/compare?a=&b=) — pair verdict + improved/regressed counters,
- * comparability guard, A/B panels, metrics Δ (cost/duration inverted),
- * golden A/B, item-level diff by identity (DiffSummary + DiffChip + table),
- * step diffs and the FULL structural result-diff count (no cap).
- * Empty state = RunPickerTable (pick A/B among runs, same-probe hint).
+ * comparability guard, A/B panels, metrics Δ (polarity/invert aware),
+ * golden A/B, checkDiffs, item-level diff by identity (with valueLabel &
+ * <MediaValue> for identityContent/clusterContent), step diffs, and the FULL
+ * structural result-diff count (no cap).
  */
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 const TABS = ["overview", "items", "steps", "result"] as const;
 
+export function isMetricLowerBetter(
+	m: Pick<CompareResult["metricsAB"][number], "polarity" | "invert">,
+): boolean {
+	return m.polarity === "lower" || Boolean(m.invert);
+}
+
+export function metricDeltaTone(
+	m: Pick<CompareResult["metricsAB"][number], "delta" | "polarity" | "invert">,
+): Tone {
+	if (m.delta == null || m.delta === 0 || m.polarity === "neutral") {
+		return "neutral";
+	}
+	return m.delta > 0 !== isMetricLowerBetter(m) ? "success" : "error";
+}
+
+export function goldenMeasureInvert(
+	m: Pick<CompareResult["goldenAB"][number], "measure" | "invert">,
+): boolean {
+	if (m.invert !== undefined) return m.invert;
+	return (
+		m.measure === "missing" ||
+		m.measure.startsWith("run-only") ||
+		m.measure === "unlinked extras"
+	);
+}
+
 function deltaTone(delta: number | null, invert?: boolean): Tone {
 	if (delta == null || delta === 0) return "neutral";
-	return delta > 0 !== !!invert ? "success" : "error";
+	return delta > 0 !== Boolean(invert) ? "success" : "error";
+}
+
+export function selectPrimaryCompareMetric(
+	metricsAB: CompareResult["metricsAB"],
+): CompareResult["metricsAB"][number] | undefined {
+	return (
+		metricsAB.find((m) => m.primary) ??
+		metricsAB.find((m) => m.origin !== "infrastructure") ??
+		metricsAB[0]
+	);
 }
 
 function formatMetricValue(
 	metric: CompareResult["metricsAB"][number],
 	value: number | null,
 ): string {
-	return metric.origin === "infrastructure" &&
-		metric.name === "infrastructure.cost"
-		? fmtUsd(value)
-		: fmtNumber(value);
+	if (value == null) return "—";
+	if (
+		metric.unit === "usd" ||
+		(metric.origin === "infrastructure" &&
+			metric.name === "infrastructure.cost")
+	) {
+		return fmtUsd(value);
+	}
+	if (metric.unit === "ratio") return fmtPct(value, 1);
+	if (metric.unit === "ms") return `${fmtNumber(value)} ms`;
+	if (metric.unit === "s") return `${value.toFixed(1)}s`;
+	if (metric.unit === "bytes") return fmtBytes(value);
+	if (metric.unit === "tokens") return `${fmtNumber(value)} tok`;
+	if (metric.unit && metric.unit !== "count") {
+		return `${fmtNumber(value)} ${metric.unit}`;
+	}
+	return fmtNumber(value);
 }
 
 function RunPickerTable({
@@ -164,9 +217,12 @@ function StatusBadgeCell({ status }: { status: string }) {
 }
 
 function ComparePanels({ a, b }: { a: RunSummary; b: RunSummary }) {
-	/* Structured panel fields — not a «probe · dataset · hash · date» line. */
 	const panel = (label: string, r: RunSummary) => {
-		const ds = datasetCardForLabel(r.datasetLabel);
+		const ds = datasetCardOf({
+			ref: r.datasetRef,
+			label: r.datasetLabel,
+			note: r.datasetNote,
+		});
 		return (
 			<Card className="gap-2">
 				<div className="flex flex-wrap items-center justify-between gap-2">
@@ -194,7 +250,18 @@ function ComparePanels({ a, b }: { a: RunSummary; b: RunSummary }) {
 					</div>
 					<div>
 						<div className="text-[10px] text-muted-foreground">Dataset</div>
-						<div>{ds.name}</div>
+						<div>
+							{ds.ref ? (
+								<Link
+									to={`/datasets/${encodeURIComponent(ds.ref)}`}
+									className="text-accent underline-offset-3 hover:underline"
+								>
+									{ds.name}
+								</Link>
+							) : (
+								ds.name
+							)}
+						</div>
 						{ds.source && (
 							<div className="text-[10px] text-muted-foreground">
 								{ds.source}
@@ -267,7 +334,6 @@ export default function CompareScreen() {
 		setParams(next, { replace: true });
 	};
 
-	/* ---------- empty / pick state ---------- */
 	if (!a || !b) {
 		const pickerRuns = a ? probeRuns.data : overview.data?.runs;
 		const loading = a ? probeRuns.loading : overview.loading;
@@ -318,7 +384,6 @@ export default function CompareScreen() {
 		);
 	}
 
-	/* ---------- loaded pair ---------- */
 	if (compare.loading) return <ScreenSkeleton />;
 	if (compare.error)
 		return <ScreenError error={compare.error} reload={compare.reload} />;
@@ -330,26 +395,67 @@ export default function CompareScreen() {
 
 	const regressionsOnly = (filter.view ?? []).includes("regressed");
 	const metrics = regressionsOnly
-		? c.metricsAB.filter((m) => deltaTone(m.delta, m.invert) === "error")
+		? c.metricsAB.filter((m) => metricDeltaTone(m) === "error")
 		: c.metricsAB;
 	const golden = regressionsOnly
 		? c.goldenAB.filter(
-				(m) =>
-					deltaTone(
-						m.delta,
-						m.measure === "missing" || m.measure === "run-only",
-					) === "error",
+				(m) => deltaTone(m.delta, goldenMeasureInvert(m)) === "error",
 			)
 		: c.goldenAB;
-	const primary = c.metricsAB[0];
+	const checkDiffs = c.checkDiffs
+		? regressionsOnly
+			? c.checkDiffs.filter(
+					(cd) => cd.statusB === "failed" && cd.statusA !== "failed",
+				)
+			: c.checkDiffs
+		: undefined;
+	const primary = selectPrimaryCompareMetric(c.metricsAB);
 	const covA = c.a.coverage;
 	const covB = c.b.coverage;
+	const valueLabel = c.itemDiff.valueLabel || "value";
+	const identityContent = c.itemDiff.identityContent;
+	const clusterContent = c.itemDiff.clusterContent;
 
 	const metricColumns: Column<CompareResult["metricsAB"][number]>[] = [
 		{
 			key: "name",
 			label: "Metric",
-			render: (m) => <span className="font-mono text-xs">{m.name}</span>,
+			render: (m) => {
+				const pm = m.polarity ? metricPolarityMeta(m.polarity) : null;
+				return (
+					<span className="inline-flex flex-wrap items-center gap-1.5 text-xs">
+						<span className="font-mono">{m.name}</span>
+						{m.primary && (
+							<Badge
+								variant="outline"
+								className={cn("h-4 px-1.5 text-[10px]", TONE_BADGE_SOFT.info)}
+							>
+								primary
+							</Badge>
+						)}
+						{pm && (
+							<Badge
+								variant="outline"
+								data-unknown={pm.known ? undefined : "true"}
+								className={cn(
+									"h-4 px-1.5 text-[10px]",
+									TONE_BADGE_SOFT[pm.tone],
+								)}
+							>
+								{pm.shortLabel}
+							</Badge>
+						)}
+						{m.unit && (
+							<Badge
+								variant="outline"
+								className="h-4 px-1.5 font-mono text-[10px]"
+							>
+								{m.unit}
+							</Badge>
+						)}
+					</span>
+				);
+			},
 		},
 		{
 			key: "a",
@@ -370,8 +476,16 @@ export default function CompareScreen() {
 			render: (m) =>
 				m.delta == null ? (
 					<NaBadge reason="metric missing on one side" />
+				) : m.polarity === "neutral" ? (
+					<span className="font-mono text-xs text-secondary-foreground tabular-nums">
+						{m.delta > 0 ? `+${m.delta}` : String(m.delta)}
+					</span>
 				) : (
-					<Delta value={m.delta} invert={m.invert} tip="B vs base run A" />
+					<Delta
+						value={m.delta}
+						invert={isMetricLowerBetter(m)}
+						tip="B vs base run A"
+					/>
 				),
 		},
 	];
@@ -388,19 +502,65 @@ export default function CompareScreen() {
 			render: (m) => (
 				<Delta
 					value={m.delta}
-					invert={
-						m.measure !== "matched" && !m.measure.startsWith("partition ")
-					}
+					invert={goldenMeasureInvert(m)}
 					tip="B vs base run A"
 				/>
 			),
+		},
+	];
+	type CheckDiffRow = NonNullable<CompareResult["checkDiffs"]>[number];
+	const checkDiffColumns: Column<CheckDiffRow>[] = [
+		{
+			key: "name",
+			label: "Check",
+			render: (cd) => <span className="font-mono text-xs">{cd.name}</span>,
+		},
+		{
+			key: "a",
+			label: "A",
+			render: (cd) =>
+				cd.statusA ? (
+					<StatusBadge domain="check" value={cd.statusA} size="xs" />
+				) : (
+					<span className="text-xs text-muted-foreground">—</span>
+				),
+		},
+		{
+			key: "b",
+			label: "B",
+			render: (cd) =>
+				cd.statusB ? (
+					<StatusBadge domain="check" value={cd.statusB} size="xs" />
+				) : (
+					<span className="text-xs text-muted-foreground">—</span>
+				),
+		},
+		{
+			key: "changed",
+			label: "Change",
+			render: (cd) =>
+				cd.changed ? (
+					<DiffChip kind="changed" />
+				) : (
+					<span className="text-xs text-muted-foreground">identical</span>
+				),
 		},
 	];
 	const itemColumns: Column<CompareResult["itemDiff"]["rows"][number]>[] = [
 		{
 			key: "name",
 			label: "Item (identity)",
-			render: (r) => <span className="text-xs font-medium">{r.name}</span>,
+			render: (r) =>
+				identityContent ? (
+					<MediaValue
+						value={r.name}
+						descriptor={identityContent}
+						variant="cell"
+						baseRef={c.b.datasetRef ?? c.a.datasetRef}
+					/>
+				) : (
+					<span className="text-xs font-medium">{r.name}</span>
+				),
 		},
 		{
 			key: "change",
@@ -409,13 +569,33 @@ export default function CompareScreen() {
 		},
 		{
 			key: "a",
-			label: "A group",
-			render: (r) => <span className="text-xs">{r.a ?? "—"}</span>,
+			label: `A ${valueLabel}`,
+			render: (r) =>
+				r.a != null && clusterContent ? (
+					<MediaValue
+						value={r.a}
+						descriptor={clusterContent}
+						variant="cell"
+						baseRef={c.a.datasetRef}
+					/>
+				) : (
+					<span className="text-xs">{r.a ?? "—"}</span>
+				),
 		},
 		{
 			key: "b",
-			label: "B group",
-			render: (r) => <span className="text-xs">{r.b ?? "—"}</span>,
+			label: `B ${valueLabel}`,
+			render: (r) =>
+				r.b != null && clusterContent ? (
+					<MediaValue
+						value={r.b}
+						descriptor={clusterContent}
+						variant="cell"
+						baseRef={c.b.datasetRef}
+					/>
+				) : (
+					<span className="text-xs">{r.b ?? "—"}</span>
+				),
 		},
 	];
 	const stepColumns: Column<CompareResult["stepDiffs"][number]>[] = [
@@ -612,6 +792,26 @@ export default function CompareScreen() {
 										/>
 									)}
 								</div>
+								{checkDiffs !== undefined && (
+									<div>
+										<div className="mb-2 text-[13px] font-semibold">
+											Contract checks A / B
+										</div>
+										{checkDiffs.length > 0 ? (
+											<DataTable
+												columns={checkDiffColumns}
+												rows={checkDiffs}
+												rowKey={(cd) => cd.name}
+												size="sm"
+											/>
+										) : (
+											<StateBlock
+												kind="no-results"
+												title="No regressed checks"
+											/>
+										)}
+									</div>
+								)}
 							</div>
 						),
 					},

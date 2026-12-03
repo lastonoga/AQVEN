@@ -10,9 +10,26 @@
  * version diffs), resolved thresholds come from the single source of truth
  * (resolveFieldRule — never hardcoded here).
  */
+import {
+	type FactoryDescriptor,
+	factoryProvenance,
+	isFactoryMatcher,
+} from "@aqven/matching";
+import {
+	type ContentDescriptor,
+	type GoldenTargets,
+	type MetricKind,
+	type MetricPolarity,
+	type MetricTarget,
+	type MetricUnit,
+	collectLeafContentDescriptors,
+	extractContentDescriptor,
+	resolveSchemaNodeAtPath,
+} from "@aqven/shared";
 import { z } from "zod";
 import type { EvaluateComponents } from "./components";
 import { componentName } from "./components";
+import { formatCallbackExpr, isAutoDerivedField } from "./expr-format";
 import type { ProbeDefinition } from "./runtime";
 import {
 	type FieldComparison,
@@ -44,6 +61,8 @@ export interface ContractFieldRule {
 	source?: string;
 	/** Honest canonical form for a factory rule that is not legacy-equivalent. */
 	declaration?: unknown;
+	/** Multimodal content descriptor inherited from Zod schemas. */
+	content?: ContentDescriptor;
 }
 
 export interface ContractCheck {
@@ -55,7 +74,14 @@ export interface ContractCheck {
 
 export interface ContractMetric {
 	name: string;
+	desc?: string;
+	formula?: string;
+	kind?: MetricKind;
+	unit?: MetricUnit | (string & {});
+	polarity?: MetricPolarity;
+	target?: number | MetricTarget;
 	primary?: boolean;
+	headlineKey?: string;
 }
 
 export interface ProbeContractSnapshot {
@@ -64,10 +90,15 @@ export interface ProbeContractSnapshot {
 		/** items() source — the itemizer is code; captured for version diffs. */
 		itemsSource?: string;
 		identity: string;
+		identitySource?: string;
 		/** Single partition spec (0…1, owner §8.3); custom extract keeps its
 		 * declaration + source, never a fabricated declarative form. */
 		partition:
-			| { of: string; clusterBy: string | readonly string[] }
+			| {
+					of?: string;
+					discriminatorField?: string;
+					clusterBy: string | readonly string[];
+			  }
 			| { custom: true; declaration?: unknown; extractSource: string }
 			| null;
 		/** Custom match/kernel source when declared (escape hatches). */
@@ -78,10 +109,15 @@ export interface ProbeContractSnapshot {
 		file?: string;
 		set?: string;
 		adapterSource?: string;
+		targets?: GoldenTargets;
 	} | null;
+	goldenTargets?: GoldenTargets;
 	checks: ContractCheck[];
 	metrics: ContractMetric[];
 	resolvedIdentity: string;
+	identitySource?: string;
+	itemContent?: Record<string, ContentDescriptor>;
+	inputSchema?: unknown;
 	outputSchema?: unknown;
 }
 
@@ -100,11 +136,104 @@ function canonicalFactoryDeclaration(
 		: undefined;
 }
 
+function projectFallbackDescriptor(
+	descriptor: FactoryDescriptor,
+	seen = new Set<object>(),
+): Record<string, unknown> {
+	if (seen.has(descriptor)) return { factory: descriptor.factory, options: {} };
+	seen.add(descriptor);
+	try {
+		const options = Object.fromEntries(
+			Object.entries(descriptor.options).filter(
+				([, value]) =>
+					typeof value === "string" ||
+					typeof value === "boolean" ||
+					(typeof value === "number" && Number.isFinite(value)),
+			),
+		);
+		let children: unknown;
+		if (Array.isArray(descriptor.children)) {
+			children = descriptor.children.map((child) =>
+				projectFallbackDescriptor(child, seen),
+			);
+		} else if (descriptor.children && typeof descriptor.children === "object") {
+			children = Object.fromEntries(
+				Object.entries(descriptor.children).map(([k, child]) => [
+					k,
+					projectFallbackDescriptor(child, seen),
+				]),
+			);
+		}
+		let entries: unknown;
+		if (Array.isArray(descriptor.entries)) {
+			entries = descriptor.entries.map((entry) => ({
+				key: entry.key,
+				...(entry.weight !== undefined ? { weight: entry.weight } : {}),
+				...(entry.descriptor
+					? { descriptor: projectFallbackDescriptor(entry.descriptor, seen) }
+					: {}),
+			}));
+		}
+		return {
+			factory: descriptor.factory,
+			options,
+			...(descriptor.thresholdExplicit !== undefined
+				? { thresholdExplicit: descriptor.thresholdExplicit }
+				: {}),
+			...(children !== undefined ? { children } : {}),
+			...(entries !== undefined ? { entries } : {}),
+		};
+	} finally {
+		seen.delete(descriptor);
+	}
+}
+
+function safeProjectFieldDeclaration(comparison: FieldComparison): unknown {
+	try {
+		return projectFieldComparisonDeclaration(comparison);
+	} catch (err) {
+		const matcher = isFactoryMatcher(comparison)
+			? comparison
+			: comparison &&
+					typeof comparison === "object" &&
+					"matcher" in comparison &&
+					isFactoryMatcher((comparison as { matcher?: unknown }).matcher)
+				? (comparison as { matcher: unknown }).matcher
+				: undefined;
+		const provenance = matcher ? factoryProvenance(matcher) : undefined;
+		if (!provenance) throw err;
+		const wrapper =
+			comparison && typeof comparison === "object" && "matcher" in comparison
+				? (comparison as {
+						select?: (...args: never[]) => unknown;
+						extractor?: unknown;
+						threshold?: number;
+					})
+				: undefined;
+		const extractorProv = wrapper?.extractor
+			? factoryProvenance(wrapper.extractor)
+			: undefined;
+		return {
+			type: "factory",
+			matcher: projectFallbackDescriptor(provenance),
+			...(typeof wrapper?.select === "function"
+				? { selectSource: wrapper.select.toString() }
+				: {}),
+			...(extractorProv
+				? { extractor: projectFallbackDescriptor(extractorProv) }
+				: {}),
+			...(typeof wrapper?.threshold === "number"
+				? { threshold: wrapper.threshold }
+				: {}),
+		};
+	}
+}
+
 function contractFieldRule(
 	field: string,
 	comparison: FieldComparison,
 ): ContractFieldRule {
-	const declaration = projectFieldComparisonDeclaration(comparison);
+	const declaration = safeProjectFieldDeclaration(comparison);
 	const resolved = resolveFieldRule(comparison);
 	const base: ContractFieldRule = {
 		field,
@@ -170,6 +299,16 @@ export function resolvedIdentityOf(spec: StabilitySpec | undefined): string {
 	return "normalizeText(identity(fields))";
 }
 
+export function identitySourceOf(
+	spec: StabilitySpec | undefined,
+): string | undefined {
+	if (!spec?.identity) return undefined;
+	if (typeof spec.identity === "string") {
+		return `fields.${spec.identity}`;
+	}
+	return formatCallbackExpr(spec.identity as (...args: never[]) => unknown);
+}
+
 function contractPartition(spec: StabilitySpec | undefined) {
 	const partition = spec?.partition;
 	if (!partition) return null;
@@ -182,7 +321,79 @@ function contractPartition(spec: StabilitySpec | undefined) {
 			extractSource: partition.extract.toString(),
 		};
 	}
-	return { of: partition.of, clusterBy: partition.clusterBy };
+	const declarative = partition as {
+		of?: string;
+		discriminatorField?: string;
+		clusterBy: string | readonly string[];
+	};
+	return {
+		...(declarative.of !== undefined ? { of: declarative.of } : {}),
+		...(declarative.discriminatorField !== undefined
+			? { discriminatorField: declarative.discriminatorField }
+			: {}),
+		clusterBy: declarative.clusterBy,
+	};
+}
+
+function safeJsonSchema(schema: unknown): unknown {
+	if (!schema) return undefined;
+	try {
+		return z.toJSONSchema(schema as z.ZodType);
+	} catch {
+		return undefined;
+	}
+}
+
+function collectInheritedContentDescriptors(
+	stabilitySchemaJson: unknown,
+	outputSchemaJson: unknown,
+	inputSchemaJson: unknown,
+): Map<string, ContentDescriptor> {
+	const resolved = new Map<string, ContentDescriptor>();
+
+	if (
+		stabilitySchemaJson &&
+		typeof stabilitySchemaJson === "object" &&
+		!Array.isArray(stabilitySchemaJson)
+	) {
+		const props = (stabilitySchemaJson as { properties?: unknown }).properties;
+		if (props && typeof props === "object" && !Array.isArray(props)) {
+			for (const propName of Object.keys(props)) {
+				const propNode = resolveSchemaNodeAtPath(stabilitySchemaJson, [
+					propName,
+				]);
+				const desc = extractContentDescriptor(propNode);
+				if (desc) {
+					resolved.set(propName, desc);
+				}
+			}
+		}
+		for (const [propName, desc] of collectLeafContentDescriptors(
+			stabilitySchemaJson,
+		)) {
+			if (!resolved.has(propName) && desc !== "conflict") {
+				resolved.set(propName, desc);
+			}
+		}
+	}
+
+	for (const [propName, desc] of collectLeafContentDescriptors(
+		outputSchemaJson,
+	)) {
+		if (!resolved.has(propName) && desc !== "conflict") {
+			resolved.set(propName, desc);
+		}
+	}
+
+	for (const [propName, desc] of collectLeafContentDescriptors(
+		inputSchemaJson,
+	)) {
+		if (!resolved.has(propName) && desc !== "conflict") {
+			resolved.set(propName, desc);
+		}
+	}
+
+	return resolved;
 }
 
 function componentsOf(probe: ProbeDefinition): EvaluateComponents | undefined {
@@ -204,24 +415,40 @@ export function probeContractSnapshot(
 		const components = componentsOf(probe);
 		const metaChecks = probe.contractMeta?.checks ?? [];
 		const metaMetrics = probe.contractMeta?.metrics ?? [];
+		const pickMeta = <T>(
+			entry: unknown,
+			field: string,
+			inlineVal: T | undefined,
+			sidecarVal: T | undefined,
+		): T | undefined => {
+			if (inlineVal !== undefined && !isAutoDerivedField(entry, field)) {
+				return inlineVal;
+			}
+			return sidecarVal !== undefined ? sidecarVal : inlineVal;
+		};
 		const checks: ContractCheck[] = (components?.checks ?? []).map(
 			(entry, index) => {
 				const named =
-					typeof entry === "function"
-						? undefined
-						: (entry as {
-								name: string;
+					entry && (typeof entry === "object" || typeof entry === "function")
+						? (entry as {
+								name?: string;
 								desc?: string;
 								rule?: string;
 								threshold?: string;
-							});
+							})
+						: undefined;
 				const name = componentName(entry, `custom-check-${index + 1}`);
-				// Hash-safe sidecar declaration fills metadata the inline
-				// NamedComponent omitted (owner @580); inline wins when present.
+				// Hash-safe sidecar declaration fills metadata omitted inline or
+				// overrides auto-derived defaults; explicit inline values win.
 				const sidecar = metaChecks.find((c) => c.name === name);
-				const desc = named?.desc ?? sidecar?.desc;
-				const rule = named?.rule ?? sidecar?.rule;
-				const threshold = named?.threshold ?? sidecar?.threshold;
+				const desc = pickMeta(entry, "desc", named?.desc, sidecar?.desc);
+				const rule = pickMeta(entry, "rule", named?.rule, sidecar?.rule);
+				const threshold = pickMeta(
+					entry,
+					"threshold",
+					named?.threshold,
+					sidecar?.threshold,
+				);
 				return {
 					name,
 					...(desc !== undefined ? { desc } : {}),
@@ -230,38 +457,122 @@ export function probeContractSnapshot(
 				};
 			},
 		);
+		for (const sidecar of metaChecks) {
+			if (!checks.some((c) => c.name === sidecar.name)) {
+				checks.push({
+					name: sidecar.name,
+					...(sidecar.desc !== undefined ? { desc: sidecar.desc } : {}),
+					...(sidecar.rule !== undefined ? { rule: sidecar.rule } : {}),
+					...(sidecar.threshold !== undefined
+						? { threshold: sidecar.threshold }
+						: {}),
+				});
+			}
+		}
 		const metrics: ContractMetric[] = (components?.metrics ?? []).map(
 			(entry, index) => {
 				const named =
-					typeof entry === "function"
-						? undefined
-						: (entry as { name: string; primary?: boolean });
+					entry && (typeof entry === "object" || typeof entry === "function")
+						? (entry as Partial<ContractMetric>)
+						: undefined;
 				const name = componentName(entry, `custom-metric-${index + 1}`);
 				const sidecar = metaMetrics.find((m) => m.name === name);
-				const primary = named?.primary ?? sidecar?.primary;
+				const desc = pickMeta(entry, "desc", named?.desc, sidecar?.desc);
+				const formula = pickMeta(
+					entry,
+					"formula",
+					named?.formula,
+					sidecar?.formula,
+				);
+				const kind = pickMeta(entry, "kind", named?.kind, sidecar?.kind);
+				const unit = pickMeta(entry, "unit", named?.unit, sidecar?.unit);
+				const polarity = pickMeta(
+					entry,
+					"polarity",
+					named?.polarity,
+					sidecar?.polarity,
+				);
+				const target = pickMeta(
+					entry,
+					"target",
+					named?.target,
+					sidecar?.target,
+				);
+				const primary = pickMeta(
+					entry,
+					"primary",
+					named?.primary,
+					sidecar?.primary,
+				);
+				const headlineKey = pickMeta(
+					entry,
+					"headlineKey",
+					named?.headlineKey,
+					sidecar?.headlineKey,
+				);
 				return {
 					name,
+					...(desc !== undefined ? { desc } : {}),
+					...(formula !== undefined ? { formula } : {}),
+					...(kind !== undefined ? { kind } : {}),
+					...(unit !== undefined ? { unit } : {}),
+					...(polarity !== undefined ? { polarity } : {}),
+					...(target !== undefined ? { target } : {}),
 					...(primary === true ? { primary: true } : {}),
+					...(headlineKey !== undefined ? { headlineKey } : {}),
 				};
 			},
 		);
-		const outputSchema = ((): unknown => {
-			const result = probe.workflow?.result;
-			if (!result) return undefined;
-			try {
-				return z.toJSONSchema(result as z.ZodType);
-			} catch {
-				return undefined;
+		for (const sidecar of metaMetrics) {
+			if (!metrics.some((m) => m.name === sidecar.name)) {
+				metrics.push({
+					name: sidecar.name,
+					...(sidecar.desc !== undefined ? { desc: sidecar.desc } : {}),
+					...(sidecar.formula !== undefined
+						? { formula: sidecar.formula }
+						: {}),
+					...(sidecar.kind !== undefined ? { kind: sidecar.kind } : {}),
+					...(sidecar.unit !== undefined ? { unit: sidecar.unit } : {}),
+					...(sidecar.polarity !== undefined
+						? { polarity: sidecar.polarity }
+						: {}),
+					...(sidecar.target !== undefined ? { target: sidecar.target } : {}),
+					...(sidecar.primary === true ? { primary: true } : {}),
+					...(sidecar.headlineKey !== undefined
+						? { headlineKey: sidecar.headlineKey }
+						: {}),
+				});
 			}
-		})();
+		}
+		const inputSchema = safeJsonSchema(probe.workflow?.input);
+		const outputSchema = safeJsonSchema(probe.workflow?.result);
+		const stabilitySchemaJson = safeJsonSchema(
+			(spec as { schema?: unknown } | undefined)?.schema,
+		);
+		const contentByField = collectInheritedContentDescriptors(
+			stabilitySchemaJson,
+			outputSchema,
+			inputSchema,
+		);
+		const itemContent =
+			contentByField.size > 0
+				? Object.fromEntries(contentByField.entries())
+				: undefined;
+		const goldenAdapter =
+			probe.golden?.stabilityItemAdapter ?? probe.golden?.adapt;
+		const goldenTargets = probe.golden?.targets;
+		const identitySource = identitySourceOf(spec);
 		return {
 			stability: spec
 				? {
-						fields: Object.entries(rules ?? {}).map(([field, comparison]) =>
-							contractFieldRule(field, comparison),
-						),
+						fields: Object.entries(rules ?? {}).map(([field, comparison]) => {
+							const rule = contractFieldRule(field, comparison);
+							const content = contentByField.get(field);
+							return content ? { ...rule, content } : rule;
+						}),
 						itemsSource: spec.items.toString(),
 						identity: resolvedIdentityOf(spec),
+						...(identitySource !== undefined ? { identitySource } : {}),
 						partition: contractPartition(spec),
 						...(spec.match ? { matchSource: spec.match.toString() } : {}),
 						...(spec.kernel && typeof spec.kernel === "function"
@@ -273,16 +584,21 @@ export function probeContractSnapshot(
 				? {
 						...(probe.golden.file ? { file: probe.golden.file } : {}),
 						...(probe.golden.set ? { set: probe.golden.set } : {}),
-						...(probe.golden.stabilityItemAdapter
+						...(goldenAdapter
 							? {
-									adapterSource: probe.golden.stabilityItemAdapter.toString(),
+									adapterSource: goldenAdapter.toString(),
 								}
 							: {}),
+						...(goldenTargets ? { targets: goldenTargets } : {}),
 					}
 				: null,
+			...(goldenTargets ? { goldenTargets } : {}),
 			checks,
 			metrics,
 			resolvedIdentity: resolvedIdentityOf(spec),
+			...(identitySource !== undefined ? { identitySource } : {}),
+			...(itemContent ? { itemContent } : {}),
+			...(inputSchema !== undefined ? { inputSchema } : {}),
 			...(outputSchema !== undefined ? { outputSchema } : {}),
 		};
 	} catch {

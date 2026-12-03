@@ -18,7 +18,11 @@ import {
 	type MatrixInput,
 	type StoredMatrixItemAnalysis,
 	buildReportPayload,
+	canonicalIssueAnalysis,
+	classifyMatrixEntityStates,
+	computeFieldsPresence,
 	createLifecycleRegistry,
+	deriveMatrixEntityStates,
 	diffFingerprintInputs,
 	fieldGoldenAxes,
 	readStabilityReport,
@@ -412,11 +416,15 @@ test("hash-only fingerprint migration preserves matrix payload bytes and never r
 		await seedMatrix(client);
 		const ctx = context(client);
 		const first = await recomputeStabilityReport("matrix-1", ctx);
+		assert.equal(
+			first.payload.display.itemSetup.id,
+			"join of all fields (runtime default)",
+		);
 		const payloadBytes = JSON.stringify(first.payload);
 		assert.equal(
 			createHash("sha256").update(payloadBytes).digest("hex"),
-			"f505a9c3ff4c3bd9d546ab763f91b0c18e667272e05caa151da16704b92f3a5e",
-			"the v2 hash change must not alter the pre-v2 payload fixture",
+			"50014875df500be237f9694b29b1558177fb22097defe6f4d7e809080c503a0a",
+			"the v2 hash change must not alter the payload fixture",
 		);
 		const row = await readStoredReportRow(client, {
 			kind: "matrix",
@@ -491,7 +499,14 @@ test("stability recompute CLI computes a missing report without a page load", as
 	const cli = path.resolve("packages/runtime/src/cli.ts");
 	const { stdout } = await execFileAsync(
 		process.execPath,
-		[tsx, cli, "stability", "recompute", "matrix-1"],
+		[
+			tsx,
+			"--conditions=@aqven/source",
+			cli,
+			"stability",
+			"recompute",
+			"matrix-1",
+		],
 		{ cwd: dir, env: { ...process.env, PROBE_DIR: probesDir } },
 	);
 	assert.match(stdout, /stability report/);
@@ -760,14 +775,14 @@ test("fieldGoldenAxes skips gate.notApplicable === true from pass rate and mean 
 	});
 });
 
-test("withCanonicalFlakyCounts computes passAt1 over canonical states so gap never goes negative", () => {
+test("C5: withCanonicalFlakyCounts & deriveMatrixEntityStates enforce 1 entity = 1 state, never classify partial/zero presence as stable, and keep gap >= 0", () => {
 	const baseReport: StabilityReport = {
 		passAt1: 0.5,
 		passAtM: 0,
 		gap: 0.5,
-		itemsTotal: 2,
+		itemsTotal: 3,
 		stableCount: 0,
-		flakyCount: 2,
+		flakyCount: 3,
 		neverCount: 0,
 		flaky: [],
 		meanPairwiseSimilarity: 0.5,
@@ -783,10 +798,20 @@ test("withCanonicalFlakyCounts computes passAt1 over canonical states so gap nev
 			durationMs: null,
 		},
 	};
-	const targetA = { id: "a", fields: { name: "Alpha", group: "G1" } };
-	const targetB = { id: "b", fields: { name: "Beta", group: "G2" } };
+	const targetA = {
+		id: "a",
+		fields: { kind: "zone", name: "Alpha", group: "G1", floor: "1" },
+	};
+	const targetB = {
+		id: "b",
+		fields: { kind: "zone", name: "Beta", group: "G2", floor: "2" },
+	};
+	const targetNever = {
+		id: "c",
+		fields: { kind: "zone", name: "Gamma", group: "G3", floor: "3" },
+	};
 	const entries: StoredMatrixItemAnalysis[] = [
-		// Presence-only cluster without diagnosed field issue -> canonical stable
+		// Present in all result-bearing runs (r3 is no-result) -> canonical stable
 		{
 			id: "a",
 			text: "Alpha",
@@ -797,10 +822,10 @@ test("withCanonicalFlakyCounts computes passAt1 over canonical states so gap nev
 			cells: [
 				{ runId: "r1", state: "present", item: targetA },
 				{ runId: "r2", state: "present", item: targetA },
-				{ runId: "r3", state: "absent" },
+				{ runId: "r3", state: "no-result" },
 			],
 		},
-		// Multi-field flaky item (2 fields disagreeing) -> expands to 2 flaky rows
+		// 4 fields all partial (1/3) due to empty absent runs -> MUST stay 1 entity (not 4x explosion!)
 		{
 			id: "b",
 			text: "Beta",
@@ -814,32 +839,297 @@ test("withCanonicalFlakyCounts computes passAt1 over canonical states so gap nev
 				{ runId: "r3", state: "absent" },
 			],
 		},
+		// Zero presence in completed runs -> state: "never", NEVER "stable"!
+		{
+			id: "c",
+			text: "Gamma",
+			kind: "flaky",
+			target: targetNever,
+			present: 0,
+			runs: 3,
+			cells: [
+				{ runId: "r1", state: "absent" },
+				{ runId: "r2", state: "absent" },
+				{ runId: "r3", state: "absent" },
+			],
+		},
 	];
 	const fieldsPresence = {
 		a: {
-			name: { fraction: 1, majority: "Alpha" },
-			group: { fraction: 1, majority: "G1" },
+			kind: { fraction: 2 / 3, majority: "zone" },
+			name: { fraction: 2 / 3, majority: "Alpha" },
+			group: { fraction: 2 / 3, majority: "G1" },
+			floor: { fraction: 2 / 3, majority: "1" },
 		},
 		b: {
+			kind: { fraction: 1 / 3, majority: "zone" },
 			name: { fraction: 1 / 3, majority: "Beta" },
 			group: { fraction: 1 / 3, majority: "G2" },
+			floor: { fraction: 1 / 3, majority: "2" },
 		},
 	};
+	const classified = classifyMatrixEntityStates(entries, fieldsPresence);
+	assert.deepEqual(
+		classified.map((s) => [s.entry.id, s.state]),
+		[
+			["a", "stable"],
+			["b", "flaky"],
+			["c", "never"],
+		],
+	);
+	const byItemStates = deriveMatrixEntityStates(entries, fieldsPresence);
+	assert.deepEqual(
+		byItemStates.map((s) => [s.entry.id, s.state]),
+		[
+			["a", "stable"],
+			["b", "flaky"],
+		],
+	);
+	// Canonical issues for absent multi-field entity b also stay 1 issue, not 4!
+	const issues = canonicalIssueAnalysis(entries, fieldsPresence);
+	assert.equal(issues.filter((i) => i.id === "b").length, 1);
+
 	const updated = withCanonicalFlakyCounts(baseReport, entries, fieldsPresence);
 	assert.equal(updated.itemsTotal, 3);
 	assert.equal(updated.stableCount, 1);
-	assert.equal(updated.flakyCount, 2);
+	assert.equal(updated.flakyCount, 1);
+	assert.equal(updated.neverCount, 1);
 	assert.ok(Math.abs(updated.passAtM - 1 / 3) < 1e-12);
-	assert.ok(Math.abs(updated.passAt1 - (1 + 1 / 3 + 1 / 3) / 3) < 1e-12);
+	assert.ok(Math.abs(updated.passAt1 - (1 + 1 / 3 + 0) / 3) < 1e-12);
 	assert.ok(updated.gap >= 0, `expected non-negative gap, got ${updated.gap}`);
 
-	// Single presence-only stable entry: previously passAt1=0.5, passAtM=1 -> gap=-0.5
-	const singleStable = withCanonicalFlakyCounts(
-		baseReport,
-		[entries[0]],
-		fieldsPresence,
-	);
-	assert.equal(singleStable.passAtM, 1);
-	assert.equal(singleStable.passAt1, 1);
-	assert.equal(singleStable.gap, 0);
+	// Custom-match probe (no fieldsPresence, empty absent runs -> no nearest/problemField):
+	// partial presence (1/3) MUST still classify as flaky, NEVER stable!
+	const customPartial: StoredMatrixItemAnalysis = {
+		id: "custom-1",
+		text: "Custom",
+		kind: "flaky",
+		target: { id: "custom-1", fields: { name: "Custom" } },
+		present: 1,
+		runs: 3,
+		cells: [
+			{
+				runId: "r1",
+				state: "present",
+				item: { id: "custom-1", fields: { name: "Custom" } },
+			},
+			{ runId: "r2", state: "absent" },
+			{ runId: "r3", state: "absent" },
+		],
+	};
+	const customStates = deriveMatrixEntityStates([customPartial], undefined);
+	assert.equal(customStates[0]?.state, "flaky");
+	assert.equal(canonicalIssueAnalysis([customPartial], undefined).length, 1);
+});
+
+test("C4, C5, C6 & H3: buildReportPayload 1-to-1 golden parity, duplicate-id disambiguation, intraRunSplits, binding.adapt, and select+stableStringify in computeFieldsPresence", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		const { exactMatcher } = await import("@aqven/matching");
+		const { deriveFromCompare } = await import("./stability");
+		// Two golden items sharing display identity "pool" (in different groups) +
+		// broad custom match + intra-run split in run-1 (2 items landing in one cluster).
+		const probe: ProbeDefinition = {
+			id: "probe",
+			version: 1,
+			sourceHash: "probe-source-v1",
+			golden: {
+				set: "gold",
+				adapt: (payload) => payload as Record<string, unknown>,
+			},
+			stability: {
+				items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+				identity: "name",
+				fields: {
+					name: "normalized",
+					group: "exact",
+					meta: {
+						select: (f: Record<string, unknown>) =>
+							(f.nested as { tag: Record<string, unknown> })?.tag,
+						matcher: exactMatcher(),
+					},
+				},
+			},
+		};
+		// Verify binding.adapt participates in stabilityFingerprintBase!
+		const fpBase1 = stabilityFingerprintBase({
+			definition: probe,
+			probeHash: "h1",
+			spec: probe.stability,
+			golden: { items: [], fingerprint: "g" },
+		});
+		const fpBase2 = stabilityFingerprintBase({
+			definition: {
+				...probe,
+				golden: {
+					set: "gold",
+					adapt: (payload) => ({
+						...(payload as Record<string, unknown>),
+						extra: 1,
+					}),
+				},
+			},
+			probeHash: "h1",
+			spec: probe.stability,
+			golden: { items: [], fingerprint: "g" },
+		});
+		assert.notEqual(
+			(fpBase1.stability as { goldenAdapter?: unknown }).goldenAdapter,
+			(fpBase2.stability as { goldenAdapter?: unknown }).goldenAdapter,
+		);
+
+		const g1 = {
+			id: "pool",
+			text: "Pool",
+			fields: { name: "Pool", group: "Indoor", nested: { tag: { k: 1 } } },
+			source: "golden",
+		};
+		const g2 = {
+			id: "pool",
+			text: "Pool",
+			fields: { name: "Pool", group: "Outdoor", nested: { tag: { k: 2 } } },
+			source: "golden",
+		};
+		const outcomes = [
+			{
+				runId: "run-1",
+				status: "done",
+				result: {
+					items: [
+						{ name: "Pool", group: "Indoor", nested: { tag: { k: 1 } } },
+						{ name: " pool ", group: "Indoor", nested: { tag: { k: 1 } } }, // intra-run split!
+					],
+				},
+			},
+			{
+				runId: "run-2",
+				status: "done",
+				result: {
+					items: [
+						{ name: "Pool", group: "Indoor", nested: { tag: { k: 1 } } },
+						{ name: "Pool", group: "Outdoor", nested: { tag: { k: 2 } } },
+					],
+				},
+			},
+		];
+		const input: MatrixInput = {
+			runs: outcomes.map((o) => ({
+				run_id: o.runId,
+				probe_id: "probe",
+				probe_hash: "h1",
+				status: o.status,
+				started_at: "2026-01-01T00:00:00.000Z",
+				variant_json: null,
+				resumed_from: null,
+			})),
+			outcomes,
+			probeId: "probe",
+			definition: probe,
+			spec: probe.stability,
+			golden: { items: [g1, g2], binding: { set: "gold" }, fingerprint: "g" },
+			fingerprint: "fp",
+			fingerprintInputs: {},
+		};
+		const payload = await buildReportPayload(input, context(client, probe));
+		// Duplicate-id clusters ("pool" in Indoor vs "pool" in Outdoor) are disambiguated
+		// and do not overwrite each other in fieldsPresence!
+		const flakyEntries = payload.itemAnalysis.filter((e) => e.kind === "flaky");
+		assert.equal(flakyEntries.length, 2);
+		assert.deepEqual(
+			flakyEntries.map((e) => e.id),
+			["pool#1", "pool#2"],
+		);
+		assert.equal(payload.fieldsPresence?.["pool#1"]?.group?.fraction, 1);
+		assert.equal(payload.fieldsPresence?.["pool#2"]?.group?.fraction, 0.5);
+		// H3: select + stableStringify serialized `{ k: 1 }`, never "[object Object]"!
+		assert.equal(payload.fieldsPresence?.["pool#1"]?.meta?.majority, '{"k":1}');
+
+		// intraRunSplits detected run-1 contributing 2 items to cluster pool#1!
+		assert.ok(payload.intraRunSplits);
+		assert.equal(payload.intraRunSplits.length, 1);
+		assert.deepEqual(payload.intraRunSplits[0], {
+			entityId: "pool#1",
+			text: "Pool",
+			runsWithDuplicates: 1,
+			totalRuns: 2,
+			examples: [{ runId: "run-1", values: ["Pool", " pool "] }],
+		});
+
+		// C4: 1-to-1 golden matching parity in buildReportPayload (blind cells)
+		const broadProbe: ProbeDefinition = {
+			id: "broad",
+			version: 1,
+			golden: { set: "gold" },
+			stability: {
+				items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+				identity: "name",
+				match: (a, b) =>
+					String(a.fields.name).startsWith("Building") &&
+					String(b.fields.name).startsWith("Building"),
+			},
+		};
+		const broadPayload = await buildReportPayload(
+			{
+				...input,
+				probeId: "broad",
+				definition: broadProbe,
+				spec: broadProbe.stability,
+				outcomes: [
+					{
+						runId: "run-1",
+						status: "done",
+						result: { items: [{ name: "Building" }] },
+					},
+					{
+						runId: "run-2",
+						status: "done",
+						result: { items: [{ name: "Building" }] },
+					},
+				],
+				golden: {
+					items: [
+						{
+							id: "b1",
+							text: "Building 1",
+							fields: { name: "Building 1" },
+							source: "golden",
+						},
+						{
+							id: "b2",
+							text: "Building 2",
+							fields: { name: "Building 2" },
+							source: "golden",
+						},
+					],
+					binding: { set: "gold" },
+					fingerprint: "gb",
+				},
+			},
+			{
+				client,
+				probes: new Map([["broad", { definition: broadProbe }]]),
+				config: {},
+			},
+		);
+		const blindCellsRun1 = broadPayload.itemAnalysis
+			.filter((e) => e.kind === "blind")
+			.map((e) => e.cells[0]?.state);
+		assert.deepEqual(
+			blindCellsRun1,
+			["present", "absent"],
+			"1 broad run item must only satisfy 1 golden row in itemAnalysis cells",
+		);
+		assert.equal(broadPayload.goldenReport?.meanCoverage, 0.5);
+
+		// Direct computeFieldsPresence call with same-id colliding entries preserves both.
+		const derived = deriveFromCompare(probe.stability?.fields ?? {});
+		const directPresence = computeFieldsPresence(
+			flakyEntries.map((e) => ({ ...e, id: "same" })),
+			derived,
+		);
+		assert.equal(directPresence["same#1"]?.group?.fraction, 1);
+		assert.equal(directPresence["same#2"]?.group?.fraction, 0.5);
+	} finally {
+		client.close();
+	}
 });

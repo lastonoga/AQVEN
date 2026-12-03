@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(
+	path.dirname(fileURLToPath(import.meta.url)),
+	"..",
+	"..",
+	"..",
+);
+
+const GUARDED_PACKAGES = [
+	"core",
+	"db",
+	"journal",
+	"matching",
+	"patterns",
+	"runtime",
+	"shared",
+	"studio",
+] as const;
+
+const CYRILLIC_RE = /[\u0400-\u04FF]/u;
+const NICHE_IDENTIFIERS_RE =
+	/\b(sanatorium|sanatoriy|sanatoriums|viktoriya|victoria|putevka|essentuki|zoneId|zoneImageAgent|canonicalName|sourceIds)\b/i;
+const NICHE_PROBES_RE =
+	/(zone-mentions|zone\.clean-dedup|service\.clean-dedup)/i;
+const STUDIO_MOCK_REF_RE =
+	/(mocks\/mock-api|mocks\/fixtures|@\/mocks|real-data\.json)/;
+
+function walkNonTestFiles(dir: string, out: string[] = []): string[] {
+	if (!existsSync(dir)) return out;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			walkNonTestFiles(full, out);
+		} else if (
+			!entry.name.endsWith(".test.ts") &&
+			!entry.name.endsWith(".test.tsx")
+		) {
+			out.push(full);
+		}
+	}
+	return out;
+}
+
+function stripComments(source: string): string {
+	return source
+		.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, " "))
+		.replace(/\/\/[^\n]*/g, "");
+}
+
+function collectGuardedNonTestFiles(): string[] {
+	const studioMocksPrefix =
+		path.join(REPO_ROOT, "packages", "studio", "src", "mocks") + path.sep;
+	const files: string[] = [];
+	for (const pkg of GUARDED_PACKAGES) {
+		files.push(
+			...walkNonTestFiles(path.join(REPO_ROOT, "packages", pkg, "src")),
+		);
+	}
+	files.push(
+		...walkNonTestFiles(path.join(REPO_ROOT, "packages", "runtime", "ui-src")),
+	);
+	return files.filter((file) => !file.startsWith(studioMocksPrefix));
+}
+
+test("platform agnostic guard: zero Cyrillic characters in non-test package sources", () => {
+	const violations: string[] = [];
+	for (const file of collectGuardedNonTestFiles()) {
+		const rel = path.relative(REPO_ROOT, file);
+		const lines = readFileSync(file, "utf8").split("\n");
+		for (let idx = 0; idx < lines.length; idx += 1) {
+			const line = lines[idx] ?? "";
+			if (CYRILLIC_RE.test(line)) {
+				violations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+			}
+		}
+	}
+	assert.deepEqual(
+		violations,
+		[],
+		`Found Cyrillic text in non-test platform sources:\n${violations.join("\n")}`,
+	);
+});
+
+test("platform agnostic guard: zero niche/tourism/legacy identifiers in non-test package sources", () => {
+	const violations: string[] = [];
+	for (const file of collectGuardedNonTestFiles()) {
+		const rel = path.relative(REPO_ROOT, file);
+		const lines = readFileSync(file, "utf8").split("\n");
+		for (let idx = 0; idx < lines.length; idx += 1) {
+			const line = lines[idx] ?? "";
+			if (NICHE_IDENTIFIERS_RE.test(line) || NICHE_PROBES_RE.test(line)) {
+				violations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+			}
+		}
+	}
+	assert.deepEqual(
+		violations,
+		[],
+		`Found niche/legacy identifiers in non-test platform sources:\n${violations.join("\n")}`,
+	);
+});
+
+test("platform agnostic guard: studio mock references stay isolated and gated by import.meta.env.DEV", () => {
+	const studioSrc = path.join(REPO_ROOT, "packages", "studio", "src");
+	const studioMocksPrefix = path.join(studioSrc, "mocks") + path.sep;
+	const studioApiFile = path.join(studioSrc, "lib", "api.ts");
+	const violations: string[] = [];
+
+	for (const file of walkNonTestFiles(studioSrc)) {
+		if (file.startsWith(studioMocksPrefix)) continue;
+		const rel = path.relative(REPO_ROOT, file);
+		const raw = readFileSync(file, "utf8");
+
+		if (file === studioApiFile) {
+			const codeOnly = stripComments(raw);
+			const codeLines = codeOnly.split("\n");
+			for (let idx = 0; idx < codeLines.length; idx += 1) {
+				const line = codeLines[idx] ?? "";
+				if (!STUDIO_MOCK_REF_RE.test(line)) continue;
+				const isDynamicMockApiImport =
+					/import\(\s*["']\.\.\/mocks\/mock-api["']\s*\)/.test(line);
+				const prevContext = codeLines
+					.slice(Math.max(0, idx - 3), idx + 1)
+					.join("\n");
+				const isDevGuarded =
+					isDynamicMockApiImport &&
+					/if\s*\(\s*import\.meta\.env(?:\?\.)?\.?DEV\s*\)/.test(prevContext);
+				if (!isDevGuarded) {
+					violations.push(
+						`${rel}:${idx + 1}: unguarded mock reference: ${line.trim()}`,
+					);
+				}
+			}
+			continue;
+		}
+
+		const lines = raw.split("\n");
+		for (let idx = 0; idx < lines.length; idx += 1) {
+			const line = lines[idx] ?? "";
+			if (STUDIO_MOCK_REF_RE.test(line)) {
+				violations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+			}
+		}
+	}
+
+	assert.deepEqual(
+		violations,
+		[],
+		`Found disallowed studio mock references:\n${violations.join("\n")}`,
+	);
+});

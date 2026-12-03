@@ -11,15 +11,30 @@
  */
 import path from "node:path";
 import { stableStringify } from "@aqven/core";
+import {
+	ISSUE_KINDS,
+	ITEM_STABILITY_STATES,
+	type IssueKind,
+	type ItemStabilityState,
+	isOneOf,
+} from "@aqven/db/enums";
 import type {
+	CheckStatus,
 	FieldStability,
 	IssueItem,
+	MatrixCheckSummary,
+	MatrixMetricSummary,
+	MatrixNumericSeriesSummary,
 	MatrixRunRow,
+	MetricContract,
+	MetricPolarity,
+	MetricTarget,
 	PartitionReport,
 	PresenceState,
 	StabilityReport,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import { probeContractSnapshot } from "../contract-snapshot";
 import type {
 	StabilityReportPayload,
 	StoredMatrixItemAnalysis,
@@ -38,7 +53,12 @@ import type { StabilitySpec } from "../stability";
 import { fieldInCompareUniverse } from "../stability";
 import { embedderModelOf, embedderOf, lifecycleCtx, probeOf } from "./context";
 import type { ApiContext } from "./context";
-import { fieldRulesOf } from "./definition";
+import {
+	contentDescriptorsOf,
+	fieldRulesOf,
+	identitySourceOf,
+	partitionSpecOf,
+} from "./definition";
 import {
 	buildStaleReasons,
 	freshnessOf,
@@ -46,16 +66,474 @@ import {
 } from "./freshness";
 import { goldenBindingOf } from "./golden";
 import {
+	type PersistedCheckContract,
 	type RunRecord,
 	datasetMeta,
+	deriveHeadline,
+	discriminatorFieldOf,
 	displayOfFields,
+	displayOfItem,
+	mergeContractChecks,
+	mergeContractMetrics,
 	msBetween,
 	round4,
+	selectPrimaryMetricName,
 } from "./journal";
 
 type Row = Record<string, unknown>;
 
 const ZERO_RANGE = { mean: 0, min: 0, max: 0 };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function interpolatePercentile(sorted: readonly number[], pct: number): number {
+	if (sorted.length === 1) return sorted[0] as number;
+	const scaled = (sorted.length - 1) * pct;
+	const lo = Math.floor(scaled / 100);
+	const hi = Math.ceil(scaled / 100);
+	const rem = scaled - lo * 100;
+	const loVal = sorted[lo] as number;
+	const hiVal = sorted[hi] as number;
+	return (loVal * (100 - rem) + hiVal * rem) / 100;
+}
+
+function averageOf(values: readonly number[]): number {
+	let sum = 0;
+	for (const v of values) sum += v;
+	return sum / values.length;
+}
+
+function meetsMetricTarget(
+	value: number,
+	target: number | MetricTarget,
+	polarity?: MetricPolarity,
+): boolean {
+	if (typeof target === "number") {
+		if (polarity === "lower") return value <= target;
+		if (polarity === "neutral") return value === target;
+		return value >= target;
+	}
+	return (
+		(target.min === undefined || value >= target.min) &&
+		(target.max === undefined || value <= target.max)
+	);
+}
+
+function summarizeNumericSeries(
+	byRun: { rep: number; runId: string; value: number | null }[],
+	target?: number | MetricTarget,
+	polarity?: MetricPolarity,
+): MatrixNumericSeriesSummary {
+	const finite = byRun
+		.map((entry) => entry.value)
+		.filter((v): v is number => isFiniteNumber(v));
+	const sorted = [...finite].sort((a, b) => a - b);
+	const evaluatedRuns = sorted.length;
+	const targetMetRuns =
+		target !== undefined
+			? finite.filter((v) => meetsMetricTarget(v, target, polarity)).length
+			: undefined;
+	if (evaluatedRuns === 0) {
+		return {
+			evaluatedRuns: 0,
+			mean: null,
+			min: null,
+			p50: null,
+			max: null,
+			...(targetMetRuns !== undefined ? { targetMetRuns } : {}),
+			byRun,
+		};
+	}
+	return {
+		evaluatedRuns,
+		mean: averageOf(sorted),
+		min: sorted[0] as number,
+		p50: interpolatePercentile(sorted, 50),
+		max: sorted[evaluatedRuns - 1] as number,
+		...(targetMetRuns !== undefined ? { targetMetRuns } : {}),
+		byRun,
+	};
+}
+
+function isRatioPayload(val: Record<string, unknown>): boolean {
+	if (
+		"value" in val &&
+		typeof val.numerator === "number" &&
+		typeof val.denominator === "number"
+	) {
+		return true;
+	}
+	if (
+		"value" in val &&
+		typeof val.total === "number" &&
+		!isPlainObject(val.counts) &&
+		("failed" in val || "succeeded" in val || "passed" in val)
+	) {
+		return true;
+	}
+	return false;
+}
+
+function isDistributionPayload(val: Record<string, unknown>): boolean {
+	return typeof val.total === "number" && isPlainObject(val.counts);
+}
+
+function isStatsPayload(val: Record<string, unknown>): boolean {
+	return (
+		typeof val.count === "number" &&
+		"mean" in val &&
+		"p50" in val &&
+		"p95" in val
+	);
+}
+
+export function buildMatrixProbeMetrics(
+	doneRuns: ReadonlyArray<{ rep: number; run: RunRecord }>,
+	contractMetrics: readonly MetricContract[],
+): MatrixMetricSummary[] {
+	const contractByName = new Map(contractMetrics.map((c) => [c.name, c]));
+	const orderedNames: string[] = [];
+	const addName = (name: string) => {
+		if (!orderedNames.includes(name)) orderedNames.push(name);
+	};
+	for (const c of contractMetrics) addName(c.name);
+	for (const { run } of doneRuns) {
+		for (const m of run.metrics) addName(m.name);
+	}
+
+	const entriesByName = new Map<
+		string,
+		Array<{ rep: number; runId: string; raw: unknown }>
+	>();
+	for (const name of orderedNames) {
+		const entries: Array<{ rep: number; runId: string; raw: unknown }> = [];
+		for (const { rep, run } of doneRuns) {
+			const found = run.metrics.find((m) => m.name === name);
+			if (found !== undefined) {
+				entries.push({ rep, runId: run.id, raw: found.value });
+			}
+		}
+		if (entries.length > 0) {
+			entriesByName.set(name, entries);
+		}
+	}
+
+	const evaluatedNames = orderedNames.filter((name) => entriesByName.has(name));
+	const primaryName = selectPrimaryMetricName(
+		new Set(evaluatedNames),
+		contractMetrics,
+	);
+
+	return evaluatedNames.map((name): MatrixMetricSummary => {
+		const contract = contractByName.get(name);
+		const entries = entriesByName.get(name) ?? [];
+		const base: MatrixMetricSummary = {
+			name,
+			...(contract?.desc !== undefined ? { desc: contract.desc } : {}),
+			...(contract?.formula !== undefined ? { formula: contract.formula } : {}),
+			...(contract?.kind !== undefined ? { kind: contract.kind } : {}),
+			...(contract?.unit !== undefined ? { unit: contract.unit } : {}),
+			...(contract?.polarity !== undefined
+				? { polarity: contract.polarity }
+				: {}),
+			...(contract?.target !== undefined ? { target: contract.target } : {}),
+			...(primaryName !== undefined && name === primaryName
+				? { primary: true }
+				: {}),
+			...(contract?.headlineKey !== undefined
+				? { headlineKey: contract.headlineKey }
+				: {}),
+			evaluatedRuns: entries.length,
+		};
+
+		const nonNull = entries
+			.map((e) => e.raw)
+			.filter((v) => v !== null && v !== undefined);
+
+		if (
+			contract?.kind === "ratio" ||
+			(nonNull.length > 0 &&
+				nonNull.every((v) => isPlainObject(v) && isRatioPayload(v)))
+		) {
+			let numeratorSum = 0;
+			let denominatorSum = 0;
+			const byRun = entries.map((e) => {
+				if (isPlainObject(e.raw)) {
+					let num = 0;
+					let den = 0;
+					if (
+						isFiniteNumber(e.raw.numerator) &&
+						isFiniteNumber(e.raw.denominator)
+					) {
+						num = e.raw.numerator;
+						den = e.raw.denominator;
+					} else if (isFiniteNumber(e.raw.total)) {
+						den = e.raw.total;
+						num = isFiniteNumber(e.raw.failed)
+							? e.raw.failed
+							: isFiniteNumber(e.raw.passed)
+								? e.raw.passed
+								: isFiniteNumber(e.raw.succeeded)
+									? e.raw.succeeded
+									: 0;
+					}
+					numeratorSum += num;
+					denominatorSum += den;
+					const value =
+						den > 0
+							? isFiniteNumber(e.raw.value)
+								? e.raw.value
+								: num / den
+							: null;
+					return { rep: e.rep, runId: e.runId, value };
+				}
+				return {
+					rep: e.rep,
+					runId: e.runId,
+					value: isFiniteNumber(e.raw) ? e.raw : null,
+				};
+			});
+			const series = summarizeNumericSeries(
+				byRun,
+				contract?.target,
+				contract?.polarity,
+			);
+			return {
+				...base,
+				ratio: {
+					...series,
+					numeratorSum,
+					denominatorSum,
+					pooledValue:
+						denominatorSum > 0 ? numeratorSum / denominatorSum : null,
+				},
+			};
+		}
+
+		if (
+			contract?.kind === "distribution" ||
+			(nonNull.length > 0 &&
+				nonNull.every((v) => isPlainObject(v) && isDistributionPayload(v)))
+		) {
+			const distObjs = entries
+				.map((e) => e.raw)
+				.filter(
+					(v): v is Record<string, unknown> =>
+						isPlainObject(v) && isPlainObject(v.counts),
+				);
+			const totals = distObjs.map((v) => v.total).filter(isFiniteNumber);
+			const totalSum = totals.reduce((a, b) => a + b, 0);
+			const totalMean = totals.length > 0 ? totalSum / totals.length : null;
+			const keys: string[] = [];
+			for (const obj of distObjs) {
+				for (const k of Object.keys(obj.counts as Record<string, unknown>)) {
+					if (!keys.includes(k)) keys.push(k);
+				}
+			}
+			const buckets = keys.map((key) => {
+				const vals = distObjs.map((obj) => {
+					const rawCount = (obj.counts as Record<string, unknown>)[key];
+					return isFiniteNumber(rawCount) ? rawCount : 0;
+				});
+				const keySum = vals.reduce((a, b) => a + b, 0);
+				return {
+					key,
+					mean: vals.length > 0 ? keySum / vals.length : 0,
+					min: vals.length > 0 ? Math.min(...vals) : 0,
+					max: vals.length > 0 ? Math.max(...vals) : 0,
+					share: totalSum > 0 ? keySum / totalSum : null,
+				};
+			});
+			return {
+				...base,
+				distribution: { totalMean, buckets },
+			};
+		}
+
+		if (
+			contract?.kind === "funnel" ||
+			(nonNull.length > 0 &&
+				nonNull.every((v) => isPlainObject(v) && Array.isArray(v.stages)))
+		) {
+			const stageOrder: string[] = [];
+			const stageValues = new Map<string, number[]>();
+			for (const e of entries) {
+				if (!isPlainObject(e.raw) || !Array.isArray(e.raw.stages)) continue;
+				for (const s of e.raw.stages) {
+					if (!isPlainObject(s) || typeof s.stage !== "string") continue;
+					if (!stageOrder.includes(s.stage)) stageOrder.push(s.stage);
+					if (isFiniteNumber(s.value)) {
+						const list = stageValues.get(s.stage) ?? [];
+						list.push(s.value);
+						stageValues.set(s.stage, list);
+					}
+				}
+			}
+			const stages = stageOrder.map((stage) => {
+				const vals = stageValues.get(stage) ?? [];
+				return {
+					stage,
+					mean: vals.length > 0 ? averageOf(vals) : 0,
+					min: vals.length > 0 ? Math.min(...vals) : 0,
+					max: vals.length > 0 ? Math.max(...vals) : 0,
+				};
+			});
+			return {
+				...base,
+				funnel: { stages },
+			};
+		}
+
+		if (
+			contract?.kind === "stats" ||
+			(nonNull.length > 0 &&
+				nonNull.every((v) => isPlainObject(v) && isStatsPayload(v)))
+		) {
+			const statObjs = entries.map((e) => e.raw).filter(isPlainObject);
+			const counts = statObjs.map((v) => v.count).filter(isFiniteNumber);
+			const means = statObjs.map((v) => v.mean).filter(isFiniteNumber);
+			const p50s = statObjs.map((v) => v.p50).filter(isFiniteNumber);
+			const p95s = statObjs.map((v) => v.p95).filter(isFiniteNumber);
+			const mins = statObjs.map((v) => v.min).filter(isFiniteNumber);
+			const maxes = statObjs.map((v) => v.max).filter(isFiniteNumber);
+			return {
+				...base,
+				stats: {
+					countMean: counts.length > 0 ? averageOf(counts) : 0,
+					meanOfMeans: means.length > 0 ? averageOf(means) : null,
+					p50Mean: p50s.length > 0 ? averageOf(p50s) : null,
+					p95Mean: p95s.length > 0 ? averageOf(p95s) : null,
+					min: mins.length > 0 ? Math.min(...mins) : null,
+					max: maxes.length > 0 ? Math.max(...maxes) : 0,
+				},
+			};
+		}
+
+		if (
+			contract?.kind === "scalar" ||
+			nonNull.every((v) => typeof v === "number")
+		) {
+			const byRun = entries.map((e) => ({
+				rep: e.rep,
+				runId: e.runId,
+				value: isFiniteNumber(e.raw) ? e.raw : null,
+			}));
+			return {
+				...base,
+				scalar: summarizeNumericSeries(
+					byRun,
+					contract?.target,
+					contract?.polarity,
+				),
+			};
+		}
+
+		if (nonNull.some((v) => isPlainObject(v))) {
+			const recObjs = entries.map((e) => e.raw).filter(isPlainObject);
+			const seenKeys: string[] = [];
+			for (const obj of recObjs) {
+				for (const key of Object.keys(obj)) {
+					if (!seenKeys.includes(key)) seenKeys.push(key);
+				}
+			}
+			const orderedKeys =
+				contract?.headlineKey && seenKeys.includes(contract.headlineKey)
+					? [
+							contract.headlineKey,
+							...seenKeys.filter((k) => k !== contract.headlineKey),
+						]
+					: seenKeys;
+			const numeric: NonNullable<
+				MatrixMetricSummary["recordFields"]
+			>["numeric"] = [];
+			const categorical: NonNullable<
+				MatrixMetricSummary["recordFields"]
+			>["categorical"] = [];
+			for (const key of orderedKeys) {
+				const nums = recObjs.map((obj) => obj[key]).filter(isFiniteNumber);
+				if (nums.length > 0) {
+					const sorted = [...nums].sort((a, b) => a - b);
+					numeric.push({
+						key,
+						mean: averageOf(sorted),
+						min: sorted[0] as number,
+						p50: interpolatePercentile(sorted, 50),
+						max: sorted[sorted.length - 1] as number,
+					});
+				}
+				const cats = recObjs
+					.map((obj) => obj[key])
+					.filter(
+						(v): v is string | boolean =>
+							typeof v === "string" || typeof v === "boolean",
+					);
+				if (cats.length > 0) {
+					const counts: Record<string, number> = {};
+					for (const val of cats) {
+						const k = String(val);
+						counts[k] = (counts[k] ?? 0) + 1;
+					}
+					categorical.push({ key, counts });
+				}
+			}
+			if (numeric.length > 0 || categorical.length > 0) {
+				return {
+					...base,
+					recordFields: { numeric, categorical },
+				};
+			}
+		}
+
+		return base;
+	});
+}
+
+export function buildMatrixProbeChecks(
+	doneRuns: ReadonlyArray<{ rep: number; run: RunRecord }>,
+	contractChecks: readonly PersistedCheckContract[],
+): MatrixCheckSummary[] {
+	const contractByName = new Map(contractChecks.map((c) => [c.name, c]));
+	const orderedNames: string[] = [];
+	const addName = (name: string) => {
+		if (!orderedNames.includes(name)) orderedNames.push(name);
+	};
+	for (const c of contractChecks) addName(c.name);
+	for (const { run } of doneRuns) {
+		for (const c of run.checks) addName(c.name);
+	}
+
+	return orderedNames.map((name): MatrixCheckSummary => {
+		const declared = contractByName.get(name);
+		const byRun: MatrixCheckSummary["byRun"] = [];
+		for (const { rep, run } of doneRuns) {
+			const found = run.checks.find((c) => c.name === name);
+			if (found) {
+				byRun.push({
+					rep,
+					runId: run.id,
+					status: found.status as CheckStatus,
+				});
+			}
+		}
+		return {
+			name,
+			desc: declared?.desc ?? "",
+			rule: declared?.rule ?? "",
+			threshold: declared?.threshold ?? "",
+			evaluatedRuns: byRun.length,
+			passedRuns: byRun.filter((r) => r.status === "passed").length,
+			failedRuns: byRun.filter((r) => r.status === "failed").length,
+			skippedRuns: byRun.filter((r) => r.status === "skipped").length,
+			byRun,
+		};
+	});
+}
 
 /** Supersession map of a matrix (owner @245): the SAME rule as the derive
  *  (lifecycle.supersededByOf) over the journal rows — resumed_from lineage,
@@ -127,15 +605,20 @@ export function buildIssues(
 	).map((entry) => {
 		const presence = entry.cells.map((cell) => presenceOfCell(cell.state));
 		while (presence.length < expectedRuns) presence.push("no-result");
+		const problemField = entry.problemField as string;
+		const kind: IssueKind = isOneOf(ISSUE_KINDS, entry.kind)
+			? entry.kind
+			: ISSUE_KINDS[1];
 		return {
 			id: entry.id,
 			text: entry.text,
-			kind: entry.kind,
+			kind,
 			present: entry.present,
 			runs: entry.runs,
-			problemField: entry.problemField as string,
+			problemField,
 			nearestScore: entry.nearestScore ?? 0,
-			threshold: entry.threshold ?? 0.85,
+			threshold:
+				entry.threshold ?? payload.display.fieldThresholds[problemField] ?? 1,
 			presence,
 		};
 	});
@@ -160,18 +643,55 @@ function majorityOfValues(values: (string | null)[]): {
 	return { value, count };
 }
 
+function stringifyFieldScalar(value: unknown): string {
+	if (typeof value === "string") return value;
+	if (typeof value === "number" || typeof value === "boolean")
+		return String(value);
+	return stableStringify(value);
+}
+
+function cellFieldsRecord(
+	fields: Record<string, unknown> | undefined,
+): Record<string, string | null> | undefined {
+	if (!fields) return undefined;
+	const out: Record<string, string | null> = {};
+	for (const [key, value] of Object.entries(fields)) {
+		out[key] =
+			value === null || value === undefined
+				? null
+				: stringifyFieldScalar(value);
+	}
+	return out;
+}
+
+function cellItemOf(
+	cell: StoredMatrixItemAnalysis["cells"][number],
+): StoredMatrixItemAnalysis["cells"][number]["item"] {
+	return (
+		cell.item ??
+		(
+			cell as {
+				matchedItem?: StoredMatrixItemAnalysis["cells"][number]["item"];
+			}
+		).matchedItem
+	);
+}
+
 /** Per-rep display value of a run cluster: the matched run item's display
  *  (present), else null. The cluster IS the derive's matcher-aligned identity
  *  across reps — the same alignment the partition uses, available without a
  *  golden reference. */
 function clusterDisplayValues(
 	entry: StoredMatrixItemAnalysis,
+	identityFields?: readonly string[],
+	discriminatorField?: string,
 ): (string | null)[] {
-	return entry.cells.map((cell) =>
-		cell.state === "present" && cell.item
-			? displayOfFields(cell.item.fields, cell.item.id)
-			: null,
-	);
+	return entry.cells.map((cell) => {
+		const item = cellItemOf(cell);
+		return cell.state === "present" && item
+			? displayOfItem(item, identityFields, discriminatorField)
+			: null;
+	});
 }
 
 /** No-golden byItem (owner @148): universe = matcher-aligned run clusters,
@@ -179,19 +699,42 @@ function clusterDisplayValues(
  *  stable = present in every rep AND every value agrees with the majority. */
 function noGoldenByItem(
 	clusters: StoredMatrixItemAnalysis[],
+	identityFields?: readonly string[],
+	discriminatorField?: string,
 ): StabilityReport["fieldsData"]["byItem"] {
 	return clusters.map((entry) => {
-		const values = clusterDisplayValues(entry);
+		const values = clusterDisplayValues(
+			entry,
+			identityFields,
+			discriminatorField,
+		);
 		const present = values.filter((v) => v != null).length;
 		const { count } = majorityOfValues(values);
 		const stable =
 			values.length > 0 && present === values.length && count === present;
+		const state: Exclude<ItemStabilityState, "never"> = stable
+			? ITEM_STABILITY_STATES[0]
+			: ITEM_STABILITY_STATES[1];
 		return {
 			entityId: entry.id,
-			name: displayOfFields(entry.target.fields, entry.id),
-			state: (stable ? "stable" : "flaky") as "stable" | "flaky",
+			name:
+				typeof entry.text === "string" && entry.text.length > 0
+					? entry.text
+					: displayOfItem(entry.target, identityFields, discriminatorField),
+			state,
 			present,
-			cells: values.map((value, index) => ({ rep: index + 1, value })),
+			cells: entry.cells.map((cell, index) => {
+				const item = cellItemOf(cell);
+				const fields =
+					cell.state === "present" && item
+						? cellFieldsRecord(item.fields)
+						: undefined;
+				return {
+					rep: index + 1,
+					value: values[index] ?? null,
+					...(fields ? { fields } : {}),
+				};
+			}),
 		};
 	});
 }
@@ -234,8 +777,10 @@ function noGoldenRawValues(
 	fieldsPresence?: StabilityReportPayload["fieldsPresence"],
 	spec?: StabilitySpec,
 ): StabilityReport["fieldsData"]["rawValues"] {
+	const identityFields =
+		typeof spec?.identity === "string" ? [spec.identity] : undefined;
 	return clusters.map((entry) => {
-		const values = clusterDisplayValues(entry);
+		const values = clusterDisplayValues(entry, identityFields);
 		const { count } = majorityOfValues(values);
 		const passedFraction =
 			resolvePresenceFraction(entry, fieldsPresence, spec) ??
@@ -263,7 +808,7 @@ function noGoldenRawValues(
  *  Fields universe (owner @344 R81, overriding R78/@267): NO hardcoded kind
  *  filter. Vs golden rows = ALL probe reference items (golden adapter);
  *  run-only / constantFields = ALL output entities the probe itemizer emits
- *  (zone, group, any future kind). What the probe declared is what we
+ *  (any declared entity kind). What the probe declared is what we
  *  compare — a schema change adapts without code edits. Partition memberships
  *  still serve per-field value derivation; R85 byItem rows/state instead come
  *  from the same canonical run-entity/issue list as Issues and the KPIs.
@@ -290,19 +835,24 @@ export function buildFieldsData(
 				state.entry.id,
 				(fieldCounts.get(state.entry.id) ?? 0) + 1,
 			);
+	const identityFields =
+		typeof spec?.identity === "string" ? [spec.identity] : undefined;
+	const discriminatorField = discriminatorFieldOf(spec);
 	const byItem = entityStates.flatMap((entityState) =>
-		noGoldenByItem([entityState.entry]).map((row) => ({
-			...row,
-			// Keep the real entity id for the usual single-field case. If an entity
-			// is flaky on several fields, qualify duplicate rows instead of dropping
-			// one; Issues carries the visible field marker for the same identity.
-			entityId:
-				entityState.problemField &&
-				(fieldCounts.get(entityState.entry.id) ?? 0) > 1
-					? `${entityState.entry.id}#${entityState.problemField}`
-					: entityState.entry.id,
-			state: entityState.state,
-		})),
+		noGoldenByItem([entityState.entry], identityFields, discriminatorField).map(
+			(row) => ({
+				...row,
+				// Keep the real entity id for the usual single-field case. If an entity
+				// is flaky on several fields, qualify duplicate rows instead of dropping
+				// one; Issues carries the visible field marker for the same identity.
+				entityId:
+					entityState.problemField &&
+					(fieldCounts.get(entityState.entry.id) ?? 0) > 1
+						? `${entityState.entry.id}#${entityState.problemField}`
+						: entityState.entry.id,
+				state: entityState.state,
+			}),
+		),
 	);
 	const rawValues =
 		goldenEntries.length > 0
@@ -333,11 +883,12 @@ export function buildFieldsData(
 										)
 									: cell.golden
 								: undefined;
+							const item = cellItemOf(cell);
 							return {
 								rep: index + 1,
 								value:
-									cell.state === "present" && cell.item
-										? displayOfFields(cell.item.fields, cell.item.id)
+									cell.state === "present" && item
+										? displayOfItem(item, identityFields, discriminatorField)
 										: null,
 								passedFraction:
 									presenceFraction ?? (cell.state === "present" ? 1 : 0),
@@ -395,7 +946,7 @@ export function buildFieldsData(
 			...(entry.nearestScore != null ? { score: entry.nearestScore } : {}),
 		}));
 	// Constant fields (owner @344 R81): a field is constant when EVERY output
-	// entity (zone, group, any kind — no hardcoded filter) keeps the same value
+	// entity (any declared entity kind — no hardcoded filter) keeps the same value
 	// across all runs where it is present. Derived through the matcher-aligned
 	// cells of ALL itemAnalysis entries; the value list spans ALL run items.
 	// A missing field contributes nothing — never an empty-string value (a
@@ -420,7 +971,7 @@ export function buildFieldsData(
 		const constant = withPresence.filter((entry) => {
 			const values = entry.cells
 				.filter(measurable)
-				.map((cell) => String(cell.item?.fields[field]));
+				.map((cell) => stableStringify(cell.item?.fields[field]));
 			return values.every((value) => value === values[0]);
 		});
 		if (constant.length === withPresence.length) {
@@ -430,7 +981,7 @@ export function buildFieldsData(
 					...new Set(
 						allItems
 							.filter((item) => item.fields[field] != null)
-							.map((item) => String(item.fields[field])),
+							.map((item) => stringifyFieldScalar(item.fields[field])),
 					),
 				].sort(),
 				agreement: 1,
@@ -576,6 +1127,25 @@ export async function stabilityReportOf(
 	);
 	const probeId = stored.probeId;
 	const definition = probeOf(ctx, probeId);
+	const liveSnapshot = definition
+		? probeContractSnapshot(definition)
+		: undefined;
+	const persistedContractMetrics = activeMatrixRuns.find(
+		(r) => r.contractMetrics && r.contractMetrics.length > 0,
+	)?.contractMetrics;
+	const persistedContractChecks = activeMatrixRuns.find(
+		(r) => r.contractChecks && r.contractChecks.length > 0,
+	)?.contractChecks;
+	const mergedContractMetrics = mergeContractMetrics(
+		persistedContractMetrics,
+		definition,
+		liveSnapshot,
+	);
+	const mergedContractChecks = mergeContractChecks(
+		persistedContractChecks,
+		definition,
+		liveSnapshot,
+	);
 	const pr = rep.partitionReport;
 	const runIds =
 		pr && "runIds" in pr && pr.runIds.length > 0
@@ -589,6 +1159,10 @@ export async function stabilityReportOf(
 	const goldenTotal = payload.goldenReport?.items.length ?? 0;
 	const rows: MatrixRunRow[] = matrixRuns.map((run) => {
 		const idx = runIds.indexOf(run.id);
+		const headline =
+			mergedContractMetrics.length > 0 && run.metrics.length > 0
+				? deriveHeadline(run.metrics, mergedContractMetrics)
+				: run.headline;
 		return {
 			runId: run.id,
 			rep: Number(run.variant?.rep ?? idx + 1),
@@ -596,7 +1170,7 @@ export async function stabilityReportOf(
 			...(superseded.has(run.id)
 				? { supersededBy: superseded.get(run.id) }
 				: {}),
-			headline: run.headline,
+			headline,
 			coverage:
 				hasGolden && idx >= 0 && run.status === "done"
 					? {
@@ -615,6 +1189,23 @@ export async function stabilityReportOf(
 	});
 	const activeRows = rows.filter((row) => row.supersededBy === undefined);
 	const doneRows = activeRows.filter((row) => row.status === "done");
+	const repByRunId = new Map(rows.map((row) => [row.runId, row.rep]));
+	const doneActiveRuns = activeMatrixRuns
+		.filter((run) => run.status === "done")
+		.map((run, idx) => ({
+			rep: repByRunId.get(run.id) ?? idx + 1,
+			run,
+		}))
+		.sort((a, b) => a.rep - b.rep);
+	const probeMetrics = buildMatrixProbeMetrics(
+		doneActiveRuns,
+		mergedContractMetrics,
+	);
+	const probeChecks = buildMatrixProbeChecks(
+		doneActiveRuns,
+		mergedContractChecks,
+	);
+	const identitySource = identitySourceOf(definition?.stability);
 	const issues = buildIssues(payload, activeRows.length);
 	const blind = issues.filter((issue) => issue.kind === "blind").length;
 	const never = payload.itemAnalysis.filter(
@@ -649,9 +1240,11 @@ export async function stabilityReportOf(
 						errorStored: rep.infra.error,
 					},
 				});
+	const contentByField = contentDescriptorsOf(undefined, definition);
 	const liveGates = fieldRulesOf(
 		definition?.stability,
 		embedderModelOf(embedderOf(ctx, definition)),
+		contentByField,
 	);
 	const gates =
 		liveGates.length > 0
@@ -662,7 +1255,65 @@ export async function stabilityReportOf(
 					threshold: payload.display.fieldThresholds[field] ?? 1,
 					rule,
 					method: payload.display.fieldDescriptions[field] ?? rule,
+					...(contentByField[field] ? { content: contentByField[field] } : {}),
 				}));
+	const partitionSpec = partitionSpecOf(definition?.stability);
+	const identityFields =
+		typeof definition?.stability?.identity === "string"
+			? [definition.stability.identity]
+			: undefined;
+	const discriminatorField = discriminatorFieldOf(definition?.stability);
+	const persistedSplits =
+		(payload as { intraRunSplits?: StabilityReport["intraRunSplits"] })
+			.intraRunSplits ??
+		(rep as { intraRunSplits?: StabilityReport["intraRunSplits"] })
+			.intraRunSplits;
+	const intraRunSplits: StabilityReport["intraRunSplits"] =
+		persistedSplits ??
+		(() => {
+			const runEntries = runIds
+				.filter((id) => payload.itemsByRun[id] !== undefined)
+				.map((id) => [id, payload.itemsByRun[id] ?? []] as const);
+			if (runEntries.length === 0) return undefined;
+			const byEntity = new Map<
+				string,
+				{ text: string; examples: { runId: string; values: string[] }[] }
+			>();
+			for (const [runId, items] of runEntries) {
+				const grouped = new Map<string, string[]>();
+				const texts = new Map<string, string>();
+				for (const item of items) {
+					const disp = displayOfItem(item, identityFields, discriminatorField);
+					if (!texts.has(item.id)) texts.set(item.id, disp);
+					const list = grouped.get(item.id) ?? [];
+					list.push(disp);
+					grouped.set(item.id, list);
+				}
+				for (const [entityId, values] of grouped) {
+					if (values.length < 2) continue;
+					const record = byEntity.get(entityId) ?? {
+						text: texts.get(entityId) ?? entityId,
+						examples: [],
+					};
+					record.examples.push({ runId, values });
+					byEntity.set(entityId, record);
+				}
+			}
+			if (byEntity.size === 0) return undefined;
+			return [...byEntity.entries()]
+				.map(([entityId, data]) => ({
+					entityId,
+					text: data.text,
+					runsWithDuplicates: data.examples.length,
+					totalRuns: runEntries.length,
+					examples: data.examples,
+				}))
+				.sort(
+					(a, b) =>
+						b.runsWithDuplicates - a.runsWithDuplicates ||
+						a.entityId.localeCompare(b.entityId),
+				);
+		})();
 	const fieldStability: FieldStability[] = (rep.fieldStability ?? []).map(
 		(field) => ({
 			field: field.field,
@@ -788,9 +1439,17 @@ export async function stabilityReportOf(
 		},
 		matchingRules: {
 			identity: payload.display.itemSetup.id,
+			...(identitySource !== undefined ? { identitySource } : {}),
 			comparison: payload.display.comparisonRule,
 			gates,
+			...(partitionSpec ? { partition: partitionSpec } : {}),
+			...(Object.keys(contentByField).length > 0
+				? { itemContent: contentByField }
+				: {}),
 		},
+		...(probeMetrics.length > 0 ? { probeMetrics } : {}),
+		...(probeChecks.length > 0 ? { probeChecks } : {}),
+		...(intraRunSplits !== undefined ? { intraRunSplits } : {}),
 		// Planned repeats (owner @52): persisted at derive when present; old
 		// reports resolve live from launch events/registry, fallback runs.length.
 		repeatsPlanned:
@@ -830,13 +1489,34 @@ async function notComputedReport(
 ): Promise<StabilityReport> {
 	const probeId = matrixRuns[0]?.probeId ?? "";
 	const definition = probeOf(ctx, probeId);
+	const liveSnapshot = definition
+		? probeContractSnapshot(definition)
+		: undefined;
 	const superseded = await supersessionOf(ctx.client, matrixId, matrixRuns);
+	const activeMatrixRuns = matrixRuns.filter((run) => !superseded.has(run.id));
+	const mergedContractMetrics = mergeContractMetrics(
+		activeMatrixRuns.find(
+			(r) => r.contractMetrics && r.contractMetrics.length > 0,
+		)?.contractMetrics,
+		definition,
+		liveSnapshot,
+	);
+	const mergedContractChecks = mergeContractChecks(
+		activeMatrixRuns.find(
+			(r) => r.contractChecks && r.contractChecks.length > 0,
+		)?.contractChecks,
+		definition,
+		liveSnapshot,
+	);
 	const rows: MatrixRunRow[] = matrixRuns.map((run, index) => ({
 		runId: run.id,
 		rep: Number(run.variant?.rep ?? index + 1),
 		status: run.status as MatrixRunRow["status"],
 		...(superseded.has(run.id) ? { supersededBy: superseded.get(run.id) } : {}),
-		headline: run.headline,
+		headline:
+			mergedContractMetrics.length > 0 && run.metrics.length > 0
+				? deriveHeadline(run.metrics, mergedContractMetrics)
+				: run.headline,
 		coverage: null,
 		checks: {
 			matched: run.checks.filter((c) => c.status === "passed").length,
@@ -848,6 +1528,23 @@ async function notComputedReport(
 	}));
 	const startedAt = matrixRuns.map((run) => run.startedAt).sort()[0] ?? "";
 	const activeRows = rows.filter((row) => row.supersededBy === undefined);
+	const repByRunId = new Map(rows.map((row) => [row.runId, row.rep]));
+	const doneActiveRuns = activeMatrixRuns
+		.filter((run) => run.status === "done")
+		.map((run, idx) => ({
+			rep: repByRunId.get(run.id) ?? idx + 1,
+			run,
+		}))
+		.sort((a, b) => a.rep - b.rep);
+	const identitySource = identitySourceOf(definition?.stability);
+	const notComputedMetrics = buildMatrixProbeMetrics(
+		doneActiveRuns,
+		mergedContractMetrics,
+	);
+	const notComputedChecks = buildMatrixProbeChecks(
+		doneActiveRuns,
+		mergedContractChecks,
+	);
 	return {
 		id: matrixId,
 		probeId,
@@ -892,9 +1589,24 @@ async function notComputedReport(
 		},
 		matchingRules: {
 			identity: "",
+			...(identitySource !== undefined ? { identitySource } : {}),
 			comparison: "",
-			gates: fieldRulesOf(definition?.stability),
+			gates: fieldRulesOf(
+				definition?.stability,
+				embedderModelOf(embedderOf(ctx, definition)),
+				contentDescriptorsOf(undefined, definition),
+			),
+			...(partitionSpecOf(definition?.stability)
+				? { partition: partitionSpecOf(definition?.stability) }
+				: {}),
+			...(Object.keys(contentDescriptorsOf(undefined, definition)).length > 0
+				? { itemContent: contentDescriptorsOf(undefined, definition) }
+				: {}),
 		},
+		...(notComputedMetrics.length > 0
+			? { probeMetrics: notComputedMetrics }
+			: {}),
+		...(notComputedChecks.length > 0 ? { probeChecks: notComputedChecks } : {}),
 		repeatsPlanned: await resolveRepeatsPlanned(
 			ctx.client,
 			matrixId,

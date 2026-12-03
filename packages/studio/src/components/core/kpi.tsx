@@ -17,6 +17,11 @@ import { Tip } from "./tip";
 
 export type KpiLinkTarget = { label: string; to?: string; drawer?: string };
 
+export type RichKpiDescriptor = KpiDescriptor & {
+	/** Optional live plugged-in formula shown in the hover tooltip. */
+	formula?: string;
+};
+
 function KpiLink({
 	link,
 	onDrawer,
@@ -49,12 +54,30 @@ export function KpiCard({
 	onDrawer,
 	className,
 }: {
-	kpi: KpiDescriptor;
+	kpi: RichKpiDescriptor;
 	onDrawer?: (id: string) => void;
 	className?: string;
 }) {
 	const label = kpi.termKey ? (
-		<GlossaryTerm termKey={kpi.termKey}>{kpi.label}</GlossaryTerm>
+		<GlossaryTerm termKey={kpi.termKey} formula={kpi.formula}>
+			{kpi.label}
+		</GlossaryTerm>
+	) : kpi.formula ? (
+		<Tip
+			content={
+				<code className="font-mono text-[11px] tabular-nums">
+					{kpi.formula}
+				</code>
+			}
+		>
+			<span
+				// biome-ignore lint/a11y/noNoninteractiveTabindex: focusable tooltip anchor
+				tabIndex={0}
+				className="cursor-help underline decoration-dotted decoration-current/55 underline-offset-3"
+			>
+				{kpi.label}
+			</span>
+		</Tip>
 	) : (
 		kpi.label
 	);
@@ -101,7 +124,9 @@ export function KpiCard({
 						value={kpi.meter.value}
 						threshold={kpi.meter.threshold}
 						tone={
-							kpi.meter.value == null ? "neutral" : ratioTone(kpi.meter.value)
+							kpi.meter.value == null
+								? "neutral"
+								: ratioTone(kpi.meter.value, kpi.meter.threshold)
 						}
 					/>
 				))}
@@ -131,7 +156,7 @@ export function KpiStrip({
 	onDrawer,
 	className,
 }: {
-	kpis: KpiDescriptor[];
+	kpis: RichKpiDescriptor[];
 	onDrawer?: (id: string) => void;
 	className?: string;
 }) {

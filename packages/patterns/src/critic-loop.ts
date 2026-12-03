@@ -619,16 +619,31 @@ export function buildCriticLoop<
 				);
 				const parsed = prepared.schema.safeParse(output);
 				if (!parsed.success) {
+					const totalIssues = parsed.error.issues.length;
+					const previewLimit = 5;
 					const summary = parsed.error.issues
-						.slice(0, 5)
+						.slice(0, previewLimit)
 						.map(
 							(issue) =>
 								`${issue.path.length > 0 ? issue.path.map(String).join(".") : "$"}: ${issue.message}`,
 						)
 						.join("; ");
-					throw new Error(
-						`${config.id} initialOutput failed writer schema validation: ${summary}`,
-						{ cause: parsed.error },
+					const moreSuffix =
+						totalIssues > previewLimit
+							? ` (+${totalIssues - previewLimit} more)`
+							: "";
+					throw Object.assign(
+						new Error(
+							`${config.id} initialOutput failed writer schema validation: ${summary}${moreSuffix}`,
+							{ cause: parsed.error },
+						),
+						{
+							issues: parsed.error.issues,
+							details: {
+								issuesCount: totalIssues,
+								issues: parsed.error.issues,
+							},
+						},
 					);
 				}
 				output = parsed.data as W;

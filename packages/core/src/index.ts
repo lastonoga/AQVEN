@@ -9,6 +9,7 @@ export {
 	AbortRunError,
 	SchemaValidationError,
 	OutputParseError,
+	OutputTruncatedError,
 	UnknownPlatformError,
 	classifyError,
 	errorDetails,

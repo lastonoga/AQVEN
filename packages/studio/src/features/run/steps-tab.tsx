@@ -29,11 +29,11 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/ui/table";
+import { useApiMode, useRunAction } from "@/lib/api";
 import { fmtDateTime, fmtDuration, fmtNumber, fmtUsd } from "@/lib/format";
 import { LazyJsonViewer } from "@/lib/lazy-body";
 import { retryClassMeta, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
-import { useApiMode, useRunAction } from "@/mocks";
 import type { Attempt, Step, StepRetryTraceEntry } from "@aqven/shared";
 import { ArrowRight, Braces, ChevronRight, RotateCw } from "lucide-react";
 /**

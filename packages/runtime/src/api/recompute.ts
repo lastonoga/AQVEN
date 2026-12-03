@@ -84,7 +84,7 @@ export async function recomputeReportViaApi(
 		resolvedId = id;
 		probeId = String(row.probe_id);
 	} else {
-		const index = await loadRunIndex(ctx.client);
+		const index = await loadRunIndex(ctx.client, ctx.probes);
 		const exact = index.find((run) => run.id === id);
 		const matches = exact
 			? [exact]

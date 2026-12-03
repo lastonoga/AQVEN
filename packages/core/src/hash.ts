@@ -7,6 +7,30 @@ export function stableStringify(value: unknown): string {
 
 function canonicalize(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(canonicalize);
+	if (value instanceof URL) return value.toString();
+	if (value instanceof Date) return value.toISOString();
+	if (value instanceof ArrayBuffer) {
+		const bytes = new Uint8Array(value);
+		return {
+			__binary: {
+				byteLength: bytes.byteLength,
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+			},
+		};
+	}
+	if (ArrayBuffer.isView(value)) {
+		const bytes = new Uint8Array(
+			value.buffer,
+			value.byteOffset,
+			value.byteLength,
+		);
+		return {
+			__binary: {
+				byteLength: bytes.byteLength,
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+			},
+		};
+	}
 	if (value && typeof value === "object") {
 		const source = value as Record<string, unknown>;
 		const entries: Array<readonly [string, unknown]> = [];

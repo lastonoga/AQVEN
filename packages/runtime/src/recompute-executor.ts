@@ -1,5 +1,5 @@
 /**
- * Recompute executor (owner @96 «Вынести derive в worker», write-perf audit):
+ * Recompute executor (owner @96 "move derive to a worker", write-perf audit):
  * runs the heavy report derive OFF the caller's event loop. The synchronous
  * stability compute (~550 ms on matrix 2200) used to block the API process
  * loop for the whole recompute — overview reads queued behind it (p95 12×).

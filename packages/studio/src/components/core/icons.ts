@@ -5,6 +5,7 @@
  */
 import {
 	Ban,
+	Bot,
 	Check,
 	Circle,
 	CircleCheck,
@@ -15,6 +16,7 @@ import {
 	Layers,
 	LoaderCircle,
 	type LucideIcon,
+	MessageSquare,
 	Minus,
 	RotateCw,
 	TriangleAlert,
@@ -36,6 +38,8 @@ export const STATUS_ICONS: Record<string, LucideIcon> = {
 	CircleHelp,
 	FlaskConical,
 	Layers,
+	Bot,
+	MessageSquare,
 };
 
 export function statusIcon(name: string): LucideIcon {

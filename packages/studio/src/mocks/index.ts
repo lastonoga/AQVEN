@@ -1,18 +1,8 @@
 /**
- * Mock layer public surface. Components import hooks, types, and lightweight
- * label helpers from "@/mocks". Heavy fixture data (`./fixtures`) is loaded
- * lazily by `data-access.ts` ONLY when mock mode is active, keeping the live
- * Studio initial bundle lean. Tests import `./fixtures` directly.
+ * Mock layer public surface — ONLY for `mocks/gallery.tsx` and mock unit tests.
+ * Production screens and components import hooks from `@/lib/api` and
+ * contract types from `@aqven/shared` so mock fixtures are never statically
+ * bundled into live builds.
  */
-export * from "./dataset-card";
+export * from "./fixtures";
 export * from "./data-access";
-export type {
-	CompareScenario,
-	DatasetScenario,
-	GoldenScenario,
-	MatrixScenario,
-	ProbeScenario,
-	RunScenario,
-	VersionDiff,
-	VersionDiffLine,
-} from "./fixtures";

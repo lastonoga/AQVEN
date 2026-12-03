@@ -11,9 +11,10 @@ import type {
 } from "@voltagent/core";
 import { createPrompt } from "@voltagent/core";
 import type { ModelMessage, UIMessage } from "ai";
-import { Output } from "ai";
+import { Output, jsonSchema, zodSchema } from "ai";
 import { z } from "zod";
 import {
+	ALLOWED_FIELD_META_KEY,
 	type WithCompleteness,
 	allowedValuesOf,
 	isWithCompleteness,
@@ -184,11 +185,11 @@ export interface AgentFactoryContext {
  *    allowed-set as selectors:
  *
  *    defineInference(ctx, {
- *      agent: extractorAgent,
- *      prompt: { template: mentionsPrompt, vars: { object: i => i.object, sources: i => i.sources } },
- *      input: mentionsInputSchema,
- *      allowedSets: { sourceId: (i) => i.sources.map((s) => s.sourceId) },
- *      output: (allowed) => createMentionsOutputSchema(allowed),
+ *      agent: classifierAgent,
+ *      prompt: { template: classifyPrompt, vars: { items: (i) => i.items } },
+ *      input: classifyInputSchema,
+ *      allowedSets: { itemId: (i) => i.items.map((item) => item.itemId) },
+ *      output: classifyOutputSchema,
  *    })
  *
  * 2) Manual: defineInference(config) with an already-created agent instance.
@@ -284,12 +285,16 @@ export interface DeclaredInference<I, O> extends InferenceSpec<I, O> {
 	): DeclaredInference<I, O>;
 }
 
-/** Extract `{{variable}}` placeholder names from a template in appearance order. */
-export function collectPromptVariables(template: string): string[] {
+const PROMPT_PLACEHOLDER_PATTERN =
+	/(?<!\{)\{\{\s*([\p{L}\p{N}_][\p{L}\p{N}_.-]*)\s*\}\}(?!\})/gu;
+
+/** Extract unique `{{variable}}` placeholder names from a template in appearance
+ * order. Supports Unicode identifiers while ignoring malformed `{{{triple}}}`
+ * braces and JSON object snippets containing inner whitespace. */
+export function extractPromptPlaceholders(template: string): string[] {
 	const seen = new Set<string>();
 	const keys: string[] = [];
-	const pattern = /\{\{([^}]+)\}\}/g;
-	for (const match of template.matchAll(pattern)) {
+	for (const match of template.matchAll(PROMPT_PLACEHOLDER_PATTERN)) {
 		const key = match[1];
 		if (key !== undefined && !seen.has(key)) {
 			seen.add(key);
@@ -297,6 +302,11 @@ export function collectPromptVariables(template: string): string[] {
 		}
 	}
 	return keys;
+}
+
+/** Extract `{{variable}}` placeholder names from a template in appearance order. */
+export function collectPromptVariables(template: string): string[] {
+	return extractPromptPlaceholders(template);
 }
 
 type PromptVarKey<Template extends string> = [
@@ -465,6 +475,8 @@ export interface InferenceSpec<I, O> {
 	callOptions?: Record<string, unknown>;
 	/** Inference-level repair for schema_validation/parse failures (default: 2 rounds). */
 	repair?: { maxRounds?: number };
+	/** Clean retry budget for truncated outputs (finishReason: "length"), without repair feedback (default: 1, or 0 when agent disables retries). */
+	retry?: { truncated?: number };
 	maxRounds?: number;
 }
 
@@ -522,79 +534,87 @@ function renderPrompt<I>(spec: PromptSpec<I>): (input: I) => string {
 }
 
 const REPAIR_RAW_OUTPUT_CAP = 8 * 1024;
-const REPAIR_ISSUE_EXAMPLES_CAP = 20;
+const REPAIR_ISSUES_CHAR_BUDGET = 32 * 1024;
 
-/**
- * Generic repair hints (owner decision @218 «Усилить repair-prompt»). Battle
- * evidence: matrix 0801 rep 3 d61f0571 — the model repeated the SAME invalid
- * reference word-for-word through both repair rounds (budget exhausted → step
- * error), because the feedback listed the issue but never showed a VALID
- * alternative. Hints are derived structurally from the previous raw output:
- * retention/removal marker words and id-field naming conventions are
- * cross-domain heuristics, NOT domain literals. A spec-level hook was rejected:
- * the failing probe's folder is frozen (sourceHash invariant), so a hook could
- * not be wired into the very case it must fix.
- */
-const RETENTION_MARKERS = new Set([
-	"keep",
-	"kept",
-	"retain",
-	"retained",
-	"active",
-	"accept",
-	"accepted",
-	"valid",
-	"include",
-	"included",
-	"selected",
-	"enabled",
-	"ok",
-	"yes",
-	"true",
+/** Single-token Unicode identifier shape (letters, numbers, `_`, `.`, `:`, `-`). */
+const UNICODE_TOKEN_SHAPE = /^[\p{L}\p{N}_.:-]+$/u;
+const UNICODE_MARKER_SHAPE = /^[\p{L}\p{N}_-]+$/u;
+const MARKER_VALUE_LENGTH_CAP = 32;
+const MARKER_VOCABULARY_CAP = 12;
+const ID_VALUE_LENGTH_CAP = 96;
+
+const STRIPPED_SCHEMA_META_KEYS = new Set([
+	"contentMediaType",
+	"contentEncoding",
+	"x-content",
+	"x-prompted-enum",
+	ALLOWED_FIELD_META_KEY,
 ]);
-const REMOVAL_MARKERS = new Set([
-	"drop",
-	"dropped",
-	"discard",
-	"discarded",
-	"remove",
-	"removed",
-	"reject",
-	"rejected",
-	"delete",
-	"deleted",
-	"exclude",
-	"excluded",
-	"invalid",
-	"disabled",
-	"no",
-	"false",
+
+const SCHEMA_MAP_CONTAINER_KEYS = new Set([
+	"properties",
+	"$defs",
+	"definitions",
+	"dependentSchemas",
+	"patternProperties",
 ]);
-/** Issue messages that complain about a reference target (not a missing field). */
-const REFERENCE_ISSUE_WORD =
-	/target|referenc|unknown|dropped|discard|cycle|point/i;
-/** Cross-domain id-field naming: id, camelCase *Id, snake/kebab *_id, key, uuid. */
-const ID_FIELD_NAME = /(^id$|Id$|_id$|-id$|^key$|^uuid$)/;
-const MARKER_FIELD_NAMES = new Set([
-	"action",
-	"status",
-	"state",
-	"kind",
-	"type",
-	"decision",
-	"verdict",
-	"mode",
-	"disposition",
-]);
-/** Marker values are short single words — free text (rationale…) never qualifies. */
-const MARKER_VALUE_SHAPE = /^[\w-]+$/;
-const MARKER_VALUE_LENGTH_CAP = 24;
-const MARKER_VOCABULARY_CAP = 8;
+
+/** Recursively strip UI/annotation-only keywords (`contentMediaType`,
+ * `contentEncoding`, `x-content`, `x-prompted-enum`, `x-allowed-set`, and
+ * `format: "uri-reference"` / content-annotated `format: "uri"`) before sending
+ * a JSON Schema to strict structured-output LLM providers. */
+export function sanitizeProviderJsonSchema(
+	node: unknown,
+	insideMapContainer = false,
+): unknown {
+	if (Array.isArray(node)) {
+		return node.map((entry) => sanitizeProviderJsonSchema(entry, false));
+	}
+	if (!node || typeof node !== "object") return node;
+	const record = node as Record<string, unknown>;
+	const hasContentAnnotation =
+		!insideMapContainer &&
+		("contentMediaType" in record || "x-content" in record);
+	const sanitized: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(record)) {
+		if (!insideMapContainer) {
+			if (STRIPPED_SCHEMA_META_KEYS.has(key)) continue;
+			if (
+				key === "format" &&
+				(value === "uri-reference" || (value === "uri" && hasContentAnnotation))
+			) {
+				continue;
+			}
+		}
+		sanitized[key] = sanitizeProviderJsonSchema(
+			value,
+			!insideMapContainer && SCHEMA_MAP_CONTAINER_KEYS.has(key),
+		);
+	}
+	return sanitized;
+}
+
+function buildProviderOutputSchema(schemaWithValidators: z.ZodType<unknown>) {
+	try {
+		const rawJsonSchema = zodSchema(schemaWithValidators).jsonSchema;
+		const cleanJsonSchema = sanitizeProviderJsonSchema(rawJsonSchema);
+		return jsonSchema(cleanJsonSchema as Parameters<typeof jsonSchema>[0]);
+	} catch {
+		return schemaWithValidators;
+	}
+}
 
 interface RepairIssue {
 	code: string;
 	path: string;
 	message: string;
+	allowedValues?: readonly string[];
+}
+
+interface RepairSchemaContext {
+	rawOutputSpec?: unknown;
+	resolvedSchema?: z.ZodType<unknown>;
+	rawAllowedSets?: Record<string, string[]>;
 }
 
 interface GenerationResultLike {
@@ -666,6 +686,27 @@ function rawOutputOfError(error: unknown): string | undefined {
 		: undefined;
 }
 
+function extractIssueAllowedValues(
+	shape: Record<string, unknown>,
+): string[] | undefined {
+	if (Array.isArray(shape.values) && shape.values.length > 0) {
+		return shape.values.map(String);
+	}
+	if (Array.isArray(shape.errors)) {
+		const collected: string[] = [];
+		for (const branch of shape.errors) {
+			if (!Array.isArray(branch)) continue;
+			for (const sub of branch) {
+				if (isRecord(sub) && Array.isArray(sub.values)) {
+					for (const val of sub.values) collected.push(String(val));
+				}
+			}
+		}
+		if (collected.length > 0) return [...new Set(collected)];
+	}
+	return undefined;
+}
+
 function repairIssuesOf(
 	error: unknown,
 	errorClass: "schema_validation" | "parse",
@@ -676,6 +717,7 @@ function repairIssuesOf(
 		if (Array.isArray(current.issues)) {
 			return current.issues.map((issue) => {
 				const shape = isRecord(issue) ? issue : {};
+				const allowedValues = extractIssueAllowedValues(shape);
 				return {
 					code: typeof shape.code === "string" ? shape.code : errorClass,
 					path:
@@ -683,6 +725,7 @@ function repairIssuesOf(
 							? shape.path.map(String).join(".")
 							: "$",
 					message: String(shape.message ?? fallbackMessage),
+					...(allowedValues ? { allowedValues } : {}),
 				};
 			});
 		}
@@ -695,13 +738,26 @@ function repairIssuesOf(
 function arrayEntryOfPath(
 	root: unknown,
 	path: string,
-): { entries: unknown[]; index: number; field: string } | undefined {
+):
+	| {
+			entries: unknown[];
+			arrayPath: string[];
+			index: number;
+			field: string;
+	  }
+	| undefined {
 	const segments = path.split(".");
 	let current: unknown = root;
-	let found: { entries: unknown[]; index: number } | undefined;
-	for (const segment of segments) {
+	let found:
+		| { entries: unknown[]; arrayPath: string[]; index: number }
+		| undefined;
+	for (const [segIdx, segment] of segments.entries()) {
 		if (Array.isArray(current) && /^\d+$/.test(segment)) {
-			found = { entries: current, index: Number(segment) };
+			found = {
+				entries: current,
+				arrayPath: segments.slice(0, segIdx),
+				index: Number(segment),
+			};
 			current = current[Number(segment)];
 			continue;
 		}
@@ -713,15 +769,136 @@ function arrayEntryOfPath(
 	return { ...found, field };
 }
 
+function resolveArrayItemSchemaNode(
+	rootJsonSchema: Record<string, unknown> | undefined,
+	arrayPath: readonly string[],
+): Record<string, unknown> | undefined {
+	if (!rootJsonSchema) return undefined;
+	let current: Record<string, unknown> | undefined = rootJsonSchema;
+	for (const segment of arrayPath) {
+		if (!current) return undefined;
+		const props: Record<string, unknown> | undefined = isRecord(
+			current.properties,
+		)
+			? current.properties
+			: undefined;
+		const next: unknown = props?.[segment];
+		if (!isRecord(next)) return undefined;
+		current = next;
+	}
+	if (!current) return undefined;
+	return isRecord(current.items) ? current.items : undefined;
+}
+
+function closedEnumValuesOfSchemaProp(
+	prop: Record<string, unknown>,
+): string[] | undefined {
+	if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+		return prop.enum.map(String);
+	}
+	if (Array.isArray(prop.anyOf) && prop.anyOf.length > 0) {
+		const consts = prop.anyOf.flatMap((branch) =>
+			isRecord(branch) && typeof branch.const === "string"
+				? [branch.const]
+				: [],
+		);
+		if (consts.length === prop.anyOf.length) return consts;
+	}
+	return undefined;
+}
+
+function resolveAllowedFieldAtPath(
+	templateSchema: unknown,
+	path: string,
+): string | undefined {
+	if (!templateSchema || typeof templateSchema !== "object") return undefined;
+	const unwrappedRoot = isWithCompleteness(templateSchema)
+		? templateSchema.schema
+		: templateSchema;
+	const segments = path === "$" ? [] : path.split(".");
+	let current: unknown = unwrappedRoot;
+	for (const segment of segments) {
+		if (!current || typeof current !== "object") return undefined;
+		while (
+			current instanceof z.ZodOptional ||
+			current instanceof z.ZodNullable ||
+			current instanceof z.ZodDefault ||
+			current instanceof z.ZodReadonly
+		) {
+			current = current.unwrap();
+		}
+		if (/^\d+$/.test(segment)) {
+			if (current instanceof z.ZodArray) {
+				current = current.element;
+				continue;
+			}
+			return undefined;
+		}
+		if (current instanceof z.ZodObject) {
+			current = (current.shape as Record<string, unknown>)[segment];
+			continue;
+		}
+		return undefined;
+	}
+	if (!current || typeof current !== "object") return undefined;
+	while (
+		current instanceof z.ZodOptional ||
+		current instanceof z.ZodNullable ||
+		current instanceof z.ZodDefault ||
+		current instanceof z.ZodReadonly
+	) {
+		current = current.unwrap();
+	}
+	const meta = z.core.globalRegistry.get(current as z.ZodType);
+	const marker = meta?.[ALLOWED_FIELD_META_KEY];
+	return typeof marker === "string" ? marker : undefined;
+}
+
 /**
- * The array's discriminator field: a short-word string field with a small
- * vocabulary (action/status/… preferred by name). Free-text and id fields are
- * excluded, so the marker classification below never reads domain content.
+ * Identify the array's closed-vocabulary discriminator field structurally from
+ * the item JSON Schema (enum / literal union) or low-cardinality Unicode token
+ * statistics, without any language-specific field-name dictionary.
  */
-function markerFieldOf(
+function discriminatorFieldOf(
 	entries: Record<string, unknown>[],
 	exclude: Set<string>,
-): string | undefined {
+	itemSchema: Record<string, unknown> | undefined,
+): { field: string; schemaValues?: string[] } | undefined {
+	const schemaProps = isRecord(itemSchema?.properties)
+		? (itemSchema.properties as Record<string, unknown>)
+		: undefined;
+	if (schemaProps) {
+		const enumCandidates: Array<{
+			field: string;
+			schemaValues: string[];
+			prompted: boolean;
+		}> = [];
+		for (const [key, rawProp] of Object.entries(schemaProps)) {
+			if (exclude.has(key) || !isRecord(rawProp)) continue;
+			const enumVals = closedEnumValuesOfSchemaProp(rawProp);
+			if (
+				enumVals &&
+				enumVals.length >= 2 &&
+				enumVals.length <= MARKER_VOCABULARY_CAP &&
+				enumVals.every(
+					(val) =>
+						UNICODE_MARKER_SHAPE.test(val) &&
+						val.length <= MARKER_VALUE_LENGTH_CAP,
+				)
+			) {
+				enumCandidates.push({
+					field: key,
+					schemaValues: enumVals,
+					prompted: typeof rawProp["x-prompted-enum"] === "string",
+				});
+			}
+		}
+		const best = enumCandidates.find((c) => c.prompted) ?? enumCandidates[0];
+		if (best) {
+			return { field: best.field, schemaValues: best.schemaValues };
+		}
+	}
+
 	const stats = new Map<
 		string,
 		{ count: number; values: Set<string>; shaped: boolean }
@@ -737,7 +914,7 @@ function markerFieldOf(
 			stat.count += 1;
 			stat.values.add(value);
 			if (
-				!MARKER_VALUE_SHAPE.test(value) ||
+				!UNICODE_MARKER_SHAPE.test(value) ||
 				value.length > MARKER_VALUE_LENGTH_CAP
 			) {
 				stat.shaped = false;
@@ -745,123 +922,167 @@ function markerFieldOf(
 			stats.set(key, stat);
 		}
 	}
-	const candidates = [...stats.entries()]
-		.filter(
-			([, stat]) =>
-				stat.shaped &&
-				stat.values.size <= MARKER_VOCABULARY_CAP &&
-				stat.count >= Math.ceil(entries.length / 2),
-		)
-		.map(([key]) => key);
-	return (
-		candidates.find((key) => MARKER_FIELD_NAMES.has(key.toLowerCase())) ??
-		candidates[0]
-	);
+	const candidate = [...stats.entries()].find(
+		([, stat]) =>
+			stat.shaped &&
+			stat.values.size <= MARKER_VOCABULARY_CAP &&
+			stat.count >= Math.ceil(entries.length / 2),
+	)?.[0];
+	return candidate ? { field: candidate } : undefined;
 }
 
 /**
- * Reformulate ONE reference issue as a requirement with valid alternatives
- * derived from the previous output: the retention-marked entries of the SAME
- * array, the rejected target's current marker, and an explicit fallback —
- * "no suitable target → switch this entry to the retention marker" (plus the
- * fields retention entries carry that this entry lacks, so the switch does not
- * cascade into a new validation issue next round).
+ * Identify the array's unique node-ID field structurally (single-token Unicode
+ * strings unique across entries, excluding closed enums and the failing field).
+ */
+function uniqueKeyFieldOf(
+	entries: Record<string, unknown>[],
+	exclude: Set<string>,
+	rawRefValue: string,
+	itemSchema: Record<string, unknown> | undefined,
+): string | undefined {
+	const schemaProps = isRecord(itemSchema?.properties)
+		? (itemSchema.properties as Record<string, unknown>)
+		: undefined;
+	const candidateKeys = schemaProps
+		? Object.keys(schemaProps)
+		: [...new Set(entries.flatMap((entry) => Object.keys(entry)))];
+
+	const validKeyFields: string[] = [];
+	for (const key of candidateKeys) {
+		if (exclude.has(key)) continue;
+		const prop = schemaProps?.[key];
+		if (isRecord(prop) && typeof prop["x-prompted-enum"] === "string") continue;
+		const values: string[] = [];
+		let allSingleToken = true;
+		for (const entry of entries) {
+			const val = entry[key];
+			if (
+				typeof val !== "string" ||
+				val.length === 0 ||
+				val.length > ID_VALUE_LENGTH_CAP ||
+				!UNICODE_TOKEN_SHAPE.test(val)
+			) {
+				allSingleToken = false;
+				break;
+			}
+			values.push(val);
+		}
+		if (!allSingleToken || values.length === 0) continue;
+		if (new Set(values).size !== values.length) continue;
+		if (values.includes(rawRefValue)) return key;
+		validKeyFields.push(key);
+	}
+	return validKeyFields[0];
+}
+
+/**
+ * Derive a language-agnostic structural hint for intra-array cross-reference
+ * failures (e.g. an entry pointing at a dropped/rejected/non-existent sibling)
+ * purely from schema metadata and sibling entry shapes.
  */
 function referenceHintOf(
 	issue: RepairIssue,
 	root: unknown,
+	itemSchemaByPath: (
+		arrayPath: readonly string[],
+	) => Record<string, unknown> | undefined,
 ): string | undefined {
-	if (!REFERENCE_ISSUE_WORD.test(issue.message)) return undefined;
 	const location = arrayEntryOfPath(root, issue.path);
 	if (!location) return undefined;
 	const rawEntry = location.entries[location.index];
 	if (!isRecord(rawEntry)) return undefined;
+	const rawRefValue = rawEntry[location.field];
+	if (
+		typeof rawRefValue !== "string" ||
+		rawRefValue.length === 0 ||
+		!UNICODE_TOKEN_SHAPE.test(rawRefValue)
+	) {
+		return undefined;
+	}
 	const entries = location.entries.filter(isRecord);
 	if (entries.length === 0) return undefined;
-	// id field by naming convention FIRST; the rejected target is a message
-	// token equal to an entry's id value. Matching tokens against arbitrary
-	// fields is wrong: the reference field itself holds the rejected id as a
-	// value (fail-before: "ghost" matched attachTo, naming the entry itself).
-	const tokens = issue.message.match(/[\w.-]+/g) ?? [];
-	const idNamed = new Set<string>();
-	for (const entry of entries) {
-		for (const key of Object.keys(entry)) {
-			if (ID_FIELD_NAME.test(key)) idNamed.add(key);
+
+	const itemSchema = itemSchemaByPath(location.arrayPath);
+	const initialExclude = new Set([location.field]);
+	for (const key of Object.keys(rawEntry)) {
+		if (
+			resolveAllowedFieldAtPath(
+				itemSchema?.__rawTemplateSchema,
+				[...location.arrayPath, String(location.index), key].join("."),
+			) !== undefined
+		) {
+			initialExclude.add(key);
 		}
 	}
-	let idField: string | undefined;
-	let targetId: string | undefined;
-	for (const candidate of idNamed) {
-		const hit = tokens.find((token) =>
-			entries.some((entry) => entry[candidate] === token),
-		);
-		if (hit !== undefined) {
-			idField = candidate;
-			targetId = hit;
-			break;
-		}
-	}
-	if (idField === undefined) idField = [...idNamed][0];
-	if (idField === undefined) {
-		// No id-named field: match tokens against non-reference string values.
-		const valueFields = new Map<string, string>();
-		for (const entry of entries) {
-			for (const [key, value] of Object.entries(entry)) {
-				if (typeof value !== "string" || key === location.field) continue;
-				if (!valueFields.has(value)) valueFields.set(value, key);
-			}
-		}
-		for (const token of tokens) {
-			const field = valueFields.get(token);
-			if (field !== undefined) {
-				idField = field;
-				targetId = token;
-				break;
-			}
-		}
-	}
-	if (idField === undefined) return undefined;
-	if (targetId === undefined) {
-		// Validator convention "…: <id>" — name the absent target explicitly.
-		const tail = (issue.message.split(": ").pop() ?? "").trim();
-		if (/^[\w.-]+$/.test(tail)) targetId = tail;
-	}
-	const markerField = markerFieldOf(
+	const disc = discriminatorFieldOf(entries, initialExclude, itemSchema);
+	if (!disc) return undefined;
+	const markerField = disc.field;
+
+	const keyExclude = new Set([location.field, markerField]);
+	const idField = uniqueKeyFieldOf(
 		entries,
-		new Set([idField, location.field]),
+		keyExclude,
+		rawRefValue,
+		itemSchema,
 	);
-	if (markerField === undefined) return undefined;
+	if (!idField) return undefined;
+
 	const markerOf = (entry: Record<string, unknown>): string | undefined => {
 		const value = entry[markerField];
 		return typeof value === "string" ? value : undefined;
 	};
-	const retention = [
+
+	const selfMarker = markerOf(rawEntry);
+	const targetEntry = entries.find((entry) => entry[idField] === rawRefValue);
+
+	// Confirm structurally that `location.field` acts as a sibling reference:
+	// either `rawRefValue` matches an entry's unique key, or other sibling variants
+	// omit `location.field` while the error message names `rawRefValue`.
+	const hasNonReferencingSibling = entries.some(
+		(entry) =>
+			entry !== rawEntry &&
+			(entry[location.field] === undefined || entry[location.field] === null) &&
+			markerOf(entry) !== selfMarker,
+	);
+	const messageTokens: string[] =
+		issue.message.match(/[\p{L}\p{N}_.:-]+/gu) ?? [];
+	if (
+		!targetEntry &&
+		!(hasNonReferencingSibling && messageTokens.includes(String(rawRefValue)))
+	) {
+		return undefined;
+	}
+
+	const referencingMarkers = new Set<string>();
+	if (selfMarker !== undefined) referencingMarkers.add(selfMarker);
+	for (const entry of entries) {
+		const refVal = entry[location.field];
+		const m = markerOf(entry);
+		if (refVal !== undefined && refVal !== null && m !== undefined) {
+			referencingMarkers.add(m);
+		}
+	}
+
+	const rejectedMarker = targetEntry ? markerOf(targetEntry) : undefined;
+	const selfId = rawEntry[idField];
+
+	const alternatives = entries.filter((entry) => {
+		if (entry[idField] === selfId) return false;
+		const m = markerOf(entry);
+		if (m === undefined) return false;
+		if (referencingMarkers.has(m)) return false;
+		if (rejectedMarker !== undefined && m === rejectedMarker) return false;
+		return true;
+	});
+
+	const validMarkers = [
 		...new Set(
-			entries
+			alternatives
 				.map(markerOf)
-				.filter(
-					(value): value is string =>
-						value !== undefined && RETENTION_MARKERS.has(value.toLowerCase()),
-				),
+				.filter((val): val is string => val !== undefined),
 		),
 	];
-	const targetEntry =
-		targetId !== undefined
-			? entries.find((entry) => entry[idField] === targetId)
-			: undefined;
-	const selfId = rawEntry[idField];
-	const alternatives = (
-		retention.length > 0
-			? entries.filter((entry) => {
-					const marker = markerOf(entry);
-					return (
-						marker !== undefined && RETENTION_MARKERS.has(marker.toLowerCase())
-					);
-				})
-			: targetEntry
-				? entries.filter((entry) => markerOf(entry) !== markerOf(targetEntry))
-				: []
-	).filter((entry) => entry[idField] !== selfId);
 	const ids = [
 		...new Set(
 			alternatives
@@ -869,25 +1090,23 @@ function referenceHintOf(
 				.filter((value): value is string => typeof value === "string"),
 		),
 	];
+
 	const lines: string[] = [
-		`Requirement: ${location.field} of entry [${location.index}] must reference a valid entry in the same array${retention.length > 0 ? ` (${markerField}=${retention.join("/")})` : ""}.`,
+		`Requirement: ${location.field} of entry [${location.index}] must reference a valid entry in the same array${validMarkers.length > 0 ? ` (${markerField}=${validMarkers.join("/")})` : ""}.`,
 	];
-	if (targetId !== undefined) {
-		const targetMarker = targetEntry ? markerOf(targetEntry) : undefined;
-		lines.push(
-			targetEntry
-				? `Target ${targetId} currently has ${markerField}=${targetMarker}${REMOVAL_MARKERS.has(String(targetMarker).toLowerCase()) ? " (removal marker)" : ""}.`
-				: `Target ${targetId} is absent from the array entries.`,
-		);
-	}
+	lines.push(
+		targetEntry
+			? `Target ${rawRefValue} currently has ${markerField}=${String(rejectedMarker)} (rejected target state).`
+			: `Target ${rawRefValue} is absent from the array entries.`,
+	);
 	lines.push(
 		ids.length > 0
-			? `Valid targets (${markerField}=${retention.length > 0 ? retention.join("/") : "different from rejected"}): ${ids.join(", ")}.`
+			? `Valid targets (${markerField}=${validMarkers.join("/")}): ${ids.join(", ")}.`
 			: "No valid targets exist in the array.",
 	);
-	if (retention.length > 0) {
+	if (validMarkers.length > 0) {
 		lines.push(
-			`If no suitable target exists, switch ${markerField} of this entry to ${retention[0]}.`,
+			`If no suitable target exists, switch ${markerField} of this entry to ${validMarkers[0]}.`,
 		);
 		let common: Set<string> | undefined;
 		for (const entry of alternatives) {
@@ -910,74 +1129,204 @@ function referenceHintOf(
 			);
 		}
 	} else {
+		const fallbackSchemaMarker = disc.schemaValues?.find(
+			(val) => !referencingMarkers.has(val) && val !== rejectedMarker,
+		);
 		lines.push(
-			"If no suitable target exists, switch this entry's marker to a retention marker.",
+			fallbackSchemaMarker
+				? `If no suitable target exists, switch this entry's marker to a retention marker (${markerField}=${fallbackSchemaMarker}).`
+				: "If no suitable target exists, switch this entry's marker to a retention marker.",
 		);
 	}
 	return lines.join("\n");
 }
 
-/** Hints keyed by issue identity; unparseable raw output → no hints (parse class). */
+function completenessHintOf(
+	root: unknown,
+	schemaCtx?: RepairSchemaContext,
+): string | undefined {
+	if (!schemaCtx || !isWithCompleteness(schemaCtx.rawOutputSpec)) {
+		return undefined;
+	}
+	const expected = schemaCtx.rawAllowedSets?.[schemaCtx.rawOutputSpec.universe];
+	if (!expected || expected.length === 0) return undefined;
+	let observed: string[];
+	try {
+		observed = schemaCtx.rawOutputSpec.refs(root as never).map(String);
+	} catch {
+		return undefined;
+	}
+	const expectedSet = new Set(expected);
+	const counts = new Map<string, number>();
+	for (const id of observed) counts.set(id, (counts.get(id) ?? 0) + 1);
+	const missing = expected.filter((id) => !counts.has(id));
+	const duplicates = [...counts.entries()]
+		.filter(([, count]) => count > 1)
+		.map(([id]) => id);
+	const unknown = [...counts.keys()].filter((id) => !expectedSet.has(id));
+	if (missing.length === 0 && duplicates.length === 0 && unknown.length === 0) {
+		return undefined;
+	}
+	const parts: string[] = [
+		`Completeness (${schemaCtx.rawOutputSpec.universe}): expected exact 1-to-1 cover of ${expected.length} IDs.`,
+	];
+	if (missing.length > 0) parts.push(`Missing IDs: ${missing.join(", ")}.`);
+	if (duplicates.length > 0) {
+		parts.push(`Duplicate IDs: ${duplicates.join(", ")}.`);
+	}
+	if (unknown.length > 0) parts.push(`Unknown IDs: ${unknown.join(", ")}.`);
+	return parts.join(" ");
+}
+
+/** Hints keyed by issue identity; unparseable raw output yields schema/allowed hints only. */
 function repairHintsOf(
 	issues: RepairIssue[],
 	rawOutput?: string,
-): Map<RepairIssue, string> {
-	const hints = new Map<RepairIssue, string>();
-	if (rawOutput === undefined) return hints;
+	schemaCtx?: RepairSchemaContext,
+): { byIssue: Map<RepairIssue, string>; summaryHint?: string } {
+	const byIssue = new Map<RepairIssue, string>();
+
 	let root: unknown;
-	try {
-		root = JSON.parse(rawOutput);
-	} catch {
-		return hints;
+	let hasParsedRoot = false;
+	if (rawOutput !== undefined) {
+		try {
+			const parsed: unknown = JSON.parse(rawOutput);
+			if (isRecord(parsed) || Array.isArray(parsed)) {
+				root = parsed;
+				hasParsedRoot = true;
+			}
+		} catch {
+			// unparseable raw output (parse error class)
+		}
 	}
-	if (!isRecord(root) && !Array.isArray(root)) return hints;
+
+	let cachedJsonSchema: Record<string, unknown> | null | undefined;
+	const getRootJsonSchema = (): Record<string, unknown> | undefined => {
+		if (cachedJsonSchema !== undefined) return cachedJsonSchema ?? undefined;
+		if (!schemaCtx?.resolvedSchema) {
+			cachedJsonSchema = null;
+			return undefined;
+		}
+		try {
+			const js = z.toJSONSchema(schemaCtx.resolvedSchema);
+			cachedJsonSchema = isRecord(js) ? js : null;
+		} catch {
+			cachedJsonSchema = null;
+		}
+		return cachedJsonSchema ?? undefined;
+	};
+
+	const summaryHint = hasParsedRoot
+		? completenessHintOf(root, schemaCtx)
+		: undefined;
+
 	for (const issue of issues) {
-		const hint = referenceHintOf(issue, root);
-		if (hint !== undefined) hints.set(issue, hint);
+		const hintLines: string[] = [];
+
+		// 1. Structural allowedField / closed literal union hints from schema metadata:
+		const allowedSetName = resolveAllowedFieldAtPath(
+			schemaCtx?.rawOutputSpec,
+			issue.path,
+		);
+		const allowedSetValues = allowedSetName
+			? schemaCtx?.rawAllowedSets?.[allowedSetName]
+			: undefined;
+		if (allowedSetValues && allowedSetValues.length > 0) {
+			hintLines.push(
+				`Allowed values for ${allowedSetName}: ${allowedSetValues.join(", ")}.`,
+			);
+		} else if (
+			issue.allowedValues &&
+			issue.allowedValues.length > 0 &&
+			issue.code === "invalid_union"
+		) {
+			hintLines.push(`Allowed options: ${issue.allowedValues.join(", ")}.`);
+		}
+
+		// 2. Structural intra-array reference target hints:
+		if (hasParsedRoot) {
+			const refHint = referenceHintOf(issue, root, (arrayPath) => {
+				const node = resolveArrayItemSchemaNode(getRootJsonSchema(), arrayPath);
+				return node
+					? { ...node, __rawTemplateSchema: schemaCtx?.rawOutputSpec }
+					: schemaCtx?.rawOutputSpec
+						? { __rawTemplateSchema: schemaCtx.rawOutputSpec }
+						: undefined;
+			});
+			if (refHint !== undefined) hintLines.push(refHint);
+		}
+
+		if (hintLines.length > 0) {
+			byIssue.set(issue, hintLines.join("\n"));
+		}
 	}
-	return hints;
+	return { byIssue, ...(summaryHint ? { summaryHint } : {}) };
 }
 
 function repairFeedback(input: {
 	errorClass: "schema_validation" | "parse";
 	issues: RepairIssue[];
 	rawOutput?: string;
+	schemaCtx?: RepairSchemaContext;
 }): string {
 	const counts = new Map<string, number>();
 	for (const issue of input.issues) {
 		counts.set(issue.code, (counts.get(issue.code) ?? 0) + 1);
 	}
-	const examples = input.issues.slice(0, REPAIR_ISSUE_EXAMPLES_CAP);
-	const hints = repairHintsOf(input.issues, input.rawOutput);
-	// Identical hint lines (e.g. the same valid-target list for 20 issues) are
-	// emitted once — the model sees the full list without prompt bloat.
+	const { byIssue: hints, summaryHint } = repairHintsOf(
+		input.issues,
+		input.rawOutput,
+		input.schemaCtx,
+	);
+	// Identical hint lines across multiple issues are emitted once to prevent prompt bloat.
 	const seenHintLines = new Set<string>();
-	const issueSection = [...counts.entries()]
-		.map(([code, count]) => {
-			const lines = examples
-				.filter((issue) => issue.code === code)
-				.map((issue) => {
-					const base = `  - ${issue.path}: ${issue.message}`;
-					const hint = hints.get(issue);
-					if (hint === undefined) return base;
-					const fresh = hint
-						.split("\n")
-						.filter((line) => {
-							if (seenHintLines.has(line)) return false;
-							seenHintLines.add(line);
-							return true;
-						})
-						.join("\n    ");
-					return fresh ? `${base}\n    → ${fresh}` : base;
-				})
-				.join("\n");
-			return `- ${code} (count: ${count})${lines ? `\n${lines}` : ""}`;
-		})
-		.join("\n");
+	const renderedGroups: string[] = [];
+	let usedChars = 0;
+	let omittedIssues = 0;
+
+	for (const [code, count] of counts.entries()) {
+		const codeIssues = input.issues.filter((issue) => issue.code === code);
+		const renderedLines: string[] = [];
+		for (const issue of codeIssues) {
+			const base = `  - ${issue.path}: ${issue.message}`;
+			const hint = hints.get(issue);
+			let formatted = base;
+			if (hint !== undefined) {
+				const fresh = hint
+					.split("\n")
+					.filter((line) => {
+						if (seenHintLines.has(line)) return false;
+						seenHintLines.add(line);
+						return true;
+					})
+					.join("\n    ");
+				if (fresh) formatted = `${base}\n    → ${fresh}`;
+			}
+			if (
+				usedChars + formatted.length > REPAIR_ISSUES_CHAR_BUDGET &&
+				renderedLines.length > 0
+			) {
+				omittedIssues += 1;
+				continue;
+			}
+			usedChars += formatted.length + 1;
+			renderedLines.push(formatted);
+		}
+		renderedGroups.push(
+			`- ${code} (count: ${count})${renderedLines.length > 0 ? `\n${renderedLines.join("\n")}` : ""}`,
+		);
+	}
+	if (omittedIssues > 0) {
+		renderedGroups.push(
+			`... (+${omittedIssues} more issues omitted due to prompt character budget)`,
+		);
+	}
+	const issueSection = renderedGroups.join("\n");
+	const summaryLine = summaryHint ? `\n${summaryHint}` : "";
 	const raw = input.rawOutput ?? "<raw output unavailable>";
 	const truncated = raw.length > REPAIR_RAW_OUTPUT_CAP;
 	const rawCapped = raw.slice(0, REPAIR_RAW_OUTPUT_CAP);
-	return `\n\n## Repair feedback\nPrevious output was rejected by the validator (${input.errorClass}). Return the CORRECTED FULL object, not a patch or explanation.\nFix ONLY the listed validation errors with minimal edits: keep every other entry and field byte-for-byte identical to the previous output; do not rewrite them.\nValidation issues: total ${input.issues.length}; grouped by code, showing first ${REPAIR_ISSUE_EXAMPLES_CAP} examples.\n${issueSection}\n\nRaw previous output${truncated ? ` (truncated to ${REPAIR_RAW_OUTPUT_CAP} chars)` : ""}:\n<previous_output>\n${rawCapped}\n</previous_output>`;
+	return `\n\n## Repair feedback\nPrevious output was rejected by the validator (${input.errorClass}). Return the CORRECTED FULL object, not a patch or explanation.\nFix ONLY the listed validation errors with minimal edits: keep every other entry and field byte-for-byte identical to the previous output; do not rewrite them.\nValidation issues: total ${input.issues.length} (grouped by code):${summaryLine}\n${issueSection}\n\nRaw previous output${truncated ? ` (truncated to ${REPAIR_RAW_OUTPUT_CAP} chars)` : ""}:\n<previous_output>\n${rawCapped}\n</previous_output>`;
 }
 
 function normalizeValidateIssues(
@@ -1409,6 +1758,12 @@ export function defineInference<I, O>(
 		...(spec.validate ? [buildValidateValidator(spec.validate)] : []),
 	];
 	const maxRepairRounds = spec.repair?.maxRounds ?? spec.maxRounds ?? 2;
+	const agentDisablesRetries =
+		!isAgentInstance(resolvedAgent) &&
+		((resolvedAgent as PlatformAgentConfig).retryPolicy === "none" ||
+			(resolvedAgent as PlatformAgentConfig).maxRetries === 0);
+	const maxTruncatedRetries =
+		spec.retry?.truncated ?? (agentDisablesRetries ? 0 : 1);
 
 	const prepareExecution = (
 		rawInput: I,
@@ -1432,8 +1787,8 @@ export function defineInference<I, O>(
 			rawAllowedSets,
 			fullPrompt,
 		} = await prepareExecution(rawInput, options?.promptOverride);
-		// Журналируем фактически выставленные allowed-сеты вызова — UI рана
-		// показывает их явно (а не как часть текста промпта).
+		// Journal resolved allowed-sets explicitly so the run UI renders them
+		// directly instead of parsing prompt text.
 		if (rawAllowedSets && Object.keys(rawAllowedSets).length > 0) {
 			try {
 				const scope = currentScope();
@@ -1444,11 +1799,15 @@ export function defineInference<I, O>(
 					sets: rawAllowedSets,
 				});
 			} catch {
-				// best-effort: журналирование не ломает инференс
+				// best-effort: journaling must never fail inference execution
 			}
 		}
+		const providerOutputSchema = buildProviderOutputSchema(
+			schemaWithValidators as z.ZodType<unknown>,
+		);
 		const roundUsages: unknown[] = [];
 		let repairRound = 0;
+		let truncatedRound = 0;
 		let roundPrompt = fullPrompt;
 		let roundMessages: UIMessage[] | ModelMessage[] | undefined;
 		if (options?.messages !== undefined) {
@@ -1478,14 +1837,17 @@ export function defineInference<I, O>(
 					...spec.callOptions,
 					...options?.callOptions,
 					...(systemExtra !== undefined ? { system: systemExtra } : {}),
-					output: Output.object({ schema: schemaWithValidators }),
+					output: Output.object({ schema: providerOutputSchema as never }),
 				} as never)) as GenerationResultLike;
 				previousRawOutput = rawOutputOfResult(result) ?? previousRawOutput;
 				roundUsages.push(result.totalUsage ?? result.usage);
 				const output = schemaWithValidators.parse(result.output) as O;
 				return {
 					output,
-					usage: repairRound > 0 ? sumRoundUsages(roundUsages) : result.usage,
+					usage:
+						repairRound > 0 || truncatedRound > 0
+							? sumRoundUsages(roundUsages)
+							: result.usage,
 					response: result.response,
 					providerMetadata: result.providerMetadata,
 				};
@@ -1496,6 +1858,32 @@ export function defineInference<I, O>(
 					previousRawOutput = rawOutputOfError(error) ?? previousRawOutput;
 				}
 				const classified = classifyError(error);
+				if (classified.class === "truncated") {
+					if (truncatedRound >= maxTruncatedRetries) {
+						throw error;
+					}
+					truncatedRound += 1;
+					const scope = currentScope();
+					if (scope?.journal?.emit) {
+						await scope.journal.emit(scope.runId, "llm_retry", {
+							class: classified.class,
+							retryable: classified.retryable,
+							message: classified.message,
+							stage: scope.stage,
+							itemKey: scope.itemKey,
+							stepRowId: scope.stepRowId ?? null,
+							attempt: truncatedRound,
+							maxRetries: maxTruncatedRetries,
+							retryBudget: "bounded",
+							details: {
+								repair: false,
+								round: truncatedRound,
+							},
+						});
+					}
+					// Clean retry: keep the exact original prompt/messages without appending repair feedback.
+					continue;
+				}
 				const repairable =
 					classified.class === "schema_validation" ||
 					classified.class === "parse";
@@ -1522,7 +1910,8 @@ export function defineInference<I, O>(
 							repair: true,
 							round: repairRound,
 							issuesCount: issues.length,
-							issuesTop: issues.slice(0, REPAIR_ISSUE_EXAMPLES_CAP),
+							issues,
+							issuesTop: issues,
 						},
 					});
 				}
@@ -1530,6 +1919,11 @@ export function defineInference<I, O>(
 					errorClass: classified.class,
 					issues,
 					rawOutput: previousRawOutput,
+					schemaCtx: {
+						rawOutputSpec: spec.output,
+						resolvedSchema: schemaWithValidators as z.ZodType<unknown>,
+						rawAllowedSets,
+					},
 				});
 				if (roundMessages) {
 					const usesUIMessages =

@@ -28,8 +28,7 @@ export const exactEquality: EqualityFn = (golden, actual) =>
 
 /**
  * Pure run-vs-golden comparison. Keyed match on item key; the equality of
- * payloads is pluggable (exact by default, fuzzy per probe domain — e.g. the
- * zone-mentions name matching from docs/golden-dataset-process.md).
+ * payloads is pluggable (exact by default, or custom per probe).
  */
 export function compareItems(
 	golden: ComparableItem[],

@@ -567,3 +567,155 @@ test("errored Rep 1 does not shift Rep 2/3 clusters in byItem, rawValues, or col
 		],
 	);
 });
+
+test("non-partitioned arbitrary schema (imageId/action/targetSlot) works without name/group/kind or memberships", () => {
+	const imageByItem: ByItemRow[] = [
+		{
+			entityId: "img-01",
+			name: "img-01",
+			state: "stable",
+			present: 3,
+			cells: [
+				{
+					rep: 1,
+					value: "img-01",
+					fields: {
+						imageId: "img-01",
+						action: "assign",
+						targetSlot: "lobby",
+					},
+				},
+				{
+					rep: 2,
+					value: "img-01",
+					fields: {
+						imageId: "img-01",
+						action: "assign",
+						targetSlot: "lobby",
+					},
+				},
+				{
+					rep: 3,
+					value: "img-01",
+					fields: {
+						imageId: "img-01",
+						action: "discard",
+						targetSlot: null,
+					},
+				},
+			],
+		},
+	];
+	const imageFields = ["imageId", "action", "targetSlot"];
+	const actionRows = buildByItemRows({
+		byItem: imageByItem,
+		memberships: [],
+		runs,
+		field: "action",
+		fieldNames: imageFields,
+		search: "",
+		partition: null,
+		identityField: "imageId",
+	});
+	assert.equal(actionRows.length, 1);
+	assert.deepEqual(
+		actionRows[0]?.cells.map((c) => ({
+			value: c.value,
+			differs: c.differsFromMajority,
+		})),
+		[
+			{ value: "assign", differs: false },
+			{ value: "assign", differs: false },
+			{ value: "discard", differs: true },
+		],
+	);
+
+	const allRows = buildByItemRows({
+		byItem: imageByItem,
+		memberships: [],
+		runs,
+		field: "all",
+		fieldNames: imageFields,
+		search: "",
+		partition: null,
+		identityField: "imageId",
+	});
+	assert.deepEqual(allRows[0]?.cells[0]?.multi, [
+		{ field: "imageId", value: "img-01" },
+		{ field: "action", value: "assign" },
+		{ field: "targetSlot", value: "lobby" },
+	]);
+	assert.equal(allRows[0]?.cells[2]?.differsFromMajority, true);
+
+	const imageRaw: RawRow[] = [
+		{
+			goldenId: "img-01",
+			name: "img-01",
+			cells: [
+				{
+					rep: 1,
+					value: "img-01",
+					passedFraction: 1,
+					golden: {
+						imageId: { score: 1, passed: true },
+						action: { score: 1, passed: true },
+					},
+					candidate: {
+						value: "img-01",
+						fields: {
+							imageId: "img-01",
+							action: "assign",
+							targetSlot: "lobby",
+						},
+					},
+				},
+				{
+					rep: 2,
+					value: "img-01",
+					passedFraction: 1,
+					golden: {
+						imageId: { score: 1, passed: true },
+						action: { score: 0, passed: false },
+					},
+					candidate: {
+						value: "img-01",
+						fields: { imageId: "img-01", action: "discard", targetSlot: null },
+					},
+				},
+				{
+					rep: 3,
+					value: "img-01",
+					passedFraction: 1,
+					golden: {
+						imageId: { score: 1, passed: true },
+						action: { score: 1, passed: true },
+					},
+					candidate: {
+						value: "img-01",
+						fields: {
+							imageId: "img-01",
+							action: "assign",
+							targetSlot: "lobby",
+						},
+					},
+				},
+			],
+		},
+	];
+	const rawAction = buildRawRows({
+		rawValues: imageRaw,
+		memberships: [],
+		runs,
+		field: "action",
+		fieldNames: imageFields,
+		search: "",
+		partition: null,
+		identityField: "imageId",
+	});
+	assert.equal(rawAction.length, 1);
+	assert.deepEqual(
+		rawAction[0]?.cells.map((c) => c.value),
+		["assign", "discard", "assign"],
+	);
+	assert.equal(rawAction[0]?.cells[1]?.golden?.action?.passed, false);
+});

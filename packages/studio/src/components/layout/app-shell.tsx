@@ -1,7 +1,7 @@
 import { Tip } from "@/components/core";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useApiMode } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { useApiMode } from "@/mocks";
 /**
  * AppShell — real application navigation (NOT the mockup screen tabs).
  * Top nav by entity: Overview / Probes / Datasets; entity screens carry

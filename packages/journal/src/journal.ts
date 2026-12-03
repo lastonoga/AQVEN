@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import { contentHash, stableStringify } from "@aqven/core";
 import type { Client } from "@libsql/client";
 import {
+	type MediaBlobWriter,
+	createFsMediaBlobWriter,
+	offloadMediaInValue,
+} from "./blobs";
+import {
 	type ComparableItem,
 	type EqualityFn,
 	compareItems,
@@ -138,18 +143,20 @@ function nodeIdsOf(graph: unknown): string[] {
 		.filter(Boolean);
 }
 
-/** Куда девать полный payload шага, превышающий DB-кап (файлы = истина,
- * БД = слой UI): пишется runtime'ом в .aqven/runs/<probe>/<run>.steps/.
- * Без writer'а маркер остаётся head-only (старые раны). */
+/** Writes full step payloads that exceed the DB size cap to disk (files are the
+ * canonical source of truth; the DB stores a head preview + relative file path
+ * rendered lazily by Studio). Without a writer, only the head marker is stored. */
 export type StepIoWriter = (args: {
 	runId: string;
 	stepRowId: string;
 	kind: "input" | "output";
 	payloadJson: string;
-}) => Promise<string>; // относительный путь файла
+}) => Promise<string>;
 
 export interface JournalOptions {
 	stepIoWriter?: StepIoWriter;
+	mediaBlobWriter?: MediaBlobWriter;
+	blobsDir?: string;
 }
 
 export class ArtifactExistsError extends Error {
@@ -169,12 +176,27 @@ export class ArtifactExistsError extends Error {
 export class Journal {
 	/** Verdicts + golden sets (human-in-the-loop, append-only). */
 	readonly golden: GoldenStore;
+	private readonly mediaWriter?: MediaBlobWriter;
 
 	constructor(
 		private readonly client: Client,
 		private readonly options: JournalOptions = {},
 	) {
 		this.golden = new GoldenStore(client);
+		this.mediaWriter =
+			options.mediaBlobWriter ??
+			(options.blobsDir
+				? createFsMediaBlobWriter(options.blobsDir)
+				: undefined);
+	}
+
+	/** Offloads binary/base64 media on a clone when a media blob writer is configured;
+	 *  never mutates the live value passed by the caller. */
+	async offloadMedia<T>(value: T): Promise<T> {
+		if (!this.mediaWriter || value === undefined || value === null) {
+			return value;
+		}
+		return offloadMediaInValue(value, this.mediaWriter);
 	}
 
 	// ---------- definitions ----------
@@ -187,10 +209,10 @@ export class Journal {
 		content: unknown;
 		graph?: unknown;
 	}): Promise<void> {
-		// Content-addressed: same hash = same probe source. content_json —
-		// детерминированная проекция (включая UI-сводки), поэтому при
-		// конфликте обновляем её: обогащение формата доезжает до текущих
-		// версий проб без смены hash.
+		// Content-addressed: same hash = same probe source. content_json is a
+		// deterministic projection (including UI contract summaries), so on
+		// conflict we refresh it so enriched contract formats reach existing
+		// probe revisions without changing probe_hash.
 		await this.client.execute({
 			sql: `INSERT INTO definitions (hash, kind, id, version, content_json, graph_json)
 			      VALUES (?, ?, ?, ?, ?, ?)
@@ -214,6 +236,7 @@ export class Journal {
 
 	async startRun(input: StartRunInput): Promise<string> {
 		const runId = randomUUID();
+		const storedInput = await this.offloadMedia(input.input);
 		await this.client.batch([
 			{
 				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref,
@@ -225,7 +248,7 @@ export class Journal {
 					input.probeId,
 					input.kind,
 					input.datasetRef,
-					contentHash(input.input),
+					contentHash(storedInput),
 					input.matrixId ?? null,
 					input.variant ? stableStringify(input.variant) : null,
 					input.modelRequested ?? null,
@@ -235,7 +258,7 @@ export class Journal {
 			},
 			{
 				sql: "INSERT INTO run_inputs (run_id, input_json) VALUES (?, ?)",
-				args: [runId, stableStringify(input.input)],
+				args: [runId, stableStringify(storedInput)],
 			},
 		]);
 		await this.emit(runId, "run_started", {
@@ -327,6 +350,10 @@ export class Journal {
 		input?: unknown;
 	}): Promise<string> {
 		const stepRowId = randomUUID();
+		const storedStepInput =
+			step.input === undefined
+				? undefined
+				: await this.offloadMedia(step.input);
 		await this.client.execute({
 			sql: `INSERT INTO steps (step_row_id, run_id, step_id, step_type, name, parent_step_row_id, status, input_json)
 			      VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`,
@@ -337,13 +364,13 @@ export class Journal {
 				step.stepType,
 				step.name ?? null,
 				step.parentStepRowId ?? null,
-				step.input === undefined
+				storedStepInput === undefined
 					? null
 					: await this.capStepPayload(
 							step.runId,
 							stepRowId,
 							"input",
-							stableStringify(step.input),
+							stableStringify(storedStepInput),
 						),
 			],
 		});
@@ -361,18 +388,22 @@ export class Journal {
 			args: [stepRowId],
 		});
 		const runId = String(stepRow.rows[0]?.run_id ?? "");
+		const storedStepOutput =
+			options.output === undefined
+				? undefined
+				: await this.offloadMedia(options.output);
 		await this.client.execute({
 			sql: `UPDATE steps SET status = ?, output_json = ?, error = ?, finished_at = ?
 			      WHERE step_row_id = ?`,
 			args: [
 				status,
-				options.output === undefined
+				storedStepOutput === undefined
 					? null
 					: await this.capStepPayload(
 							runId,
 							stepRowId,
 							"output",
-							stableStringify(options.output),
+							stableStringify(storedStepOutput),
 						),
 				options.error ?? null,
 				nowIso(),
@@ -390,6 +421,14 @@ export class Journal {
 	async startAttempt(input: StartAttemptInput): Promise<string> {
 		const attemptId = randomUUID();
 		const seq = await this.nextAttemptSeq(input.runId);
+		const [storedInput, storedMessages] = await Promise.all([
+			input.input === undefined
+				? Promise.resolve(undefined)
+				: this.offloadMedia(input.input),
+			input.modelMessages === undefined
+				? Promise.resolve(undefined)
+				: this.offloadMedia(input.modelMessages),
+		]);
 		await this.client.execute({
 			sql: `INSERT INTO attempts (attempt_id, run_id, step_row_id, stage, item_key, agent_name,
 			        model_requested, attempt_seq, status, input_json, prompt, model_messages, started_at)
@@ -403,11 +442,9 @@ export class Journal {
 				input.agentName ?? null,
 				input.modelRequested ?? null,
 				seq,
-				input.input === undefined ? null : stableStringify(input.input),
+				storedInput === undefined ? null : stableStringify(storedInput),
 				input.prompt ?? null,
-				input.modelMessages === undefined
-					? null
-					: stableStringify(input.modelMessages),
+				storedMessages === undefined ? null : stableStringify(storedMessages),
 				nowIso(),
 			],
 		});
@@ -718,8 +755,8 @@ export class Journal {
 		const checkPart =
 			flips.length > 0 ? `; checks flips: ${flips.join(", ")}` : "";
 
-		// Revision diff: изменилось ли определение между соседними ранами
-		// (hash/version/шаги) — UI показывает «что именно поменяли».
+		// Revision diff: check whether the probe definition changed between
+		// adjacent runs (hash/version/steps) so iteration notes explain why metrics moved.
 		let defPart = "";
 		const prevRunRow = (
 			await this.client.execute({
@@ -852,8 +889,8 @@ export class Journal {
 			ok: number;
 			retried: number;
 			error: number;
-			/** Дегенеративная генерация до капа (finish_reason=length) —
-			 * runaway-метрика (инцидент 2026-11-20: 2×131K tok). */
+			/** Degenerate generation hitting max_tokens (finish_reason = 'length') —
+			 * runaway metric tracked per run. */
 			runaway: number;
 		};
 		usage: { inputTokens: number; outputTokens: number; cost: number };
@@ -917,6 +954,17 @@ export class Journal {
 			args: [runId, status],
 		});
 		return Number(result.rows[0]?.count ?? 0);
+	}
+
+	async countRetries(runId: string): Promise<number> {
+		const [retriedAttempts, retryEvents] = await Promise.all([
+			this.countAttempts(runId, "retried"),
+			this.client.execute({
+				sql: "SELECT COUNT(*) AS count FROM run_events WHERE run_id = ? AND type = 'llm_retry'",
+				args: [runId],
+			}),
+		]);
+		return retriedAttempts + Number(retryEvents.rows[0]?.count ?? 0);
 	}
 
 	async close(): Promise<void> {

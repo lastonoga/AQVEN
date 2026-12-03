@@ -17,17 +17,17 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FieldRulesList } from "@/features/shared/partition-section";
-import { fmtPct, fmtUsd } from "@/lib/format";
-import { matrixProgress } from "@/lib/live";
-import { ratioTone } from "@/lib/tones";
-import { cn } from "@/lib/utils";
 import {
 	useApiMode,
 	useMatrix,
 	useRecompute,
 	useRunAction,
 	useRunControl,
-} from "@/mocks";
+} from "@/lib/api";
+import { fmtPct, fmtUsd } from "@/lib/format";
+import { matrixProgress } from "@/lib/live";
+import { ratioTone, statusMeta } from "@/lib/tones";
+import { cn } from "@/lib/utils";
 import type { KpiDescriptor, StabilityReport } from "@aqven/shared";
 import { ArrowRight, RotateCw, Square } from "lucide-react";
 /**
@@ -84,7 +84,9 @@ function DecisionKpiCard({ kpi }: { kpi: DecisionKpiDescriptor }) {
 					value={kpi.meter.value}
 					threshold={kpi.meter.threshold}
 					tone={
-						kpi.meter.value == null ? "neutral" : ratioTone(kpi.meter.value)
+						kpi.meter.value == null
+							? "neutral"
+							: ratioTone(kpi.meter.value, kpi.meter.threshold)
 					}
 					label={`${kpi.label}: ${valueText}`}
 				/>
@@ -136,7 +138,7 @@ function infraKpis(r: StabilityReport): KpiDescriptor[] {
 		{ label: "Retries", value: r.infra.retries, secondary: "llm_retry" },
 		{
 			label: "Model errors",
-			termKey: "errorRate",
+			termKey: "attempts",
 			value: r.infra.errorAttempts,
 			secondary: "failed attempts",
 		},
@@ -154,7 +156,7 @@ function infraKpis(r: StabilityReport): KpiDescriptor[] {
 	];
 }
 
-function PerFieldStabilitySection({
+export function PerFieldStabilitySection({
 	report,
 	onInspect,
 	onRules,
@@ -163,21 +165,96 @@ function PerFieldStabilitySection({
 	if (fields.length === 0) return null;
 	const weakest = fields.reduce((a, b) => (b.mean < a.mean ? b : a));
 	const strongest = fields.reduce((a, b) => (b.mean > a.mean ? b : a));
+	const allTied = Math.abs(weakest.mean - strongest.mean) < 1e-6;
+	const gateThresholds = new Map(
+		report.matchingRules.gates.map((g) => [g.field, g.threshold]),
+	);
+	const mr = report.matchingRules;
+	const identityText = mr.identitySource ?? mr.identity;
+
 	return (
 		<section className="space-y-[var(--sp-3)]">
 			<PanelHeading
 				title="Per-field stability"
-				subtitle="Compare values across runs and against the reference. Weakest/strongest use average match among present pairs — not item stability."
+				subtitle={
+					<span>
+						Matched 1-to-1 by{" "}
+						<span className="font-mono text-foreground">{identityText}</span>
+						{mr.gates.length > 0 && (
+							<>
+								{" "}
+								across{" "}
+								{mr.gates.map((g, idx) => {
+									const tipDetails = [
+										g.rule ? `Rule: ${g.rule}` : null,
+										g.method && g.method !== g.rule
+											? `Method: ${g.method}`
+											: null,
+									]
+										.filter(Boolean)
+										.join(" · ");
+									const fieldNode = (
+										<span className="font-mono text-foreground">
+											{g.field}
+											{g.threshold < 1 ? ` ≥ ${g.threshold}` : ""}
+										</span>
+									);
+									return (
+										<span key={g.field}>
+											{idx > 0 ? ", " : ""}
+											{tipDetails ? (
+												<Tip content={tipDetails}>
+													<span
+														// biome-ignore lint/a11y/noNoninteractiveTabindex: focusable tooltip anchor
+														tabIndex={0}
+														className="cursor-help underline decoration-dotted decoration-current/45 underline-offset-2"
+													>
+														{fieldNode}
+													</span>
+												</Tip>
+											) : (
+												fieldNode
+											)}
+										</span>
+									);
+								})}
+							</>
+						)}
+						{mr.partition && (
+							<>
+								{" "}
+								· grouped by{" "}
+								<span className="font-mono text-foreground">
+									{mr.partition.clusterBy}
+								</span>
+							</>
+						)}
+						{" · average match among present pairs"}
+					</span>
+				}
 				actions={
 					<span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-secondary-foreground">
-						<span>
-							Weakest <b className="font-mono text-accent">{weakest.field}</b>{" "}
-							<b className="tabular-nums">{fmtPct(weakest.mean, 1)}</b>
-						</span>
-						<span>
-							Strongest <b className="font-mono">{strongest.field}</b>{" "}
-							<b className="tabular-nums">{fmtPct(strongest.mean, 1)}</b>
-						</span>
+						{allTied ? (
+							<span>
+								All {fields.length} {fields.length === 1 ? "field" : "fields"}{" "}
+								at{" "}
+								<b className="text-foreground tabular-nums">
+									{fmtPct(weakest.mean, 1)}
+								</b>
+							</span>
+						) : (
+							<>
+								<span>
+									Weakest{" "}
+									<b className="font-mono text-accent">{weakest.field}</b>{" "}
+									<b className="tabular-nums">{fmtPct(weakest.mean, 1)}</b>
+								</span>
+								<span>
+									Strongest <b className="font-mono">{strongest.field}</b>{" "}
+									<b className="tabular-nums">{fmtPct(strongest.mean, 1)}</b>
+								</span>
+							</>
+						)}
 						<Button
 							size="xs"
 							variant="ghost"
@@ -197,7 +274,10 @@ function PerFieldStabilitySection({
 						key={f.field}
 						f={f}
 						goldenBound={report.golden.bound}
-						isWeakest={f.field === weakest.field && fields.length > 1}
+						isWeakest={
+							!allTied && f.field === weakest.field && fields.length > 1
+						}
+						gateThresholds={gateThresholds}
 					/>
 				))}
 			</Grid3>
@@ -238,7 +318,7 @@ export default function MatrixScreen() {
 			: r.rollup.error > 0
 				? "error"
 				: r.rollup.runs === 0
-					? "aborted"
+					? undefined
 					: "done";
 	/* R49: immediate action, no drawer. Failure surfaces as data (gap #13). */
 	const doRecompute = () => {
@@ -248,8 +328,8 @@ export default function MatrixScreen() {
 	};
 	/* §A.5: determinate progress over the matrix repeats (done/total). */
 	const prog = matrixProgress(r);
-	/* R51: the stale status bar sits directly under the stale report; a still
-	   running repeat is folded into its reason instead of hiding the bar. */
+	/* R63: FreshnessStrip already displays the stale badge, stale reasons, and
+	   Recompute button — never render a duplicate StateBlock kind="stale". */
 	const stateBlock =
 		r.rollup.runs === 0 ? (
 			<StateBlock
@@ -264,23 +344,6 @@ export default function MatrixScreen() {
 		) : r.freshness.state === "not_computed" ? (
 			<StateBlock
 				kind="not_computed"
-				actions={
-					<Button size="xs" variant="outline" onClick={doRecompute}>
-						Recompute
-					</Button>
-				}
-			/>
-		) : r.freshness.state === "stale" ? (
-			<StateBlock
-				kind="stale"
-				reason={[
-					...(r.freshness.staleReasons ?? []),
-					...(r.rollup.running > 0
-						? [
-								`${r.rollup.running} of ${r.rollup.runs} runs still executing — verdict over finished runs is preliminary`,
-							]
-						: []),
-				].join("; ")}
 				actions={
 					<Button size="xs" variant="outline" onClick={doRecompute}>
 						Recompute
@@ -314,7 +377,11 @@ export default function MatrixScreen() {
 	const external = matrixControl.filter(
 		(c) => c.ownership === "external" && !c.orphan,
 	);
-	const failedRuns = r.runs.filter((row) => row.status === "error");
+	const failedRuns = r.runs.filter(
+		(row) =>
+			statusMeta("run", row.status).tone === "error" &&
+			row.supersededBy === undefined,
+	);
 	const stopDisabled =
 		r.rollup.running === 0 ||
 		stoppable.length === 0 ||
@@ -554,6 +621,9 @@ export default function MatrixScreen() {
 					title="Field gates (AND)"
 				/>
 				<KeyValue>Identity: {r.matchingRules.identity}</KeyValue>
+				{r.matchingRules.identitySource && (
+					<KeyValue>Identity source: {r.matchingRules.identitySource}</KeyValue>
+				)}
 				<KeyValue>Comparison: {r.matchingRules.comparison}</KeyValue>
 			</Drawer>
 		</div>

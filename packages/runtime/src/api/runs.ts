@@ -26,6 +26,7 @@ import type {
 	StepRetryTraceEntry,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import { probeContractSnapshot } from "../contract-snapshot";
 import { bodyValue, decodeStoredBody, storedJson } from "../journal-read/dto";
 import { readFullStepBody } from "../journal-read/inspection";
 import {
@@ -47,6 +48,14 @@ import {
 import { embedderModelOf, embedderOf, goldenStateOf, probeOf } from "./context";
 import type { ApiContext } from "./context";
 import {
+	contentDescriptorsOf,
+	fieldRulesOf,
+	identitySourceOf,
+	latestDefinition,
+	partitionSpecOf,
+	resolvedIdentityOf,
+} from "./definition";
+import {
 	buildStaleReasons,
 	freshnessOf,
 	recomputeAvailability,
@@ -54,7 +63,14 @@ import {
 import { goldenBindingOf } from "./golden";
 import {
 	type RunRecord,
+	deriveHeadline,
+	mergeContractChecks,
+	mergeContractMetrics,
 	msBetween,
+	parseContractChecks,
+	parseContractGoldenTargets,
+	parseContractMetrics,
+	resolveCoverageThreshold,
 	round4,
 	toMetricValues,
 	toRunSummary,
@@ -127,11 +143,47 @@ export async function readRunGoldenView(
 						...(runStatus !== undefined ? { runStatus } : {}),
 					});
 	}
+	const contentByField = contentDescriptorsOf(undefined, definition);
+	const fieldRules = fieldRulesOf(
+		definition?.stability,
+		embedderModelOf(embedderOf(ctx, definition)),
+		contentByField,
+	);
+	const partitionSpec = partitionSpecOf(definition?.stability);
+	const identityFields =
+		typeof definition?.stability?.identity === "string"
+			? [definition.stability.identity]
+			: undefined;
+	let resolvedIdentity: string | undefined;
+	let identitySource: string | undefined;
+	if (definition) {
+		resolvedIdentity = resolvedIdentityOf(definition.stability);
+		identitySource = identitySourceOf(definition.stability);
+	} else {
+		const latest = await latestDefinition(ctx.client, probeId);
+		const snapContract = latest?.content.contract as
+			| { resolvedIdentity?: unknown; identitySource?: unknown }
+			| undefined;
+		if (typeof snapContract?.resolvedIdentity === "string") {
+			resolvedIdentity = snapContract.resolvedIdentity;
+		}
+		if (typeof snapContract?.identitySource === "string") {
+			identitySource = snapContract.identitySource;
+		}
+	}
 	const report = rgToContract(
 		result.comparison,
 		result.state,
 		result.computedAt,
 		staleReasons,
+		{
+			fieldRules,
+			clusterBy: partitionSpec?.clusterBy,
+			identityFields,
+			contentByField,
+			resolvedIdentity,
+			identitySource,
+		},
 	);
 	return {
 		kind: "ok",
@@ -239,7 +291,7 @@ export function eventText(type: string, p: Record<string, unknown>): string {
 					: typeof p.attempt === "number"
 						? `, attempt ${p.attempt}`
 						: "";
-			return `LLM retry (${p.stage ?? "stage?"}, ${cls}${seq}): ${String(p.message ?? p.reason ?? p.error ?? "").slice(0, 100)}`;
+			return `LLM retry (${p.stage ?? "stage?"}, ${cls}${seq}): ${String(p.message ?? p.reason ?? p.error ?? "")}`;
 		}
 		case "llm_fallback": {
 			const from =
@@ -282,13 +334,13 @@ export function eventText(type: string, p: Record<string, unknown>): string {
 							? p.error
 							: "";
 			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
-			const suffix = detail ? `: ${detail.slice(0, 100)}` : "";
+			const suffix = detail ? `: ${detail}` : "";
 			return `LLM fallback ${from} -> ${next}${meta}${suffix}`;
 		}
 		case "output_normalized":
 			return `output normalized, stage ${p.stage ?? ""}`;
 		default:
-			return `${type}: ${JSON.stringify(p).slice(0, 120)}`;
+			return `${type}: ${JSON.stringify(p)}`;
 	}
 }
 
@@ -612,6 +664,7 @@ const secs = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
 function runKpis(
 	r: RunRecord,
 	report: RunGoldenReport | null,
+	coverageThreshold?: number,
 ): { quality: KpiDescriptor[]; process: KpiDescriptor[] } {
 	const quality: KpiDescriptor[] = [
 		{
@@ -630,7 +683,9 @@ function runKpis(
 				value: report.totals.golden
 					? report.totals.matched / report.totals.golden
 					: 0,
-				threshold: 0.95,
+				...(coverageThreshold !== undefined
+					? { threshold: coverageThreshold }
+					: {}),
 			},
 			secondary: `${report.totals.missing} missing`,
 			link: { label: "open Golden →", drawer: "golden" },
@@ -936,6 +991,7 @@ function stepHierarchyOf(
 export async function runDetailOf(
 	ctx: ApiContext,
 	record: RunRecord,
+	index?: readonly RunRecord[],
 ): Promise<RunDetail> {
 	const summary = toRunSummary(record);
 	const view = await readRunGoldenView(
@@ -945,7 +1001,7 @@ export async function runDetailOf(
 		record.status,
 	);
 	const report = view.kind === "ok" ? view.report : null;
-	const { quality, process } = runKpis(record, report);
+	const golden = await goldenBindingOf(ctx, record.probeId);
 	const text = runSummaryText(record, report);
 
 	// Historical pipeline shape: the definition snapshot registered for THIS
@@ -969,14 +1025,63 @@ export async function runDetailOf(
 	const graphNodes =
 		(content.graph as { nodes?: Array<Record<string, unknown>> } | undefined)
 			?.nodes ?? [];
+	const liveProbe = probeOf(ctx, record.probeId);
+	const liveSnapshot = liveProbe ? probeContractSnapshot(liveProbe) : undefined;
 	// B-read (gap #5/#7): the persisted computational contract carries the
-	// checks desc/rule/threshold for THIS historical hash.
-	const contractChecks =
-		(
-			content.contract as
-				| { checks?: Array<Record<string, unknown>> }
-				| undefined
-		)?.checks ?? [];
+	// checks desc/rule/threshold for THIS historical hash, enriched by live
+	// contractMeta / auto-derived metadata when historical snapshots omit them.
+	const parsedChecks = mergeContractChecks(
+		record.contractChecks ?? parseContractChecks(content),
+		liveProbe,
+		liveSnapshot,
+	);
+	const contractMetrics = mergeContractMetrics(
+		record.contractMetrics ?? parseContractMetrics(content),
+		liveProbe,
+		liveSnapshot,
+	);
+	const effectiveHeadline =
+		contractMetrics.length > 0
+			? deriveHeadline(record.metrics, contractMetrics)
+			: record.headline;
+	const effectiveRecord: RunRecord =
+		effectiveHeadline !== record.headline
+			? { ...record, headline: effectiveHeadline }
+			: record;
+	summary.headline = effectiveHeadline;
+	const coverageThreshold = resolveCoverageThreshold({
+		goldenTargets:
+			record.goldenTargets ??
+			parseContractGoldenTargets(content) ??
+			liveSnapshot?.goldenTargets ??
+			golden.targets,
+		contractChecks: parsedChecks,
+	});
+	const { quality, process } = runKpis(
+		effectiveRecord,
+		report,
+		coverageThreshold,
+	);
+
+	let previousRunId: string | null = null;
+	if (index) {
+		const probeRuns = index.filter((run) => run.probeId === record.probeId);
+		const pos = probeRuns.findIndex((run) => run.id === record.id);
+		if (pos >= 0 && pos + 1 < probeRuns.length) {
+			previousRunId = probeRuns[pos + 1]?.id ?? null;
+		}
+	} else {
+		const prevRow = (
+			await ctx.client.execute({
+				sql: `SELECT run_id FROM runs
+				      WHERE probe_id = ? AND (started_at < ? OR (started_at = ? AND run_id < ?))
+				      ORDER BY started_at DESC, run_id DESC LIMIT 1`,
+				args: [record.probeId, record.startedAt, record.startedAt, record.id],
+			})
+		).rows[0];
+		if (prevRow) previousRunId = String(prevRow.run_id);
+	}
+	const previousShortId = previousRunId ? previousRunId.slice(0, 8) : null;
 
 	const [notes, events, artifacts] = await Promise.all([
 		listNotes(ctx.client, record.id, FULL),
@@ -1171,7 +1276,7 @@ export async function runDetailOf(
 		const details = storedJson(
 			decodeStoredBody(row.details_json, row.details_json_storage),
 		);
-		const declared = contractChecks.find((c) => String(c.name) === name);
+		const declared = parsedChecks.find((c) => c.name === name);
 		const keys =
 			details && typeof details === "object"
 				? Object.keys(details as object).join(", ")
@@ -1183,14 +1288,14 @@ export async function runDetailOf(
 					rule: typeof declared.rule === "string" ? declared.rule : "",
 					threshold:
 						typeof declared.threshold === "string" ? declared.threshold : "",
-					details: keys ? `details_json: ${keys}` : "details_json: (none)",
+					details: keys,
 				}
 			: {
 					name,
 					desc: "Check contract (desc/rule/threshold) is not persisted in this definition snapshot — backend gap #5/#7. Status and details are real journal data.",
 					rule: "not persisted (probe code)",
 					threshold: "not persisted (probe code)",
-					details: keys ? `details_json: ${keys}` : "details_json: (none)",
+					details: keys,
 				};
 		return {
 			name,
@@ -1240,13 +1345,16 @@ export async function runDetailOf(
 
 	return {
 		...summary,
+		...(record.modelRequested ? { model: record.modelRequested } : {}),
+		previousRunId,
+		previousShortId,
 		freshness,
-		golden: await goldenBindingOf(ctx, record.probeId),
+		golden,
 		headlineVerdict,
 		summary: text,
 		qualityKpis: record.status === "done" ? quality : [],
 		processKpis: process,
-		metrics: toMetricValues(record.metrics),
+		metrics: toMetricValues(record.metrics, contractMetrics),
 		checkResults,
 		steps,
 		resultJson,
@@ -1263,6 +1371,8 @@ export async function runDetailOf(
 				event.type,
 				(event.payload ?? {}) as Record<string, unknown>,
 			),
+			type: event.type,
+			payload: event.payload,
 		})),
 		policy: ((await getRun(ctx.client, record.id)).policy ?? {
 			concurrency: "",

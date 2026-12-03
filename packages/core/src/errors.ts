@@ -1,6 +1,6 @@
 /**
- * Unified error registry for the platform (owner decision 2026-11-20:
- * "все ошибки должны быть типизированы, единый реестр в packages").
+ * Unified error registry for the platform: all errors are typed in a single
+ * registry across packages.
  *
  * Why: raw provider/SDK errors arrive as plain Errors with a message
  * string — classification ("retry or not"), journaling and the UI all
@@ -31,6 +31,8 @@ export type ErrorClass =
 	| "schema_validation"
 	/** Output could not be parsed. */
 	| "parse"
+	/** Output hit maxOutputTokens / finishReason=length before completing JSON. */
+	| "truncated"
 	/** Unclassified — conservative: retryable (transient-optimistic). */
 	| "unknown";
 
@@ -88,6 +90,7 @@ export class NetworkError extends PlatformError {}
 export class AbortRunError extends PlatformError {}
 export class SchemaValidationError extends PlatformError {}
 export class OutputParseError extends PlatformError {}
+export class OutputTruncatedError extends PlatformError {}
 export class UnknownPlatformError extends PlatformError {}
 
 const CLASS_TO_CTOR: Record<
@@ -105,6 +108,7 @@ const CLASS_TO_CTOR: Record<
 	abort: AbortRunError,
 	schema_validation: SchemaValidationError,
 	parse: OutputParseError,
+	truncated: OutputTruncatedError,
 	unknown: UnknownPlatformError,
 };
 
@@ -115,9 +119,10 @@ const RETRYABLE: Record<ErrorClass, boolean> = {
 	timeout: true,
 	network: true,
 	abort: false,
-	schema_validation: true, // model derp — транзиентен (см. комментарий класса)
+	schema_validation: true, // transient model schema slip (see class comment)
 	parse: true,
-	unknown: true, // transient-optimistic, как дефолт VoltAgent
+	truncated: true,
+	unknown: true, // transient-optimistic, matching the VoltAgent default
 };
 
 // ---- raw-shape readers (structural, no SDK import) ----
@@ -126,6 +131,7 @@ interface RawErrorShape {
 	name?: string;
 	message?: string;
 	statusCode?: number;
+	finishReason?: string;
 	isRetryable?: boolean;
 	url?: string;
 	responseBody?: string;
@@ -174,6 +180,12 @@ function classOf(shape: RawErrorShape, message: string): ErrorClass {
 	) {
 		return "upstream_error";
 	}
+	if (
+		shape.finishReason === "length" ||
+		/finish[\s_-]?reason\s*[:=]\s*["']?length\b/i.test(message)
+	) {
+		return "truncated";
+	}
 	if (shape.name === "ZodError" || shape.name === "SchemaValidationError") {
 		return "schema_validation";
 	}
@@ -203,10 +215,10 @@ function classOf(shape: RawErrorShape, message: string): ErrorClass {
 		lower.includes("econnreset") ||
 		lower.includes("socket") ||
 		lower.includes("dns") ||
-		// «Cannot connect to API: other side closed» — обрыв соединения
-		// провайдером (DeepInfra mass-close, 2026-11-21); «Failed to process
-		// successful response» — стрим/ответ умер при обработке. Оба —
-		// транзиентные сетевые, а не «unknown» (честный класс для circuit).
+		// "Cannot connect to API: other side closed" — connection dropped by
+		// provider (DeepInfra mass-close, 2026-11-21); "Failed to process
+		// successful response" — stream/response died mid-processing. Both are
+		// transient network failures rather than "unknown" (honest circuit class).
 		lower.includes("other side closed") ||
 		lower.includes("failed to process successful response")
 	) {
@@ -222,12 +234,15 @@ export function classifyError(error: unknown): PlatformError {
 	const shape = asShape(error);
 	const message = stripClassPrefix(shape.message ?? String(error));
 	const errorClass = classOf(shape, message);
-	// Флаг апстрима побеждает таблицу, но только в сторону "не ретраить":
-	// апстрим может сказать isRetryable=false (например 400), а true по
-	// умолчанию мы не доверяем без класса. Исключение — HTTP 200: AI SDK
-	// вычисляет false просто из статуса, хотя обработка successful response
-	// может оборваться транзиентно; здесь решает класс ошибки, а не HTTP status.
-	const upstreamVeto = shape.isRetryable === false && shape.statusCode !== 200;
+	// Upstream flag overrides the table only toward "do not retry": upstream
+	// may set isRetryable=false (e.g. 400), whereas we do not trust default true
+	// without an error class. Exception — HTTP 200: AI SDK derives false purely
+	// from the status code even though processing a successful response can abort
+	// transiently; here the error class governs, not the HTTP status.
+	const upstreamVeto =
+		errorClass !== "truncated" &&
+		shape.isRetryable === false &&
+		shape.statusCode !== 200;
 	const retryable = upstreamVeto ? false : RETRYABLE[errorClass];
 	const details: ErrorDetails = {
 		class: errorClass,

@@ -17,7 +17,7 @@ case "${1:-restart}" in
 import os, subprocess, sys
 env = dict(os.environ, PROBE_DIR=os.environ.get('PROBE_DIR', 'packages/boilerplate/template/probes'))
 log = open('$LOG', 'a')
-p = subprocess.Popen(['node_modules/.bin/tsx', '--conditions=@aqven/source', 'watch', '--env-file=.env', 'packages/runtime/src/api/main.ts', '--port', '$PORT'], cwd='$ROOT', env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+p = subprocess.Popen(['node_modules/.bin/tsx', 'watch', '--env-file=.env', '--conditions=@aqven/source', 'packages/runtime/src/api/main.ts', '--port', '$PORT'], cwd='$ROOT', env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
 print(p.pid)
 " > "$PIDFILE"
 		sleep 5

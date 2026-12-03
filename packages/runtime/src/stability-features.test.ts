@@ -68,13 +68,14 @@ test("feature extractors: generic Unicode letters and Roman identifiers are opt-
 	const stem = resolveFeatureExtractor("identifierStem").apply;
 	assert.deepEqual(identifiers("Block 2A"), ["2a"]);
 	assert.deepEqual(identifiers("Block A"), ["letter:a"]);
-	assert.deepEqual(identifiers("Block Α"), ["letter:α"]);
+	assert.deepEqual(identifiers("Block «Α»"), ["letter:α"]);
 	assert.deepEqual(identifiers("Block I"), ["1"]);
 	assert.deepEqual(identifiers("Block IV"), ["4"]);
 	assert.deepEqual(identifiers("Block Ⅳ"), ["4"]);
 	assert.deepEqual(identifiers("Hall mix"), []);
 	assert.deepEqual(identifiers("Hall div"), []);
 	assert.deepEqual(identifiers("Hall civ"), []);
+	assert.deepEqual(identifiers("Ванна с гидромассажем"), []);
 	assert.equal(stem("Hall mix"), "hall mix");
 	assert.equal(stem("Block A"), "block");
 	assert.equal(stem("Block IV"), "block");
@@ -91,7 +92,7 @@ test("feature matcher: generic identifier forms veto only different siblings", (
 	const options = { embeddingFeatures: { stem: () => 1 } };
 	const separate = [
 		["Block A", "Block B"],
-		["Block Α", "Block Β"],
+		["Block «Α»", "Block «Β»"],
 		["Block I", "Block II"],
 	];
 	for (const [left, right] of separate) {
@@ -104,7 +105,7 @@ test("feature matcher: generic identifier forms veto only different siblings", (
 	const equivalent = [
 		["Block I", "Block 1"],
 		["Block IV", "Block 4"],
-		["Block A", "Block a"],
+		["Block A", "Block #a"],
 	];
 	for (const [left, right] of equivalent) {
 		assert.equal(

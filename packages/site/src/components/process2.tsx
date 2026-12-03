@@ -6,8 +6,8 @@ import {
 } from "@/components/landing/screenshot-placeholder";
 import { Button } from "@/components/ui/button";
 import { cn } from "cn";
-import type { ReactNode } from "react";
 import { CornerDownRight } from "lucide-react";
+import type { ReactNode } from "react";
 import { useState } from "react";
 
 export interface Process2Step {

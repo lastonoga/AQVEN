@@ -236,6 +236,14 @@ export interface AnyFieldRule<Item = unknown> {
 	readonly matcher: AnyFieldMatcher;
 }
 
+/** Structural field rule shape shared with `@aqven/runtime` stability rules. */
+export interface FactoryFieldRule<Item = unknown> extends AnyFieldRule<Item> {
+	readonly type?: undefined;
+	readonly rule?: undefined;
+	readonly extract?: undefined;
+	readonly features?: undefined;
+}
+
 export type MergeFieldEntry<Item = unknown> =
 	| AnyFieldRule<Item>
 	| AnyFieldMatcher;
@@ -312,11 +320,13 @@ export type MergeLogic<Item> =
 	| {
 			fields: MergeFields<Item>;
 			clustering?: ClusteringPolicy;
+			groupIdPrefix?: string;
 			strategy?: never;
 	  }
 	| {
 			fields?: never;
 			clustering?: never;
+			groupIdPrefix?: never;
 			strategy: MergeStrategy<Item>;
 	  };
 

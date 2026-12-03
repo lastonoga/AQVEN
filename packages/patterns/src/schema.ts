@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-/** Non-blank string: the shared base for evidence/quote/zone fields. */
+/** Non-blank string: the shared base for required non-empty text fields. */
 export const nonBlankString = z
 	.string()
 	.min(1)

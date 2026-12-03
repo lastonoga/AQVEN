@@ -410,7 +410,6 @@ export const SnapPipelineVisual = () => (
 
 export const CopyIcon = Copy;
 
-
 /** 6. Focused Dark-Mode AQVEN Studio Schematics for Narrow Landing Slots (1:1 readable at 420–540px) */
 export const ProcessSplitGraphVisual = () => (
 	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
@@ -439,7 +438,9 @@ export const ProcessSplitGraphVisual = () => (
 				</div>
 			</div>
 
-			<div className="flex justify-center text-[11px] text-zinc-500">&darr;</div>
+			<div className="flex justify-center text-[11px] text-zinc-500">
+				&darr;
+			</div>
 
 			<div className="rounded-lg border border-zinc-800 bg-[#14161d] p-3">
 				<div className="flex items-center justify-between">
@@ -484,7 +485,9 @@ export const ProcessMissingDiffVisual = () => (
 			<div className="rounded-lg border border-zinc-800 bg-[#14161d] p-2.5">
 				<div className="flex items-center justify-between text-[11px]">
 					<span className="font-semibold text-zinc-100">tkt-105</span>
-					<span className="text-zinc-400">incidentGroup &middot; normalized</span>
+					<span className="text-zinc-400">
+						incidentGroup &middot; normalized
+					</span>
 				</div>
 				<div className="mt-1 text-[11px]">
 					<span className="text-zinc-400">csv-import-timeout &harr; </span>

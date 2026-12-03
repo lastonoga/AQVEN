@@ -14,10 +14,18 @@
  */
 import { contentHash } from "@aqven/core";
 import { REPORT_KINDS, type StabilityReportState } from "@aqven/db";
-import { maxWeightBipartiteMatch } from "@aqven/matching";
 import type { Client } from "@libsql/client";
-import { projectEmbedderOf } from "./config";
-import { createDbEmbeddingCache, resolveEmbedder } from "./embedding-cache";
+import {
+	type AqvenConfig,
+	type EmbedderInput,
+	projectEmbedderOf,
+} from "./config";
+import {
+	createDbEmbeddingCache,
+	embedderIdentityKey,
+	isEmbeddingAdapterLike,
+	resolveEmbedder,
+} from "./embedding-cache";
 import {
 	type GoldenState,
 	type LifecycleContext,
@@ -26,6 +34,7 @@ import {
 	loadResultHashes,
 	parseFingerprintInputs,
 	parseFingerprintInputsJson,
+	projectEmbeddingThresholdOf,
 	readStoredReportMetaRow,
 	readStoredReportRow,
 	stabilityFingerprintBase,
@@ -42,12 +51,17 @@ import {
 	type StabilityItem,
 	type StabilitySpec,
 	buildAlignedItemClusters,
+	compareRulesNeedEmbedder,
 	deriveFromCompare,
+	describeFieldRule,
 	fieldScoreEntryPasses,
 	itemText,
+	matchGoldenToRunBipartite,
 	prepareCompareMatcher,
+	prepareKernel,
+	prepareMatch,
+	readDerivedFieldValue,
 	resolveCompareRules,
-	resolveFieldRule,
 	toStabilityItem,
 } from "./stability";
 
@@ -84,11 +98,19 @@ export interface RunGoldenFieldDto {
 	/** Base comparison kind ("exact" | "embedding" | …) or "custom". */
 	type: string;
 	threshold: number;
+	rule?: string;
+	method?: string;
 	passed: number;
 	missing: number;
 	/** Number of golden items where this field comparison is applicable. */
 	applicable?: number;
 	missingGoldenIds: string[];
+}
+
+export interface RunGoldenConfusionMatrixDto {
+	field: string;
+	labels: string[];
+	matrix: number[][];
 }
 
 export interface RunGoldenRunOnlyLinkDto {
@@ -121,8 +143,7 @@ export interface RunGoldenPartitionEntityDto {
 }
 
 /** An entity that matched between run and golden but sits under a different
- * clusterBy value (owner 2026-11-24: «какие зоны мэтчатся, но в разных
- * группах»). This is the headline answer; neighbor diffs are the drill-down. */
+ * `clusterBy` value. Neighbor diffs provide the drill-down. */
 export interface RunGoldenPartitionMovedDto {
 	entityId: string;
 	/** Fields of the aligned entity representative — the object render. */
@@ -133,8 +154,7 @@ export interface RunGoldenPartitionMovedDto {
 	goldenCluster: string;
 }
 
-/** An entity present on one side only (owner 2026-11-24: «какие зоны
- * missing — их нету в группах»). Absent entities score as singletons. */
+/** An entity present on one side only. Absent entities score as singletons. */
 export interface RunGoldenPartitionMissingDto {
 	entityId: string;
 	/** Fields of the aligned entity representative — the object render. */
@@ -148,6 +168,7 @@ export interface RunGoldenPartitionMissingDto {
 export type RunGoldenPartitionDto =
 	| {
 			status: "ok";
+			clusterBy?: string;
 			universeSize: number;
 			/** ARI(run partition, golden partition) — computePartitionReport. */
 			ari: number;
@@ -162,9 +183,15 @@ export type RunGoldenPartitionDto =
 			moved: RunGoldenPartitionMovedDto[];
 			missing: RunGoldenPartitionMissingDto[];
 	  }
-	| { status: "not_applicable"; reason: string; message: string }
+	| {
+			status: "not_applicable";
+			clusterBy?: string;
+			reason: string;
+			message: string;
+	  }
 	| {
 			status: "measurement_error";
+			clusterBy?: string;
 			message: string;
 			errors: Array<{ code: string; message: string; entityId?: string }>;
 	  };
@@ -182,8 +209,12 @@ export interface RunGoldenComparisonDto {
 		runOnlyClusters: number;
 		/** Run-only clusters that are nearest candidates of missing golden rows. */
 		runOnlyLinked: number;
+		precision?: number | null;
+		f1?: number | null;
+		unlinkedRunOnly?: number;
 	};
 	fields: RunGoldenFieldDto[];
+	confusionMatrices?: RunGoldenConfusionMatrixDto[];
 	/** One row per golden item, in golden reference order. */
 	rows: RunGoldenRowDto[];
 	runOnly: RunGoldenRunOnlyDto[];
@@ -269,6 +300,13 @@ export function deriveRunGoldenPartition(input: {
 	const clusterFields = Array.isArray(partitionSpec.clusterBy)
 		? [...partitionSpec.clusterBy]
 		: [partitionSpec.clusterBy];
+	const clusterByLabel = clusterFields.join(", ");
+	const discriminatorField = partitionSpec.discriminatorField ?? "kind";
+	const itemCarriesClusterBy = (item: StabilityItem): boolean =>
+		clusterFields.every(
+			(field) =>
+				item.fields?.[field] !== undefined && item.fields?.[field] !== null,
+		);
 	const compareRules = resolveCompareRules(spec);
 	const match =
 		input.match ??
@@ -281,37 +319,58 @@ export function deriveRunGoldenPartition(input: {
 		match,
 		2,
 	);
-	const alignedEntities = alignedClusters.filter(
-		(cluster) => cluster.rep.fields.kind === partitionSpec.of,
-	);
+	const alignedEntities =
+		partitionSpec.of !== undefined
+			? alignedClusters.filter(
+					(cluster) =>
+						cluster.rep.fields?.[discriminatorField] === partitionSpec.of,
+				)
+			: alignedClusters.filter(
+					(cluster) =>
+						itemCarriesClusterBy(cluster.rep) ||
+						cluster.itemsByRun.some((items) =>
+							items.some(itemCarriesClusterBy),
+						),
+				);
+	const sideItemsOf = (items: readonly StabilityItem[] | undefined) =>
+		partitionSpec.of !== undefined
+			? (items ?? [])
+			: (items ?? []).filter(itemCarriesClusterBy);
 	const runHasEntities = alignedEntities.some(
-		(cluster) => (cluster.itemsByRun[0]?.length ?? 0) > 0,
+		(cluster) => sideItemsOf(cluster.itemsByRun[0]).length > 0,
 	);
 	const goldenHasEntities = alignedEntities.some(
-		(cluster) => (cluster.itemsByRun[1]?.length ?? 0) > 0,
+		(cluster) => sideItemsOf(cluster.itemsByRun[1]).length > 0,
 	);
+	const kindQualifier =
+		partitionSpec.of !== undefined
+			? ` of ${discriminatorField} "${partitionSpec.of}"`
+			: "";
 	if (!goldenHasEntities && runHasEntities) {
 		return {
 			status: "not_applicable",
+			clusterBy: clusterByLabel,
 			reason: "no_golden_entities",
-			message: `The golden reference has no partition entities of kind "${partitionSpec.of}" with a ${clusterFields.join(", ")} value.`,
+			message: `The golden reference has no partition entities${kindQualifier} with a ${clusterByLabel} value.`,
 		};
 	}
 	if (!runHasEntities && goldenHasEntities) {
 		return {
 			status: "not_applicable",
+			clusterBy: clusterByLabel,
 			reason: "no_run_entities",
-			message: `The run has no partition entities of kind "${partitionSpec.of}" with a ${clusterFields.join(", ")} value.`,
+			message: `The run has no partition entities${kindQualifier} with a ${clusterByLabel} value.`,
 		};
 	}
 	const shared = alignedEntities.some(
 		(cluster) =>
-			(cluster.itemsByRun[0]?.length ?? 0) > 0 &&
-			(cluster.itemsByRun[1]?.length ?? 0) > 0,
+			sideItemsOf(cluster.itemsByRun[0]).length > 0 &&
+			sideItemsOf(cluster.itemsByRun[1]).length > 0,
 	);
 	if (runHasEntities && goldenHasEntities && !shared) {
 		return {
 			status: "measurement_error",
+			clusterBy: clusterByLabel,
 			message:
 				"Run and golden partition entities never match under the configured matcher (0 shared aligned entities). ARI over two disjoint singleton universes is not reported.",
 			errors: [],
@@ -327,8 +386,7 @@ export function deriveRunGoldenPartition(input: {
 			alignedClusters,
 			declaredFields: new Set(Object.keys(spec.fields ?? {})),
 			...(input.itemScore ? { itemScore: input.itemScore } : {}),
-			// Display-слой entity — общий itemText-derive платформы
-			// (owner 2026-11-24).
+			// Entity display uses the shared itemText helper across the platform.
 			entityDisplay: itemText,
 		},
 	);
@@ -345,10 +403,6 @@ export function deriveRunGoldenPartition(input: {
 				runOnlyNeighbors: entity.worstPair.removed,
 			}),
 		);
-		// Headline answers, derived from the aligned entities in scope: which
-		// matched entities sit in a different group, and which are absent on
-		// one side. A many-to-one side reuses the scorer's crisp resolution
-		// (recorded as report data), a single-item side shows its own value.
 		const displayOf = (item: StabilityItem): string =>
 			clusterFields
 				.map((field) => String(item.fields[field] ?? "∅"))
@@ -361,8 +415,6 @@ export function deriveRunGoldenPartition(input: {
 			const first = items[0];
 			if (!first) return null;
 			if (items.length === 1) return displayOf(first);
-			// Lookup by the internal aligned key: distinct entities may share a
-			// display name (same-name duplicates), the entityId is not unique.
 			const chosen = report.resolutions?.find(
 				(event) => event.runId === runId && event.entityKey === entityKey,
 			)?.chosen;
@@ -375,12 +427,12 @@ export function deriveRunGoldenPartition(input: {
 			const entityKey = `aligned:${entityIndex}`;
 			const entityFields = cluster.rep.fields;
 			const runCluster = sideCluster(
-				cluster.itemsByRun[0] ?? [],
+				sideItemsOf(cluster.itemsByRun[0]),
 				input.runId,
 				entityKey,
 			);
 			const goldenCluster = sideCluster(
-				cluster.itemsByRun[1] ?? [],
+				sideItemsOf(cluster.itemsByRun[1]),
 				"golden",
 				entityKey,
 			);
@@ -410,6 +462,7 @@ export function deriveRunGoldenPartition(input: {
 		}
 		return {
 			status: "ok",
+			clusterBy: clusterByLabel,
 			universeSize: report.universeSize,
 			ari: pair?.ari ?? 1,
 			f1: pair?.f1 ?? 1,
@@ -437,15 +490,17 @@ export function deriveRunGoldenPartition(input: {
 	if (report.status === "not_applicable") {
 		return {
 			status: "not_applicable",
+			clusterBy: clusterByLabel,
 			reason: report.reason,
 			message:
 				report.reason === "empty_universe"
-					? `No items of kind "${partitionSpec.of}" on either side — the partition universe is empty.`
+					? `No partition items${kindQualifier} on either side — the partition universe is empty.`
 					: "Partition comparison is not applicable.",
 		};
 	}
 	return {
 		status: "measurement_error",
+		clusterBy: clusterByLabel,
 		message: `${report.errors.length} partition measurement error(s); ARI/F1 are not computed.`,
 		errors: report.errors.map((error) => ({
 			code: error.code,
@@ -455,9 +510,16 @@ export function deriveRunGoldenPartition(input: {
 	};
 }
 
-function modelOf(embedder: Embedder | undefined): string | null {
+function modelOf(embedder: EmbedderInput | undefined): string | null {
 	if (!embedder) return null;
-	return "model" in embedder ? String(embedder.model) : "unlabelled";
+	if (isEmbeddingAdapterLike(embedder)) {
+		const model = embedder.getModelName();
+		return model || `unlabelled:${embedderIdentityKey(embedder)}`;
+	}
+	if ("model" in embedder && embedder.model !== undefined) {
+		return String(embedder.model);
+	}
+	return "unlabelled";
 }
 
 export interface DeriveRunGoldenInput {
@@ -466,9 +528,46 @@ export interface DeriveRunGoldenInput {
 	probeId: string;
 	probes?: Map<string, { definition: ProbeDefinition }>;
 	/** Project config embedder; spec.embedder takes precedence when declared. */
-	embedder?: Embedder;
+	embedder?: EmbedderInput;
+	/** Project configuration (supplies `resources.embedder` and `config.embeddingThreshold`). */
+	config?: AqvenConfig;
+	/** Explicit embedding threshold override (takes precedence over `config.config.embeddingThreshold`). */
+	embeddingThreshold?: number;
 	/** Force recompute and overwrite even when the stored report is fresh. */
 	recompute?: boolean;
+}
+
+function resolveRunGoldenEmbedder(
+	spec: StabilitySpec,
+	input: DeriveRunGoldenInput,
+): { rawEmbedder?: EmbedderInput; embedder?: Embedder } {
+	const rawEmbedder =
+		spec.embedder ?? input.embedder ?? input.config?.resources?.embedder;
+	return {
+		rawEmbedder,
+		embedder: rawEmbedder ? resolveEmbedder(rawEmbedder) : undefined,
+	};
+}
+
+function resolveRunGoldenConfigForFingerprint(input: DeriveRunGoldenInput): {
+	config?: AqvenConfig;
+	embeddingThreshold?: number;
+} {
+	const embeddingThreshold =
+		input.embeddingThreshold ?? projectEmbeddingThresholdOf(input.config);
+	if (embeddingThreshold === undefined) {
+		return { config: input.config, embeddingThreshold: undefined };
+	}
+	return {
+		embeddingThreshold,
+		config: {
+			...(input.config ?? {}),
+			config: {
+				...(input.config?.config ?? {}),
+				embeddingThreshold,
+			},
+		},
+	};
 }
 
 /** Cheap inputs for the fingerprint and the live derive: DB/file reads only,
@@ -477,7 +576,9 @@ interface RunGoldenInput {
 	definition: ProbeDefinition;
 	probeId: string;
 	spec: StabilitySpec;
+	rawEmbedder?: EmbedderInput;
 	embedder?: Embedder;
+	embeddingThreshold?: number;
 	golden: GoldenState;
 	goldenTarget: string;
 	resultRaw: string;
@@ -563,15 +664,16 @@ async function loadRunGoldenInput(
 		};
 	}
 	const runRow = runRowResult.rows[0];
-	const embedder = spec.embedder
-		? resolveEmbedder(spec.embedder)
-		: input.embedder;
+	const { rawEmbedder, embedder } = resolveRunGoldenEmbedder(spec, input);
+	const { config, embeddingThreshold } =
+		resolveRunGoldenConfigForFingerprint(input);
 	const fingerprintInputs: Record<string, unknown> = {
 		...stabilityFingerprintBase({
 			definition,
 			probeHash: runRow?.probe_hash,
 			spec,
-			embedder,
+			embedder: rawEmbedder ?? embedder,
+			config,
 			golden,
 		}),
 		run: {
@@ -590,7 +692,9 @@ async function loadRunGoldenInput(
 			definition,
 			probeId: input.probeId,
 			spec,
+			rawEmbedder,
 			embedder,
+			embeddingThreshold,
 			golden,
 			goldenTarget,
 			resultRaw: String(raw),
@@ -696,15 +800,15 @@ async function loadRunGoldenFingerprint(
 		};
 	}
 	const runRow = runRowResult.rows[0];
-	const embedder = spec.embedder
-		? resolveEmbedder(spec.embedder)
-		: input.embedder;
+	const { rawEmbedder, embedder } = resolveRunGoldenEmbedder(spec, input);
+	const { config } = resolveRunGoldenConfigForFingerprint(input);
 	const fingerprintInputs: Record<string, unknown> = {
 		...stabilityFingerprintBase({
 			definition,
 			probeHash: runRow?.probe_hash,
 			spec,
-			embedder,
+			embedder: rawEmbedder ?? embedder,
+			config,
 			golden: goldenState,
 		}),
 		run: {
@@ -748,13 +852,14 @@ export async function deriveRunGoldenComparison(
 	const storedComparison = stored
 		? (JSON.parse(stored.reportJson) as RunGoldenComparisonDto)
 		: undefined;
-	// DTO shape guard (owner 2026-11-24): a stored partition DTO from before
-	// the moved/missing schema is NOT fresh for rendering — recompute it
-	// deterministically instead of serving a shape the UI cannot read.
+	// DTO shape guard: recompute deterministically when a stored report lacks
+	// current partition or precision/confusion-matrix fields.
 	const storedShapeUsable =
-		storedComparison?.partition?.status !== "ok" ||
-		(Array.isArray(storedComparison.partition.moved) &&
-			Array.isArray(storedComparison.partition.missing));
+		(storedComparison?.partition?.status !== "ok" ||
+			(Array.isArray(storedComparison.partition.moved) &&
+				Array.isArray(storedComparison.partition.missing))) &&
+		"precision" in (storedComparison?.totals ?? {}) &&
+		Array.isArray(storedComparison?.confusionMatrices);
 	if (
 		stored &&
 		storedComparison &&
@@ -919,17 +1024,18 @@ export async function persistRunGoldenReport(
 		if (!outcome.ok) throw new Error(outcome.message);
 		return;
 	}
+	const definition = ctx.probes?.get(probeId)?.definition;
 	await deriveRunGoldenComparison({
 		client: ctx.client,
 		runId: run.runId,
 		probeId,
 		probes: ctx.probes,
-		embedder: projectEmbedderOf(ctx.config),
+		config: ctx.config,
+		embedder: projectEmbedderOf(ctx.config, definition?.stability?.embedder),
 	});
 }
 
-/** The live computation (previously the whole derive). Kept behaviour-identical;
- * persistence wraps it, never changes it. */
+/** Live run-vs-golden computation wrapped by get-or-persist storage. */
 async function deriveRunGoldenLive(
 	input: RunGoldenInput,
 	runId: string,
@@ -938,7 +1044,7 @@ async function deriveRunGoldenLive(
 	| { status: "ok"; comparison: RunGoldenComparisonDto }
 	| { status: Exclude<RunGoldenDeriveStatus, "ok">; message: string }
 > {
-	const { spec, golden, goldenTarget } = input;
+	const { spec, golden, goldenTarget, embeddingThreshold } = input;
 	let result: unknown;
 	try {
 		result = JSON.parse(input.resultRaw);
@@ -961,13 +1067,9 @@ async function deriveRunGoldenLive(
 	}
 	const compareRules = resolveCompareRules(spec);
 	const embedder = input.embedder;
-	const needsEmbedder = Object.values(compareRules ?? {}).some((comparison) => {
-		const resolved = resolveFieldRule(comparison);
-		return (
-			resolved.type === "embedding" ||
-			(resolved.features ?? []).some((feature) => feature.type === "embedding")
-		);
-	});
+	const needsEmbedder =
+		compareRulesNeedEmbedder(compareRules) ||
+		(!compareRules && !spec.match && spec.kernel === "embedding");
 	if (needsEmbedder && embedder === undefined) {
 		return {
 			status: "no_embedder",
@@ -975,43 +1077,40 @@ async function deriveRunGoldenLive(
 				"Embedding comparison is declared, but no embedder is configured (spec.embedder or aqven.config resources.embedder).",
 		};
 	}
+	const allItems = [...runItems, ...golden.items];
 	const derived = compareRules
-		? await prepareCompareMatcher(
-				compareRules,
-				embedder,
-				[...runItems, ...golden.items],
-				cache ? { cache } : undefined,
-			)
+		? await prepareCompareMatcher(compareRules, embedder, allItems, {
+				...(embeddingThreshold !== undefined ? { embeddingThreshold } : {}),
+				...(cache ? { cache } : {}),
+			})
 		: undefined;
+	const allTexts = derived ? [] : allItems.map(itemText);
 	const match =
 		derived?.match ??
-		spec.match ??
-		((a: StabilityItem, b: StabilityItem) => a.id === b.id);
+		(await prepareMatch(spec, embedder, allTexts, embeddingThreshold, cache));
 	const kernel =
 		derived?.kernel ??
-		((a: StabilityItem, b: StabilityItem) => (match(a, b) ? 1 : 0));
+		(spec.kernel
+			? await prepareKernel(spec.kernel, embedder, allTexts, cache)
+			: (a: StabilityItem, b: StabilityItem) => (match(a, b) ? 1 : 0));
 
 	const toScoreDto = (entry: FieldScoreEntry): RunGoldenFieldScoreDto => ({
 		field: entry.field,
 		score: entry.score,
 		threshold: entry.threshold,
 		notApplicable: entry.notApplicable ?? false,
-		passed: fieldScoreEntryPasses(entry),
+		passed: entry.notApplicable ? true : fieldScoreEntryPasses(entry),
 	});
 
 	// Optimal 1-to-1 bipartite matching: each golden item matches at most one
 	// run item (and vice versa), preventing duplicate/close golden rows from
 	// double-counting the same run item.
-	const matchWeights = golden.items.map((goldenItem) =>
-		runItems.map((candidate) =>
-			match(goldenItem, candidate)
-				? 1 + Math.max(0, kernel(goldenItem, candidate))
-				: 0,
-		),
+	const matchedRunByGolden = matchGoldenToRunBipartite(
+		golden.items,
+		runItems,
+		match,
+		kernel,
 	);
-	const matchedRunByGolden: number[] = [];
-	maxWeightBipartiteMatch(matchWeights, matchedRunByGolden);
-	canonicalizeBipartiteTies(matchWeights, matchedRunByGolden);
 	const matchedRunIndices = new Set<number>(
 		matchedRunByGolden.filter((runIndex) => runIndex >= 0),
 	);
@@ -1053,9 +1152,8 @@ async function deriveRunGoldenLive(
 		else runOnlyClusters.push({ rep: item, count: 1 });
 	}
 
-	// Diagnosis link: a missing golden row's nearest candidate that itself sits
-	// in run-only is a near-miss, not a truly new item (owner 2026-11-24:
-	// «Берёзовая аллея потерялась в run only items — не понимаю»).
+	// Diagnosis link: a missing golden row's nearest candidate that sits in
+	// run-only is a near-miss rather than an unrelated extra item.
 	const nearestOfByCluster = runOnlyClusters.map(
 		() => [] as RunGoldenRunOnlyLinkDto[],
 	);
@@ -1073,7 +1171,9 @@ async function deriveRunGoldenLive(
 			goldenId: row.goldenItem.id,
 			goldenText: itemText(row.goldenItem),
 			score: row.nearestScore ?? 0,
-			failedFields: row.fieldScores.filter((entry) => !entry.passed),
+			failedFields: row.fieldScores.filter(
+				(entry) => !entry.notApplicable && !entry.passed,
+			),
 		});
 	});
 
@@ -1089,8 +1189,12 @@ async function deriveRunGoldenLive(
 		fieldScores: row.fieldScores,
 	}));
 
+	const embeddingModel = needsEmbedder
+		? modelOf(input.rawEmbedder ?? embedder)
+		: null;
 	const fields: RunGoldenFieldDto[] = (derived?.fields ?? []).map(
-		({ field, type, threshold }) => {
+		(fieldEntry) => {
+			const { field, type, threshold } = fieldEntry;
 			let passed = 0;
 			let applicable = 0;
 			const missingGoldenIds: string[] = [];
@@ -1103,9 +1207,6 @@ async function deriveRunGoldenLive(
 					else missingGoldenIds.push(row.goldenItem.id);
 					continue;
 				}
-				// When the run produced no items, check whether the golden item's
-				// value is non-applicable under this field rule (e.g. nullish: "skip")
-				// so missing nullish fields are not reported as applicable failures.
 				const selfEntry = derived
 					?.fieldScores(row.goldenItem, row.goldenItem)
 					.find((item) => item.field === field);
@@ -1113,11 +1214,20 @@ async function deriveRunGoldenLive(
 				applicable += 1;
 				missingGoldenIds.push(row.goldenItem.id);
 			}
+			const comparison = compareRules?.[field];
+			const described = comparison
+				? describeFieldRule(comparison, {
+						...(embeddingThreshold !== undefined ? { embeddingThreshold } : {}),
+						embeddingModel,
+					})
+				: { rule: String(type), method: String(type) };
 			return {
 				field,
 				type:
 					typeof type === "function" ? "custom" : (type as FieldComparisonKind),
 				threshold,
+				rule: described.rule,
+				method: described.method,
 				passed,
 				missing: missingGoldenIds.length,
 				applicable,
@@ -1125,6 +1235,44 @@ async function deriveRunGoldenLive(
 			};
 		},
 	);
+
+	// Confusion matrices for every non-identity `exact` field in compareRules
+	// whose paired rows span 2..20 distinct non-null labels.
+	const confusionMatrices: RunGoldenConfusionMatrixDto[] = [];
+	for (const fieldEntry of derived?.fields ?? []) {
+		if (fieldEntry.type !== "exact") continue;
+		if (
+			typeof spec.identity === "string" &&
+			fieldEntry.field === spec.identity
+		) {
+			continue;
+		}
+		const pairs: Array<[string, string]> = [];
+		const labelSet = new Set<string>();
+		for (const row of goldenRows) {
+			if (!row.candidate) continue;
+			const gVal = readDerivedFieldValue(fieldEntry, row.goldenItem);
+			const cVal = readDerivedFieldValue(fieldEntry, row.candidate);
+			if (gVal === null || cVal === null) continue;
+			labelSet.add(gVal);
+			labelSet.add(cVal);
+			pairs.push([gVal, cVal]);
+		}
+		if (labelSet.size < 2 || labelSet.size > 20) continue;
+		const labels = [...labelSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+		const labelIndex = new Map(labels.map((label, idx) => [label, idx]));
+		const matrix = Array.from({ length: labels.length }, () =>
+			new Array<number>(labels.length).fill(0),
+		);
+		for (const [gVal, cVal] of pairs) {
+			const gIdx = labelIndex.get(gVal);
+			const cIdx = labelIndex.get(cVal);
+			if (gIdx !== undefined && cIdx !== undefined) {
+				matrix[gIdx][cIdx] = (matrix[gIdx]?.[cIdx] ?? 0) + 1;
+			}
+		}
+		confusionMatrices.push({ field: fieldEntry.field, labels, matrix });
+	}
 
 	const runOnly: RunGoldenRunOnlyDto[] = runOnlyClusters.map(
 		(cluster, index) => ({
@@ -1145,76 +1293,43 @@ async function deriveRunGoldenLive(
 	});
 
 	const matched = rows.filter((row) => row.matched).length;
+	const runOnlyCount = runOnly.length;
+	const runOnlyLinked = runOnly.filter(
+		(cluster) => cluster.nearestOf.length > 0,
+	).length;
+	const unlinkedRunOnly = Math.max(0, runOnlyCount - runOnlyLinked);
+	const precision =
+		matched + runOnlyCount > 0 ? matched / (matched + runOnlyCount) : null;
+	const recall = rows.length > 0 ? matched / rows.length : null;
+	const f1 =
+		precision !== null && recall !== null
+			? precision + recall > 0
+				? (2 * precision * recall) / (precision + recall)
+				: 0
+			: null;
 	return {
 		status: "ok",
 		comparison: {
 			runId,
 			probeId: input.probeId,
 			goldenTarget,
-			embeddingModel: needsEmbedder ? modelOf(embedder) : null,
+			embeddingModel,
 			totals: {
 				golden: rows.length,
 				matched,
 				missing: rows.length - matched,
 				runItems: runItems.length,
-				runOnlyClusters: runOnly.length,
-				runOnlyLinked: runOnly.filter((cluster) => cluster.nearestOf.length > 0)
-					.length,
+				runOnlyClusters: runOnlyCount,
+				runOnlyLinked,
+				precision,
+				f1,
+				unlinkedRunOnly,
 			},
 			fields,
+			confusionMatrices,
 			rows,
 			runOnly,
 			partition,
 		},
 	};
-}
-
-/** Canonicalize exact-weight ties deterministically in favor of earlier
- *  golden/run indices without changing the optimal total bipartite weight. */
-function canonicalizeBipartiteTies(
-	weights: readonly (readonly number[])[],
-	matchedRunByGolden: number[],
-): void {
-	const runCount = weights[0]?.length ?? 0;
-	const matchedGoldenByRun = new Array<number>(runCount).fill(-1);
-	for (let gi = 0; gi < matchedRunByGolden.length; gi += 1) {
-		const ri = matchedRunByGolden[gi] ?? -1;
-		if (ri >= 0) matchedGoldenByRun[ri] = gi;
-	}
-	let changed = true;
-	while (changed) {
-		changed = false;
-		for (let g0 = 0; g0 < matchedRunByGolden.length; g0 += 1) {
-			if ((matchedRunByGolden[g0] ?? -1) >= 0) continue;
-			for (let ri = 0; ri < runCount; ri += 1) {
-				const g1 = matchedGoldenByRun[ri] ?? -1;
-				if (g1 <= g0) continue;
-				const w0 = weights[g0]?.[ri] ?? 0;
-				const w1 = weights[g1]?.[ri] ?? 0;
-				if (w0 > 0 && w0 === w1) {
-					matchedRunByGolden[g0] = ri;
-					matchedRunByGolden[g1] = -1;
-					matchedGoldenByRun[ri] = g0;
-					changed = true;
-					break;
-				}
-			}
-		}
-		for (let gi = 0; gi < matchedRunByGolden.length; gi += 1) {
-			const r1 = matchedRunByGolden[gi] ?? -1;
-			if (r1 < 0) continue;
-			for (let r0 = 0; r0 < r1; r0 += 1) {
-				if ((matchedGoldenByRun[r0] ?? -1) >= 0) continue;
-				const w0 = weights[gi]?.[r0] ?? 0;
-				const w1 = weights[gi]?.[r1] ?? 0;
-				if (w0 > 0 && w0 === w1) {
-					matchedRunByGolden[gi] = r0;
-					matchedGoldenByRun[r1] = -1;
-					matchedGoldenByRun[r0] = gi;
-					changed = true;
-					break;
-				}
-			}
-		}
-	}
 }

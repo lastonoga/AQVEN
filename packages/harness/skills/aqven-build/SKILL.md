@@ -40,7 +40,9 @@ Know the exact invariant each primitive enforces — do not confuse or duplicate
 | `allowedField("itemId")` | **Subset (`output IDs ⊆ input IDs`)**: zero hallucinated/invented IDs. Already returns a `z.ZodString` (do **not** append `.pipe(z.string())`). | Paired with `allowedSets: { itemId: (input) => input.items.map((x) => x.id) }` on `defineInference`. |
 | `withCompleteness(schema, { universe, refs })` | **Exact 1-to-1 cover (`output IDs = input IDs`)**: zero silent drops AND zero duplicates. | Wrap `defineInference({ output: withCompleteness(...) })` whenever every input item must be answered once. |
 | `nonBlankString` | Rejects empty or whitespace-only strings. | Summaries, rationales, extracted labels. |
-| `validate: ({ output, input }) => issues` | Cross-field deterministic business invariants triggering bounded auto-repair on failure. | Checking non-overlapping spans, valid parent-child references, or evidence conservation. |
+| `mediaPath(mime, opts?)` / `mediaUrl(mime, opts?)` / `mediaBase64(mime, opts?)` | Attaches `x-content` multimodal metadata (`image/*`, `video/*`, `audio/*`, `application/pdf`; `timeRange?: true` for `#t=start,end` / `#page=N`). `mediaBase64` automatically offloads payloads to `.aqven/blobs` on journal write! | Dataset/input media fields; omit `description` on fields passed to `renderSchemaFormat` when preserving existing prompt text. |
+| `contentText(kind, opts?)` / `withContent(schema, meta)` | Marks `"markdown" | "code" | "plain"` strings (`language?`, `allowEmpty?`) or attaches `WithContentMeta` to existing `allowedField` / `z.object` schemas. | Rich Studio rendering; provider-strict JSON Schema sanitization strips `x-*` / unsupported keywords automatically before LLM calls. |
+| `validate: ({ output, input }) => issues` | Cross-field deterministic business invariants triggering bounded auto-repair on failure. | Checking non-overlapping spans, `validateMergeGraph(output.decisions, spec)`, or evidence conservation. |
 
 > **State-space caution:** Huge arrays × huge enums (`maxItems: 100` × 60 enum values) can exceed provider grammar limits (`OUTPUT_SCHEMA_REJECTED`). Keep enums sized to the real downstream decision (~5–15 values) or batch large `input_scaling` corpora via `andForEach`.
 
@@ -64,16 +66,24 @@ Offer complex shapes as **options backed by an experiment** (and compare multi-c
 |---|---|---|---|
 | **L1 (Default)** | `chain.andAgent({ id, inference, input?, map? })` | Baseline for ~80% of tasks. Always build and measure L1 first. | Use `andAgent` (there is no `andInference`). Keep deterministic mapping inside `map`. |
 | **L2 (Scale)** | `chain.andForEach({ id, items, concurrency?, step, map })` | Output scales with input (`input_scaling`) and long batches suffer context rot, drop tail items, or hit `max_tokens`. | Batch size bounds: **`b ≈ 4–16`** for simple extraction/triage, **`b < 8`** for reasoning-heavy items. Reconcile cross-batch duplicates at L3 if needed. |
-| **L3 (Reconcile)** | `chain.andMerge({ items?, fields \| strategy, clustering?, output? })` | Parallel batches (L2) or divergent writers (L4) produce duplicate/overlapping semantic entities. | Use `@aqven/matching` factories (`features` with `identifierStemExtractor -> embeddingMatcher` + `identifiersExtractor -> exactSetMatcher` AND-veto). Never deduplicate LLM concepts by naive string equality! |
+| **L3 (Reconcile)** | `chain.andMerge({ items?, fields \| strategy, clustering?, output? })` | Parallel batches (L2) or divergent writers (L4) produce duplicate/overlapping semantic entities. | Use `@aqven/matching` (`identifierSafeEmbeddingMatcher`, `aliasField`) and `@aqven/patterns` graph/shard helpers (`packMergeShards`, `validateMergeGraph`, `resolveMergeGraph`, `selectCrossShardGroups`). Never deduplicate LLM concepts by naive string equality! |
 | **L4a (Verify)** | `chain.andCriticLoop({ writer, critic, shouldStop, finalize, ... })` | Rubric violations persist after tightening `promptedEnum` & `validate()`, **AND** an external signal or asymmetric critic exists. | **Intrinsic self-critique (same model + same context, no external check) degrades accuracy (ICLR 2024)!** Use **2 roles ONLY (`writer` + `critic`)**, localize errors by item/span, and cap at **`2–3` iterations** (>80% of gain occurs in rounds 1–2; stop on repeat-critique stagnation). |
 | **L4b (Recall)** | `chain.andDivergent({ writers, ... })` -> `andMerge` | Single model family consistently misses hard recall items or exhibits high variance. | Diversity rank: **different model families / distinct prompt angles `>>` temperature alone**. Reduces *variance*, never systematic prompt *bias*; keep `N = 2–5` writers. |
 
 ---
 
-## Multimodal Inputs & Custom Matchers
+## Multimodal Inputs, L3 Reconciliation & Custom Matchers
 
-- **Images, PDFs, Audio:** Pass attachments via `defineInference({ ..., messages: (input, renderedPrompt) => [...] })` using standard AI SDK `ModelMessage[]` content parts. Ensure prompt wording matches the exact number of attached files.
-- **Custom Matchers (`@aqven/matching`):** Any domain/modality comparison (e.g. CLIP image embeddings, perceptual hashes, normalized unit extractors) plugs into both `andMerge` and `probe.stability.fields` via typed matcher/extractor factories (`by(extractor, matcher)` / `features({ ... })`). Deferred `embeddingMatcher()` automatically binds `resources.embedder` from `aqven.config.ts`.
+- **Multimodal Messages & Media Schemas (`@aqven/patterns`):**
+  - Annotate media fields in `schema.ts` with `mediaPath`, `mediaUrl`, `mediaBase64` (auto-offloaded to `.aqven/blobs`), `contentText`, or `withContent` — AQVEN sanitizes `x-content` / non-portable JSON Schema keys automatically for strict provider grammars.
+  - Assemble attachments in `messages.ts` / `defineInference({ messages })` via `buildInterleavedMediaMessages(renderedPrompt, items, { label?, data | src, mediaType, filename?, epilogue? } | { toParts, epilogue? })`, which interleaves per-item text headers with `ImagePart` (`image/*`) or `FilePart` (PDF, audio, video). Ensure prompt wording matches the exact number of attached items.
+- **L3 Graph, Shard & Schedule Primitives (`@aqven/patterns`):**
+  - **Directed `keep | merge | drop` graphs:** Validate in `defineInference({ validate })` with `validateMergeGraph(decisions, spec)` (catches cycles, self-merges, missing universe IDs, and merges into `drop`ped nodes for auto-repair), then materialize roots/members deterministically with `resolveMergeGraph(decisions, spec)`.
+  - **Bounded merge sharding:** `packMergeShards(mergeResult, items, { idOf, maxShardSize, sortKey? })` packs connected components via First-Fit with an exact-cover assertion; `selectCrossShardGroups(mergeResult, { shardOf, idOf? })` isolates clusters spanning `>= 2` shards.
+  - **Deterministic aggregation & `HH:mm` schedules:** `uniqueByKey(lists, keyOf)` (collision-free `stableStringify` dedup), `pickMostFrequent(candidates)` (frequency/weight winner with deterministic tie-breaking), and `parseHhMmToMinute` / `formatMinuteToHhMm` / `validateScheduleSlots(slots)` (`00:00..23:59` + `start < end`).
+- **Matchers & Alias Rules (`@aqven/matching`):**
+  - Use `identifierSafeEmbeddingMatcher({ threshold: 0.85, numbersOnly?, nullish? })` whenever labels may carry numbers, codes, or Roman numerals, and `aliasField({ primary, aliases, matcher?, nullish? })` to compare `[primary, ...aliases]` via best-pair (`mode: "any"`).
+  - Any custom domain/modality comparison (CLIP image embeddings, perceptual hashes, unit normalizers) plugs into both `andMerge` and `probe.stability.fields` via `by(extractor, matcher)` / `features({ ... })`. Deferred `embeddingMatcher()` binds `resources.embedder` from `aqven.config.ts`.
 
 ## Chaining Proven Steps into Production
 

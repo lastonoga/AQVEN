@@ -27,18 +27,32 @@ Assume zero prior context: this skill explains **what every AQVEN metric means, 
 
 | Coverage Type | Formula / Source | Target & How to Interpret |
 |---|---|---|
-| **1. Execution Coverage** (`coverage()`) | `succeeded / total` batch items (`status === "ok"`). Fails loudly if `total === 0` (`"no items collected"`). | **Target: `100%`** (`errorRate = 0`). If `< 100%`, inspect `details.failedItems` (`{ itemKey, error }`) — this is an infra, schema-exhaustion, or wiring failure. |
-| **2. ID Conservation / Exact Cover** (`exactCoverCheck`, `withCompleteness`) | Strict 1-to-1 bijection between `universe` IDs and output `refs` (`missing = 0`, `extra/unknown = 0`, `duplicates = 0`). | **Target: `100%` (`0` violations).** Mandatory whenever every input record/candidate must be classified, kept/dropped, or merged into exactly one output cluster (`originalIdCoverage = 100%`, `lostOriginalIdRate = 0`, `duplicateMergedIdRate = 0`). |
-| **3. Keyed Subset Coverage** (`coverage({ expect, cover })`) | Every key in `expect(ctx)` appears at least once in `cover(item)` (`details.uncovered = []`). | **Target: `100%` of expected keys**, when duplicates are allowed (unlike `exactCoverCheck`). |
-| **4. Source Citation Rate** (`cited / input`) | Unique input `sourceId`s referenced in output evidence / total inputs. | **NOT a 100% target!** Many real inputs contain zero target entities. Forcing `cited/input -> 100%` causes hallucinations. Only verify uncited inputs were *processed* (`attempt.prompt`), not silently dropped. |
+| **1. Execution Coverage** (`check.coverage()`) | `succeeded / total` batch items (`status === "ok"`). Fails loudly if `total === 0` (`"no items collected"`). | **Target: `100%`** (`errorRate = 0`). If `< 100%`, inspect `details.failedItems` (`{ itemKey, error }`) — this is an infra, schema-exhaustion, or wiring failure. |
+| **2. ID Conservation / Set Cover** (`check.setCover`, `withCompleteness`) | Set relation between `expected` IDs and `observed` IDs (`mode: "bijection"` asserts `missing = 0`, `unknown = 0`, `duplicates = 0`). | **Target: `100%` (`0` violations).** Mandatory whenever every input record/candidate must be classified, kept/dropped, or merged into output clusters (`originalIdCoverage = 100%`, `lostOriginalIdRate = 0`, `duplicateMergedIdRate = 0`). |
+| **3. Keyed Subset Coverage** (`check.coverage({ expect, cover })` or `check.setCover` `superset`) | Every key in `expect(ctx)` appears at least once in `cover(item)` (`details.uncovered = []`). | **Target: `100%` of expected keys**, when duplicates are allowed (unlike `mode: "bijection"`). |
+| **4. Source Citation Rate** (`cited / input`) | Unique input item/record IDs referenced in output / total inputs. | **NOT a 100% target!** Many real inputs contain zero target entities. Forcing `cited/input -> 100%` causes hallucinations. Only verify uncited inputs were *processed* (`attempt.prompt`), not silently dropped. |
 
 ### Built-In `@aqven/runtime` Evaluate Helpers (`probe.ts`)
-- `coverage()` / `coverage({ expect, cover })` — batch or keyed coverage check.
-- `exactCoverCheck({ name, universe, refs })` — 1-to-1 ID conservation check.
-- `resultsCarryInputId({ field })` — verifies every `ok` output preserves its input ID.
-- `noFailedAttempts()` — opt-in strict check failing if any journaled LLM attempt ended in `"error"`.
-- `errorRate()` — metric returning `{ value: failed / total, total, failed }`.
-- Custom checks/metrics: always mark **one** headline business metric with `primary: true`, and verify every new check **can fail** on a broken fixture before trusting green.
+
+Import `{ check, metric }` from `@aqven/runtime` rather than hand-rolling `pass()`/`fail()` loops:
+
+- **Relational `check.*` algebra:**
+  - `check.coverage()` / `check.coverage({ expect, cover })` — batch execution or keyed coverage check.
+  - `check.everyItem({ name, items, key, where, onEmpty? })` — per-item tuple predicate (`where(item, ctx)` returns `boolean` or `{ ok, reason?, details? }`).
+  - `check.cardinality({ name, items, of?, key?, min?, max?, onEmpty? })` — collection or per-item child count bounds (`[min, max]`).
+  - `check.uniqueBy({ name, items, key | keys, itemId?, nullish? })` — scalar, composite, or fan-out (`keys`) cross-item disjointness.
+  - `check.foreignKey({ name, from, fromId?, ref | refs, to, toKey, consistent?, nullish? })` — referential integrity (`from -> to`) plus optional equi-join `consistent(child, parent, ctx)` predicate.
+  - `check.functionalDependency({ name, items, determinant, dependent, itemId?, nullish? })` — Codd FD (`determinant(a) = determinant(b) => dependent(a) = dependent(b)`).
+  - `check.setCover({ name, mode, observed, expected, onEmptyExpected? })` — universal set relation (`"bijection" | "setEqual" | "subset" | "superset" | "disjoint"`).
+  - `check.attempts({ name?, maxFailed?, maxRunaway?, maxRetries? })` — journaled attempt invariant (defaults to `maxFailed: 0`; add `maxRunaway: 0` to fail on `finish_reason === "length"`).
+- **Typed `metric.*` algebra:**
+  - `metric.errorRate()` — `{ value: failed / total, total, failed }`.
+  - `metric.scalar({ name, primary?, unit?, polarity?, target?, value | (items, of?, reduce) })` — direct numeric value or collection reduction (`"count" | "sum" | "mean" | "min" | "max"`).
+  - `metric.ratio({ name, primary?, (numerator, denominator) | (over, where) })` — `{ value: denominator === 0 ? null : numerator / denominator, numerator, denominator }`.
+  - `metric.distribution({ name, primary?, items, by, domain? })` — `{ total, counts }`, preserving `0`-count categories when `domain` (e.g. `myEnum.values`) is supplied.
+  - `metric.funnel({ name, primary?, stages: [{ stage, value }] })` — ordered stage counts `{ stages }`.
+  - `metric.stats({ name, primary?, values, bins? })` — `{ count, sum, mean, min, p50, p95, max, bins? }`.
+- Always mark **one** headline business metric with `primary: true`, and verify every new check **can fail** on a broken fixture before trusting green.
 
 ---
 
@@ -46,23 +60,23 @@ Assume zero prior context: this skill explains **what every AQVEN metric means, 
 
 Persisted in `stability_reports` (`scope: "run_golden"`). Read via CLI `aqven run <runId> --golden --json` (recompute if stale: `--golden --recompute`) or `aqven_run_get`:
 
-### `comparison.totals` — Precision, Recall & Near-Miss Diagnosis
-- `golden`: reference item count.
-- `runItems`: candidate items extracted by `probe.stability.items(result)`.
-- `matched`: 1-to-1 bipartite matches where **every** declared field passed its threshold.
-  - **Recall** $= \text{matched} / \text{golden}$.
-- `missing`: unmatched Golden items (`golden - matched`).
-- `runOnlyClusters`: unmatched extra items produced by the run.
-  - **Precision** $\approx \text{matched} / (\text{matched} + \text{runOnlyClusters})$.
-- **`runOnlyLinked` (Critical Diagnostic!):** how many `runOnly` items are the `nearestOf` a `missing` Golden item!
+### `comparison.totals` & `confusionMatrices` — Precision, Recall & Near-Miss Diagnosis
+- `golden`: reference item count; `runItems`: candidate items extracted by `probe.stability.items(result)`.
+- `matched`: 1-to-1 bipartite matches where **every** declared field passed its threshold (**Recall** $= \text{matched} / \text{golden}$).
+- `missing`: unmatched Golden items (`golden - matched`); `runOnlyClusters`: unmatched extra items produced by the run.
+- `precision` ($\text{matched} / (\text{matched} + \text{runOnlyClusters})$) and `f1` (harmonic mean of precision & recall): computed automatically on `totals`.
+- **`runOnlyLinked` vs `unlinkedRunOnly` (Critical Near-Miss vs Hallucination Split!):**
+  - `runOnlyLinked`: `runOnly` items that are the `nearestOf` a `missing` Golden item (near-misses!).
+  - `unlinkedRunOnly` (`runOnlyClusters - runOnlyLinked`): extra items unattached to any `missing` Golden item (pure false positives, hallucinations, or duplicate splits).
+- **`confusionMatrices[]` (`{ field, labels, matrix }`):** generated automatically over matched pairs for every non-identity categorical `exact` field — inspect directly to spot systematic class-pair swaps.
 
-**How to interpret `missing` + `runOnly` together:**
-1. **`missing > 0` AND `runOnlyLinked` is high:** Open `runOnly[].nearestOf[].failedFields` and `rows[].fieldScores`! The model **found the entity**, it was *not* missed — either one field failed (e.g. wrong category/number, over-specific rename) or `stability.fields` matcher is too strict (`exactMatcher` where `features` stem+embedding is needed).
+**How to interpret `missing` + `runOnlyLinked` + `unlinkedRunOnly` together:**
+1. **`missing > 0` AND `runOnlyLinked` is high:** Open `runOnly[].nearestOf[].failedFields` and `rows[].fieldScores`! The model **found the entity**, it was *not* missed — either one field failed (e.g. wrong category/number, over-specific rename) or `stability.fields` matcher is too strict (`exactMatcher` where `identifierSafeEmbeddingMatcher` is needed).
 2. **`missing > 0` AND `nearestScore` is low/`null`:** True **recall miss** (or `wrongDrop` in a clean/dedup stage).
-3. **`missing === 0` AND `runOnlyClusters > 0`:** Pure **false-positive / hallucination / duplicate split** (`duplicateZoneRate` or `nonConcreteRate`). Audit whether any `runOnly` item is actually right in the source text -> if so, propose `golden fork` to the owner!
+3. **`unlinkedRunOnly > 0` (especially when `missing === 0`):** Pure **false-positive / hallucination / duplicate split** (`duplicateEntityRate` or `nonConcreteRate`). Audit whether any `runOnly` item is actually right in the source text -> if so, propose `golden fork` to the owner!
 
 ### `comparison.partition` (When Grouping / Clustering Entities)
-When `probe.stability.partition: { of, clusterBy }` is declared:
+When `probe.stability.partition: { clusterBy, of?, discriminatorField? }` is declared (omit `of` for homogeneous item sets; set `of` + optional `discriminatorField` when filtering mixed item kinds):
 - `ari` (**Adjusted Rand Index** $\in [-1, 1]$): label-invariant clustering agreement (`1.0` = identical grouping even if group names changed; `0.0` = random; `< 0` = worse than random).
 - `f1`: pairwise co-membership F1 (*do items that belong together stay together?*).
 - `moved[]`: matched entities placed in the wrong group (`runCluster` vs `goldenCluster`) — your exact list of mis-grouped items!
@@ -72,7 +86,7 @@ When `probe.stability.partition: { of, clusterBy }` is declared:
 
 ## 3. Reading Repeatability / Stability Matrices (`aqven_matrix_get` / `stabilize`)
 
-Launched via `aqven stabilize <probeId> --dataset <path> -n 10` (**only after owner approves smoke!**). Read via MCP `aqven_matrix_get({ matrixId, include: ["infra", "report", "items"] })` or CLI.
+Launched via `aqven stabilize <probeId> --dataset <path> -n 10` (**only after owner approves smoke!**). Read via MCP `aqven_matrix_get({ matrixId, selectors: ["infra", "report", "items"], limit?, offset? })` (or stream large slices via `aqven_matrix_content`) or CLI.
 
 Always read the **3 layers in order**:
 
@@ -91,18 +105,17 @@ Always read the **3 layers in order**:
   - `present = 1..2 / 10`: sporadic hallucination or rare duplicate split -> tighten negative criteria or merge rule.
   - `present = 4..6 / 10`: genuine boundary ambiguity -> add 1 explicit rule to `promptedEnum` / `prompt.ts` (or move to Golden edge cases).
   - `present = 8..9 / 10`: occasional recall drop (check batch length / tail attention or `llm_retry`).
+- **`intraRunSplits[]` (`{ entityId, text, runsWithDuplicates, totalRuns, examples }`):** detects when a **single run** emits 2+ items collapsing into the same aligned entity cluster (duplicate entity splits hidden inside one run even if `pass^m` looks high!).
 
 ### Layer 3: Where Does Instability Live? (`fieldStability` & `meanPairwiseSimilarity`)
 - `meanPairwiseSimilarity` $\in [0, 1]$: U-statistic mean similarity across all $\binom{m}{2}$ run pairs.
 - **`fieldStability[]` (`{ field, type, mean, majorityAgreement?, goldenPassRate? }`):** isolates *which field* flips!
   - Example: `category.mean = 0.99`, `label.mean = 0.54` -> classification is rock-solid; only wording varies!
-- **Preventing Embedding Numeric Blindness in `stability.fields` & `andMerge`:**
-  - Raw embeddings score `"Building 1"` vs `"Building 2"` at `0.97` cosine! Whenever labels contain numbers, codes, or Roman numerals, use composite `features` (AND-veto gate):
+- **Preventing Embedding Numeric Blindness & Alias Misses (`@aqven/matching`):**
+  - Raw embeddings score `"Building 1"` vs `"Building 2"` at `0.97` cosine! Use `identifierSafeEmbeddingMatcher({ threshold: 0.85 })` (composite `identifierStemExtractor -> embeddingMatcher` + `identifiersExtractor -> exactSetMatcher` AND-veto) and `aliasField({ primary, aliases, matcher?, nullish? })` for `[primary, ...aliases]` best-pair matching:
     ```ts
-    label: features({
-      stem: by(identifierStemExtractor(), embeddingMatcher({ threshold: 0.85 })),
-      ids:  by(identifiersExtractor(), exactSetMatcher()), // veto if numbers/letters differ!
-    })
+    label: identifierSafeEmbeddingMatcher({ threshold: 0.85 }),
+    entityName: aliasField({ primary: (x) => x.name, aliases: (x) => x.aliases, nullish: "skip" }),
     ```
 
 ---

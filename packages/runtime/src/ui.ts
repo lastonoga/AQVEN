@@ -17,9 +17,12 @@ import { fileURLToPath } from "node:url";
 import { contentHash } from "@aqven/core";
 import {
 	ATTEMPT_STATUSES,
+	type AttemptStatus,
 	CHECK_STATUSES,
+	type CheckStatus,
 	GOLDEN_SET_STATUSES,
 	type GoldenSetStatus,
+	type IssueKind,
 	NOTE_KINDS,
 	PARTITION_ERROR_CODES,
 	PARTITION_REPORT_STATUSES,
@@ -29,13 +32,16 @@ import {
 	type RunStatus,
 	STABILITY_REPORT_STATES,
 	STEP_STATUSES,
+	type StepStatus,
 	VERDICTS,
 	type Verdict,
 	createPlatformDb,
 	isOneOf,
 } from "@aqven/db";
+import type { MetricContract } from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import type { Context, Next } from "hono";
+import { deriveHeadline, parseContractMetrics } from "./api/journal";
 import { type AqvenConfig, loadAqvenConfig, projectEmbedderOf } from "./config";
 import {
 	type LifecycleContext,
@@ -91,7 +97,7 @@ interface Prefs {
 
 const DEFAULT_PREFS: Prefs = { view: "compact", json: "raw" };
 
-/** Query-параметры переопределяют cookie, cookie — дефолт. */
+/** Query parameters override cookies; cookies override defaults. */
 function readPrefs(c: {
 	req: {
 		query: (key: string) => string | undefined;
@@ -146,7 +152,7 @@ function tryParse(text: unknown): unknown {
 	}
 }
 
-// ---------- cost (provider-reported, OpenRouter raw.cost в usage) ----------
+// ---------- cost (provider-reported, OpenRouter raw.cost in usage) ----------
 
 interface CostBreakdown {
 	total: number;
@@ -154,7 +160,7 @@ interface CostBreakdown {
 	completion: number;
 }
 
-/** Стоимость вызова из journaled usage (провайдерская, не расчётная). */
+/** Call cost from journaled usage (provider-reported, not estimated). */
 function costOfUsage(usageJson: unknown): CostBreakdown | undefined {
 	const usage = tryParse(usageJson) as
 		| {
@@ -221,7 +227,7 @@ function parseUiDate(value: unknown): Date | undefined {
 	return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
-/** Даты журнала хранятся в UTC; компактный формат для списков и метаданных. */
+/** Journal dates are stored in UTC; compact format for lists and metadata. */
 function fmtDateTime(value: unknown): string {
 	const date = parseUiDate(value);
 	return date ? UI_DATE_TIME.format(date) : String(value ?? "—");
@@ -264,32 +270,37 @@ const SUCCESSFUL_RUN_STATUS_SQL = RUN_STATUSES.filter(
 	.map((status) => `'${status}'`)
 	.join(",");
 
+const STEP_STATUS_TONES: Record<StepStatus, UiBadgeTone> = {
+	running: "info",
+	success: "success",
+	error: "error",
+	skipped: "neutral",
+};
+const ATTEMPT_STATUS_TONES: Record<AttemptStatus, UiBadgeTone> = {
+	running: "info",
+	ok: "success",
+	retried: "warning",
+	error: "error",
+};
+const CHECK_STATUS_TONES: Record<CheckStatus, UiBadgeTone> = {
+	passed: "success",
+	failed: "error",
+	skipped: "neutral",
+};
+
 function badgeToneClass(tone: UiBadgeTone): string {
 	return `du-badge-${tone}`;
 }
 
 function badgeTone(status: string): UiBadgeTone {
-	const domainTone = isOneOf(VERDICTS, status)
-		? VERDICT_TONES[status]
-		: isOneOf(GOLDEN_SET_STATUSES, status)
-			? GOLDEN_SET_TONES[status]
-			: isOneOf(RUN_STATUSES, status)
-				? RUN_STATUS_PRESENTATION[status].tone
-				: undefined;
-	const legacyTone = {
-		success: "success",
-		passed: "success",
-		ok: "success",
-		retried: "warning",
-		skipped: "neutral",
-		partial: "warning",
-		failed: "error",
-		review: "warning",
-		info: "info",
-		muted: "neutral",
-		warn: "warning",
-	}[status] as UiBadgeTone | undefined;
-	return domainTone ?? legacyTone ?? "neutral";
+	if (isOneOf(VERDICTS, status)) return VERDICT_TONES[status];
+	if (isOneOf(GOLDEN_SET_STATUSES, status)) return GOLDEN_SET_TONES[status];
+	if (isOneOf(RUN_STATUSES, status))
+		return RUN_STATUS_PRESENTATION[status].tone;
+	if (isOneOf(STEP_STATUSES, status)) return STEP_STATUS_TONES[status];
+	if (isOneOf(ATTEMPT_STATUSES, status)) return ATTEMPT_STATUS_TONES[status];
+	if (isOneOf(CHECK_STATUSES, status)) return CHECK_STATUS_TONES[status];
+	return "neutral";
 }
 
 function domainBadgeTone(
@@ -299,19 +310,19 @@ function domainBadgeTone(
 	return isOneOf(domain, status) ? badgeTone(status) : "neutral";
 }
 
-/** daisyUI badge: enum-домены и тона приходят из @aqven/db. */
+/** daisyUI badge: enum domains and tones come from @aqven/db. */
 function badge(status: string): string {
 	return `<span class="du-badge du-badge-sm ${badgeToneClass(badgeTone(status))}">${esc(status)}</span>`;
 }
 
-/** Чип направления потока (input синий, output зелёный). */
+/** Flow direction chip (input blue, output green). */
 function ioChip(kind: "input" | "output"): string {
 	return `<span class="io-label io-${kind === "input" ? "in" : "out"}">${kind}</span>`;
 }
 
 /**
- * detailsBlock → daisyUI collapse (нативные details/summary).
- * summary — HTML (чипы, бейджи), content — произвольный HTML.
+ * detailsBlock -> daisyUI collapse (native details/summary).
+ * summary is HTML (chips, badges); content is arbitrary HTML.
  */
 function detailsBlock(summary: string, content: string, open = false): string {
 	return `<details class="du-collapse du-collapse-arrow aq-details"${open ? " open" : ""}><summary class="du-collapse-title">${summary}</summary><div class="du-collapse-content">${content}</div></details>`;
@@ -326,9 +337,9 @@ function pre(value: unknown, maxLength = 200_000): string {
 }
 
 /**
- * JSON-блок с клиентским переключателем raw/tree. Данные — сырой текст,
- * рендер строится лениво на клиенте; слой отделён от данных, чтобы позже
- * сюда встали шаблонные рендеры (медиа и т.д.).
+ * JSON block with client-side raw/tree toggle. Data is raw text; the tree
+ * view is built lazily on the client, decoupled from data so template
+ * renderers (media, etc.) can plug in later.
  */
 function jsonBlock(
 	value: unknown,
@@ -414,10 +425,10 @@ ${prefDropdown("JSON", [
 ${
 	live
 		? `<script>
-// Live reload БЕЗ перезагрузки страницы (замена meta refresh, 2026-11-20):
-// fetch текущего URL раз в 3с и точечная замена #main — скролл, фокус и
-// drawer не затрагиваются. Пропускаем цикл, когда открыт drawer или фокус в
-// поле ввода (пользователь читает/печатает).
+// Live reload WITHOUT full page refresh (replaces meta refresh, 2026-11-20):
+// fetch the current URL every 3s and swap #main in place — scroll, focus, and
+// drawer state remain untouched. Skip ticks while the drawer is open or an
+// input control is focused.
 (() => {
   const main = document.getElementById("main");
   if (!main) return;
@@ -451,7 +462,7 @@ body { margin: 0; padding: 24px; background: #0f1115; color: #d7dae0;
   font: 13px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
 a { color: #7aa2f7; text-decoration: none; transition: color .15s; }
 a:hover { text-decoration: underline; }
-/* a11y: видимый фокус для клавиатурной навигации */
+/* a11y: visible focus ring for keyboard navigation */
 a:focus-visible, button:focus-visible, summary:focus-visible,
 input:focus-visible, select:focus-visible {
   outline: 2px solid #2c62c4; outline-offset: 1px; border-radius: 4px; }
@@ -464,12 +475,12 @@ th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #23262e;
   vertical-align: top; }
 th { color: #9aa0ac; font-weight: 500; font-size: 12px; }
 tr:hover td { background: #15181f; }
-/* mono — голос данных; inline на 0.93em, чтобы читаться в общем ритме sans */
+/* mono — data voice; inline at 0.93em to blend with surrounding sans rhythm */
 .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 0.93em; letter-spacing: -0.01em; }
-/* плавный скролл к якорям шагов */
+/* smooth scroll to step anchors */
 html { scroll-behavior: smooth; }
-/* skip-link для клавиатурных пользователей */
+/* skip-link for keyboard users */
 .skip-link { position: absolute; left: -9999px; top: 0; z-index: 30;
   background: #2c62c4; color: #fff; padding: 8px 16px; border-radius: 0 0 8px 0; }
 .skip-link:focus { left: 0; }
@@ -482,7 +493,7 @@ pre { margin: 8px 0; padding: 10px 12px; background: #15181f;
   font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap;
   word-break: break-word; max-height: 480px; overflow-y: auto; }
 pre .size { color: #6b7280; margin-top: 6px; font-style: italic; }
-/* daisyUI collapse, подкрученный под нашу плотность */
+/* daisyUI collapse tuned for compact density */
 .aq-details { background: transparent; }
 .aq-details > .du-collapse-title { padding: 3px 6px; min-height: 0;
   font-size: inherit; font-weight: 500; color: #7aa2f7; }
@@ -521,7 +532,7 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
 .cols > tbody > tr > th:first-child, .cols > tbody > tr > td:first-child {
   position: sticky; left: 0; background: #0f1115; z-index: 1; }
 .cols-wrap { overflow-x: auto; border: 1px solid #23262e; border-radius: 10px; }
-/* группа шагов workflow в матрице итераций — выделена цветом */
+/* workflow step group in the iteration matrix — color-highlighted */
 .steps-group th { background: #101a26 !important; color: #7aa2f7;
   font-size: 12px; letter-spacing: .04em; }
 .steps-group .sg-controls-cell { background: #101a26; padding: 4px 10px; }
@@ -531,26 +542,26 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
 .step-row > td { background: #0d1420; }
 .step-row .cell-io { margin-top: 6px; }
 .step-row .cell-io .kv { font-size: 11px; }
-/* единая высота области контента: внутренний скролл, колонки на одном уровне */
+/* uniform content area height: internal scroll keeps columns aligned */
 .cell-io-scroll { max-height: 480px; overflow-y: auto; }
 .step-row pre { max-height: 220px; font-size: 11px; padding: 6px 8px; }
-/* ширина колонок матрицы — единая, регулируется степпером (prefs cookie).
-   Селекторы строго по прямым детям строк: не трогают вложенные таблицы. */
+/* matrix column width — uniform, controlled by stepper (prefs cookie).
+   Direct-child selectors only so nested tables stay unaffected. */
 .cols-wrap { --colw: 200px; }
 .cell-shared { text-align: center; color: var(--muted); font-size: 0.92em; border-left: 1px dashed var(--border); border-right: 1px dashed var(--border); }
 .cols > tbody > tr > td, .cols > tbody > tr > th { width: var(--colw);
   min-width: var(--colw); max-width: var(--colw); }
 .cols > tbody > tr > th:first-child, .cols > tbody > tr > td:first-child {
   width: 150px; min-width: 150px; max-width: 150px; }
-/* input/output разграничение: цветные чипы направления потока */
+/* input/output distinction: colored flow-direction chips */
 .io-label { display: inline-block; padding: 1px 9px; border-radius: 5px;
   font-size: 10.5px; font-weight: 700; letter-spacing: .06em;
   text-transform: uppercase; margin: 6px 0 3px; }
 .io-in { background: #1c2a4a; color: #7aa2f7; }
 .io-out { background: #10331f; color: #4ade80; }
 .io-sep { border-top: 1px dashed #2a2e38; margin: 10px 0 2px; }
-/* flat JSON: вертикальный стек key → value с разделителями (для сравнения
-   глазами по колонкам матрицы: одинаковые поля на одной вертикали) */
+/* flat JSON: vertical key -> value stack with separators (aligns identical
+   fields horizontally across matrix columns for visual comparison) */
 .flat { font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .flat .fk { color: #6b7280; word-break: break-all; }
 .flat .fv { color: #e8ebf0; word-break: break-word; }
@@ -559,25 +570,25 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
 .flat-empty { color: #6b7280; }
 .cell-note { font-size: 11.5px; color: #9aa0ac; }
 /* JSON viewer component styles live in ui-src/input.css. */
-/* Глобальная навигация; drawer и page-local режимы не входят в этот слой. */
+/* Global navigation; drawer and page-local modes stay outside this layer. */
 .topbar { position: sticky; top: 0; z-index: 20; margin: -24px -24px 24px;
   background: rgba(15, 17, 21, 0.94);
   backdrop-filter: blur(8px); border-bottom: 1px solid #23262e; }
 /* Drawer shell styles live in ui-src/input.css. */
 /* PAGE-CSS: index */
-/* Плотные ряды (~36px), контент выровнен по середине */
+/* Dense rows (~36px), vertically centered content */
 .probes th, .probes td, .datasets th, .datasets td,
 .runs-table th, .runs-table td { padding: 5px 10px; vertical-align: middle; }
-/* Липкие шапки длинных таблиц: держатся под 48px топбаром */
+/* Sticky headers on long tables: pinned below the 48px topbar */
 .probes thead th, .datasets thead th {
   position: sticky; top: 48px; z-index: 5; background: #0f1115;
   box-shadow: 0 1px 0 #23262e; }
 .runs-table thead th {
   background: #0f1115; box-shadow: 0 1px 0 #23262e; }
-/* Фильтр ранов — чипы; активный фильтр — заливка акцентом */
+/* Run filters as chips; active filter uses accent fill */
 .filter-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   margin: 10px 0 12px; }
-/* Форма сравнения: лейблы над полями, контролы выровнены по низу */
+/* Compare form: labels above inputs, controls bottom-aligned */
 .compare-form.inline { align-items: flex-end; flex-wrap: wrap; gap: 12px;
   margin: 4px 0 14px; padding: 12px 14px; width: fit-content;
   border: 1px solid #23262e; border-radius: 8px; background: #12151b; }
@@ -594,7 +605,7 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
   transition: background .15s, transform .05s; }
 .compare-form button:hover { background: #3b74d6; }
 .compare-form button:active { transform: translateY(1px); }
-/* Пустые состояния с подсказкой следующего шага */
+/* Empty states with next-step hints */
 .empty-state { border: 1px dashed #2a2e38; border-radius: 8px;
   padding: 20px 16px; margin: 8px 0; color: #9aa0ac; font-size: 13px; }
 .empty-state .hint { display: block; margin-top: 4px; color: #6b7280;
@@ -604,13 +615,13 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
 .runs-table td.empty-cell .hint { display: block; margin-top: 4px;
   color: #6b7280; font-size: 12px; }
 /* PAGE-CSS: probe */
-/* подзаголовок внутри секции определения (замена inline-style h3) */
+/* Subheading inside definition section (replaces inline-style h3) */
 .subsec { font-size: 12px; font-weight: 600; color: #9aa0ac;
   margin: 14px 0 6px; letter-spacing: .03em; }
-/* уточнение рядом с заголовком секции */
+/* Qualifier beside section heading */
 .sec-sub { font-size: 12px; font-weight: 400; color: #6b7280;
   margin-left: 8px; letter-spacing: 0; }
-/* сводка пробы: плотная стат-полоса, mono-цифры tabular */
+/* Probe summary: compact stat strip with tabular mono numbers */
 .summary-strip { display: flex; flex-wrap: wrap; gap: 1px;
   background: #23262e; border: 1px solid #23262e; border-radius: 8px;
   overflow: hidden; margin: 2px 0 10px; max-width: 720px; }
@@ -622,12 +633,12 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
   font-variant-numeric: tabular-nums; }
 .summary-strip .stat .v .mono { font-size: 0.95em; }
 .summary-strip .stat .v .cell-note { font-size: 11.5px; }
-/* оформленный empty state вместо голого текста */
+/* Styled empty state instead of bare text */
 .empty-box { border: 1px dashed #2a2e38; border-radius: 8px;
   padding: 10px 14px; color: #6b7280; margin: 6px 0; max-width: 720px; }
-/* строка с действием (ссылка сравнения) */
+/* Action strip (compare link) */
 .actions-strip { margin: 6px 0 0; font-size: 13px; }
-/* карточка инференса: details на явной подложке с hairline */
+/* Inference card: details on an explicit surface with hairline border */
 .inf-card { border: 1px solid #23262e; border-radius: 8px;
   background: #12151b; padding: 2px 12px; margin: 6px 0; max-width: 960px;
   transition: border-color .18s cubic-bezier(0.32, 0.72, 0, 1); }
@@ -636,37 +647,37 @@ button { background: #2c62c4; border: 0; color: #fff; border-radius: 6px;
 .inf-card > details > summary { padding: 7px 0; }
 .inf-card > details[open] > summary { border-bottom: 1px solid #23262e;
   margin-bottom: 6px; }
-/* матрица итераций: плотнее, читаемее */
+/* Iteration matrix: denser and easier to scan */
 .cols > tbody > tr > td, .cols > tbody > tr > th { padding: 5px 10px;
   font-size: 12.5px; }
-/* шапка матрицы: визуальный ритм, липкий низ */
+/* Matrix header: visual rhythm, bottom-aligned */
 .cols > tbody > tr:first-child > th { border-bottom: 1px solid #2a2e38;
   padding-top: 8px; vertical-align: bottom; }
 .cols > tbody > tr:first-child > th .cell-note { font-size: 10.5px; }
-/* числовые ячейки матрицы: вправо, tabular */
+/* Numeric matrix cells: right-aligned, tabular */
 .cols td.cnum { text-align: right; font-variant-numeric: tabular-nums;
   white-space: nowrap; }
-/* пустые значения приглушены */
+/* Muted empty values */
 .cols td.m-empty { color: #4b5260; }
-/* изменённая ячейка: тонкий маркер вместо заливки всей ячейки */
+/* Changed cell: subtle left marker instead of full-cell fill */
 .cols td.diff-chg { background: rgba(251, 191, 36, 0.045); color: inherit;
   box-shadow: inset 3px 0 0 #a97f2f; }
-/* все айтемы stability-рана: внутренний скролл не растягивает таблицу */
+/* All items of a stability run: internal scroll prevents table stretch */
 .stability-items { max-height: 300px; overflow: auto; }
 .stability-item { padding: 1px 3px; overflow-wrap: anywhere; }
-/* метка смены статуса шага */
+/* Step status flip indicator */
 .cell-flip { color: #fbbf24; font-weight: 700; font-size: 11px;
   margin-left: 4px; cursor: help; }
-/* текущее значение степпера ширины — не ссылка */
-/* группа шагов: компактнее контролы */
+/* Current width-stepper value is non-interactive */
+/* Step group: tighter controls */
 .steps-group .sg-controls-cell { padding: 5px 10px; }
-/* таблицы вердиктов/golden/версий: временные метки mono */
+/* Verdict/golden/version tables: mono timestamps */
 .ts { font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 0.93em; color: #9aa0ac; white-space: nowrap; }
 /* PAGE-CSS: run — component styles live in ui-src/input.css. */
 /* PAGE-CSS: compare */
-/* compare: diff-вьювер класса GitHub PR — семантика цвета по левому gutter'у
-   и знаку (+/−/~), заливка едва тонированная, контент основным цветом */
+/* Compare: GitHub PR-style diff viewer — semantic color on left gutter and
+   sign (+/−/~), subtle tint fill, primary text color for content */
 .cmp-head { display: flex; align-items: center; gap: 10px;
   flex-wrap: wrap; margin: -6px 0 10px; }
 .cmp-head-sep { color: #4b5260; }
@@ -680,20 +691,20 @@ a.cmp-run:active { transform: translateY(1px); }
 .cmp-run-tag { font: 700 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace;
   letter-spacing: .05em; color: #7aa2f7; background: #1c2a4a;
   border-radius: 4px; padding: 3px 6px; }
-/* мета A/B: различие — точечная подсветка, не заливка всей строки */
+/* A/B metadata: highlight only differing cells rather than full rows */
 .cmp-meta th:first-child { width: 130px; }
 .cmp-meta td.diff-chg, .cmp-metrics td.diff-chg {
   background: rgba(251, 191, 36, .07);
   box-shadow: inset 3px 0 0 #8a6d2c; }
 .cmp-meta td.diff-chg { color: #fcd34d; }
-/* в метриках янтарным остаётся только маркер summary, JSON — основным цветом */
+/* In metrics, keep amber only on the summary marker; JSON uses primary color */
 .cmp-metrics td.diff-chg > details > summary { color: #fbbf24; }
-/* метрики: дельты моноширинные с tabular-nums */
+/* Metrics: monospace deltas with tabular-nums */
 .cmp-metrics .cmp-deltas { font-family: ui-monospace, "SF Mono", Menlo,
   monospace; font-size: 12px; font-variant-numeric: tabular-nums;
   white-space: nowrap; }
 .cmp-metrics .cmp-delta { padding: 1px 0; }
-/* diff-карточки: цветной gutter слева вместо заливки (только compare) */
+/* Diff cards: colored left gutter instead of full fill (compare only) */
 .cmp .card.cmp-diff { padding: 8px 14px 10px; border-left-width: 3px;
   color: #d7dae0; }
 .cmp .card.cmp-diff.diff-add { background: rgba(74, 222, 128, .05);
@@ -702,7 +713,7 @@ a.cmp-run:active { transform: translateY(1px); }
   border-left-color: #8a3434; }
 .cmp .card.cmp-diff.diff-chg { background: rgba(251, 191, 36, .05);
   border-left-color: #8a6d2c; }
-/* знак +/−/~ чипом; путь в цвете семантики, но без заливки */
+/* Sign +/−/~ as chip; path colored semantically without background fill */
 .cmp-diff .diff-path { display: flex; align-items: baseline; gap: 8px;
   margin-bottom: 4px; }
 .cmp-sign { flex: none; width: 18px; text-align: center; border-radius: 4px;
@@ -713,10 +724,10 @@ a.cmp-run:active { transform: translateY(1px); }
 .diff-add > .diff-path { color: #86efac; }
 .diff-del > .diff-path { color: #fca5a5; }
 .diff-chg > .diff-path { color: #fcd34d; }
-/* подписи колонок было/стало */
+/* Before/after column labels */
 .cmp-col-label { font-size: 10.5px; text-transform: uppercase;
   letter-spacing: .08em; color: #6b7280; margin: 2px 0 0; }
-/* пошаговый дифф: идентичные шаги — компактные строки, не карточки */
+/* Stepwise diff: identical steps render as compact rows rather than cards */
 .cmp-step-same { display: flex; align-items: baseline; gap: 8px;
   padding: 4px 12px; margin: 2px 0; border: 1px solid #1c2027;
   border-radius: 8px; color: #9aa0ac; font-size: 13px; }
@@ -726,7 +737,7 @@ a.cmp-run:active { transform: translateY(1px); }
 .cmp-steps-title { display: flex; align-items: center; gap: 12px;
   justify-content: space-between; flex-wrap: wrap; }
 .cmp-steps-title h2 { margin: 0; }
-/* compare io: оба рана видны сразу, flatJson выравнивает поля по вертикали */
+/* Compare I/O: both runs visible side by side; flatJson aligns fields vertically */
 .cmp-step-io { padding: 8px 12px 10px; border-left-width: 3px; }
 .cmp-step-io-grid { display: grid; gap: 8px; margin-top: 6px;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
@@ -741,17 +752,17 @@ a.cmp-run:active { transform: translateY(1px); }
   border-left-color: #226338; }
 .cmp .card.cmp-step-io.diff-del { background: rgba(248, 113, 113, .04);
   border-left-color: #8a3434; }
-/* строки диффа определения */
+/* Definition diff rows */
 .cmp-def-row { font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 12px; padding: 3px 0; border-top: 1px solid #23262e; }
 .cmp-def-row:first-of-type { border-top: 0; }
-/* пустые состояния: оформленный блок вместо голого текста */
+/* Empty states: styled block instead of bare text */
 .cmp-empty { display: flex; align-items: center; gap: 9px;
   border: 1px dashed #2a2e38; border-radius: 8px; padding: 10px 14px;
   margin: 8px 0; background: #101319; color: #9aa0ac; }
 .cmp-empty-ic { color: #4ade80; font-weight: 700; }
 .cmp-empty.warn .cmp-empty-ic { color: #fbbf24; }
-/* выбор рана B: действие — явная ссылка-кнопка */
+/* Run B picker: explicit action button link */
 .cmp-pick td:last-child { white-space: nowrap; }
 .cmp-pick-go { display: inline-block; padding: 3px 12px; border: 1px solid
   #2a2e38; border-radius: 6px; background: #15181f;
@@ -926,7 +937,7 @@ a.cmp-run:active { transform: translateY(1px); }
   .cmp-metrics { table-layout: auto; }
 }
 /* PAGE-CSS: golden */
-/* Метаданные — одна компактная полоса вместо четырёх полноширинных строк. */
+/* Metadata as a single compact strip instead of four full-width rows. */
 .golden-meta { width: fit-content; max-width: 100%; margin: 0 0 6px;
   overflow-x: auto; border: 1px solid #23262e; border-radius: 8px;
   background: #12151b; }
@@ -941,7 +952,7 @@ a.cmp-run:active { transform: translateY(1px); }
   gap: 8px; margin: 8px 0; }
 .golden-filter-count { margin-left: 4px; font-variant-numeric: tabular-nums;
   opacity: .75; }
-/* Айтемы — плотные строки daisyUI list; payload остаётся disclosure. */
+/* Items as dense daisyUI list rows; payload stays inside a disclosure. */
 .golden-items { overflow: visible; border: 1px solid #23262e;
   border-radius: 8px; background: #12151b; }
 .golden-items > .golden-item { display: block; padding: 7px 12px; }
@@ -953,12 +964,12 @@ a.cmp-run:active { transform: translateY(1px); }
 .golden-item .aq-details { margin: 1px 0 0; }
 .golden-item .du-collapse-content { min-width: 0; }
 /* PAGE-CSS: datasets */
-/* список датасетов: перенос длинных путей, дата приглушённая табличная */
+/* Dataset list: wrap long paths, muted tabular timestamps */
 .ds-table td { padding: 7px 10px; }
 .ds-table .mono { word-break: break-all; }
 .ds-time { color: #9aa0ac; font-size: 12.5px; white-space: nowrap;
   font-variant-numeric: tabular-nums; }
-/* сводка формы верхнего уровня: ключ → тип-чип → деталь */
+/* Top-level shape summary: key -> type chip -> detail */
 .ds-summary-card { padding: 4px 12px; }
 .ds-summary { width: auto; }
 .ds-summary td { border-bottom: 1px solid #1b1f27; padding: 5px 10px 5px 0;
@@ -969,7 +980,7 @@ a.cmp-run:active { transform: translateY(1px); }
 .ds-sum-type { white-space: nowrap; }
 .ds-sum-detail { color: #9aa0ac; font-size: 12px; word-break: break-word;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-/* чипы типов значений (тоны в теме существующих бейджей) */
+/* Value type chips (matching existing badge tones) */
 .ds-chip { display: inline-block; padding: 1px 8px; border-radius: 5px;
   font-size: 10.5px; font-weight: 700; letter-spacing: .05em;
   text-transform: uppercase; }
@@ -982,7 +993,7 @@ a.cmp-run:active { transform: translateY(1px); }
 .ds-count { display: inline-block; margin-left: 6px; padding: 1px 7px;
   border-radius: 999px; background: #23262e; color: #d7dae0; font-size: 11px;
   font-variant-numeric: tabular-nums; }
-/* пустое состояние: файл не найден на диске / данных нет */
+/* Empty state: file missing on disk or no data */
 .ds-empty { display: flex; gap: 12px; align-items: flex-start; margin: 12px 0;
   padding: 16px 18px; border: 1px dashed #3a3f4a; border-radius: 10px;
   background: #12151b; }
@@ -995,7 +1006,7 @@ a.cmp-run:active { transform: translateY(1px); }
   padding: 8px 12px; background: #12151b; }
 .ds-detail-stats .du-stat-value { font-size: 14px; line-height: 21px;
   font-weight: 600; overflow-wrap: anywhere; }
-/* шапка страницы файла рана: путь + размер, как в файл-браузере */
+/* Run file page header: path + size, file-browser style */
 .ds-filebar { display: flex; gap: 12px; align-items: baseline;
   margin: 4px 0 10px; padding: 8px 12px; background: #15181f;
   border: 1px solid #23262e; border-radius: 8px; }
@@ -1014,8 +1025,8 @@ ${body}
 <div class="aq-drawer-stack"></div>
 </aside>
 <script>
-// Скролл-позиция переживает перезагрузку от переключателей (?steps, /prefs):
-// сохраняем при клике, восстанавливаем на загрузке той же страницы.
+// Scroll position survives reloads triggered by toggles (?steps, /prefs):
+// save on click and restore when the same page reloads.
 document.addEventListener("click", (event) => {
   const link = event.target.closest("a[href]");
   if (!link) return;
@@ -1038,7 +1049,7 @@ document.addEventListener("click", (event) => {
     }
   } catch {}
 })();
-// Настройки в navbar: native details + единый контракт закрытия оверлея.
+// Navbar preferences: native details + unified overlay dismissal contract.
 document.addEventListener("click", (event) => {
   const target = event.target;
   for (const dropdown of document.querySelectorAll(".aq-pref-dropdown[open]")) {
@@ -1167,9 +1178,9 @@ document.addEventListener("keydown", (event) => {
   document.addEventListener("aqven:main-replaced", initLaunchers);
   initLaunchers();
 })();
-// Единый drawer shell: fixed header/footer, единственный вертикальный скролл
-// в body, scroll-lock страницы и стек вложенных fragment-навигаций.
-// Поведение соответствует WAI-ARIA APG Dialog (Modal) Pattern.
+// Unified drawer shell: fixed header/footer, single vertical scroll in body,
+// page scroll-lock, and nested fragment navigation stack.
+// Behavior follows the WAI-ARIA APG Dialog (Modal) Pattern.
 (() => {
   const panel = document.querySelector(".aq-drawer-panel");
   if (!panel) return;
@@ -1353,14 +1364,14 @@ document.addEventListener("keydown", (event) => {
     return openDrawerWith(url, trigger, title);
   };
   document.addEventListener("click", (event) => {
-    // Общий drawer-триггер: любой fragment-url (attempt/step/...).
+    // Generic drawer trigger: any fragment URL (attempt/step/...).
     const trigger = event.target.closest("[data-drawer-url]");
     if (trigger) {
       event.preventDefault();
       openUrl(trigger.dataset.drawerUrl, trigger, trigger.dataset.drawerTitle);
       return;
     }
-    // Нода графа workflow (probe): fetch fragment ноды в drawer.
+    // Workflow graph node (probe): fetch node fragment into the drawer.
     const nodeLink = event.target.closest('a[href^="#node-"]');
     if (nodeLink) {
       event.preventDefault();
@@ -1372,7 +1383,7 @@ document.addEventListener("keydown", (event) => {
       );
       return;
     }
-    // Версия определения (probe): fetch РЕАЛЬНЫЙ дифф версии в drawer.
+    // Probe definition version: fetch the structural version diff into the drawer.
     const verLink = event.target.closest('a[href^="#ver-"]');
     if (verLink) {
       event.preventDefault();
@@ -1478,8 +1489,8 @@ document.addEventListener("click", (event) => {
   if (!row || event.target.closest("a, button, summary, input")) return;
   location.href = row.dataset.compareUrl;
 });
-// JSON viewer: ленивое построение tree из raw-текста, без библиотек.
-// Toolbar и in-place expand работают и для lazy-фрагментов в drawer.
+// JSON viewer: lazy tree construction from raw text without external libraries.
+// Toolbar and in-place expand also work for lazy fragments inside the drawer.
 const buildJsonTree = (block) => {
   if (block.dataset.built) return;
   const tree = block.querySelector(".jtree");
@@ -1695,25 +1706,78 @@ interface DiffEntry {
 	after?: unknown;
 }
 
-const KEY_FIELDS = [
-	"itemKey",
-	"zoneId",
-	"sourceId",
-	"batchId",
-	"id",
-	"key",
-	"name",
-];
+const KEY_FIELDS = ["itemKey", "id", "key"] as const;
+const ID_SUFFIX_RE = /(?:Id|_id|Key|_key)$/;
+
+function candidateKeyFields(items: readonly unknown[]): string[] {
+	const fields: string[] = [...KEY_FIELDS];
+	const seen = new Set<string>(fields);
+	const otherKeys: string[] = [];
+	const seenOther = new Set<string>();
+	for (const item of items) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		for (const key of Object.keys(item as Record<string, unknown>)) {
+			if (seen.has(key)) continue;
+			if (ID_SUFFIX_RE.test(key)) {
+				seen.add(key);
+				fields.push(key);
+			} else if (!seenOther.has(key)) {
+				seenOther.add(key);
+				otherKeys.push(key);
+			}
+		}
+	}
+	for (const key of otherKeys) {
+		if (!seen.has(key)) {
+			seen.add(key);
+			fields.push(key);
+		}
+	}
+	return fields;
+}
+
+function arrayKeyForField(value: unknown, field: string): string | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value))
+		return undefined;
+	const candidate = (value as Record<string, unknown>)[field];
+	if (typeof candidate === "string" && candidate)
+		return `${field}=${candidate}`;
+	if (typeof candidate === "number" && Number.isFinite(candidate))
+		return `${field}=${candidate}`;
+	return undefined;
+}
+
+function inferUniqueArrayKeyField(
+	beforeArr: readonly unknown[],
+	afterArr: readonly unknown[],
+): string | undefined {
+	if (beforeArr.length === 0 || afterArr.length === 0) return undefined;
+	for (const field of candidateKeyFields([...beforeArr, ...afterArr])) {
+		const beforeKeys = beforeArr.map((item) => arrayKeyForField(item, field));
+		const afterKeys = afterArr.map((item) => arrayKeyForField(item, field));
+		if (!beforeKeys.every(Boolean) || !afterKeys.every(Boolean)) continue;
+		if (
+			new Set(beforeKeys).size === beforeArr.length &&
+			new Set(afterKeys).size === afterArr.length
+		) {
+			return field;
+		}
+	}
+	return undefined;
+}
 
 function arrayKeyOf(value: unknown): string | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		return undefined;
 	const record = value as Record<string, unknown>;
 	for (const field of KEY_FIELDS) {
-		const candidate = record[field];
-		if (typeof candidate === "string" && candidate)
-			return `${field}=${candidate}`;
-		if (typeof candidate === "number") return `${field}=${candidate}`;
+		const keyed = arrayKeyForField(value, field);
+		if (keyed) return keyed;
+	}
+	for (const key of Object.keys(record)) {
+		if (!ID_SUFFIX_RE.test(key)) continue;
+		const keyed = arrayKeyForField(value, key);
+		if (keyed) return keyed;
 	}
 	return undefined;
 }
@@ -1745,17 +1809,17 @@ function diffJson(
 	if (beforeIsArray && afterIsArray) {
 		const beforeArr = before as unknown[];
 		const afterArr = after as unknown[];
-		// Key-aligned diff when every element has a stable identifier.
-		const beforeKeys = beforeArr.map(arrayKeyOf);
-		const afterKeys = afterArr.map(arrayKeyOf);
-		const aligned =
-			beforeArr.length > 0 &&
-			afterArr.length > 0 &&
-			beforeKeys.every(Boolean) &&
-			afterKeys.every(Boolean);
-		if (aligned) {
-			const beforeMap = new Map(beforeKeys.map((k, i) => [k as string, i]));
-			const afterMap = new Map(afterKeys.map((k, i) => [k as string, i]));
+		// Key-aligned diff when every element has a unique stable identifier.
+		const keyField = inferUniqueArrayKeyField(beforeArr, afterArr);
+		if (keyField) {
+			const beforeKeys = beforeArr.map(
+				(item) => arrayKeyForField(item, keyField) as string,
+			);
+			const afterKeys = afterArr.map(
+				(item) => arrayKeyForField(item, keyField) as string,
+			);
+			const beforeMap = new Map(beforeKeys.map((k, i) => [k, i]));
+			const afterMap = new Map(afterKeys.map((k, i) => [k, i]));
 			for (const [key, index] of beforeMap) {
 				if (!afterMap.has(key)) {
 					out.push({
@@ -1840,10 +1904,9 @@ function diffJson(
 }
 
 /**
- * Flat-рендер JSON для сравнения глазами: рекурсивно разворачивает значение
- * в плоские строки «путь → листовое значение». Массивы выравниваются по
- * стабильным ключам (zoneId, itemKey, …), ключи объектов отсортированы —
- * одинаковые поля стоят на одинаковых строках во всех колонках матрицы.
+ * Flat JSON renderer for visual comparison: recursively flattens a value into
+ * "path -> leaf value" rows. Arrays align by stable keys (itemKey, id, …) and
+ * object keys are sorted so identical fields land on the same row across matrix columns.
  */
 interface FlatRow {
 	path: string;
@@ -1858,8 +1921,11 @@ function flattenLeaves(
 ): void {
 	if (out.length >= cap) return;
 	if (Array.isArray(value)) {
+		const uniqueKeyField = inferUniqueArrayKeyField(value, value);
 		for (const [index, item] of value.entries()) {
-			const keyed = arrayKeyOf(item);
+			const keyed = uniqueKeyField
+				? arrayKeyForField(item, uniqueKeyField)
+				: arrayKeyOf(item);
 			const segment = keyed
 				? `[${keyed.split("=").slice(1).join("=")}]`
 				: `[${index}]`;
@@ -1885,15 +1951,15 @@ function flattenLeaves(
 }
 
 /**
- * Усечённый JSON (journal head): отрезает по последней чистой границе
- * (`,` / `{` / `[` вне строк), закрывает открытые структуры и парсит.
- * undefined — спасти не удалось, вызывающий рендерит сырой текст.
+ * Truncated JSON (journal head): cuts at the last clean token boundary
+ * (`,` / `{` / `[` outside strings), closes open containers, and parses.
+ * Returns undefined when salvage fails so the caller renders raw text.
  */
 function tryParseJsonPrefix(text: string): unknown {
 	try {
 		return JSON.parse(text);
 	} catch {
-		// усечённый head почти всегда невалиден — идём в salvage
+		// Truncated head is almost always invalid JSON — fall through to salvage.
 	}
 	let boundary = -1;
 	let inString = false;
@@ -1936,10 +2002,10 @@ function tryParseJsonPrefix(text: string): unknown {
 	}
 }
 
-/** Маркер усечённого io шага (payload > 256KB, полный — в файле):
- * явная строка + ссылка на полный вид, head — превью. JSON (включая
- * salvage-префикс усечённого head) рендерится общим jblock-вьювером,
- * как на странице рана; не-JSON остаётся <pre>. */
+/** Truncated step I/O marker (payload > 256 KB, full payload on disk):
+ * explicit notice + link to full view, with `head` as preview. JSON (including
+ * salvaged truncated prefixes) renders via the shared jblock viewer; non-JSON
+ * stays inside `<pre>`. */
 function stepIoHtml(
 	raw: unknown,
 	runId: string,
@@ -1964,8 +2030,8 @@ function stepIoHtml(
 			: "";
 		const note = `<div class="kv">Truncated: showing the first 256 KB of ${marker.sizeBytes.toLocaleString()} chars${link}</div>`;
 		const headJson = tryParseJsonPrefix(marker.head);
-		// Кап с запасом под pretty-печать 256KB-префикса: своя truncation-строка
-		// jblock'а не должна дублировать kv-строку маркера выше.
+		// Generous cap for pretty-printing a 256 KB prefix so jblock's own
+		// truncation notice does not duplicate the marker line above.
 		return headJson && typeof headJson === "object"
 			? note + jsonBlock(headJson, 8_000_000, jsonMode)
 			: `${note}<pre>${esc(marker.head)}</pre>`;
@@ -1987,7 +2053,7 @@ function flatJson(value: unknown, maxRows = 200): string {
 	const hasMore = rows.length > maxRows;
 	const body = shown
 		.map((row) => {
-			// Полный контент в строке (до 1000 chars), tooltip до 2000.
+			// Inline content up to 1,000 chars; tooltip up to 2,000 chars.
 			const title =
 				row.value.length > 2_000
 					? `${row.value.slice(0, 2_000)}… [${row.value.length.toLocaleString()} chars]`
@@ -2120,6 +2186,7 @@ function renderResultDiff(
 	entries: DiffEntry[],
 	cap: number,
 	jsonMode: "raw" | "tree",
+	showAllHref?: string,
 ): string {
 	if (entries.length === 0)
 		return '<div class="cmp-inline-empty">Results are identical.</div>';
@@ -2150,7 +2217,7 @@ function renderResultDiff(
 	}
 	const truncated =
 		entries.length >= cap
-			? `<p class="kv">Showing the first ${cap} result changes.</p>`
+			? `<p class="kv">Showing the first ${cap} result changes.${showAllHref ? ` <a href="${esc(showAllHref)}">Show all</a>.` : ""}</p>`
 			: "";
 	return `${truncated}<div class="cmp-result-groups">${[...groups.values()]
 		.map((group, index) => {
@@ -2189,8 +2256,9 @@ interface StepComparison {
 function analyzeStepsDiff(
 	stepsA: Array<Record<string, unknown>>,
 	stepsB: Array<Record<string, unknown>>,
+	cap = 60,
 ): StepComparison[] {
-	const CAP = 60;
+	const CAP = cap;
 	const byIdA = new Map(stepsA.map((step) => [String(step.step_id), step]));
 	const byIdB = new Map(stepsB.map((step) => [String(step.step_id), step]));
 	const orderedIds = [
@@ -2251,6 +2319,8 @@ function renderStepsDiff(
 	stepUrl: (id: string) => string,
 	runHeaders: string,
 	jsonMode: "raw" | "tree",
+	cap = 60,
+	showAllHref?: string,
 ): string {
 	if (comparisons.length === 0)
 		return '<div class="cmp-empty"><span class="cmp-empty-ic">○</span>No steps.</div>';
@@ -2317,8 +2387,8 @@ function renderStepsDiff(
 		if (selected.inputDiff.length > 0) {
 			parts.push(
 				detailsBlock(
-					`input · ${selected.inputDiff.length}${selected.inputDiff.length >= 60 ? "+" : ""} changes`,
-					renderCompareDiff(selected.inputDiff, 60, jsonMode),
+					`input · ${selected.inputDiff.length}${selected.inputDiff.length >= cap ? "+" : ""} changes`,
+					renderCompareDiff(selected.inputDiff, cap, jsonMode),
 					selected.inputDiff.length <= 10,
 				),
 			);
@@ -2326,8 +2396,8 @@ function renderStepsDiff(
 		if (selected.outputDiff.length > 0) {
 			parts.push(
 				detailsBlock(
-					`output · ${selected.outputDiff.length}${selected.outputDiff.length >= 60 ? "+" : ""} changes`,
-					renderCompareDiff(selected.outputDiff, 60, jsonMode),
+					`output · ${selected.outputDiff.length}${selected.outputDiff.length >= cap ? "+" : ""} changes`,
+					renderCompareDiff(selected.outputDiff, cap, jsonMode),
 					true,
 				),
 			);
@@ -2336,7 +2406,11 @@ function renderStepsDiff(
 			parts.push(
 				'<div class="cmp-inline-empty">Input, output and status are identical.</div>',
 			);
-		content = `<article class="cmp-selected-step"><div class="cmp-step-head"><span class="mono cmp-step-id">${esc(selected.id)}</span><span class="cmp-step-change-count">${selected.changeCount}${selected.truncated ? "+" : ""} changes</span></div>${parts.join("\n")}</article>`;
+		const stepShowAll =
+			selected.truncated && showAllHref
+				? `<p class="kv">Showing up to ${cap} changes per step I/O. <a href="${esc(showAllHref)}">Show all</a>.</p>`
+				: "";
+		content = `<article class="cmp-selected-step"><div class="cmp-step-head"><span class="mono cmp-step-id">${esc(selected.id)}</span><span class="cmp-step-change-count">${selected.changeCount}${selected.truncated ? "+" : ""} changes</span></div>${stepShowAll}${parts.join("\n")}</article>`;
 	}
 	return `<div class="cmp-step-layout">${navigator}<div class="cmp-step-stage">${runHeaders}${content}</div></div>`;
 }
@@ -2345,6 +2419,7 @@ function renderDiff(
 	entries: DiffEntry[],
 	cap: number,
 	jsonMode: "raw" | "tree",
+	showAllHref?: string,
 ): string {
 	if (entries.length === 0) {
 		return '<div class="cmp-empty"><span class="cmp-empty-ic">✓</span>Results are identical.</div>';
@@ -2371,7 +2446,7 @@ ${entry.kind === "changed" ? `<div class="grid2 cmp-cols"><div class="col"><div 
 		.join("\n");
 	const truncated =
 		entries.length >= cap
-			? `<p class="kv">Showing the first ${cap} changes.</p>`
+			? `<p class="kv">Showing the first ${cap} changes.${showAllHref ? ` <a href="${esc(showAllHref)}">Show all</a>.` : ""}</p>`
 			: "";
 	return truncated + rows;
 }
@@ -2388,7 +2463,7 @@ interface DatasetPreview {
 	truncated?: boolean;
 }
 
-/** Строка сводки формы датасета: тип значения + счётчики (для чипов). */
+/** Dataset shape summary row: value type + counts (for chips). */
 interface SummaryRow {
 	key?: string;
 	type: "array" | "object" | "string" | "number" | "boolean" | "null" | "text";
@@ -2404,7 +2479,7 @@ function summaryTypeOf(value: unknown): SummaryRow["type"] {
 	return "text";
 }
 
-/** Сводка JSON-датасета: форма верхнего уровня + ключи/длины. */
+/** Summarize a JSON dataset: top-level shape + keys/lengths. */
 function summarizeJson(value: unknown, indent = ""): SummaryRow[] {
 	if (Array.isArray(value)) {
 		const rows: SummaryRow[] = [
@@ -2448,7 +2523,7 @@ function summarizeJson(value: unknown, indent = ""): SummaryRow[] {
 	];
 }
 
-/** Чип типа значения + счётчик элементов. */
+/** Value type chip + element count. */
 function typeChip(row: SummaryRow): string {
 	return `<span class="ds-chip t-${row.type}">${row.type}</span>${
 		row.count !== undefined
@@ -2457,7 +2532,7 @@ function typeChip(row: SummaryRow): string {
 	}`;
 }
 
-/** Сводка формы: таблица ключ → тип → деталь (вместо серых строк). */
+/** Shape summary table: key -> type -> detail. */
 function renderSummary(rows: SummaryRow[] | undefined): string {
 	if (!rows || rows.length === 0) return '<p class="kv">—</p>';
 	return `<table class="ds-summary">${rows
@@ -2471,7 +2546,7 @@ function renderSummary(rows: SummaryRow[] | undefined): string {
 		.join("\n")}</table>`;
 }
 
-/** Человеко-читаемый размер: байты сохраняем, добавляем KB/MB. */
+/** Human-readable byte size: preserves exact bytes alongside KB/MB. */
 function fmtBytes(bytes: number): string {
 	const base = `${bytes.toLocaleString()} bytes`;
 	if (bytes >= 1_048_576)
@@ -2506,8 +2581,8 @@ async function loadDatasetPreview(ref: string): Promise<DatasetPreview> {
 	const { readFile, stat } = await import("node:fs/promises");
 	const { default: path } = await import("node:path");
 	const resolved = path.resolve(ref);
-	// Только внутри проекта: dataset_ref приходит из наших же ранов, но
-	// UI читает диск — не даём уйти за пределы cwd.
+	// Restrict to the project root: dataset_ref comes from recorded runs,
+	// and disk reads must never traverse outside cwd.
 	if (path.relative(process.cwd(), resolved).startsWith("..")) {
 		return { exists: false, path: resolved };
 	}
@@ -2674,7 +2749,7 @@ ${rawHtml}`;
 
 // ---------- definition rendering (workflow io, agents, inferences) ----------
 
-/** Компактная сводка JSON Schema: поля объекта / массив / enum / тип. */
+/** Compact JSON Schema summary: object fields / array / enum / primitive type. */
 function schemaSummary(schema: unknown, depth = 0): string {
 	if (!schema || typeof schema !== "object") return "—";
 	const node = schema as Record<string, unknown>;
@@ -3271,8 +3346,8 @@ async function renderProbeDefinition(
 	const itemFields = [
 		...new Set([
 			...declaredFieldEntries.map(([field]) => field),
-			// Key-discovery по ВСЕМ items: ключи, встречающиеся только за
-			// пределами первых N items, не должны молча теряться
+			// Key discovery across ALL items: keys appearing only beyond the
+			// first N items must never be silently dropped
 			// (owner rule 2026-11-23).
 			...sampleItems.flatMap((item) => Object.keys(item)),
 			...compareEntries.map(([field]) => field),
@@ -3375,10 +3450,10 @@ function nodeStroke(status?: string, type?: string): string {
 }
 
 /**
- * Цепочки платформы — линейные графы (andThen-последовательности с foreach
- * и subworkflow нодами), поэтому рендерим точный flow-layout без внешних
- * движков (ELK не нужен для линейного случая): ноды вертикально в порядке
- * выполнения, стрелки между соседними, у foreach — вложенный item-шаг.
+ * Platform workflow chains are linear graphs (andThen sequences with foreach
+ * and subworkflow nodes), so we render an exact flow layout without external
+ * layout engines: nodes stack vertically in execution order with arrows between
+ * neighbors and nested item steps inside foreach nodes.
  */
 function renderGraphSvg(
 	graph: { nodes?: GraphNode[] } | undefined,
@@ -3600,6 +3675,64 @@ interface ColumnData {
 		Map<string, { status: string; input: unknown; output: unknown }>
 	>;
 	costs: Map<string, number>;
+	contractMetrics?: Map<string, MetricContract[]>;
+}
+
+function headlineForRunMetrics(
+	metricsMap: Map<string, unknown> | undefined,
+	contractMetrics: readonly MetricContract[] | undefined,
+): {
+	label: string;
+	value: number | undefined;
+	rawValue: unknown;
+	source: string | null;
+	rootName: string | null;
+} {
+	const entries = metricsMap
+		? [...metricsMap.entries()].map(([name, value]) => ({ name, value }))
+		: [];
+	const headline = deriveHeadline(entries, contractMetrics);
+	const primaryContract =
+		contractMetrics?.find((m) => m.primary) ?? contractMetrics?.[0];
+	const fallbackLabel = primaryContract?.headlineKey
+		? `${primaryContract.name}.${primaryContract.headlineKey}`
+		: (primaryContract?.name ?? entries[0]?.name ?? "metric");
+	const label = headline.label ?? fallbackLabel;
+	const rootName = headline.source
+		? headline.source.split(".")[0] || null
+		: (primaryContract?.name ?? entries[0]?.name ?? null);
+	return {
+		label,
+		value: headline.value ?? undefined,
+		rawValue: rootName ? metricsMap?.get(rootName) : undefined,
+		source: headline.source,
+		rootName,
+	};
+}
+
+async function loadContractMetricsMap(
+	client: Client,
+	runs: readonly Record<string, unknown>[],
+): Promise<Map<string, MetricContract[]>> {
+	const hashes = [
+		...new Set(
+			runs
+				.map((run) => String(run.probe_hash ?? ""))
+				.filter((hash) => hash.length > 0),
+		),
+	];
+	const map = new Map<string, MetricContract[]>();
+	if (hashes.length === 0) return map;
+	const placeholders = hashes.map(() => "?").join(",");
+	const rows = await client.execute({
+		sql: `SELECT hash, content_json FROM definitions WHERE hash IN (${placeholders})`,
+		args: hashes,
+	});
+	for (const row of rows.rows) {
+		const parsed = parseContractMetrics(tryParse(row.content_json));
+		if (parsed) map.set(String(row.hash), parsed);
+	}
+	return map;
 }
 
 function compactMetricValue(value: unknown): string {
@@ -3611,25 +3744,42 @@ function stabilityFieldValue(value: unknown): string {
 	return typeof value === "string" ? value : (JSON.stringify(value) ?? "—");
 }
 
-/** Все поля всех айтемов рана; «+» — id отсутствует в старой колонке справа. */
+/** Render all fields of all items in a run; "+" marks IDs absent from the older column on the right. */
 function renderStabilityItems(
 	items: StabilityItem[],
 	olderIds: Set<string> | undefined,
 	groupItemCount: number,
+	identityField?: string,
 ): string {
 	const list = items
 		.map((item) => {
 			const isNew = olderIds !== undefined && !olderIds.has(item.id);
 			const fields = Object.entries(item.fields ?? {});
-			const name = item.fields?.name ?? itemText(item);
+			const lead = itemText(item);
+			let skippedLead = false;
 			const otherFields = fields
-				.filter(([key]) => key !== "name")
+				.filter(([key, value]) => {
+					if (!skippedLead) {
+						if (identityField !== undefined && key === identityField) {
+							skippedLead = true;
+							return false;
+						}
+						if (
+							identityField === undefined &&
+							stabilityFieldValue(value) === lead
+						) {
+							skippedLead = true;
+							return false;
+						}
+					}
+					return true;
+				})
 				.map(
 					([key, value]) =>
 						`<span class="fsep"> · </span><span class="fk">${esc(key)}:</span> <span class="fv">${esc(stabilityFieldValue(value))}</span>`,
 				)
 				.join("");
-			return `<div class="stability-item${isNew ? " diff-chg" : ""}" data-item-id="${esc(item.id)}">${isNew ? '<span class="cell-flip" title="id is absent from the adjacent older column">+</span>' : ""}<span class="fv">${esc(stabilityFieldValue(name))}</span>${otherFields}</div>`;
+			return `<div class="stability-item${isNew ? " diff-chg" : ""}" data-item-id="${esc(item.id)}">${isNew ? '<span class="cell-flip" title="id is absent from the adjacent older column">+</span>' : ""}<span class="fv">${esc(stabilityFieldValue(lead))}</span>${otherFields}</div>`;
 		})
 		.join("");
 	return `<div class="stability-items-count cell-note">${items.length}/${groupItemCount} in the group cluster</div><div class="stability-items flat">${list}</div>`;
@@ -3736,13 +3886,31 @@ function renderRunRows(
 			| undefined;
 		const attempts = stats?.attempts;
 		const usage = stats?.usage;
-		const candidates = numericValue(data.metrics.get(id)?.get("candidates"));
-		const olderCandidates = older
-			? numericValue(data.metrics.get(String(older.run_id))?.get("candidates"))
+		const runContractMetrics = data.contractMetrics?.get(
+			String(run.probe_hash ?? ""),
+		);
+		const olderContractMetrics = older
+			? (data.contractMetrics?.get(String(older.probe_hash ?? "")) ??
+				runContractMetrics)
 			: undefined;
-		const candidateDelta =
-			candidates !== undefined && olderCandidates !== undefined
-				? candidates - olderCandidates
+		const headline = headlineForRunMetrics(
+			data.metrics.get(id),
+			runContractMetrics,
+		);
+		const olderHeadline = older
+			? headlineForRunMetrics(
+					data.metrics.get(String(older.run_id)),
+					olderContractMetrics,
+				)
+			: undefined;
+		const primaryValue = headline.value;
+		const olderPrimaryValue =
+			olderHeadline && olderHeadline.source === headline.source
+				? olderHeadline.value
+				: undefined;
+		const primaryDelta =
+			primaryValue !== undefined && olderPrimaryValue !== undefined
+				? primaryValue - olderPrimaryValue
 				: undefined;
 		const duration =
 			run.finished_at && run.started_at
@@ -3784,7 +3952,7 @@ function renderRunRows(
 <div class="run-row-timestamp"><time datetime="${esc(run.started_at)}" title="${esc(run.started_at)} UTC">${esc(fmtDateTime(run.started_at))}</time><span aria-hidden="true">·</span><span class="mono" title="${esc(run.probe_hash)}">${esc(short(String(run.probe_hash)))}</span></div>
 </div>
 <div class="run-row-metrics">
-<div class="run-row-metric"><span class="run-row-metric-label">candidates</span><span class="run-row-metric-value">${candidates === undefined ? "—" : fmtNumber(candidates)}${candidateDelta !== undefined && candidateDelta !== 0 ? ` <small class="run-row-delta" title="Change from the previous run">${fmtSignedNumber(candidateDelta)}</small>` : ""}</span></div>
+<div class="run-row-metric"><span class="run-row-metric-label">${esc(headline.label)}</span><span class="run-row-metric-value">${primaryValue === undefined ? "—" : fmtNumber(primaryValue)}${primaryDelta !== undefined && primaryDelta !== 0 ? ` <small class="run-row-delta" title="Change from the previous run">${fmtSignedNumber(primaryDelta)}</small>` : ""}</span></div>
 <div class="run-row-metric"><span class="run-row-metric-label">checks</span><span class="run-row-metric-value${failedChecks > 0 ? " is-error" : ""}">${checks.length > 0 ? `${passedChecks}/${checks.length}` : "—"}</span>${failedChecks > 0 ? `<small class="run-row-metric-sub is-error">${failedChecks} failed</small>` : ""}</div>
 <div class="run-row-metric"><span class="run-row-metric-label">attempts</span><span class="run-row-metric-value${(attempts?.error ?? 0) > 0 ? " is-error" : ""}">${attempts ? `${attempts.ok ?? 0}/${attempts.total ?? 0}` : "—"}</span>${(attempts?.runaway ?? 0) > 0 ? `<small class="run-row-metric-sub is-warning">${attempts?.runaway} runaway</small>` : ""}</div>
 <div class="run-row-metric"><span class="run-row-metric-label">duration</span><span class="run-row-metric-value">${duration === undefined || !Number.isFinite(duration) ? "—" : `${duration.toFixed(1)}s`}</span></div>
@@ -4135,7 +4303,7 @@ async function goldenPage(
 		label: capitalize(verdict),
 		count: verdictCounts.get(verdict) ?? 0,
 	}));
-	// Старые/будущие значения вне текущего enum не исчезают из фильтрации.
+	// Preserve historical or future values outside the current enum in filters.
 	const unknownFilters = [...verdictCounts.keys()]
 		.filter((verdict) => !isOneOf(VERDICTS, verdict))
 		.sort()
@@ -4369,9 +4537,13 @@ async function probePage(
 		(row) => runPresentation(String(row.status)).live,
 	);
 	const activeTab = chrome.tab ?? "runs";
-	const activeKind = runs.rows.some((row) => row.kind === chrome.kind)
-		? chrome.kind
-		: undefined;
+	const activeKind =
+		chrome.kind &&
+		(isOneOf(RUN_KINDS, chrome.kind) ||
+			runs.rows.some((row) => String(row.kind) === chrome.kind)) &&
+		runs.rows.some((row) => row.kind === chrome.kind)
+			? chrome.kind
+			: undefined;
 	const activeStatus = runs.rows.some((row) => row.status === chrome.status)
 		? chrome.status
 		: undefined;
@@ -4415,11 +4587,18 @@ async function probePage(
 		const query = params.toString();
 		return `/probes/${encodeURIComponent(probeId)}${query ? `?${query}` : ""}`;
 	};
-	const [metricRows, checkRows, noteRows, stepRows, usageRows] =
+	const [
+		metricRows,
+		checkRows,
+		noteRows,
+		stepRows,
+		usageRows,
+		contractMetricsMap,
+	] =
 		runIds.length > 0
 			? await Promise.all([
 					client.execute({
-						sql: `SELECT run_id, name, value_json FROM metrics WHERE run_id IN (${placeholders})`,
+						sql: `SELECT run_id, name, value_json FROM metrics WHERE run_id IN (${placeholders}) ORDER BY rowid`,
 						args: runIds,
 					}),
 					client.execute({
@@ -4438,14 +4617,23 @@ async function probePage(
 						sql: `SELECT run_id, usage_json FROM attempts WHERE run_id IN (${placeholders}) AND usage_json IS NOT NULL`,
 						args: runIds,
 					}),
+					loadContractMetricsMap(client, [...dataRunMap.values()]),
 				])
-			: [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
+			: [
+					{ rows: [] },
+					{ rows: [] },
+					{ rows: [] },
+					{ rows: [] },
+					{ rows: [] },
+					new Map<string, MetricContract[]>(),
+				];
 	const columnData: ColumnData = {
 		metrics: new Map(),
 		checks: new Map(),
 		notes: new Map(),
 		steps: new Map(),
 		costs: new Map(),
+		contractMetrics: contractMetricsMap,
 	};
 	for (const row of metricRows.rows) {
 		const map = columnData.metrics.get(String(row.run_id)) ?? new Map();
@@ -4458,7 +4646,7 @@ async function probePage(
 		columnData.checks.set(String(row.run_id), map);
 	}
 	for (const row of noteRows.rows) {
-		// created_at ASC → последняя (свежая) заметка побеждает.
+		// created_at ASC -> latest note wins.
 		columnData.notes.set(String(row.run_id), String(row.text));
 	}
 	for (const row of stepRows.rows) {
@@ -4491,31 +4679,58 @@ async function probePage(
 	const latestStats = tryParse(latestRun.stats_json) as
 		| { attempts?: { total?: number; ok?: number } }
 		| undefined;
-	const latestCandidates = numericValue(
-		columnData.metrics.get(latestId)?.get("candidates"),
+	const latestHeadline = headlineForRunMetrics(
+		columnData.metrics.get(latestId),
+		columnData.contractMetrics?.get(String(latestRun.probe_hash ?? "")),
 	);
-	const previousCandidates = numericValue(
-		columnData.metrics
-			.get(String(runs.rows[1]?.run_id ?? ""))
-			?.get("candidates"),
-	);
-	const latestCandidateDelta =
-		latestCandidates !== undefined && previousCandidates !== undefined
-			? latestCandidates - previousCandidates
+	const previousRunRow = runs.rows[1];
+	const previousHeadline = previousRunRow
+		? headlineForRunMetrics(
+				columnData.metrics.get(String(previousRunRow.run_id)),
+				columnData.contractMetrics?.get(
+					String(previousRunRow.probe_hash ?? latestRun.probe_hash ?? ""),
+				),
+			)
+		: undefined;
+	const latestPrimaryDelta =
+		latestHeadline.value !== undefined &&
+		previousHeadline?.value !== undefined &&
+		previousHeadline.source === latestHeadline.source
+			? latestHeadline.value - previousHeadline.value
 			: undefined;
 	const latestAttempts = latestStats?.attempts;
-	const latestCoverage = columnData.checks.get(latestId)?.get("coverage");
-	const latestCoverageTone = latestCoverage
-		? `is-${domainBadgeTone(latestCoverage, CHECK_STATUSES)}`
+	const latestCheckMap = columnData.checks.get(latestId);
+	const latestCheckStatuses = latestCheckMap
+		? [...latestCheckMap.values()]
+		: [];
+	const latestFailedChecks = latestCheckStatuses.filter(
+		(status) => status === "failed",
+	).length;
+	const latestCheckSummary =
+		latestCheckStatuses.length === 0
+			? ""
+			: latestFailedChecks > 0
+				? `${latestFailedChecks} failed`
+				: "all passed";
+	const latestCheckToneStatus =
+		latestCheckStatuses.length === 0
+			? undefined
+			: latestFailedChecks > 0
+				? "failed"
+				: latestCheckStatuses.every((status) => status === "skipped")
+					? "skipped"
+					: "passed";
+	const latestChecksTone = latestCheckToneStatus
+		? `is-${domainBadgeTone(latestCheckToneStatus, CHECK_STATUSES)}`
 		: "";
 	const latestVerdict = [
-		latestCandidates === undefined
-			? "candidates —"
-			: `${fmtNumber(latestCandidates)} candidates${latestCandidateDelta !== undefined && latestCandidateDelta !== 0 ? `, ${fmtSignedNumber(latestCandidateDelta)} vs previous` : ""}`,
+		latestHeadline.value === undefined
+			? `${latestHeadline.label} —`
+			: `${fmtNumber(latestHeadline.value)} ${latestHeadline.label}${latestPrimaryDelta !== undefined && latestPrimaryDelta !== 0 ? `, ${fmtSignedNumber(latestPrimaryDelta)} vs previous` : ""}`,
 		latestAttempts
 			? `${latestAttempts.ok ?? 0}/${latestAttempts.total ?? 0} attempts`
 			: "attempts —",
-		latestCoverage ? `coverage ${latestCoverage}` : "",
+		latestCheckSummary ? `checks ${latestCheckSummary}` : "",
 	]
 		.filter(Boolean)
 		.join(" · ");
@@ -4555,7 +4770,7 @@ async function probePage(
 		return `<a href="${esc(probeHref({ tab: "runs", [type]: value }))}" class="du-btn du-btn-xs du-btn-outline${active ? " du-btn-active" : ""}" aria-pressed="${active}">${esc(label)}</a>`;
 	};
 	const filtersHtml = `<div class="probe-run-filters"><span class="probe-filter-label">kind</span><span class="du-join">${filterButton("kind", undefined, "all")}${kinds.map((kind) => filterButton("kind", kind, kind)).join("")}</span><span class="probe-filter-label">status</span><span class="du-join">${filterButton("status", undefined, "all")}${statuses.map((status) => filterButton("status", status, status)).join("")}</span></div>`;
-	// Диффы версий: что изменилось относительно предыдущей (старой) версии.
+	// Version diffs: what changed relative to the previous (older) version.
 	const defContents = new Map<string, Record<string, unknown>>();
 	if (hashes.rows.length > 1) {
 		const contentRows = await client.execute({
@@ -4627,7 +4842,7 @@ async function probePage(
 		})
 		.join("\n")}</div>`;
 
-	// Определение пробы: описание, версия, workflow io, агенты/инференсы, граф.
+	// Probe definition: description, version, workflow I/O, agents/inferences, graph.
 	const defContent = tryParse(definition.rows[0]?.content_json) as
 		| DefinitionContent
 		| undefined;
@@ -4667,7 +4882,7 @@ ${verdicts.rows
 	.join("\n")}
 </table>`;
 
-	// Только наборы, собранные из вердиктов ЭТОЙ пробы (probe-контекст).
+	// Only sets built from verdicts of THIS probe (probe context).
 	const goldenRows = golden.rows.filter((row) => Number(row.probe_items) > 0);
 	const goldenHtml = `<table class="du-table du-table-sm">
 <tr><th>golden set</th><th>status</th><th class="num">total items</th><th class="num">from this probe</th><th>created</th></tr>
@@ -4719,7 +4934,7 @@ ${goldenRows
 <div class="du-stat"><div class="du-stat-title">versions</div><div class="du-stat-value">${hashes.rows.length}</div><div class="du-stat-desc">definition hashes</div></div>
 <div class="du-stat" title="Provider-reported cost for the latest shown runs"><div class="du-stat-title">cost</div><div class="du-stat-value">${latestCost > 0 ? fmtCost(latestCost) : "—"}</div><div class="du-stat-desc">latest ${summaryRuns.length} runs</div></div>
 </div>
-<div class="probe-latest-verdict ${latestCoverageTone}"><strong>Latest:</strong> ${esc(latestVerdict)}</div>
+<div class="probe-latest-verdict ${latestChecksTone}"><strong>Latest:</strong> ${esc(latestVerdict)}</div>
 <div class="du-tabs du-tabs-lift probe-tabs" role="tablist" aria-label="Probe sections">${tabs}</div>
 ${tabContent}
 </div>`;
@@ -4784,10 +4999,11 @@ function repairIssuesOfEvent(value: unknown): RepairIssue[] {
 }
 
 /**
- * Сопоставление llm_retry с журнальными attempts. Model-layer retries живут
- * ВНУТРИ текущей генерации, а repair round N запускает генерацию N+1. Поэтому
- * payload.attempt нельзя путать с attempts.attempt_seq: первый — номер retry
- * внутри модели, второй — порядковый номер journal-записи в ране.
+ * Match llm_retry events with journaled attempts. Model-layer retries happen
+ * INSIDE the current generation, whereas repair round N starts generation N+1.
+ * Therefore payload.attempt must not be confused with attempts.attempt_seq:
+ * the former is the retry counter inside the model call, while the latter is
+ * the sequential journal attempt number within the run.
  */
 function attemptRoundInfoById(
 	attempts: ReadonlyArray<Record<string, unknown>>,
@@ -4883,7 +5099,7 @@ function repairFeedbackPromptOf(prompt: unknown): string | undefined {
 	if (prompt == null) return undefined;
 	const text = String(prompt);
 	const sectionStart = text.indexOf("## Repair feedback");
-	const markerStart = text.indexOf("Предыдущий ответ отклонён");
+	const markerStart = text.indexOf("Previous output rejected");
 	const start =
 		sectionStart >= 0 ? sectionStart : markerStart >= 0 ? markerStart : -1;
 	return start >= 0 ? text.slice(start) : undefined;
@@ -4945,10 +5161,10 @@ ${feedbackPrompt ? detailsBlock("Repair feedback prompt", pre(feedbackPrompt, ca
 </section>`;
 }
 
-/** Один attempt (prompt/messages/io/raw/parsed/usage/cost) — общий рендер
- * для страницы рана и для step-фрагмента в drawer. Кнопка «полный вид»
- * работает через общий data-drawer-url механизм (абсолютный URL — поэтому
- * одинаково работает и на /runs/:id, и на странице пробы). */
+/** Single attempt (prompt/messages/io/raw/parsed/usage/cost) — shared renderer
+ * for the run page and step drawer fragments. The "full view" button uses the
+ * shared data-drawer-url mechanism (absolute URL, so it works identically on
+ * /runs/:id and on the probe page). */
 function renderAttemptHtml(
 	attempt: Record<string, unknown>,
 	runId: string,
@@ -4969,7 +5185,7 @@ function renderAttemptHtml(
 		/[^a-zA-Z0-9_-]/g,
 		"_",
 	);
-	// Тяжёлые поля: превью с явной пометкой усечения + ссылка на полный вид.
+	// Heavy fields: preview with explicit truncation notice + link to full view.
 	const dbLocal = (summary: string, content: string, open = false): string =>
 		detailsBlock(summary, content, render.openAll || open);
 	const jbLocal = (value: unknown, maxLength = 200_000): string =>
@@ -5064,8 +5280,8 @@ function renderAttemptHtml(
 	const errors: string[] = [];
 	if (attempt.error != null)
 		errors.push(`<pre class="diff-del">${esc(attempt.error)}</pre>`);
-	// Типизированные детали ошибки (единый реестр): класс, statusCode, url,
-	// responseBody, cause chain — для отладки, а не одна строка.
+	// Typed error details (unified registry): class, statusCode, url,
+	// responseBody, and cause chain for debugging rather than a single line.
 	const errDetails = tryParse(attempt.error_details_json) as
 		| {
 				class?: string;
@@ -5149,7 +5365,7 @@ function renderAttemptCompactHtml(
 </div>`;
 }
 
-/** Якорь шага (единая форма для страницы рана, матрицы и фрагментов). */
+/** Step anchor ID (shared across run page, matrix page, and drawer fragments). */
 function stepAnchor(stepId: string): string {
 	return `step-${stepId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 }
@@ -5158,10 +5374,10 @@ function runStepStatus(status: string): string {
 	return `<span class="run-step-status" title="${esc(status)}">${badge(status)}</span>`;
 }
 
-/** Страница matrix-группы (stability run): агрегат + таблица N ранов +
- * флипы проверок. Для визуального сравнения группы одной версии. */
-/** Вердикт по stability-отчёту: уровень + причина + действие. Эвристика
- * задокументирована прямо на странице (не магия). */
+/** Matrix group page (stability run): aggregate + table of N runs + check flips
+ * for visual comparison across runs of one version. */
+/** Verdict over a stability report: level + reason + next action. Heuristic
+ * documented directly on the page (no hidden magic). */
 function stabilityVerdict(input: {
 	passAtM: number;
 	done: number;
@@ -5535,8 +5751,8 @@ function partitionMembershipModel(
 }
 
 /** Shared render of an item's fields as name + value parts — the same
- * presentation as the golden/fields tables (owner 2026-11-24: entity в
- * partition-таблицах — объект, не сырой composite identity). */
+ * presentation as the golden/fields tables (owner 2026-11-24: entities in
+ * partition tables render as structured objects rather than raw composite IDs). */
 function itemFieldPartsHtml(
 	fields: Record<string, unknown>,
 	options: { onlyFields?: readonly string[] } = {},
@@ -5551,7 +5767,7 @@ function itemFieldPartsHtml(
 }
 
 /** Entity cell in partition tables: item display label plus the shared
- * object render of the representative fields (name/kind/group из fields). */
+ * object render of the representative fields. */
 function partitionEntityObjectHtml(
 	labelHtml: string,
 	fields: Record<string, unknown> | undefined,
@@ -5663,16 +5879,24 @@ function partitionPanelHtml(
 			.join("");
 		return `<section class="matrix-tab-panel" role="tabpanel"><div class="matrix-panel-heading"><div><h2>Partition</h2><p>Measurement errors are explicit; ARI is intentionally absent.</p></div>${partitionStatusBadge(report)}</div><div class="matrix-issues-wrap"><table class="du-table du-table-sm matrix-issues-table"><thead><tr><th>Code</th><th>Run</th><th>Entity</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></div>${report.errors.length > visible.length ? `<p><a href="/matrix/${encodeURIComponent(matrixId)}?tab=partition&all=1">Show all ${report.errors.length} errors</a></p>` : ""}</section>`;
 	}
-	const worstPairs = [...report.pairs]
-		.sort((a, b) => a.ari - b.ari)
-		.slice(0, 5);
-	const worstRows = worstPairs
-		.map((pair) => {
-			const fragmentUrl = `/matrix/${encodeURIComponent(matrixId)}/pair/${encodeURIComponent(pair.aRunId)}/${encodeURIComponent(pair.bRunId)}/fragment`;
-			const title = partitionPairTitle(pair, runs);
-			return `<tr><td>${esc(title)}</td><td class="mono">${esc(fmtAri(pair.ari))}</td><td>${pair.intersectionSize} shared entities</td><td>${pair.degenerate ? '<span class="du-badge du-badge-sm du-badge-warning">degenerate</span>' : '<span class="kv">—</span>'}</td><td><a href="${esc(fragmentUrl)}" data-drawer-url="${esc(fragmentUrl)}" data-drawer-title="Pair ${esc(title)}">Open →</a></td></tr>`;
-		})
-		.join("");
+	const sortedPairs = [...report.pairs].sort((a, b) => a.ari - b.ari);
+	const worstPairs = sortedPairs.slice(0, 5);
+	const renderPairRows = (pairs: typeof sortedPairs): string =>
+		pairs
+			.map((pair) => {
+				const fragmentUrl = `/matrix/${encodeURIComponent(matrixId)}/pair/${encodeURIComponent(pair.aRunId)}/${encodeURIComponent(pair.bRunId)}/fragment`;
+				const title = partitionPairTitle(pair, runs);
+				return `<tr><td>${esc(title)}</td><td class="mono">${esc(fmtAri(pair.ari))}</td><td>${pair.intersectionSize} shared entities</td><td>${pair.degenerate ? '<span class="du-badge du-badge-sm du-badge-warning">degenerate</span>' : '<span class="kv">—</span>'}</td><td><a href="${esc(fragmentUrl)}" data-drawer-url="${esc(fragmentUrl)}" data-drawer-title="Pair ${esc(title)}">Open →</a></td></tr>`;
+			})
+			.join("");
+	const worstRows = renderPairRows(worstPairs);
+	const allPairsDisclosure =
+		sortedPairs.length > 5
+			? detailsBlock(
+					`Show all ${sortedPairs.length} pairs`,
+					`<div class="matrix-issues-wrap"><table class="du-table du-table-sm matrix-issues-table"><thead><tr><th>Pair</th><th>ARI</th><th>Shared entities</th><th>State</th><th></th></tr></thead><tbody>${renderPairRows(sortedPairs)}</tbody></table></div>`,
+				)
+			: "";
 	const heatmapRows = report.heatmap.runIds
 		.map((rowRunId, rowIndex) => {
 			const cells = report.heatmap.runIds
@@ -5732,9 +5956,9 @@ function partitionPanelHtml(
 					`Crisp resolutions · ${resolutions.length} — several items of one run claimed the same entity and were folded deterministically (winner first)`,
 					`<p class="kv">Rule: ${esc(resolutions[0]?.rule ?? "argmax score")}</p><div class="matrix-issues-wrap"><table class="du-table du-table-sm matrix-issues-table"><thead><tr><th>Run</th><th>Entity</th><th>Assigned</th><th>Candidates</th></tr></thead><tbody>${resolutionsRows}</tbody></table></div>`,
 				);
-	// Headline sections (owner 2026-11-24): «какие зоны мэтчатся, но в разных
-	// группах, и какие зоны missing». Derived from the persisted per-run
-	// memberships; older snapshots lack them and get an explicit recompute hint.
+	// Headline sections (owner 2026-11-24): which entities match across runs
+	// yet land in different groups, and which entities are missing. Derived from
+	// persisted per-run memberships; older snapshots show an explicit recompute hint.
 	const membership = partitionMembershipModel(report);
 	const runLabelAt = (runIndex: number): string =>
 		partitionRunLabel(report.runIds[runIndex] ?? "", runs);
@@ -5778,7 +6002,7 @@ function partitionPanelHtml(
 	const missingSection = membership
 		? `<div class="matrix-panel-heading"><div><h3>Missing from runs${membership ? ` · ${membership.missing.length}` : ""}</h3><p>Entities absent from at least one run — they have no group there and score as singleton positions.</p></div></div>${missingHtml}`
 		: "";
-	return `<section class="matrix-tab-panel" role="tabpanel"><div class="matrix-panel-heading"><div><h2>Partition</h2><p>Pairwise adjusted Rand index between completed runs. Labels are local and anonymous — only entity co-membership is compared.</p></div>${partitionStatusBadge(report)}</div><p class="kv">ARI mean ${esc(fmtAri(report.ari.mean))} · min ${esc(fmtAri(report.ari.min))} · max ${esc(fmtAri(report.ari.max))} · F1 mean ${esc(fmtAri(report.f1.mean))} · min ${esc(fmtAri(report.f1.min))} · max ${esc(fmtAri(report.f1.max))} · exact ${report.exactPairs}/${report.pairCount} · degenerate ${report.degeneratePairs} · ${report.runIds.length} runs · universe ${report.universeSize} · <a href="/matrix/${encodeURIComponent(matrixId)}/fields?view=clusters">All entities →</a></p>${movedSection}${missingSection}<div class="matrix-panel-heading"><div><h3>Worst pairs</h3><p>Lowest ARI first; every row opens pair detail.</p></div></div><div class="matrix-issues-wrap"><table class="du-table du-table-sm matrix-issues-table"><thead><tr><th>Pair</th><th>ARI</th><th>Shared entities</th><th>State</th><th></th></tr></thead><tbody>${worstRows}</tbody></table></div>${resolutionsHtml}${detailsBlock(`Run shapes · ${report.runs.length} runs`, `<div class="matrix-issues-wrap"><table class="du-table du-table-sm"><thead><tr><th>Run</th><th>Items</th><th>Clusters</th><th>State</th></tr></thead><tbody>${runRows}</tbody></table></div>`)}<div class="matrix-panel-heading"><div><h3>Run × run heatmap</h3><p>Diagonal is self; click any pair for the stored detail.</p></div></div><div class="matrix-ari-heatmap-wrap"><table class="matrix-ari-heatmap"><thead><tr><th></th>${report.heatmap.runIds.map((runId) => `<th scope="col" title="${esc(runId)}">${esc(partitionRunLabel(runId, runs))}</th>`).join("")}</tr></thead><tbody>${heatmapRows}</tbody></table></div><p class="matrix-ari-legend">legend: &lt;0 worse than chance · 0–0.2 · 0.2–0.4 · 0.4–0.6 · 0.6–0.8 · 0.8–0.95 · ≥0.95 · hatched = degenerate · solid = self</p></section>`;
+	return `<section class="matrix-tab-panel" role="tabpanel"><div class="matrix-panel-heading"><div><h2>Partition</h2><p>Pairwise adjusted Rand index between completed runs. Labels are local and anonymous — only entity co-membership is compared.</p></div>${partitionStatusBadge(report)}</div><p class="kv">ARI mean ${esc(fmtAri(report.ari.mean))} · min ${esc(fmtAri(report.ari.min))} · max ${esc(fmtAri(report.ari.max))} · F1 mean ${esc(fmtAri(report.f1.mean))} · min ${esc(fmtAri(report.f1.min))} · max ${esc(fmtAri(report.f1.max))} · exact ${report.exactPairs}/${report.pairCount} · degenerate ${report.degeneratePairs} · ${report.runIds.length} runs · universe ${report.universeSize} · <a href="/matrix/${encodeURIComponent(matrixId)}/fields?view=clusters">All entities →</a></p>${movedSection}${missingSection}<div class="matrix-panel-heading"><div><h3>Worst pairs</h3><p>Showing ${worstPairs.length} of ${sortedPairs.length} · Lowest ARI first; every row opens pair detail.</p></div></div><div class="matrix-issues-wrap"><table class="du-table du-table-sm matrix-issues-table"><thead><tr><th>Pair</th><th>ARI</th><th>Shared entities</th><th>State</th><th></th></tr></thead><tbody>${worstRows}</tbody></table></div>${allPairsDisclosure}${resolutionsHtml}${detailsBlock(`Run shapes · ${report.runs.length} runs`, `<div class="matrix-issues-wrap"><table class="du-table du-table-sm"><thead><tr><th>Run</th><th>Items</th><th>Clusters</th><th>State</th></tr></thead><tbody>${runRows}</tbody></table></div>`)}<div class="matrix-panel-heading"><div><h3>Run × run heatmap</h3><p>Diagonal is self; click any pair for the stored detail.</p></div></div><div class="matrix-ari-heatmap-wrap"><table class="matrix-ari-heatmap"><thead><tr><th></th>${report.heatmap.runIds.map((runId) => `<th scope="col" title="${esc(runId)}">${esc(partitionRunLabel(runId, runs))}</th>`).join("")}</tr></thead><tbody>${heatmapRows}</tbody></table></div><p class="matrix-ari-legend">legend: &lt;0 worse than chance · 0–0.2 · 0.2–0.4 · 0.4–0.6 · 0.6–0.8 · 0.8–0.95 · ≥0.95 · hatched = degenerate · solid = self</p></section>`;
 }
 
 function partitionEntityChips(
@@ -5890,23 +6114,31 @@ function renderMatrixRunCharts(
 	data: ColumnData,
 ): string {
 	const labels = runs.map((run, index) => matrixRepLabel(run, index));
-	const candidateValues = runs.map((run) =>
-		numericValue(data.metrics.get(String(run.run_id))?.get("candidates")),
+	const headlines = runs.map((run) =>
+		headlineForRunMetrics(
+			data.metrics.get(String(run.run_id)),
+			data.contractMetrics?.get(String(run.probe_hash ?? "")),
+		),
 	);
-	const knownCandidates = candidateValues.filter(
+	const metricLabel =
+		headlines.find((entry) => entry.value !== undefined)?.label ??
+		headlines[0]?.label ??
+		"metric";
+	const chartTitle = `${metricLabel.charAt(0).toUpperCase()}${metricLabel.slice(1)}`;
+	const primaryValues = headlines.map((entry) => entry.value);
+	const knownPrimaryValues = primaryValues.filter(
 		(value): value is number => value !== undefined,
 	);
-	let candidatesSvg =
-		'<div class="du-alert du-alert-info">No candidate metrics recorded.</div>';
-	if (knownCandidates.length > 0) {
+	let primarySvg = `<div class="du-alert du-alert-info">No ${esc(metricLabel)} metrics recorded.</div>`;
+	if (knownPrimaryValues.length > 0) {
 		const width = 640;
 		const height = 154;
 		const left = 42;
 		const right = 620;
 		const top = 22;
 		const bottom = 108;
-		const rawMin = Math.min(...knownCandidates);
-		const rawMax = Math.max(...knownCandidates);
+		const rawMin = Math.min(...knownPrimaryValues);
+		const rawMax = Math.max(...knownPrimaryValues);
 		const padding =
 			rawMax === rawMin ? 1 : Math.max(1, (rawMax - rawMin) * 0.12);
 		const min = Math.max(0, rawMin - padding);
@@ -5916,7 +6148,7 @@ function renderMatrixRunCharts(
 			left + ((right - left) * index) / Math.max(1, runs.length - 1);
 		const y = (value: number) =>
 			bottom - ((value - min) / range) * (bottom - top);
-		const points = candidateValues
+		const points = primaryValues
 			.map((value, index) =>
 				value === undefined
 					? undefined
@@ -5933,8 +6165,8 @@ function renderMatrixRunCharts(
 			.map((point) => {
 				const run = runs[point.index];
 				const id = String(run?.run_id ?? "");
-				const label = `${labels[point.index]} · ${point.value} candidates`;
-				return `<a href="/runs/${encodeURIComponent(id)}" aria-label="${esc(label)}"><circle class="matrix-chart-point" cx="${point.x}" cy="${point.y}" r="4"><title>${esc(label)}</title></circle><text class="matrix-chart-value" x="${point.x}" y="${point.y - 9}" text-anchor="middle">${point.value}</text></a>`;
+				const label = `${labels[point.index]} · ${fmtNumber(point.value)} ${metricLabel}`;
+				return `<a href="/runs/${encodeURIComponent(id)}" aria-label="${esc(label)}"><circle class="matrix-chart-point" cx="${point.x}" cy="${point.y}" r="4"><title>${esc(label)}</title></circle><text class="matrix-chart-value" x="${point.x}" y="${point.y - 9}" text-anchor="middle">${esc(fmtNumber(point.value))}</text></a>`;
 			})
 			.join("");
 		const xLabels = labels
@@ -5943,7 +6175,7 @@ function renderMatrixRunCharts(
 					`<text class="matrix-chart-axis-label" x="${x(index)}" y="130" text-anchor="middle">${esc(label.replace("rep ", ""))}</text>`,
 			)
 			.join("");
-		candidatesSvg = `<svg class="matrix-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Candidates by repetition"><line class="matrix-chart-axis" x1="${left}" y1="${bottom}" x2="${right}" y2="${bottom}"></line><text class="matrix-chart-axis-label" x="4" y="${y(rawMax) + 3}">${rawMax}</text><text class="matrix-chart-axis-label" x="4" y="${y(rawMin) + 3}">${rawMin}</text><polyline class="matrix-chart-line" points="${line}"></polyline>${dots}${xLabels}<text class="matrix-chart-axis-title" x="${left}" y="149">repetition</text></svg>`;
+		primarySvg = `<svg class="matrix-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(chartTitle)} by repetition"><line class="matrix-chart-axis" x1="${left}" y1="${bottom}" x2="${right}" y2="${bottom}"></line><text class="matrix-chart-axis-label" x="4" y="${y(rawMax) + 3}">${esc(fmtNumber(rawMax))}</text><text class="matrix-chart-axis-label" x="4" y="${y(rawMin) + 3}">${esc(fmtNumber(rawMin))}</text><polyline class="matrix-chart-line" points="${line}"></polyline>${dots}${xLabels}<text class="matrix-chart-axis-title" x="${left}" y="149">repetition</text></svg>`;
 	}
 
 	const durationValues = runs.map((run) => {
@@ -6036,7 +6268,7 @@ function renderMatrixRunCharts(
 			.join("");
 		costSvg = `<svg class="matrix-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Run cost by repetition"><line class="matrix-chart-axis" x1="${left}" y1="${bottom}" x2="${right}" y2="${bottom}"></line><text class="matrix-chart-axis-label" x="2" y="${top + 3}">${esc(fmtCost(max))}</text><text class="matrix-chart-axis-label" x="2" y="${bottom + 3}">$0</text>${bars}${xLabels}<text class="matrix-chart-axis-title" x="${left}" y="149">repetition</text></svg>`;
 	}
-	return `<div class="matrix-chart-grid"><section class="matrix-chart-card"><h3>Candidates by run</h3>${candidatesSvg}</section><section class="matrix-chart-card"><h3>Duration by run</h3>${durationSvg}</section><section class="matrix-chart-card"><h3>Cost by run ${costTotal}</h3>${costSvg}</section></div>`;
+	return `<div class="matrix-chart-grid"><section class="matrix-chart-card"><h3>${esc(chartTitle)} by run</h3>${primarySvg}</section><section class="matrix-chart-card"><h3>Duration by run</h3>${durationSvg}</section><section class="matrix-chart-card"><h3>Cost by run ${costTotal}</h3>${costSvg}</section></div>`;
 }
 
 const REPORT_STATE_PRESENTATION: Record<
@@ -6173,7 +6405,7 @@ async function matrixPage(
 		prefs: Prefs;
 		selfUrl: string;
 		tab?: "issues" | "runs" | "fields" | "partition" | "workflow";
-		issue?: "all" | "blind" | "flaky";
+		issue?: "all" | IssueKind;
 		sort?: "presence" | "score" | "name";
 		all?: boolean;
 	},
@@ -6243,27 +6475,30 @@ async function matrixPage(
 	const retriesByRun = new Map(
 		retryRows.rows.map((row) => [String(row.run_id), Number(row.n)]),
 	);
-	// Колонки для iterations-таблицы (та же механика, что на странице пробы).
-	const [metricRowsM, noteRowsM, stepRowsM] = await Promise.all([
-		client.execute({
-			sql: `SELECT run_id, name, value_json FROM metrics WHERE run_id IN (${placeholders})`,
-			args: runIds,
-		}),
-		client.execute({
-			sql: `SELECT run_id, text, created_at FROM run_notes WHERE run_id IN (${placeholders}) ORDER BY created_at`,
-			args: runIds,
-		}),
-		client.execute({
-			sql: `SELECT run_id, step_id, status, input_json, output_json FROM steps WHERE run_id IN (${placeholders})`,
-			args: runIds,
-		}),
-	]);
+	// Columns for the iterations table (same mechanics as the probe page).
+	const [metricRowsM, noteRowsM, stepRowsM, contractMetricsM] =
+		await Promise.all([
+			client.execute({
+				sql: `SELECT run_id, name, value_json FROM metrics WHERE run_id IN (${placeholders}) ORDER BY rowid`,
+				args: runIds,
+			}),
+			client.execute({
+				sql: `SELECT run_id, text, created_at FROM run_notes WHERE run_id IN (${placeholders}) ORDER BY created_at`,
+				args: runIds,
+			}),
+			client.execute({
+				sql: `SELECT run_id, step_id, status, input_json, output_json FROM steps WHERE run_id IN (${placeholders})`,
+				args: runIds,
+			}),
+			loadContractMetricsMap(client, runs.rows),
+		]);
 	const columnData: ColumnData = {
 		metrics: new Map(),
 		checks: new Map(),
 		notes: new Map(),
 		steps: new Map(),
 		costs: new Map(),
+		contractMetrics: contractMetricsM,
 	};
 	for (const row of metricRowsM.rows) {
 		const map = columnData.metrics.get(String(row.run_id)) ?? new Map();
@@ -6323,7 +6558,7 @@ async function matrixPage(
 	const matrixHref = (
 		over: {
 			tab?: "issues" | "runs" | "fields" | "partition" | "workflow";
-			issue?: "all" | "blind" | "flaky";
+			issue?: "all" | IssueKind;
 			sort?: "presence" | "score" | "name";
 			all?: boolean;
 		} = {},
@@ -6428,10 +6663,7 @@ async function matrixPage(
 	const visibleIssues = chrome.all
 		? filteredIssues
 		: filteredIssues.slice(0, 10);
-	const issueFilterButton = (
-		value: "all" | "blind" | "flaky",
-		label: string,
-	): string =>
+	const issueFilterButton = (value: "all" | IssueKind, label: string): string =>
 		`<a href="${esc(matrixHref({ tab: "issues", issue: value }))}" class="du-btn du-btn-xs du-join-item${activeIssue === value ? " du-btn-active" : ""}" aria-pressed="${activeIssue === value}">${esc(label)}</a>`;
 	const issueSortButton = (
 		value: "presence" | "score" | "name",
@@ -6477,6 +6709,10 @@ async function matrixPage(
 	}[activeSort];
 	const issuesPanelHtml = `<section class="matrix-tab-panel" role="tabpanel" id="issues"><div class="matrix-panel-heading"><div><h2>Issues</h2><p>${filteredIssues.length} issues in this filter · ${goldenReport?.flaky.length ?? 0} reference items missing in some runs · ${report.flakyCount} items not found in every run</p></div><span class="kv">${activeSortLabel}</span></div><div class="matrix-issue-toolbar"><div><span>Filter</span><span class="du-join">${issueFilterButton("all", "All")}${issueFilterButton("blind", "Blind spots")}${issueFilterButton("flaky", "Flaky")}</span></div><div><span>Sort</span><span class="du-join">${issueSortButton("presence", "Lowest presence")}${issueSortButton("score", "Lowest score")}${issueSortButton("name", "Name")}</span></div><a class="du-btn du-btn-xs du-btn-outline" href="${esc(matrixHref({ tab: "issues", all: !chrome.all }))}">${chrome.all ? "Show first 10" : `Show all (${filteredIssues.length})`}</a></div>${issueRows ? `<div class="matrix-issues-wrap"><table class="du-table du-table-sm matrix-issues-table"><thead><tr><th>Item</th><th>Issue type</th><th>${matrixTerm("Runs containing item", "How many completed runs produced this item; all runs means fully repeatable.")}</th><th>${matrixTerm("Likely mismatch", "The field with the lowest score when this item is compared with its nearest candidate.")}</th><th>${matrixTerm("Closest candidate", "How similar the closest candidate is in a run where this item is missing; 100% means identical.")}</th></tr></thead><tbody>${issueRows}</tbody></table></div>` : '<div class="du-alert du-alert-info">No issues match this filter.</div>'}</section>`;
 
+	const rawIdentity = probes?.get(storedReport.probeId)?.definition.stability
+		?.identity;
+	const matrixIdentityField =
+		typeof rawIdentity === "string" ? rawIdentity : undefined;
 	const embeddingModel = snapshot.display.embeddingModel;
 	const allItemsByRunHtml = displayRuns
 		.map((run, index) => {
@@ -6490,7 +6726,12 @@ async function matrixPage(
 				: undefined;
 			return detailsBlock(
 				`${matrixRepLabel(run, displayRuns.length - index - 1)} · ${items.length} items`,
-				renderStabilityItems(items, olderIds, groupItemIds.size),
+				renderStabilityItems(
+					items,
+					olderIds,
+					groupItemIds.size,
+					matrixIdentityField,
+				),
 			);
 		})
 		.join("\n");
@@ -6756,7 +6997,7 @@ async function matrixFieldsDataPage(
 		).length;
 		const progress =
 			liveCount > 0
-				? `<p class="kv">Идёт прогон: ${liveCount} ранов ещё выполняется. Отчёт появится после завершения группы — страница обновляется автоматически.</p>`
+				? `<p class="kv">Run in progress: ${liveCount} ${liveCount === 1 ? "run is" : "runs are"} still executing. The report will appear once the matrix finishes — this page refreshes automatically.</p>`
 				: `<p class="kv">Recompute the matrix report first.</p>`;
 		return page(
 			`matrix fields ${matrixId}`,
@@ -7791,14 +8032,25 @@ async function renderRunGolden(
 		allFieldNames.length > 1
 			? `<div class="matrix-data-filter-row"><span>Fields</span><span class="du-join"><a href="${esc(fieldsHref(allFieldNames))}" class="du-btn du-btn-xs du-join-item${effectiveFields.length === allFieldNames.length ? " du-btn-active" : ""}" aria-pressed="${effectiveFields.length === allFieldNames.length}">All</a>${allFieldNames.map(fieldChip).join("")}</span></div>`
 			: "";
+	const goldenTargets = probes?.get(run.probe_id)?.definition.golden?.targets;
 	const { total } = { total: cmp.totals.golden };
 	const { matched, missing } = cmp.totals;
 	const runOnlyCount = cmp.totals.runOnlyClusters;
 	const linked = cmp.totals.runOnlyLinked;
 	const coverageRate = total === 0 ? 0 : matched / total;
 	const missingRate = total === 0 ? 0 : missing / total;
-	const ratioTone = (value: number): "success" | "warning" | "error" =>
-		value >= 0.99 ? "success" : value >= 0.8 ? "warning" : "error";
+	const ratioTone = (
+		value: number,
+		threshold?: number,
+	): "success" | "warning" | "error" => {
+		const passMin = threshold ?? 0.99;
+		const warnMin = threshold !== undefined ? threshold * 0.8 : 0.8;
+		return value >= passMin
+			? "success"
+			: value >= warnMin
+				? "warning"
+				: "error";
+	};
 	const rowIndexByGoldenId = new Map<string, number>();
 	cmp.rows.forEach((row, index) => {
 		if (!rowIndexByGoldenId.has(row.goldenId))
@@ -7806,13 +8058,13 @@ async function renderRunGolden(
 	});
 	const firstMissingIndex = cmp.rows.findIndex((row) => !row.matched);
 
-	const coverageKpi = `<section class="matrix-kpi"><div class="matrix-kpi-label">${matrixTerm("Golden coverage", "Share of golden reference items found in this run under the full probe rule: every compare field must pass against the same run item.")}</div><div class="matrix-kpi-value"><span class="mono">${matched}/${total}</span> <span>matched</span></div>${matrixMeter(coverageRate, ratioTone(coverageRate), `Golden coverage ${matrixPercent(coverageRate)}`)}<div class="matrix-kpi-secondary">${missing} missing · full probe rule${cmp.embeddingModel ? ` · embeddings: ${esc(cmp.embeddingModel)}` : ""}</div></section>`;
+	const coverageKpi = `<section class="matrix-kpi"><div class="matrix-kpi-label">${matrixTerm("Golden coverage", "Share of golden reference items found in this run under the full probe rule: every compare field must pass against the same run item.")}</div><div class="matrix-kpi-value"><span class="mono">${matched}/${total}</span> <span>matched</span></div>${matrixMeter(coverageRate, ratioTone(coverageRate, goldenTargets?.recall), `Golden coverage ${matrixPercent(coverageRate)}`)}<div class="matrix-kpi-secondary">${missing} missing · full probe rule${cmp.embeddingModel ? ` · embeddings: ${esc(cmp.embeddingModel)}` : ""}</div></section>`;
 	const missingKpi = `<section class="matrix-kpi"><div class="matrix-kpi-label">${matrixTerm("Missing from run", "Golden items with no run item passing the full probe rule. Each missing row shows its nearest run candidate and the fields that failed.")}</div><div class="matrix-kpi-value"><span class="mono">${missing}</span> <span>golden items</span></div>${matrixMeter(missingRate, missing === 0 ? "success" : missingRate > 0.2 ? "error" : "warning", `Missing from run: ${missing} of ${total} golden items`)}<div class="matrix-kpi-secondary">${missing === 0 ? "every golden item is found in this run" : `no run item passes the full rule for them · <a href="#run-golden-row-${firstMissingIndex}">first missing ↓</a>`}</div></section>`;
 	const runOnlyKpi = `<section class="matrix-kpi"><div class="matrix-kpi-label">${matrixTerm("Run-only items", "Item clusters found in this run that no golden item fully matches.")}</div><div class="matrix-kpi-value"><span class="mono">${runOnlyCount}</span> <span>clusters</span></div>${matrixMeter(runOnlyCount === 0 ? 0 : linked / runOnlyCount, linked > 0 ? "warning" : "neutral", `${linked} of ${runOnlyCount} run-only clusters are nearest candidates of missing golden rows`)}<div class="matrix-kpi-secondary">${runOnlyCount === 0 ? "every run cluster matches golden" : `${linked} of ${runOnlyCount} are nearest candidates of missing golden rows — likely near-misses, not new items`}</div></section>`;
 	const partition = cmp.partition;
 	const partitionKpi =
 		partition?.status === "ok"
-			? `<section class="matrix-kpi"><div class="matrix-kpi-label">${matrixTerm("Cluster agreement", "Adjusted Rand index between this run's partition and the golden partition. 1 means identical co-membership; 0 means no agreement beyond chance.")}</div><div class="matrix-kpi-value"><span class="mono">${partition.ari.toFixed(3)}</span> <span>ARI vs golden</span></div>${matrixMeter(partition.ari, ratioTone(partition.ari), `Partition ARI ${partition.ari.toFixed(3)}`)}<div class="matrix-kpi-secondary">${matrixTerm(`F1 ${partition.f1.toFixed(3)}`, "Pairwise F1 over co-membership pairs, run vs golden: how precisely and completely this run groups the same entities together.")} · universe ${partition.universeSize} · run ${partition.runClusters} vs golden ${partition.goldenClusters} clusters</div></section>`
+			? `<section class="matrix-kpi"><div class="matrix-kpi-label">${matrixTerm("Cluster agreement", "Adjusted Rand index between this run's partition and the golden partition. 1 means identical co-membership; 0 means no agreement beyond chance.")}</div><div class="matrix-kpi-value"><span class="mono">${partition.ari.toFixed(3)}</span> <span>ARI vs golden</span></div>${matrixMeter(partition.ari, ratioTone(partition.ari, goldenTargets?.ari), `Partition ARI ${partition.ari.toFixed(3)}`)}<div class="matrix-kpi-secondary">${matrixTerm(`F1 ${partition.f1.toFixed(3)}`, "Pairwise F1 over co-membership pairs, run vs golden: how precisely and completely this run groups the same entities together.")} · universe ${partition.universeSize} · run ${partition.runClusters} vs golden ${partition.goldenClusters} clusters</div></section>`
 			: "";
 	const kpisHtml = `<div class="matrix-kpis cols-${partitionKpi ? 4 : 3}">${coverageKpi}${missingKpi}${runOnlyKpi}${partitionKpi}</div>`;
 
@@ -8001,8 +8253,8 @@ async function runPage(
 	const view = options.view ?? "compact";
 	const jsonMode = options.json ?? "raw";
 	const openAll = view === "full";
-	// io-режим локален для страницы рана и сохраняется в query, не в prefs.
-	// compact остаётся дефолтом: текущее поведение и минимальный вес страницы.
+	// io mode is local to the run page and stored in the query string, not prefs.
+	// compact stays the default to keep initial page weight minimal.
 	const selfUrl = options.chrome?.selfUrl ?? "";
 	const ioQuery = new URLSearchParams(selfUrl.split("?")[1] ?? "").get("io");
 	const ioMode =
@@ -8018,7 +8270,7 @@ async function runPage(
 	): string =>
 		`<a href="${ioToggleUrl(mode)}" class="du-btn du-btn-xs du-join-item${ioMode === mode ? " du-btn-active" : ""}">${label}</a>`;
 	const ioToggle = `<div class="run-io-toggle"><span class="kv">step io</span><span class="du-join">${ioModeButton("compact", "compact")}${ioModeButton("output", "output")}${ioModeButton("input", "input")}</span></div>`;
-	// detailsBlock с учётом режима: в full всё раскрыто по умолчанию.
+	// Mode-aware detailsBlock: expanded by default in full view.
 	const db = (summary: string, content: string, open = false): string =>
 		detailsBlock(summary, content, openAll || open);
 	const jb = (value: unknown, maxLength = 200_000): string =>
@@ -8050,7 +8302,7 @@ async function runPage(
 			args: [run.run_id],
 		}),
 		client.execute({
-			sql: "SELECT name, value_json FROM metrics WHERE run_id = ? ORDER BY name",
+			sql: "SELECT name, value_json FROM metrics WHERE run_id = ? ORDER BY rowid",
 			args: [run.run_id],
 		}),
 		client.execute({
@@ -8116,7 +8368,7 @@ async function runPage(
 		  }
 		| undefined;
 
-	// Стоимость рана — сумма провайдерских стоимостей (OpenRouter raw.cost).
+	// Run cost is the sum of provider-reported costs (OpenRouter raw.cost).
 	const totalCost = sumCosts(
 		attempts.rows.map((attempt) => costOfUsage(attempt.usage_json)),
 	);
@@ -8196,12 +8448,15 @@ async function runPage(
 
 	// previous done run of the same probe for quick compare
 	const previous = await client.execute({
-		sql: `SELECT run_id FROM runs
+		sql: `SELECT run_id, probe_hash FROM runs
 		      WHERE probe_id = ? AND status = 'done' AND run_id != ? AND started_at < ?
 		      ORDER BY started_at DESC LIMIT 1`,
 		args: [run.probe_id, run.run_id, run.started_at],
 	});
 	const prevRunId = previous.rows[0] ? String(previous.rows[0].run_id) : null;
+	const prevProbeHash = previous.rows[0]
+		? String(previous.rows[0].probe_hash ?? "")
+		: "";
 	const compareLink = prevRunId
 		? `<a class="du-btn du-btn-primary run-compare" href="/compare?a=${prevRunId}&b=${run.run_id}">Compare previous <span class="mono">${short(prevRunId)}</span></a>`
 		: "";
@@ -8219,8 +8474,8 @@ async function runPage(
 			)
 		: "";
 
-	// Данные предыдущего рана для KPI и inline-диффа (шаги, вход, результат).
-	const [prevSteps, prevInput, prevArtifacts, prevMetrics] = prevRunId
+	// Previous run data for KPI deltas and inline diffs (steps, input, result).
+	const [prevSteps, prevInput, prevArtifacts, prevMetrics, prevDef] = prevRunId
 		? await Promise.all([
 				client.execute({
 					sql: "SELECT step_id, status, input_json, output_json FROM steps WHERE run_id = ?",
@@ -8235,20 +8490,35 @@ async function runPage(
 					args: [prevRunId],
 				}),
 				client.execute({
-					sql: "SELECT name, value_json FROM metrics WHERE run_id = ?",
+					sql: "SELECT name, value_json FROM metrics WHERE run_id = ? ORDER BY rowid",
 					args: [prevRunId],
 				}),
+				prevProbeHash && prevProbeHash !== run.probe_hash
+					? client.execute({
+							sql: "SELECT content_json FROM definitions WHERE hash = ?",
+							args: [prevProbeHash],
+						})
+					: Promise.resolve({ rows: [] }),
 			])
-		: [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
+		: [{ rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }, { rows: [] }];
 	const prevStepsById = new Map(
 		prevSteps.rows.map((row) => [String(row.step_id), row]),
 	);
 	const prevResult = tryParse(
 		prevArtifacts.rows.find((row) => row.name === "result")?.json,
 	);
-	// Inline-дифф: компактный режим — только маркеры-счётчики, полный —
-	// развёрнутые диффы прямо в странице рана (без проваливания).
-	const STEP_DIFF_CAP = 60;
+	// Inline diff: compact mode renders counter badges only; full mode renders
+	// expanded diffs directly on the run page without leaving the view.
+	const runSearchParams = new URLSearchParams(selfUrl.split("?")[1] ?? "");
+	const showAllDiffs = runSearchParams.get("all") === "1";
+	const STEP_DIFF_CAP = showAllDiffs ? Number.MAX_SAFE_INTEGER : 60;
+	const showAllDiffsHref = (() => {
+		const base =
+			selfUrl.split("?")[0] || `/runs/${encodeURIComponent(run.run_id)}`;
+		const next = new URLSearchParams(runSearchParams);
+		next.set("all", "1");
+		return `${base}?${next.toString()}`;
+	})();
 	const inlineDiffBlock = (
 		before: unknown,
 		after: unknown,
@@ -8267,53 +8537,70 @@ async function runPage(
 			html: openAll
 				? db(
 						`diff vs ${short(prevRunId)} · ${entries.length} changes`,
-						renderDiff(entries, STEP_DIFF_CAP, jsonMode),
+						renderDiff(entries, STEP_DIFF_CAP, jsonMode, showAllDiffsHref),
 						entries.length <= 10,
 					)
 				: "",
 		};
 	};
 
-	const candidates = tryParse(
-		metrics.rows.find((row) => row.name === "candidates")?.value_json,
+	const runContractMetrics = parseContractMetrics(
+		tryParse(def.rows[0]?.content_json),
 	);
-	const previousCandidates = tryParse(
-		prevMetrics.rows.find((row) => row.name === "candidates")?.value_json,
+	const prevContractMetrics =
+		prevProbeHash && prevProbeHash !== run.probe_hash
+			? (parseContractMetrics(tryParse(prevDef.rows[0]?.content_json)) ??
+				runContractMetrics)
+			: runContractMetrics;
+	const runMetricMap = new Map(
+		metrics.rows.map((row) => [String(row.name), tryParse(row.value_json)]),
 	);
-	const candidateDelta =
-		typeof candidates === "number" && typeof previousCandidates === "number"
-			? candidates - previousCandidates
+	const prevMetricMap = new Map(
+		prevMetrics.rows.map((row) => [String(row.name), tryParse(row.value_json)]),
+	);
+	const primaryHeadline = headlineForRunMetrics(
+		runMetricMap,
+		runContractMetrics,
+	);
+	const prevHeadline = headlineForRunMetrics(
+		prevMetricMap,
+		prevContractMetrics,
+	);
+	const primaryDelta =
+		primaryHeadline.value !== undefined &&
+		prevHeadline.value !== undefined &&
+		prevHeadline.source === primaryHeadline.source
+			? primaryHeadline.value - prevHeadline.value
 			: undefined;
-	const candidateSecondary =
-		prevRunId && candidateDelta !== undefined
-			? `<span class="run-kpi-delta">${candidateDelta > 0 ? "+" : ""}${candidateDelta.toLocaleString()} vs ${short(prevRunId)}</span>`
+	const primarySecondary =
+		prevRunId && primaryDelta !== undefined
+			? `<span class="run-kpi-delta">${fmtSignedNumber(primaryDelta)} vs ${short(prevRunId)}</span>`
 			: prevRunId
 				? `previous ${short(prevRunId)}`
 				: "no previous run";
-	const coverageDetails = tryParse(
-		checks.rows.find((row) => row.name === "coverage")?.details_json,
-	) as { succeeded?: number; total?: number } | undefined;
+	const totalChecks = checks.rows.length;
+	const passedChecks = checks.rows.filter(
+		(row) => row.status === "passed",
+	).length;
 	const attemptsSecondary =
-		coverageDetails?.succeeded !== undefined &&
-		coverageDetails.total !== undefined
-			? `coverage ${coverageDetails.succeeded}/${coverageDetails.total} passed`
+		totalChecks > 0
+			? `${passedChecks}/${totalChecks} checks passed`
 			: `${stats?.attempts?.ok ?? 0}/${stats?.attempts?.total ?? attempts.rows.length} ok`;
-	const errorRate = tryParse(
-		metrics.rows.find((row) => row.name === "errorRate")?.value_json,
-	) as { failed?: number; total?: number; value?: number } | undefined;
-	const errorRateHtml =
-		typeof errorRate?.value === "number" && errorRate.value > 0
-			? `<div class="run-error-rate"><strong>Error rate</strong> ${(errorRate.value * 100).toFixed(1)}% · ${errorRate.failed ?? "—"}/${errorRate.total ?? attempts.rows.length} attempts failed</div>`
-			: "";
+	const primaryDisplay =
+		primaryHeadline.value !== undefined
+			? fmtNumber(primaryHeadline.value)
+			: primaryHeadline.rawValue !== undefined
+				? compactMetricValue(primaryHeadline.rawValue)
+				: "—";
 	const kpiHtml = `<div class="run-kpi-strip" aria-label="Run summary">
-<section class="run-kpi"><div class="run-kpi-label">candidates</div><div class="run-kpi-value mono">${esc(typeof candidates === "number" ? candidates.toLocaleString() : compactMetricValue(candidates))}</div><div class="run-kpi-secondary">${candidateSecondary}</div></section>
+<section class="run-kpi"><div class="run-kpi-label">${esc(primaryHeadline.label)}</div><div class="run-kpi-value mono">${esc(primaryDisplay)}</div><div class="run-kpi-secondary">${primarySecondary}</div></section>
 <section class="run-kpi"><div class="run-kpi-label">attempts</div><div class="run-kpi-value mono">${stats?.attempts?.total ?? attempts.rows.length}</div><div class="run-kpi-secondary">${esc(attemptsSecondary)}${(stats?.attempts?.runaway ?? 0) > 0 ? ` · runaway ${stats?.attempts?.runaway}` : ""}</div></section>
 <section class="run-kpi"><div class="run-kpi-label">duration</div><div class="run-kpi-value mono">${duration}</div><div class="run-kpi-secondary">${live ? "in progress" : "wall time"}</div></section>
 <section class="run-kpi"><div class="run-kpi-label">cost</div><div class="run-kpi-value mono">${totalCost.total > 0 ? fmtCost(totalCost.total) : "—"}</div><div class="run-kpi-secondary mono">${(stats?.usage?.inputTokens ?? 0).toLocaleString()} → ${(stats?.usage?.outputTokens ?? 0).toLocaleString()} tokens</div></section>
 </div>`;
 
 	const additionalMetrics = metrics.rows.filter(
-		(row) => row.name !== "candidates" && row.name !== "errorRate",
+		(row) => row.name !== primaryHeadline.rootName,
 	);
 	const metricsHtml =
 		additionalMetrics.length === 0
@@ -8356,8 +8643,8 @@ async function runPage(
 	// steps with nested attempts
 	const attemptsByStep = new Map<string, typeof attempts.rows>();
 	const orphanAttempts: typeof attempts.rows = [];
-	// Fallback-связь: шаг foreach-item имеет step_id "stage[itemKey]", а
-	// attempt несёт stage+item_key — сопоставляем, когда step_row_id NULL.
+	// Fallback link: foreach-item steps have step_id "stage[itemKey]" while
+	// attempts carry stage+item_key — correlate them when step_row_id is NULL.
 	const stepByStageItem = new Map<string, string>();
 	for (const step of steps.rows) {
 		const match = /^(.+)\[(.+)\]$/.exec(String(step.step_id));
@@ -8380,7 +8667,7 @@ async function runPage(
 		}
 	}
 
-	// Статусы и якоря нод графа из реальных шагов рана.
+	// Graph node statuses and anchors derived from recorded run steps.
 	const anchorId = stepAnchor;
 	const statusPriority = (status: string) =>
 		status === "error"
@@ -8416,14 +8703,14 @@ async function runPage(
 		statuses: nodeStatuses,
 		anchors: nodeAnchors,
 	});
-	// Схема пробы для этого рана: workflow io + инференсы/агенты/валидаторы.
+	// Probe schema for this run: workflow I/O + inferences/agents/validators.
 	const runDefContent = tryParse(def.rows[0]?.content_json) as
 		| DefinitionContent
 		| undefined;
 	const schemaHtml =
 		renderWorkflowIo(runDefContent?.workflow, jsonMode, openAll) +
 		renderInferences(runDefContent?.inferences, jsonMode, openAll);
-	// Allowed-сеты, фактически выставленные в этом ране (события журнала).
+	// Allowed sets recorded for this run (journal events).
 	const allowedByAttempt = new Map<string, Record<string, string[]>>();
 	for (const row of events.rows) {
 		if (row.type !== "allowed_sets") continue;
@@ -8681,7 +8968,7 @@ ${removedSteps.length > 0 ? `<div class="card diff-del">Steps missing from this 
 		? `<div class="run-artifact-meta kv">${String(inputRow.rows[0].input_json).length.toLocaleString()} chars · <a href="/runs/${run.run_id}/file/input">input.json</a></div>${jb(tryParse(inputRow.rows[0].input_json))}`
 		: '<p class="empty-box">No input recorded.</p>';
 
-	// Inline-диффы входа и результата против предыдущего рана.
+	// Inline diffs of input and result against the previous run.
 	const inputDiff = inlineDiffBlock(
 		tryParse(prevInput.rows[0]?.input_json),
 		tryParse(inputRow.rows[0]?.input_json),
@@ -8712,8 +8999,8 @@ ${removedSteps.length > 0 ? `<div class="card diff-del">Steps missing from this 
 						.join("\n"),
 				)}`;
 
-	// Физические ошибки рана — в одном месте наверху: метрика coverage
-	// говорит «1 failed», а КТО и ПОЧЕМУ было не видно (2026-11-20).
+	// Surface physical run errors in one banner at the top so failed items and
+	// their root causes are immediately visible (2026-11-20).
 	const failedAttempts = openAll
 		? attempts.rows.filter(
 				(attempt) => String(attempt.status) === ATTEMPT_STATUSES[2],
@@ -8752,7 +9039,6 @@ ${removedSteps.length > 0 ? `<div class="card diff-del">Steps missing from this 
 </header>
 ${errorsHtml}
 ${kpiHtml}
-${errorRateHtml}
 ${latestHumanNoteHtml}
 <div class="run-workspace">
 <div class="du-tabs du-tabs-box run-tabs">
@@ -9130,7 +9416,9 @@ ${others.rows
 	}
 
 	// --- result diff
-	const CAP = 300;
+	const showAllCompare = compareParams.get("all") === "1";
+	const CAP = showAllCompare ? Number.MAX_SAFE_INTEGER : 300;
+	const STEP_CAP = showAllCompare ? Number.MAX_SAFE_INTEGER : 60;
 	const resultA = tryParse(
 		artifactsA.rows.find((row) => row.name === "result")?.json,
 	);
@@ -9143,7 +9431,12 @@ ${others.rows
 		: diffJsonLimited(resultA, resultB, CAP);
 	const diffSection = resultMissing
 		? '<div class="cmp-empty warn"><span class="cmp-empty-ic">!</span>One run has no result artifact — there is nothing to compare.</div>'
-		: renderResultDiff(resultEntries, CAP, chrome.prefs.json);
+		: renderResultDiff(
+				resultEntries,
+				CAP,
+				chrome.prefs.json,
+				compareUrl({ tab: "result", all: "1" }),
+			);
 
 	// --- per-step navigator + selected step; every mode/filter is URL-addressable
 	const requestedStepsMode = compareParams.get("stepsdiff");
@@ -9158,7 +9451,7 @@ ${others.rows
 		`<a href="${esc(stepsDiffUrl(mode))}" class="du-btn du-btn-xs du-join-item${stepsDiffMode === mode ? " du-btn-active" : ""}">${label}</a>`;
 	const stepsDiffToggle = `<span class="du-join" aria-label="Step display mode">${stepsModeButton("diff", "diff")}${stepsModeButton("output", "output")}${stepsModeButton("input", "input")}</span>`;
 	const changesToggle = `<a class="du-btn du-btn-xs cmp-toggle" href="${esc(compareUrl({ tab: "steps", changes: changesOnly ? undefined : "1" }))}" aria-pressed="${changesOnly}">Changes only</a>`;
-	const stepComparisons = analyzeStepsDiff(stepsA.rows, stepsB.rows);
+	const stepComparisons = analyzeStepsDiff(stepsA.rows, stepsB.rows, STEP_CAP);
 	const runHeaders = `<div class="cmp-sticky-runs"><a class="cmp-sticky-run" href="/runs/${a.run_id}"><span class="cmp-run-tag">A</span><span class="mono">${esc(short(a.run_id))}</span></a><a class="cmp-sticky-run" href="/runs/${b.run_id}"><span class="cmp-run-tag">B</span><span class="mono">${esc(short(b.run_id))}</span></a></div>`;
 	const stepsDiffHtml = renderStepsDiff(
 		stepComparisons,
@@ -9168,26 +9461,41 @@ ${others.rows
 		(id) => compareUrl({ tab: "steps", step: id }),
 		runHeaders,
 		chrome.prefs.json,
+		STEP_CAP,
+		compareUrl({ tab: "steps", all: "1" }),
 	);
 
 	const runPanel = (label: "A" | "B", run: RunRow): string =>
 		`<div class="cmp-run-panel"><div class="cmp-run-panel-head"><span class="cmp-run-tag">${label}</span><a class="cmp-run-link mono" href="/runs/${run.run_id}" title="${esc(run.run_id)}">${esc(short(run.run_id))}</a>${badge(run.status)}</div><div class="cmp-run-panel-meta"><span>started <span class="mono">${esc(run.started_at)}</span></span><span>hash <span class="mono" title="${esc(run.probe_hash)}">${esc(short(run.probe_hash))}</span></span></div></div>`;
 	const definitionBadge = `<span class="du-badge du-badge-sm ${definitionIdentical ? "du-badge-success" : "du-badge-warning"}">${definitionIdentical ? "Definition identical" : "Definition changed"}</span>`;
 	const checksBadge = `<span class="du-badge du-badge-sm ${flips.length === 0 ? "du-badge-success" : "du-badge-warning"}">${flips.length === 0 ? "Checks match" : `${flips.length} check flips`}</span>`;
-	const candidateA = mapA.get("candidates");
-	const candidateB = mapB.get("candidates");
-	const candidateDelta =
-		typeof candidateA === "number" && typeof candidateB === "number"
-			? candidateB - candidateA
+	const contractMetricsA = parseContractMetrics(
+		tryParse(defA.rows[0]?.content_json),
+	);
+	const contractMetricsB =
+		parseContractMetrics(tryParse(defB.rows[0]?.content_json)) ??
+		contractMetricsA;
+	const headlineB = headlineForRunMetrics(mapB, contractMetricsB);
+	const headlineA = headlineForRunMetrics(
+		mapA,
+		contractMetricsA ?? contractMetricsB,
+	);
+	const headlineLabel =
+		headlineB.value !== undefined ? headlineB.label : headlineA.label;
+	const primaryDelta =
+		headlineA.value !== undefined &&
+		headlineB.value !== undefined &&
+		headlineA.source === headlineB.source
+			? headlineB.value - headlineA.value
 			: undefined;
-	const candidateValue =
-		candidateA === undefined && candidateB === undefined
+	const primaryValue =
+		headlineA.value === undefined && headlineB.value === undefined
 			? "—"
-			: `${esc(compactMetricValue(candidateA))} → ${esc(compactMetricValue(candidateB))}`;
-	const candidateDeltaBadge =
-		candidateDelta === undefined
+			: `${headlineA.value !== undefined ? esc(fmtNumber(headlineA.value)) : "—"} → ${headlineB.value !== undefined ? esc(fmtNumber(headlineB.value)) : "—"}`;
+	const primaryDeltaBadge =
+		primaryDelta === undefined
 			? ""
-			: `<span class="du-badge du-badge-sm ${candidateDelta === 0 ? "du-badge-neutral" : "du-badge-warning"}">Δ ${formatCompareDelta(candidateDelta)}</span>`;
+			: `<span class="du-badge du-badge-sm ${primaryDelta === 0 ? "du-badge-neutral" : "du-badge-warning"}">Δ ${formatCompareDelta(primaryDelta)}</span>`;
 	const changedStepCount = stepComparisons.filter(
 		(comparison) => comparison.changed,
 	).length;
@@ -9201,7 +9509,7 @@ ${others.rows
 		note = "",
 	): string =>
 		`<div class="cmp-summary-item"><div class="cmp-summary-label">${label}</div><div class="cmp-summary-value">${value}${extra}${note ? `<span class="cmp-summary-note">${note}</span>` : ""}</div></div>`;
-	const summaryHtml = `<section class="cmp-summary" aria-label="Change summary">${summaryItem("candidates", `<span class="mono">${candidateValue}</span>`, candidateDeltaBadge)}${summaryItem("changed steps", `<span class="mono">${changedStepCount}</span>`, "", `of ${stepComparisons.length}`)}${summaryItem("result changes", `<span class="mono">${resultChangeLabel}</span>`)}${summaryItem("check flips", `<span class="mono">${flips.length}</span>`)}</section>`;
+	const summaryHtml = `<section class="cmp-summary" aria-label="Change summary">${summaryItem(esc(headlineLabel), `<span class="mono">${primaryValue}</span>`, primaryDeltaBadge)}${summaryItem("changed steps", `<span class="mono">${changedStepCount}</span>`, "", `of ${stepComparisons.length}`)}${summaryItem("result changes", `<span class="mono">${resultChangeLabel}</span>`)}${summaryItem("check flips", `<span class="mono">${flips.length}</span>`)}</section>`;
 	const tabLink = (id: CompareTab, label: string): string =>
 		`<a id="cmp-tab-${id}" href="${esc(compareUrl({ tab: id }))}" class="du-tab${activeTab === id ? " du-tab-active" : ""}" role="tab" data-cmp-tab="${id}" aria-controls="cmp-panel-${id}" aria-selected="${activeTab === id}" tabindex="${activeTab === id ? "0" : "-1"}">${label}</a>`;
 	const panel = (id: CompareTab, content: string): string =>
@@ -9276,9 +9584,9 @@ function integerField(
 
 export async function startUiServer(options: {
 	port: number;
-	/** Реестр проб (для stability-спек на matrix-странице); best-effort. */
+	/** Probe registry (for stability specs on the matrix page); best-effort. */
 	probes?: Map<string, { definition: import("./runtime").ProbeDefinition }>;
-	/** Проектный embedder для embedding-ядра stability (aqven.config). */
+	/** Project embedder for the stability embedding kernel (aqven.config). */
 	stabilityEmbedder?: (texts: string[]) => Promise<number[][]>;
 	/** Test/integration injection for the same process-control boundary. */
 	actionController?: UiRunController;
@@ -9358,7 +9666,7 @@ export async function startUiServer(options: {
 	const selfUrl = (c: { req: { path: string; url: string } }): string =>
 		`${c.req.path}${new URL(c.req.url).search}`;
 
-	// Глобальные настройки UI: cookie + возврат на исходную страницу.
+	// Global UI preferences: set cookie + redirect back to the originating page.
 	app.get("/prefs", (c) => {
 		const view = c.req.query("view");
 		const json = c.req.query("json");
@@ -9366,7 +9674,7 @@ export async function startUiServer(options: {
 		const cookie = (name: string, value: string) =>
 			`${name}=${value}; Path=/; Max-Age=31536000; SameSite=Lax`;
 		const response = c.redirect(back.startsWith("/") ? back : "/");
-		// Заголовки — на сам redirect-ответ (c.header теряется при redirect).
+		// Attach headers directly to the redirect response (c.header is dropped on redirect).
 		if (view === "compact" || view === "full") {
 			response.headers.append("Set-Cookie", cookie("aqven_view", view));
 		}
@@ -9384,8 +9692,8 @@ export async function startUiServer(options: {
 	});
 
 	app.get("/ui.css", async (c) => {
-		// Статический Tailwind+daisyUI билд (npm run ui:css). Сначала ищем рядом
-		// с пакетом (@aqven/runtime/ui-dist/ui.css), fallback — монорепо-путь.
+		// Static Tailwind+daisyUI bundle (npm run ui:css). Prefer the package-local
+		// path (@aqven/runtime/ui-dist/ui.css) with monorepo path as fallback.
 		const candidates = [
 			fileURLToPath(new URL("../ui-dist/ui.css", import.meta.url)),
 			path.resolve("packages/runtime/ui-dist/ui.css"),
@@ -9515,8 +9823,8 @@ export async function startUiServer(options: {
 		);
 	});
 
-	// Fragment версии определения: РЕАЛЬНЫЙ структурный дифф содержимого
-	// версии против предыдущей (старой) — paths + before/after.
+	// Definition version fragment: structural content diff against the
+	// preceding version (paths + before/after).
 	app.get("/probes/:id/version/:hash/fragment", async (c) => {
 		const probeId = c.req.param("id");
 		const hash = c.req.param("hash");
@@ -9539,8 +9847,10 @@ export async function startUiServer(options: {
 		const prevContent = prev
 			? ((tryParse(prev.content_json) ?? {}) as Record<string, unknown>)
 			: undefined;
+		const showAllVersionDiff = c.req.query("all") === "1";
+		const versionDiffCap = showAllVersionDiff ? Number.MAX_SAFE_INTEGER : 150;
 		const entries = prevContent
-			? diffJsonLimited(prevContent, currContent, 150)
+			? diffJsonLimited(prevContent, currContent, versionDiffCap)
 			: [];
 		const metaHtml = kvTable([
 			[
@@ -9559,7 +9869,12 @@ export async function startUiServer(options: {
 		]);
 		const diffHtml = prevContent
 			? entries.length > 0
-				? renderDiff(entries, 150, prefs.json)
+				? renderDiff(
+						entries,
+						versionDiffCap,
+						prefs.json,
+						`/probes/${encodeURIComponent(probeId)}/version/${encodeURIComponent(hash)}/fragment?all=1`,
+					)
 				: '<p class="kv">Content is identical (only the content hash changed — serialization cosmetics).</p>'
 			: '<p class="kv">First registered version — nothing to compare against.</p>';
 		const contentHtml = detailsBlock(
@@ -9571,7 +9886,7 @@ export async function startUiServer(options: {
 		);
 	});
 
-	// Fragment ноды графа workflow: конфиг ноды + все настройки workflow.
+	// Workflow graph node fragment: node config + full workflow settings.
 	app.get("/probes/:id/node/:node/fragment", async (c) => {
 		const probeId = c.req.param("id");
 		const nodeId = decodeURIComponent(c.req.param("node"));
@@ -9636,7 +9951,7 @@ export async function startUiServer(options: {
 		return c.html(parts.join("\n"));
 	});
 
-	// Fragment пары partition: только сохранённый snapshot, без пересчёта.
+	// Partition pair fragment: read persisted snapshot only, never recompute.
 	app.get("/matrix/:id/pair/:aRunId/:bRunId/fragment", async (c) => {
 		const matrixId = c.req.param("id");
 		const aRunId = c.req.param("aRunId");
@@ -9670,7 +9985,7 @@ export async function startUiServer(options: {
 		return c.html(partitionPairFragmentHtml(matrixId, report, pair, runs.rows));
 	});
 
-	// Fragment entity co-membership: только сохранённый snapshot.
+	// Entity co-membership fragment: read persisted snapshot only.
 	app.get("/matrix/:id/entity/:entityId/fragment", async (c) => {
 		const matrixId = c.req.param("id");
 		const entityId = decodeURIComponent(c.req.param("entityId"));
@@ -9695,7 +10010,7 @@ export async function startUiServer(options: {
 		return c.html(partitionEntityFragmentHtml(matrixId, report, entity));
 	});
 
-	// Fragment айтема матрицы: тот же persisted snapshot, что и страница.
+	// Matrix item fragment: uses the same persisted snapshot as the matrix page.
 	app.get("/matrix/:id/item/:itemId/fragment", async (c) => {
 		const matrixId = c.req.param("id");
 		const itemId = decodeURIComponent(c.req.param("itemId"));
@@ -9882,7 +10197,7 @@ ${candidateGroupsHtml || noCandidatesHtml ? `<h2 class="page-section">Nearest ca
 		const variant = tryParse(run.variant_json) as
 			| Record<string, unknown>
 			| undefined;
-		// Общий бейзлайн: все раны той же matrix-группы (без этого рана).
+		// Shared baseline: all other runs in the same matrix group.
 		const group = run.matrix_id
 			? (
 					await client.execute({
@@ -9897,7 +10212,7 @@ ${candidateGroupsHtml || noCandidatesHtml ? `<h2 class="page-section">Nearest ca
 					tryParse(row.variant_json) as Record<string, unknown> | undefined,
 			)
 			.filter((v): v is Record<string, unknown> => v !== undefined);
-		// По каждому ключу: значение этого рана vs значения группы.
+		// Compare this run's value against the group values for each key.
 		const keys = [
 			...new Set([
 				...Object.keys(variant ?? {}),
@@ -10022,7 +10337,7 @@ ${keys.length === 0 ? '<p class="kv">No variant coordinates on this run or its g
 				stageItem?.[2] ?? null,
 			],
 		});
-		// allowed-сеты и retry-раунды этого рана (те же карты, что на странице рана).
+		// Allowed sets and retry rounds for this run (same maps as on the run page).
 		const events = await client.execute({
 			sql: "SELECT type, payload_json, created_at FROM run_events WHERE run_id = ? AND type IN ('allowed_sets', 'llm_retry') ORDER BY event_id",
 			args: [run.run_id],
@@ -10312,8 +10627,8 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 			]);
 			const probeId = form.probeId ?? "";
 			const kind = form.kind;
-			if (kind !== "smoke" && kind !== "full") {
-				throw new Error("kind must be smoke or full");
+			if (!kind || !isOneOf(RUN_KINDS, kind)) {
+				throw new Error(`kind must be ${RUN_KINDS.join(" or ")}`);
 			}
 			if (form.confirm !== undefined && form.confirm !== "true") {
 				throw new Error("confirm must be true when present");
@@ -10584,8 +10899,8 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 					: {}),
 			};
 			const response = await app.fetch(new Request(url, init));
-			// Set-Cookie нельзя через Object.fromEntries — Headers склеивает
-			// дубли в один заголовок; getSetCookie() отдаёт их списком.
+			// Set-Cookie cannot pass through Object.fromEntries because Headers
+			// merges duplicates into one header; getSetCookie() preserves the list.
 			const { "set-cookie": _droppedSetCookie, ...flatHeaders } =
 				Object.fromEntries(response.headers) as Record<string, string>;
 			const setCookies =

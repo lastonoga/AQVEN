@@ -137,34 +137,38 @@ export function AriMeter({
 export function ScoreBar({
 	score,
 	threshold,
-	termKey = "embedding",
+	termKey = "match",
 	max = 1,
+	showThreshold = true,
 	className,
 }: {
 	score: number | null;
 	threshold: number;
 	termKey?: string;
 	max?: number;
+	/** Hide redundant "pass ≥ X" caption when column header already states the gate. */
+	showThreshold?: boolean;
 	className?: string;
 }) {
 	const below = score == null || score < threshold;
 	const frac = score == null || max <= 0 ? null : clamp01(score / max);
 	const thPct = max > 0 ? clamp01(threshold / max) * 100 : null;
-	return (
+	const summaryLabel =
+		score == null
+			? `score not measured, pass ≥ ${fmtScore(threshold, 2)}`
+			: `score ${fmtScore(score)} · gate ≥ ${fmtScore(threshold, 2)} (${below ? "below gate" : "passed"})`;
+	const inner = (
 		<span
 			className={cn(
 				"inline-flex items-center gap-1.5 whitespace-nowrap",
+				!showThreshold && "cursor-help",
 				className,
 			)}
 		>
 			{/* R40: rounded-full track + fill, same 64×8 footprint as before. */}
 			<span
 				role="img"
-				aria-label={
-					score == null
-						? `score not measured, pass ≥ ${fmtScore(threshold)}`
-						: `score ${fmtScore(score)}, pass ≥ ${fmtScore(threshold)}: ${below ? "below" : "passed"}`
-				}
+				aria-label={summaryLabel}
 				className="relative block h-2 w-16 shrink-0 rounded-full"
 				style={{
 					background: "var(--chart-track)",
@@ -189,14 +193,20 @@ export function ScoreBar({
 				)}
 			</span>
 			<span className="tabular-nums text-xs">{fmtScore(score)}</span>
-			<GlossaryTerm
-				termKey={termKey}
-				className="text-[11px] text-secondary-foreground"
-			>
-				pass ≥ {fmtScore(threshold, 2)}
-			</GlossaryTerm>
+			{showThreshold && (
+				<GlossaryTerm
+					termKey={termKey}
+					className="text-[11px] text-secondary-foreground"
+				>
+					pass ≥ {fmtScore(threshold, 2)}
+				</GlossaryTerm>
+			)}
 		</span>
 	);
+	if (!showThreshold) {
+		return <Tip content={summaryLabel}>{inner}</Tip>;
+	}
+	return inner;
 }
 
 /* ---------- Delta ---------- */

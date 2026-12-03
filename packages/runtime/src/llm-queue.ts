@@ -1,7 +1,7 @@
 /**
  * LlmQueue — the platform-wide FIFO throttle for LLM calls (owner decision
- * 2026-11-20: «должна быть очередь: запрос падает в очередь и берётся в
- * работу, как только освобождается capacity»).
+ * 2026-11-20: "there must be a queue: a request enters the queue and starts
+ * running as soon as capacity frees up").
  *
  * Every LLM call passes through the model layer (timedModel), which acquires
  * a slot here per ROUTE (provider/model). Callers never see the queue: a
@@ -13,17 +13,17 @@
  */
 
 export interface RouteLimit {
-	/** Одновременных вызовов на маршрут. */
+	/** Max concurrent calls per route. */
 	capacity?: number;
-	/** Потолок запросов в минуту (скользящее окно); без него — без лимита. */
+	/** Max requests per minute (sliding window); unlimited when omitted. */
 	ratePerMinute?: number;
 }
 
 export interface LlmQueueOptions {
-	/** Лимит по умолчанию, когда нет ни route-, ни provider-правила
-	 * (default: capacity 8, без rate-лимита). */
+	/** Default limit when neither a route nor a provider rule matches
+	 * (default: capacity 8, no rate limit). */
 	defaultLimit?: RouteLimit;
-	/** Правила по провайдерам; модели внутри ужесточают провайдера. */
+	/** Per-provider rules; nested model entries narrow the provider limit. */
 	providers?: Record<
 		string,
 		RouteLimit & { models?: Record<string, RouteLimit> }
@@ -33,10 +33,10 @@ export interface LlmQueueOptions {
 interface Route {
 	limit: { capacity: number; ratePerMinute?: number };
 	inFlight: number;
-	window: number[]; // timestamps последних вызовов (скользящее окно)
+	window: number[]; // timestamps of recent calls (sliding window)
 	windowTimer?: NodeJS.Timeout;
 	fifo: Array<() => void>;
-	/** Circuit breaker: провайдер упал → очередь стоит, запросы НЕ летят. */
+	/** Circuit breaker: provider down -> queue pauses, no requests are sent. */
 	circuit: {
 		open: boolean;
 		consecutiveFailures: number;
@@ -48,13 +48,13 @@ interface Route {
 }
 
 export interface CircuitOptions {
-	/** Последовательных транзиентных фейлов до размыкания (default 3). */
+	/** Consecutive transient failures before opening the circuit (default 3). */
 	failuresToOpen?: number;
-	/** Стартовый cooldown перед health-probe, мс (default 15_000). */
+	/** Initial cooldown before a health probe, in ms (default 15_000). */
 	baseCooldownMs?: number;
-	/** Потолок cooldown, мс (default 5 мин). */
+	/** Maximum cooldown cap, in ms (default 5 min). */
 	maxCooldownMs?: number;
-	/** Состояние цепи для журнала/метрик. */
+	/** Circuit state callback for journal/metrics. */
 	onEvent?: (event: CircuitEvent) => void;
 }
 
@@ -65,7 +65,7 @@ export function routeKeyOf(input: {
 	return `${input.provider ?? "default"}|${input.model ?? "unknown"}`;
 }
 
-/** Специфичность: provider+model → provider → defaultLimit. */
+/** Specificity order: provider+model -> provider -> defaultLimit. */
 export function resolveRouteLimit(
 	options: LlmQueueOptions,
 	key: string,
@@ -145,9 +145,9 @@ export class LlmQueue {
 
 	private canGrant(route: Route, now: number): boolean {
 		if (route.circuit.open) {
-			// Цепь разомкнута: в работу идёт только ОДИН health-probe после
-			// cooldown (half-open). Остальные запросы стоят в FIFO — в
-			// мёртвый провайдер они не летят.
+			// Circuit is open: admit only ONE health probe after cooldown
+			// (half-open). Remaining requests stay in FIFO rather than hitting
+			// a failing provider.
 			if (route.circuit.probing || now < route.circuit.nextProbeAt) {
 				return false;
 			}
@@ -214,7 +214,7 @@ export class LlmQueue {
 		});
 	}
 
-	/** После release/rate-окна: выдаём слоты ждущим СТРОГО по порядку FIFO. */
+	/** After release or rate-window shift: grant slots to waiters strictly in FIFO order. */
 	private pump(route: Route): void {
 		while (route.fifo.length > 0 && this.canGrant(route, Date.now())) {
 			const next = route.fifo.shift();
@@ -229,7 +229,7 @@ export class LlmQueue {
 		}
 	}
 
-	/** Если мешает только rate-окно — разбудить очередь, когда оно подвинется. */
+	/** When blocked only by the rate window, schedule a wakeup once the window shifts. */
 	private scheduleWindowPump(route: Route): void {
 		// While the circuit is open its cooldown owns the wait. Re-scheduling an
 		// already expired rate window would otherwise spin the event loop at 1ms.
@@ -252,14 +252,14 @@ export class LlmQueue {
 		if (route.fifo.length === 0) timer.unref?.();
 	}
 
-	/** Исход вызова для circuit breaker (класс из единого реестра). */
+	/** Report call outcome to the circuit breaker (error class from the unified registry). */
 	reportOutcome(key: string, failureClass?: string): void {
 		const route = this.route(key);
 		const circuit = route.circuit;
 		const transient =
 			failureClass !== undefined && TRANSIENT_CLASSES.has(failureClass);
 		if (!transient) {
-			// Успех (или нетранзиентная ошибка): цепь закрываем, очередь идёт.
+			// Success (or non-transient error): close the circuit and resume the queue.
 			if (circuit.open || circuit.consecutiveFailures > 0) {
 				const wasOpen = circuit.open;
 				if (circuit.pumpTimer) {
@@ -301,7 +301,7 @@ export class LlmQueue {
 			});
 			this.scheduleCircuitPump(route);
 		} else if (circuit.open) {
-			// Провален health-probe: cooldown растёт до потолка.
+			// Health probe failed: double cooldown up to the cap.
 			circuit.cooldownMs = Math.min(
 				circuit.cooldownMs * 2,
 				this.options.maxCooldownMs ?? 300_000,

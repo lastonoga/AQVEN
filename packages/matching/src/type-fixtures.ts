@@ -63,7 +63,7 @@ interface BetaOutput {
 
 const candidateSchema = z.object({
 	modelId: z.string(),
-	canonicalName: z.string(),
+	label: z.string(),
 	count: z.number(),
 });
 type Candidate = z.infer<typeof candidateSchema>;
@@ -76,7 +76,7 @@ function normalizeAlpha(output: AlphaOutput): readonly Candidate[] {
 	return [
 		{
 			modelId: output.alphaId,
-			canonicalName: output.label,
+			label: output.label,
 			count: output.label.length,
 		},
 	];
@@ -86,7 +86,7 @@ function normalizeBeta(output: BetaOutput): readonly Candidate[] {
 	return [
 		{
 			modelId: String(output.betaId),
-			canonicalName: output.title,
+			label: output.title,
 			count: output.count,
 		},
 	];
@@ -232,7 +232,7 @@ declare const embeddingCache: EmbeddingVectorCache;
 
 const fields = {
 	stem: {
-		select: (item: Candidate) => item.canonicalName,
+		select: (item: Candidate) => item.label,
 		extractor: stemExtractor(),
 		matcher: embeddingMatcher({
 			embedder,
@@ -241,7 +241,7 @@ const fields = {
 		}),
 	},
 	numbers: {
-		select: (item: Candidate) => item.canonicalName,
+		select: (item: Candidate) => item.label,
 		extractor: numbersExtractor(),
 		matcher: setMatcher(),
 	},
@@ -251,7 +251,7 @@ const fields = {
 		matcher: exactMatcher(),
 	},
 	normalized: {
-		select: (item: Candidate) => item.canonicalName,
+		select: (item: Candidate) => item.label,
 		matcher: normalizedMatcher(),
 	},
 };
@@ -272,12 +272,12 @@ candidateChain().andMerge({
 	id: "deferred-embedding-compatible",
 	fields: {
 		stem: {
-			select: (item) => item.canonicalName,
+			select: (item) => item.label,
 			extractor: stemExtractor(),
 			matcher: deferredStringEmbedding,
 		},
 		bound: {
-			select: (item) => item.canonicalName,
+			select: (item) => item.label,
 			extractor: stemExtractor(),
 			matcher: boundDeferredStringEmbedding,
 		},
@@ -288,7 +288,7 @@ candidateChain().andMerge({
 	fields: {
 		// @ts-expect-error string[] extraction cannot feed a string-only embedding matcher
 		numbers: {
-			select: (item) => item.canonicalName,
+			select: (item) => item.label,
 			extractor: numbersExtractor(),
 			matcher: deferredStringEmbedding,
 		},
@@ -301,8 +301,8 @@ bindEmbeddingMatcher(exactMatcher(), { embedder });
 const normalizedMerge = normalizedChain.andMerge({
 	id: "after-normalization",
 	fields: {
-		canonicalName: {
-			select: (item) => item.canonicalName,
+		label: {
+			select: (item) => item.label,
 			extractor: identityExtractor(),
 			matcher: normalizedMatcher(),
 		},
@@ -313,7 +313,7 @@ void normalizedMerge;
 candidateChain().andMerge({
 	id: "wrong-selector",
 	fields: {
-		canonicalName: {
+		label: {
 			// @ts-expect-error selectors can only read actual Item properties
 			select: (item: Candidate) => item.nonexistent,
 			matcher: normalizedMatcher(),
@@ -343,9 +343,9 @@ const wrongItemChain = candidateChain().andThen({
 wrongItemChain.andMerge({
 	id: "reject-wrong-item",
 	fields: {
-		canonicalName: {
+		label: {
 			// @ts-expect-error Current contains WrongItem, not Candidate
-			select: (item: Candidate) => item.canonicalName,
+			select: (item: Candidate) => item.label,
 			matcher: normalizedMatcher(),
 		},
 	},
@@ -358,10 +358,8 @@ interface CustomOutput {
 
 type CandidateMaterializer = OutputMaterializer<Candidate, CustomOutput>;
 const customOutput: CandidateMaterializer = (result) => ({
-	groups: result.matched.map((group) =>
-		group.items.map((item) => item.canonicalName),
-	),
-	unmatched: result.unmatched.map(({ item }) => item.canonicalName),
+	groups: result.matched.map((group) => group.items.map((item) => item.label)),
+	unmatched: result.unmatched.map(({ item }) => item.label),
 });
 
 const customStrategy: MergeStrategy<Candidate> = (items) => ({
@@ -431,7 +429,7 @@ const materializeByKey = outputById<Candidate, ByIdOutput>({
 	schema: byIdOutputSchema,
 });
 const materializeBySelector = outputById<Candidate, ByIdOutput>({
-	by: (item) => item.canonicalName,
+	by: (item) => item.label,
 	schema: byIdOutputSchema,
 });
 type ExpectedMaterializer = OutputMaterializer<Candidate, ByIdOutput>;
@@ -478,8 +476,8 @@ void invalidBy;
 const defaultResult = candidateChain().andMerge({
 	id: "default-result",
 	fields: {
-		canonicalName: {
-			select: (item) => item.canonicalName,
+		label: {
+			select: (item) => item.label,
 			matcher: normalizedMatcher(),
 		},
 	},

@@ -3,7 +3,13 @@ import { test } from "node:test";
 import { contentHash } from "@aqven/core";
 import { createPlatformDb } from "@aqven/db";
 import { Journal } from "@aqven/journal";
-import { embeddingMatcher, exactMatcher } from "@aqven/matching";
+import {
+	by,
+	embeddingMatcher,
+	exactMatcher,
+	features,
+	stemExtractor,
+} from "@aqven/matching";
 import type { Client } from "@libsql/client";
 import {
 	type LifecycleContext,
@@ -329,6 +335,9 @@ test("persist: runOnly bypasses golden-matched items and clusters only the remai
 				runItems: 3,
 				runOnlyClusters: 1,
 				runOnlyLinked: 0,
+				precision: 0.5,
+				f1: 2 / 3,
+				unlinkedRunOnly: 1,
 			});
 		}
 		assert.ok(
@@ -810,6 +819,8 @@ test("factory embedding: run-golden uses the probe embedder override before proj
 					field: "name",
 					type: "embedding",
 					threshold: 0.85,
+					rule: "embedding ≥ 0.85",
+					method: "cosineKernel (cosine); model probe-override",
 					passed: 1,
 					missing: 0,
 					applicable: 1,
@@ -954,4 +965,194 @@ test("partition: empty runItems vs non-empty goldenItems is not_applicable (no_r
 	const dto = derive([], [zone("alpha", "g1"), zone("beta", "g1")]);
 	assert.ok(dto && dto.status === "not_applicable");
 	assert.equal(dto.reason, "no_run_entities");
+	assert.equal(dto.clusterBy, "group");
+});
+
+test("C7: run-golden threads config.embeddingThreshold, catches deferred factory matchers, and supports kernel='embedding'", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await seedRunGolden(client, {
+			result: { names: ["alpha-variant"] },
+			goldenNames: ["alpha"],
+		});
+		// Deferred factory matcher inside composite features without an embedder
+		// must return status: "no_embedder" cleanly instead of throwing!
+		const deferredProbe: ProbeDefinition = {
+			...persistProbe(),
+			stability: {
+				items: (r) =>
+					(r as { names: string[] }).names.map((name) => ({ name })),
+				identity: "name",
+				fields: {
+					name: features({
+						stem: by(stemExtractor(), embeddingMatcher()),
+					}),
+				},
+			},
+		};
+		const noEmbed = await deriveRunGoldenComparison({
+			client,
+			runId: "run-g1",
+			probeId: "probe.golden",
+			probes: new Map([["probe.golden", { definition: deferredProbe }]]),
+		});
+		assert.equal(noEmbed.status, "no_embedder");
+
+		// Cosine between [1, 1] and [1, 0] is ~0.7071: fails default 0.85, passes 0.7!
+		const borderlineEmbedder = Object.assign(
+			async (texts: string[]): Promise<number[][]> =>
+				texts.map((text) => (text === "alpha" ? [1, 0] : [1, 1])),
+			{ model: "borderline-embed" },
+		);
+		const unexplicitProbe: ProbeDefinition = {
+			...persistProbe(),
+			stability: {
+				items: (r) =>
+					(r as { names: string[] }).names.map((name) => ({ name })),
+				identity: "name",
+				fields: { name: "embedding" },
+			},
+		};
+		const relaxedConfig = {
+			resources: { embedder: borderlineEmbedder },
+			config: { embeddingThreshold: 0.7 },
+		};
+		const relaxed = await deriveRunGoldenComparison({
+			client,
+			runId: "run-g1",
+			probeId: "probe.golden",
+			probes: new Map([["probe.golden", { definition: unexplicitProbe }]]),
+			config: relaxedConfig,
+		});
+		assert.equal(relaxed.status, "ok");
+		if (relaxed.status === "ok") {
+			assert.equal(relaxed.comparison.totals.matched, 1);
+			assert.equal(relaxed.comparison.fields[0]?.threshold, 0.7);
+		}
+		// Changing config.embeddingThreshold invalidates the stored run_golden fingerprint!
+		const strictConfig = {
+			resources: { embedder: borderlineEmbedder },
+			config: { embeddingThreshold: 0.9 },
+		};
+		const staleRead = await readRunGoldenReport({
+			client,
+			runId: "run-g1",
+			probeId: "probe.golden",
+			probes: new Map([["probe.golden", { definition: unexplicitProbe }]]),
+			config: strictConfig,
+		});
+		assert.equal(staleRead.state, "stale");
+
+		// Legacy stability.kernel === "embedding" without fields uses prepareMatch + prepareKernel!
+		const kernelProbe: ProbeDefinition = {
+			...persistProbe(),
+			sourceHash: "probe-kernel-v1",
+			stability: {
+				items: (r) =>
+					(r as { names: string[] }).names.map((name) => ({ name })),
+				identity: "name",
+				kernel: "embedding",
+			},
+		};
+		const kernelDerived = await deriveRunGoldenComparison({
+			client,
+			runId: "run-g1",
+			probeId: "probe.golden",
+			probes: new Map([["probe.golden", { definition: kernelProbe }]]),
+			config: relaxedConfig,
+			recompute: true,
+		});
+		assert.equal(kernelDerived.status, "ok");
+		if (kernelDerived.status === "ok") {
+			assert.equal(kernelDerived.comparison.totals.matched, 1);
+		}
+	} finally {
+		client.close();
+	}
+});
+
+test("precision, F1, unlinkedRunOnly, optional partition.of, and confusionMatrices for non-identity exact fields", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await seedRunGolden(client, {
+			result: {
+				items: [
+					{ id: "1", category: "interior", group: "G1" },
+					{ id: "2", category: "exterior", group: "G1" }, // golden has "pool" -> mismatch (near-miss linked!)
+					{ id: "3", category: "pool", group: "G2" },
+					{ id: "extra-unlinked", category: "other", group: "G2" },
+				],
+			},
+			goldenNames: [],
+		});
+		const goldenRows = [
+			{ id: "1", category: "interior", group: "G1" },
+			{ id: "2", category: "pool", group: "G1" },
+			{ id: "3", category: "pool", group: "G2" },
+		];
+		for (const [idx, row] of goldenRows.entries()) {
+			await client.execute({
+				sql: "INSERT INTO golden_items (golden_id, item_key, payload_json) VALUES ('golden-v1', ?, ?)",
+				args: [`g-${idx}`, JSON.stringify(row)],
+			});
+		}
+		const probe: ProbeDefinition = {
+			...persistProbe(),
+			stability: {
+				items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+				identity: "id",
+				fields: {
+					id: "exact",
+					category: "exact",
+					group: "exact",
+				},
+				partition: { clusterBy: "group" },
+			},
+		};
+		const derived = await deriveRunGoldenComparison({
+			client,
+			runId: "run-g1",
+			probeId: "probe.golden",
+			probes: new Map([["probe.golden", { definition: probe }]]),
+		});
+		assert.equal(derived.status, "ok");
+		if (derived.status !== "ok") return;
+		const { totals, confusionMatrices, partition } = derived.comparison;
+		// Matched: id=1 and id=3 (2 of 3 golden -> recall = 2/3).
+		// Run-only clusters: id=2 (linked near-miss to golden id=2) + extra-unlinked (unlinked) = 2.
+		// Precision = 2 / (2 + 2) = 0.5; F1 = 2 * 0.5 * (2/3) / (0.5 + 2/3) = 4/7.
+		assert.equal(totals.matched, 2);
+		assert.equal(totals.runOnlyClusters, 2);
+		assert.equal(totals.runOnlyLinked, 1);
+		assert.equal(totals.unlinkedRunOnly, 1);
+		assert.equal(totals.precision, 0.5);
+		assert.ok(Math.abs((totals.f1 ?? 0) - 4 / 7) < 1e-12);
+
+		// Partition works without `of` and reports `clusterBy`.
+		assert.ok(partition && partition.status === "ok");
+		assert.equal(partition.clusterBy, "group");
+
+		// Confusion matrix skips identity field "id" and builds exact matrices for "category" and "group".
+		assert.equal(
+			(confusionMatrices ?? []).some((cm) => cm.field === "id"),
+			false,
+			"identity field must be excluded from confusionMatrices",
+		);
+		const catCm = (confusionMatrices ?? []).find(
+			(cm) => cm.field === "category",
+		);
+		assert.ok(catCm);
+		assert.deepEqual(catCm.labels, ["exterior", "interior", "pool"]);
+		// Rows paired:
+		// id=1: golden "interior" (1) -> run "interior" (1)
+		// id=2: golden "pool" (2) -> run "exterior" (0)
+		// id=3: golden "pool" (2) -> run "pool" (2)
+		assert.deepEqual(catCm.matrix, [
+			[0, 0, 0],
+			[0, 1, 0],
+			[1, 0, 1],
+		]);
+	} finally {
+		client.close();
+	}
 });

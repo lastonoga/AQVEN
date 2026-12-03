@@ -19,10 +19,14 @@ export interface PartitionExtraction {
 	assignments: ReadonlyMap<string, string>;
 }
 
-/** Declarative partition over stability items of one kind. */
+/** Declarative partition over stability items, optionally filtered by a discriminator field. */
 export interface PartitionByItemFields {
-	/** Value of the item `kind` field selected as partition entities. */
-	of: string;
+	/** Optional value of the discriminator field (`discriminatorField ?? "kind"`)
+	 * selected as partition entities. When omitted, all items carrying `clusterBy`
+	 * participate in the partition universe. */
+	of?: string;
+	/** Discriminator field name when `of` is specified (defaults to `"kind"`). */
+	discriminatorField?: string;
 	/** Declared field name, or a tuple of names, whose raw values form a
 	 * run-local cluster key. Values are never compared across runs. */
 	clusterBy: string | readonly string[];
@@ -124,8 +128,8 @@ export type PartitionReport =
 			pairs: PartitionPairReport[];
 			heatmap: { runIds: string[]; values: number[][] };
 			entities: PartitionEntityReport[];
-			/** Per-run group of every entity (display layer, owner 2026-11-24:
-			 * «какие зоны мэтчатся, но в разных группах, и какие missing»).
+			/** Per-run group of every entity (display layer: which matched
+			 * entities sit in different groups across runs, and which are missing).
 			 * Optional for backward compatibility with stored reports. */
 			memberships?: PartitionMembershipReport[];
 			/** Deterministic many-to-one crisp resolutions applied while
@@ -275,12 +279,10 @@ export interface PartitionAlignedCluster {
 	itemsByRun: ReadonlyArray<readonly PartitionStabilityItem[]>;
 }
 
-/** One deterministic many-to-one crisp resolution (owner 2026-11-24:
- * «зачем дедуп в items? мы вытащили все вариации объектов, дальше используем
- * алгоритмы»). Несколько айтемов одного рана в одной выровненной сущности —
- * не ошибка, а многозначность, сворачиваемая детерминированно в crisp
- * partition: argmax по score + стабильный tie-break. События — ДАННЫЕ
- * отчёта, никаких console.warn. */
+/** One deterministic many-to-one crisp resolution: multiple items from one run
+ * landing in the same aligned entity are collapsed deterministically into a
+ * crisp partition via argmax score + stable tie-breaking. Resolution events are
+ * persisted as report data without console warnings. */
 export interface PartitionResolutionEvent {
 	runId: string;
 	/** Display id of the matcher-aligned entity (cluster representative id). */
@@ -453,10 +455,11 @@ export function computePartitionReport(
 		}
 	} else {
 		const declaredFields = context.declaredFields ?? new Set<string>();
-		if (!declaredFields.has("kind")) {
+		const discriminatorField = spec.discriminatorField ?? "kind";
+		if (spec.of !== undefined && !declaredFields.has(discriminatorField)) {
 			errors.push({
 				code: "invalid_shape",
-				message: 'partition field "kind" is not declared in stability.fields',
+				message: `partition field "${discriminatorField}" is not declared in stability.fields`,
 			});
 		}
 		const clusterFields = Array.isArray(spec.clusterBy)
@@ -485,13 +488,27 @@ export function computePartitionReport(
 				errors,
 			};
 		}
+		const itemCarriesClusterBy = (item: PartitionStabilityItem): boolean =>
+			clusterFields.every(
+				(field) =>
+					item.fields?.[field] !== undefined && item.fields?.[field] !== null,
+			);
 		unionUniverse = new Set<string>();
 		displayUniverse = [];
 		displayFields = [];
 		const entityKeys: string[] = [];
-		const alignedEntities = (context.alignedClusters ?? []).filter(
-			(cluster) => cluster.rep.fields.kind === spec.of,
-		);
+		const alignedEntities =
+			spec.of !== undefined
+				? (context.alignedClusters ?? []).filter(
+						(cluster) => cluster.rep.fields?.[discriminatorField] === spec.of,
+					)
+				: (context.alignedClusters ?? []).filter(
+						(cluster) =>
+							itemCarriesClusterBy(cluster.rep) ||
+							cluster.itemsByRun.some((runItems) =>
+								runItems.some(itemCarriesClusterBy),
+							),
+					);
 		for (const [entityIndex, cluster] of alignedEntities.entries()) {
 			const entityKey = `aligned:${entityIndex}`;
 			entityKeys.push(entityKey);
@@ -510,15 +527,19 @@ export function computePartitionReport(
 				const entityKey = entityKeys[entityIndex] ?? `aligned:${entityIndex}`;
 				const entityDisplay =
 					context.entityDisplay?.(cluster.rep) ?? cluster.rep.id;
-				const items = cluster.itemsByRun[runIndex] ?? [];
+				const rawItems = cluster.itemsByRun[runIndex] ?? [];
+				const items =
+					spec.of !== undefined
+						? rawItems
+						: rawItems.filter(itemCarriesClusterBy);
 				itemCount += items.length;
 				let item = items[0];
 				if (items.length > 1) {
-					// Many-to-one (owner 2026-11-24): НЕ ошибка — crisp-разрешение
-					// в алгоритмическом слое. argmax по score (item↔representative,
-					// stability kernel из контекста), стабильный tie-break:
-					// lexicographic item id → lexicographic cluster key → порядок
-					// в документе. Без scorer'а — measurement_error как раньше.
+					// Deterministic many-to-one crisp resolution in the algorithmic layer:
+					// argmax by item↔representative score (stability kernel from context),
+					// with stable tie-breaking: lexicographic item id → lexicographic
+					// cluster key → document order. Without a scorer, preserve
+					// measurement_error for backward compatibility.
 					const scorer = context.itemScore;
 					if (!scorer) {
 						errors.push({

@@ -1,7 +1,6 @@
 /**
  * Between-runs presence heat (owner @338): a CONTINUOUS red→green scale by
- * presence fraction. Replaces the old all-green tint («heatmap сделай от
- * красного к зеленому потому что в between runs там как-то не оч») where a
+ * presence fraction. Replaces the old all-green tint where a
  * minority value looked nearly the same as full agreement.
  *
  * Mechanics (CSS Color 4 `color-mix` + the OKLCH perceptual hue path):

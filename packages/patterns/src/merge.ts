@@ -119,11 +119,13 @@ export type MergeConfigInput<
 	| {
 			fields: Readonly<Record<string, FieldInferenceContext<Item>>>;
 			clustering?: ClusteringPolicy;
+			groupIdPrefix?: string;
 			strategy?: never;
 	  }
 	| {
 			fields?: never;
 			clustering?: never;
+			groupIdPrefix?: never;
 			strategy: MergeStrategy<Item>;
 	  }
 );
@@ -164,11 +166,13 @@ export type AndMergeConfig<
 	| {
 			fields: UniversalMergeFields<Item>;
 			clustering?: ClusteringPolicy;
+			groupIdPrefix?: string;
 			strategy?: never;
 	  }
 	| {
 			fields?: never;
 			clustering?: never;
+			groupIdPrefix?: never;
 			strategy: MergeStrategy<Item>;
 	  }
 );
@@ -639,9 +643,17 @@ function assertPreparedResult<Item>(
 			) {
 				throw new Error(`${fieldLabel}.passed is inconsistent`);
 			}
-			const entries = byField.get(name);
-			if (entries) entries.push({ score, passed: field.passed });
-			else byField.set(name, [{ score, passed: field.passed }]);
+			if (
+				field.notApplicable !== undefined &&
+				typeof field.notApplicable !== "boolean"
+			) {
+				throw new Error(`${fieldLabel}.notApplicable must be boolean`);
+			}
+			if (field.notApplicable !== true) {
+				const entries = byField.get(name);
+				if (entries) entries.push({ score, passed: field.passed });
+				else byField.set(name, [{ score, passed: field.passed }]);
+			}
 		}
 		validatedComparisons.set(pair, comparison);
 	}
@@ -920,12 +932,18 @@ function validateConfig<Item, OutputValue extends object>(
 		if (config.clustering !== undefined) {
 			throw new Error("andMerge clustering cannot be used with strategy");
 		}
+		if (config.groupIdPrefix !== undefined) {
+			throw new Error("andMerge groupIdPrefix cannot be used with strategy");
+		}
 		if (typeof config.strategy !== "function") {
 			throw new Error("andMerge strategy must be a function");
 		}
 		return;
 	}
 	validateClustering(config.clustering);
+	if (config.groupIdPrefix !== undefined && !nonblank(config.groupIdPrefix)) {
+		throw new Error("andMerge groupIdPrefix must be a nonblank string");
+	}
 	if (!isRecord(config.fields) || Object.keys(config.fields).length === 0) {
 		throw new Error("andMerge fields must declare at least one field");
 	}
@@ -980,6 +998,9 @@ function logicOf<Item, OutputValue extends object>(
 		...(config.clustering === undefined
 			? {}
 			: { clustering: config.clustering }),
+		...(config.groupIdPrefix === undefined
+			? {}
+			: { groupIdPrefix: config.groupIdPrefix }),
 	};
 }
 

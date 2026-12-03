@@ -8,16 +8,16 @@ import {
 } from "@/components/core";
 import { TONE_BADGE_SOFT } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
+import { useVersionDiff } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { type VersionDiffLine, useVersionDiff } from "@/mocks";
 /**
  * VersionDiffDrawer (R39) — click a Versions table row → the definition diff
  * for that version: the SAME JSON structure, rendered as +/− added/removed
  * lines (like the DB definition diff), with the full snapshot behind a
- * JsonViewer. Diff data comes from the mock layer (versionDiff fixture).
+ * JsonViewer.
  */
-import type { ProbeVersion } from "@aqven/shared";
+import type { ProbeVersion, VersionDiffLine } from "@aqven/shared";
 
 const LINE_CLS: Record<VersionDiffLine["kind"], string> = {
 	added: "bg-success/12 text-success",

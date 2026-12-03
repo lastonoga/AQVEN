@@ -12,11 +12,14 @@ import { Tip } from "./tip";
 export function GlossaryTerm({
 	termKey,
 	override,
+	formula,
 	children,
 	className,
 }: {
 	termKey: string;
-	override?: { label?: string; tip?: string };
+	override?: { label?: string; tip?: React.ReactNode };
+	/** Optional live plugged-in formula shown above the glossary definition. */
+	formula?: React.ReactNode;
 	children?: React.ReactNode;
 	className?: string;
 }) {
@@ -30,7 +33,12 @@ export function GlossaryTerm({
 					<strong className="mb-0.5 block font-semibold text-accent">
 						{label}
 					</strong>
-					{tip}
+					{formula && (
+						<code className="my-1 block rounded border border-border/60 bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground tabular-nums">
+							{formula}
+						</code>
+					)}
+					<span className="block">{tip}</span>
 				</span>
 			}
 		>

@@ -1,5 +1,8 @@
+import type { MetricKind, MetricPolarity, MetricUnit } from "@aqven/db/enums";
 import type { Journal } from "@aqven/journal";
-import { exactCover } from "@aqven/patterns";
+import type { MetricTarget } from "@aqven/shared";
+import { attemptInvariant, setCover } from "./checks";
+import { formatCallbackExpr, markAutoDerived } from "./expr-format";
 import type { ProbeEvaluateContext } from "./runtime";
 
 /** Result of one check — becomes a row in `checks`. */
@@ -93,34 +96,53 @@ export interface CollectedItem {
 	error?: string;
 }
 
-export interface CheckContext<TResult = unknown> {
+export interface CheckContext<TResult = unknown, TInput = unknown> {
 	journal: Journal;
 	runId: string;
 	result: TResult;
+	input: TInput;
 	items: CollectedItem[];
 }
 
-export type CheckFn<TResult = unknown> = (
-	ctx: CheckContext<TResult>,
+export type CheckFn<TResult = unknown, TInput = unknown> = (
+	ctx: CheckContext<TResult, TInput>,
 ) => Promise<CheckResult> | CheckResult;
 
-export type MetricFn<TResult = unknown> = (
-	ctx: CheckContext<TResult>,
+export type MetricFn<TResult = unknown, TInput = unknown> = (
+	ctx: CheckContext<TResult, TInput>,
 ) => Promise<unknown> | unknown;
 
 /** Named metric/check for inline definitions: { name, run }.
  * Optional COMPUTATIONAL contract (owner §8.10, P2 gap #5): desc/rule/
- * threshold for checks, primary for metrics — persisted into the definition
- * snapshot at registration so historical hashes render their own checks
- * info. NOT display metadata (no label/unit/order — data-first). */
+ * threshold for checks; kind/unit/polarity/target/primary/headlineKey for
+ * metrics — persisted into the definition snapshot at registration so
+ * historical hashes render their own check/metric semantics. */
 export interface NamedComponent<T> {
 	name: string;
 	run: T;
 	desc?: string;
+	formula?: string;
 	rule?: string;
 	threshold?: string;
+	kind?: MetricKind;
+	unit?: MetricUnit | (string & {});
+	polarity?: MetricPolarity;
+	target?: number | MetricTarget;
 	primary?: boolean;
+	headlineKey?: string;
 }
+
+export type BoundCheck<TResult = unknown, TInput = unknown> = CheckFn<
+	TResult,
+	TInput
+> &
+	NamedComponent<CheckFn<TResult, TInput>>;
+
+export type BoundMetric<TResult = unknown, TInput = unknown> = MetricFn<
+	TResult,
+	TInput
+> &
+	NamedComponent<MetricFn<TResult, TInput>>;
 
 export function componentName(entry: unknown, fallback: string): string {
 	if (entry && typeof entry === "object" && "name" in entry) {
@@ -142,13 +164,13 @@ function named<Args extends unknown[], Ret>(
 	name: string,
 	fn: (...args: Args) => Ret,
 ): (...args: Args) => Ret {
-	Object.defineProperty(fn, "name", { value: name });
+	Object.defineProperty(fn, "name", { value: name, configurable: true });
 	return fn;
 }
 
-export interface CoverageOptions {
+export interface CoverageOptions<TResult = unknown, TInput = unknown> {
 	/** Expected keys — dataset ids, an allowed set, anything the probe knows. */
-	expect: (ctx: CheckContext) => string[];
+	expect: (ctx: CheckContext<TResult, TInput>) => string[];
 	/**
 	 * Keys covered by one ok item's output.
 	 * Default: the item's own key.
@@ -156,63 +178,98 @@ export interface CoverageOptions {
 	cover?: (item: CollectedItem) => string[];
 }
 
+export type CoverageCheckFn<TResult = unknown, TInput = unknown> = ((
+	ctx: CheckContext<TResult, TInput>,
+) => CheckOutcome) & {
+	readonly desc: string;
+	readonly rule: string;
+	readonly threshold: string;
+};
+
 /**
  * coverage() — every input item produced an ok result.
  * coverage({ expect, cover }) — keyed coverage: every expected key (allowed
  * set, dataset ids, …) is covered by the outputs; details list what is
  * uncovered.
  */
-export function coverage(
-	options?: CoverageOptions,
-): (ctx: CheckContext) => CheckOutcome {
+export function coverage<TResult = unknown, TInput = unknown>(
+	options?: CoverageOptions<TResult, TInput>,
+): CoverageCheckFn<TResult, TInput> {
 	if (!options) {
-		return named("coverage", ({ items }: CheckContext): CheckOutcome => {
-			const total = items.length;
-			// Zero items is never a pass: an empty selection must be loud
-			// (the «500→20 went unnoticed» lesson, probe-quality-metrics §8).
-			if (total === 0) {
+		const fn = named(
+			"coverage",
+			({ items }: CheckContext<TResult, TInput>): CheckOutcome => {
+				const total = items.length;
+				// Zero items is never a pass: an empty selection must be loud
+				// (the "500->20 went unnoticed" lesson, probe-quality-metrics §8).
+				if (total === 0) {
+					return {
+						status: "failed",
+						details: { total, reason: "no items collected" },
+					};
+				}
+				const failedItems = items.filter((item) => item.status !== "ok");
 				return {
-					status: "failed",
-					details: { total, reason: "no items collected" },
+					status: failedItems.length === 0 ? "passed" : "failed",
+					details: {
+						total,
+						succeeded: total - failedItems.length,
+						failed: failedItems.length,
+						// Record every failed item with its error details in full;
+						// top-N truncation happens strictly in the UI layer.
+						failedItems: failedItems.map((item) => ({
+							itemKey: item.itemKey,
+							error: item.error,
+						})),
+					},
 				};
-			}
-			const failedItems = items.filter((item) => item.status !== "ok");
+			},
+		);
+		return markAutoDerived(
+			Object.assign(fn, {
+				desc: "All batch items completed without error",
+				rule: "succeededItems == totalItems",
+				threshold: "0 failed items",
+			}),
+			["desc", "rule", "threshold"],
+		);
+	}
+	const expectExpr = formatCallbackExpr(
+		options.expect as (...args: never[]) => unknown,
+	);
+	const coverExpr = options.cover
+		? formatCallbackExpr(options.cover as (...args: never[]) => unknown)
+		: "item.itemKey";
+	const fn = named(
+		"coverage",
+		(ctx: CheckContext<TResult, TInput>): CheckOutcome => {
+			const coverOf =
+				options.cover ?? ((item: CollectedItem) => [item.itemKey]);
+			const expected = options.expect(ctx);
+			const covered = new Set(
+				ctx.items
+					.filter((item) => item.status === "ok")
+					.flatMap((item) => coverOf(item)),
+			);
+			const uncovered = expected.filter((key) => !covered.has(key));
 			return {
-				status: failedItems.length === 0 ? "passed" : "failed",
+				status: uncovered.length === 0 ? "passed" : "failed",
 				details: {
-					total,
-					succeeded: total - failedItems.length,
-					failed: failedItems.length,
-					// КТО именно упал и почему — метрика без физической ошибки
-					// заставляет искать по шагам (инцидент 2026-11-20, UI).
-					// Полный список — check details хранятся как есть; top-N
-					// делает только UI (owner rule 2026-11-23).
-					failedItems: failedItems.map((item) => ({
-						itemKey: item.itemKey,
-						error: item.error,
-					})),
+					expected: expected.length,
+					covered: covered.size,
+					uncovered,
 				},
 			};
-		});
-	}
-	return named("coverage", (ctx: CheckContext): CheckOutcome => {
-		const coverOf = options.cover ?? ((item: CollectedItem) => [item.itemKey]);
-		const expected = options.expect(ctx);
-		const covered = new Set(
-			ctx.items
-				.filter((item) => item.status === "ok")
-				.flatMap((item) => coverOf(item)),
-		);
-		const uncovered = expected.filter((key) => !covered.has(key));
-		return {
-			status: uncovered.length === 0 ? "passed" : "failed",
-			details: {
-				expected: expected.length,
-				covered: covered.size,
-				uncovered,
-			},
-		};
-	});
+		},
+	);
+	return markAutoDerived(
+		Object.assign(fn, {
+			desc: "All expected keys are covered by completed batch items",
+			rule: `every key in ${expectExpr} covered by ${coverExpr}`,
+			threshold: "0 uncovered keys",
+		}),
+		["desc", "rule", "threshold"],
+	);
 }
 
 export interface ResultsCarryInputIdOptions {
@@ -242,56 +299,106 @@ export function resultsCarryInputId(
 	);
 }
 
-export function errorRate(): MetricFn {
-	return named("errorRate", ({ items }: CheckContext): unknown => {
+export type ErrorRateMetricFn = MetricFn & {
+	readonly kind: "ratio";
+	readonly unit: "ratio";
+	readonly polarity: "lower";
+	readonly target: { readonly max: 0 };
+	readonly desc: string;
+	readonly formula: string;
+};
+
+export function errorRate(): ErrorRateMetricFn {
+	const fn = named("errorRate", ({ items }: CheckContext): unknown => {
 		const total = items.length;
 		const failed = items.filter((item) => item.status !== "ok").length;
 		return { value: total === 0 ? 0 : failed / total, total, failed };
 	});
+	return markAutoDerived(
+		Object.assign(fn, {
+			kind: "ratio" as const,
+			unit: "ratio" as const,
+			polarity: "lower" as const,
+			target: { max: 0 } as const,
+			desc: "Failed batch items over total evaluated batch items",
+			formula: "failedItems / totalItems",
+		}),
+		["kind", "unit", "polarity", "target", "desc", "formula"],
+	);
 }
 
-export interface ExactCoverCheckOptions<TResult = unknown> {
+export interface ExactCoverCheckOptions<TResult = unknown, TInput = unknown> {
 	name: string;
-	universe: (ctx: CheckContext<TResult>) => string[];
-	refs: (ctx: CheckContext<TResult>) => string[];
+	universe: (ctx: CheckContext<TResult, TInput>) => readonly string[];
+	refs: (ctx: CheckContext<TResult, TInput>) => readonly string[];
 	desc?: string;
 	rule?: string;
 	threshold?: string;
 }
 
 /** Named evaluate check verifying that `refs(ctx)` covers `universe(ctx)` exactly. */
-export function exactCoverCheck<TResult = unknown>(
-	options: ExactCoverCheckOptions<TResult>,
-): NamedComponent<CheckFn<TResult>> {
-	return {
+export function exactCoverCheck<TResult = unknown, TInput = unknown>(
+	options: ExactCoverCheckOptions<TResult, TInput>,
+): NamedComponent<CheckFn<TResult, TInput>> {
+	const inner = setCover<TResult, TInput, string>({
 		name: options.name,
-		...(options.desc !== undefined ? { desc: options.desc } : {}),
-		...(options.rule !== undefined ? { rule: options.rule } : {}),
-		...(options.threshold !== undefined
-			? { threshold: options.threshold }
-			: {}),
-		run: (ctx) =>
-			exactCover<CheckContext<TResult>>({
-				universe: options.universe,
-				refs: options.refs,
-			})
-				.asCheck({
-					name: options.name,
-					data: (checkCtx) => checkCtx as CheckContext<TResult>,
-				})
-				.run(ctx),
-	};
+		desc: options.desc,
+		rule: options.rule,
+		threshold: options.threshold,
+		mode: "bijection",
+		observed: options.refs,
+		expected: options.universe,
+	});
+	const autoKeys: string[] = [];
+	if (options.desc === undefined) autoKeys.push("desc");
+	if (options.rule === undefined) autoKeys.push("rule");
+	if (options.threshold === undefined) autoKeys.push("threshold");
+	return markAutoDerived(
+		{
+			name: options.name,
+			desc: options.desc ?? inner.desc,
+			rule: options.rule ?? inner.rule,
+			threshold: options.threshold ?? inner.threshold,
+			run: async (ctx) => {
+				const outcome = (await inner.run(ctx)) as CheckOutcome;
+				const raw = (outcome.details ?? {}) as {
+					ok?: boolean;
+					universe?: number;
+					selected?: number;
+					missing?: string[];
+					unknown?: string[];
+					duplicates?: string[];
+				};
+				return {
+					status: outcome.status,
+					details: {
+						unknown: raw.unknown ?? [],
+						duplicates: raw.duplicates ?? [],
+						missing: raw.missing ?? [],
+						selected: raw.selected ?? 0,
+						universe: raw.universe ?? 0,
+						ok: raw.ok ?? outcome.status === "passed",
+					},
+				};
+			},
+		},
+		autoKeys,
+	);
 }
 
 /** The declarative evaluate configuration — carried on the returned function
  * as `components` so registration can snapshot the check/metric contract
  * without executing evaluate (P2 gap #5). */
-export interface EvaluateComponents<TResult = unknown> {
-	checks?: Array<CheckFn<TResult> | NamedComponent<CheckFn<TResult>>>;
-	metrics?: Array<MetricFn<TResult> | NamedComponent<MetricFn<TResult>>>;
+export interface EvaluateComponents<TResult = unknown, TInput = unknown> {
+	checks?: Array<
+		CheckFn<TResult, TInput> | NamedComponent<CheckFn<TResult, TInput>>
+	>;
+	metrics?: Array<
+		MetricFn<TResult, TInput> | NamedComponent<MetricFn<TResult, TInput>>
+	>;
 	artifacts?: Array<{
 		name: string;
-		pick: (items: CollectedItem[], result: TResult) => unknown;
+		pick: (items: CollectedItem[], result: TResult, input: TInput) => unknown;
 	}>;
 }
 
@@ -301,14 +408,15 @@ export interface EvaluateComponents<TResult = unknown> {
  * workflow result, run checks/metrics/artifacts into the journal.
  * Point-free: `evaluate: evaluateProbe({ checks, metrics, artifacts })`.
  */
-export function evaluateProbe<TResult = unknown>(
-	config: EvaluateComponents<TResult>,
+export function evaluateProbe<TResult = unknown, TInput = unknown>(
+	config: EvaluateComponents<TResult, TInput>,
 ) {
 	const evaluate = async (ctx: ProbeEvaluateContext): Promise<void> => {
 		const items = collectItems(ctx.result);
-		const checkCtx = {
+		const checkCtx: CheckContext<TResult, TInput> = {
 			...ctx,
 			result: ctx.result as TResult,
+			input: ctx.input as TInput,
 			items,
 		};
 		for (const [index, entry] of (config.checks ?? []).entries()) {
@@ -333,13 +441,15 @@ export function evaluateProbe<TResult = unknown>(
 			await ctx.journal.addArtifact(
 				ctx.runId,
 				artifact.name,
-				artifact.pick(items, ctx.result as TResult),
+				artifact.pick(items, ctx.result as TResult, ctx.input as TInput),
 			);
 		}
 	};
 	// Contract metadata rides the function (same mechanic as named() setting
 	// fn.name): prepareProbeWorkflow snapshots it into definitions.content_json.
-	return Object.assign(evaluate, { components: config as EvaluateComponents });
+	return Object.assign(evaluate, {
+		components: config as unknown as EvaluateComponents,
+	});
 }
 
 /**
@@ -367,17 +477,86 @@ function collectItems(result: unknown): CollectedItem[] {
  * collect-containment an item error is a valid outcome, so the runner does
  * not force this gate (review decision 2026-11-18).
  */
-export function noFailedAttempts(): (
+export function noFailedAttempts(): ((
 	ctx: CheckContext,
-) => Promise<CheckOutcome> {
-	return named(
+) => Promise<CheckOutcome>) & {
+	readonly desc: string;
+	readonly rule: string;
+	readonly threshold: string;
+} {
+	const inner = attemptInvariant({
+		name: "noFailedAttempts",
+		maxFailed: 0,
+	});
+	const fn = named(
 		"noFailedAttempts",
-		async ({ journal, runId }: CheckContext): Promise<CheckOutcome> => {
-			const failed = await journal.countAttempts(runId, "error");
+		async (ctx: CheckContext): Promise<CheckOutcome> => {
+			const outcome = (await inner.run(ctx)) as CheckOutcome;
+			const failed =
+				(outcome.details as { failedAttempts?: number } | undefined)
+					?.failedAttempts ?? 0;
 			return {
-				status: failed === 0 ? "passed" : "failed",
+				status: outcome.status,
 				details: { failedAttempts: failed },
 			};
 		},
 	);
+	return markAutoDerived(
+		Object.assign(fn, {
+			desc: "No unrecovered failed LLM attempts",
+			rule: inner.rule ?? "failedAttempts <= 0 && runawayAttempts <= inf",
+			threshold: inner.threshold ?? "0 violations",
+		}),
+		["desc", "rule", "threshold"],
+	);
 }
+
+export { formatCallbackExpr } from "./expr-format";
+
+export {
+	attemptInvariant,
+	cardinality,
+	check,
+	createBoundCheck,
+	everyItem,
+	foreignKey,
+	functionalDependency,
+	setCover,
+	uniqueBy,
+	type AttemptInvariantOptions,
+	type BoundCheckNamespace,
+	type CardinalityCheckOptions,
+	type CheckContractMeta,
+	type CheckNullishPolicy,
+	type EmptyCollectionPolicy,
+	type EveryItemCheckOptions,
+	type ForeignKeyCheckOptions,
+	type FunctionalDependencyCheckOptions,
+	type ItemPredicateResult,
+	type SetCoverCheckOptions,
+	type UniqueByCheckOptions,
+} from "./checks";
+export {
+	createBoundMetric,
+	distribution,
+	funnel,
+	metric,
+	ratio,
+	scalar,
+	summaryStats,
+	type BoundMetricNamespace,
+	type DistributionMetricOptions,
+	type FunnelMetricOptions,
+	type FunnelStageSpec,
+	type MetricContractMeta,
+	type RatioDirectMetricOptions,
+	type RatioMetricOptions,
+	type RatioOverMetricOptions,
+	type ScalarItemsMetricOptions,
+	type ScalarMetricOptions,
+	type ScalarReduceMode,
+	type ScalarValueMetricOptions,
+	type SummaryStatsItemsMetricOptions,
+	type SummaryStatsMetricOptions,
+	type SummaryStatsValuesMetricOptions,
+} from "./metrics";

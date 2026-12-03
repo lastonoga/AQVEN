@@ -1,8 +1,8 @@
 /**
  * Vs-golden model output (owner @318/@321, R80): a Vs-golden cell ALWAYS
  * shows what the model returned in that rep — the matched value, or the
- * NEAREST CANDIDATE surface when the gate failed («лучшее значение такое-то,
- * но оно не подходит — показывать лучше, чем скрывать»). A failed gate is
+ * NEAREST CANDIDATE surface when the gate failed (showing the closest model
+ * output with its failing score rather than hiding it). A failed gate is
  * value + warning score vs gate; only a rep with NO candidate at all is
  * honestly absent. The candidate comes from the SAME persisted run_golden
  * row as the gates (lifecycle.ts loadRunGoldenGates → mapper rawValues

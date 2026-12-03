@@ -5,6 +5,7 @@ import {
 	AttemptTimeoutError,
 	NetworkError,
 	OutputParseError,
+	OutputTruncatedError,
 	PlatformError,
 	ProviderUnavailableError,
 	RateLimitedError,
@@ -172,4 +173,26 @@ test("classifyError: connection-massacre and dead-stream are network, not unknow
 			.retryable,
 		true,
 	);
+});
+
+test("finishReason: length errors classify as OutputTruncatedError and stay retryable", () => {
+	const voltagentTruncated = classifyError({
+		name: "NoObjectGeneratedError",
+		message:
+			"Structured output was requested but no final output was generated (finishReason: length). Ensure the model emits a final response that matches the requested output schema.",
+		isRetryable: false,
+	});
+	assert.ok(voltagentTruncated instanceof OutputTruncatedError);
+	assert.equal(voltagentTruncated.class, "truncated");
+	assert.equal(voltagentTruncated.retryable, true);
+	assert.equal(voltagentTruncated.isRetryable, true);
+
+	const aiSdkTruncated = classifyError({
+		name: "AI_NoObjectGeneratedError",
+		message: "No object generated: response did not match schema.",
+		finishReason: "length",
+	});
+	assert.ok(aiSdkTruncated instanceof OutputTruncatedError);
+	assert.equal(aiSdkTruncated.class, "truncated");
+	assert.equal(aiSdkTruncated.retryable, true);
 });

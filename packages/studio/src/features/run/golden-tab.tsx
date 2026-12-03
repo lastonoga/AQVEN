@@ -1,26 +1,29 @@
 import {
 	type Column,
 	DataTable,
-	ScoreBar,
 	Section,
 	StateBlock,
+	TONE_BADGE_SOFT,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+	ConfusionMatricesSection,
 	FieldCoverageTable,
 	GoldenItemsTable,
+	GoldenRulesBanner,
 	GoldenStatCards,
 	RunOnlyTable,
+	fieldMethodLabel,
+	renderGoldenFieldComparisonCell,
+	shortFieldGateLabel,
 } from "@/features/shared/golden-tables";
 import { cn } from "@/lib/utils";
 /**
- * Run Golden tab (§1.5, R18/R24/R35): freshness strip, 3 flat stat cards
- * (Missing / Run-only / Moved), missing-from-run table, RunOnlyTable INLINE
- * (showing 4 of N), moved-between-groups, FieldCoverageTable always visible,
- * GoldenItemsTable preview + full drawer. Coverage/ARI stay in the run
- * header — not duplicated here (R18).
+ * Run Golden tab (§1.5, R18/R24/R35): Precision/F1/Missing/Run-only/Moved
+ * KPI strip, missing-from-run table, RunOnlyTable INLINE (with ×count + all
+ * nearestOf entries), moved-between-clusters, ConfusionMatricesSection,
+ * FieldCoverageTable, and GoldenItemsTable.
  */
 import type { GoldenItem, RunDetail } from "@aqven/shared";
 
@@ -29,7 +32,6 @@ export function GoldenTab({
 	onRecompute,
 }: {
 	run: RunDetail;
-	/** R49: immediate recompute action owned by the run screen (no drawer). */
 	onRecompute: () => void;
 }) {
 	const report = run.goldenReport;
@@ -44,34 +46,36 @@ export function GoldenTab({
 	}
 	if (!report) {
 		return (
-			<>
-				<StateBlock
-					kind={
-						run.freshness?.state === "not_computed" ? "not_computed" : "empty"
-					}
-					title="Golden report not computed"
-					hint="The run finished but no run_golden report is saved. Recompute is explicit — it never launches an LLM run."
-					actions={
-						<Button size="xs" variant="outline" onClick={onRecompute}>
-							Recompute
-						</Button>
-					}
-				/>
-			</>
+			<StateBlock
+				kind={
+					run.freshness?.state === "not_computed" ? "not_computed" : "empty"
+				}
+				title="Golden report not computed"
+				hint="The run finished but no run_golden report is saved. Recompute is explicit — it never launches an LLM run."
+				actions={
+					<Button size="xs" variant="outline" onClick={onRecompute}>
+						Recompute
+					</Button>
+				}
+			/>
 		);
 	}
 
-	const nameGate =
-		report.fields.find((f) => f.field === "name") ?? report.fields[0];
-	const threshold = nameGate?.threshold ?? 1;
+	const simGate =
+		report.fields.find(
+			(f) => f.type === "embedding" || f.type === "features",
+		) ?? report.fields[0];
+	const threshold = simGate?.threshold ?? 1;
+	const baseRef = report.goldenTarget ?? run.golden.target;
 	const missing = report.rows.filter((r) => !r.matched);
 	const runOnlyRows = report.runOnly.map((r) => ({
 		value: r.text,
+		count: r.count,
 		nearest: r.nearestOf[0]?.goldenText ?? null,
 		score: r.nearestOf[0]?.score ?? null,
 		gated: r.nearestOf[0]?.failedFields ?? [],
+		nearestOf: r.nearestOf,
 	}));
-	const itemsBreakdown = undefined;
 	const items: GoldenItem[] = run.golden.items
 		? run.golden.items.map((i) => ({
 				...i,
@@ -81,57 +85,32 @@ export function GoldenTab({
 		: report.rows.map((r) => ({
 				id: r.goldenId,
 				name: r.goldenText,
-				kind: String(r.goldenFields?.kind ?? "—"),
-				group: String(r.goldenFields?.group ?? "—"),
+				fields: r.goldenFields,
 				matched: r.matched,
 			}));
 
-	/* Clear field-by-field comparison (owner @661): each row = ONE reference
-	   item vs ONE run item; a match requires ALL fields to pass (AND). Each
-	   field column shows golden value ↔ run value + score vs threshold, so the
-	   user sees exactly what is compared (name↔name cosine, kind↔kind exact,
-	   group↔group). This is item matching, NOT the partition/grouping ARI. */
-	const fieldCell = (r: (typeof missing)[number], field: string) => {
-		const fs = (r.fieldScores ?? []).find((f) => f.field === field);
-		const gtxt =
-			r.goldenFields?.[field] == null ? "—" : String(r.goldenFields[field]);
-		const ctxt =
-			r.candidateFields?.[field] == null
-				? "—"
-				: String(r.candidateFields[field]);
-		if (!fs || fs.notApplicable) {
-			return (
-				<span className="flex flex-col gap-0.5">
-					<span className="text-xs">{gtxt}</span>
-					<span className="text-[10px] text-muted-foreground">n/a</span>
-				</span>
-			);
-		}
-		return (
-			<span className="flex flex-col gap-1">
-				<span className="text-xs">
-					<span className="font-medium">{gtxt}</span>
-					<span className="text-muted-foreground"> ↔ </span>
-					<span className={cn(!fs.passed && "text-warning")}>{ctxt}</span>
-				</span>
-				<ScoreBar score={fs.score} threshold={fs.threshold} />
-			</span>
-		);
-	};
-	/* Field columns come from the probe's field rules (data-first, 1…N —
-	   same as matrix R44), never hardcoded kind/name/group or thresholds. */
 	const fieldColumns: Column<(typeof missing)[number]>[] = report.fields.map(
-		(f) => ({
-			key: f.field,
-			label: `${f.field} · ${
-				f.type === "exact"
-					? "exact"
-					: f.type === "features"
-						? `cosine ≥ ${f.threshold}`
-						: f.type
-			}`,
-			render: (r) => fieldCell(r, f.field),
-		}),
+		(f) => {
+			const mergedField = {
+				...f,
+				content: f.content ?? run.golden.fieldContent?.[f.field],
+			};
+			return {
+				key: f.field,
+				label: (
+					<span className="whitespace-nowrap">
+						<span className="font-mono font-semibold text-foreground">
+							{f.field}
+						</span>
+						<span className="ml-1 font-normal text-muted-foreground">
+							· {shortFieldGateLabel(f)}
+						</span>
+					</span>
+				),
+				tip: `${f.field} — ${fieldMethodLabel(f)}`,
+				render: (r) => renderGoldenFieldComparisonCell(r, mergedField, baseRef),
+			};
+		},
 	);
 	const missingColumns: Column<(typeof missing)[number]>[] = [
 		{
@@ -165,96 +144,112 @@ export function GoldenTab({
 	];
 
 	const moved = report.partition?.moved ?? [];
+	const clusterLabel = report.partition?.clusterBy || "cluster";
+	const zeroMismatches = missing.length === 0 && runOnlyRows.length === 0;
 
 	return (
 		<div className="space-y-[var(--sp-5)]">
-			<GoldenStatCards report={report} itemsBreakdown={itemsBreakdown} />
+			<GoldenRulesBanner report={report} />
+			<GoldenStatCards report={report} targets={run.golden.targets} />
 
-			{/* R41: no dev/helper explanations — section subtitles are product-only. */}
-			<Section
-				title={
-					<>
-						Missing from run{" "}
-						<Badge
-							variant="outline"
-							className="ml-1 h-5 px-2 text-[11px] tabular-nums"
-						>
-							{missing.length}
-						</Badge>
-					</>
-				}
-				subtitle={`Each reference item is matched to one run item field-by-field — ${report.fields
-					.map(
-						(f) =>
-							`${f.field} (${f.type === "exact" ? "exact" : f.type === "features" ? `cosine ≥ ${f.threshold} + numbers` : f.type})`,
-					)
-					.join(
-						", ",
-					)}; ALL must pass. This is item matching, not the grouping agreement (ARI).`}
-			>
-				{missing.length > 0 ? (
-					<DataTable
-						columns={missingColumns}
-						rows={missing}
-						rowKey={(r) => r.goldenId}
-						stickyFirst
-						size="sm"
-					/>
-				) : (
-					<p className="text-xs text-muted-foreground">
-						Every reference item is matched by this run.
-					</p>
-				)}
-			</Section>
-
-			<RunOnlyTable
-				rows={runOnlyRows}
-				threshold={threshold}
-				title="Run-only"
-				subtitle="values present in this run but absent from the reference"
-			/>
-
-			<Section
-				title={
-					<>
-						Moved between groups{" "}
-						<Badge
-							variant="outline"
-							className="ml-1 h-5 px-2 text-[11px] tabular-nums"
-						>
-							{moved.length}
-						</Badge>
-					</>
-				}
-			>
-				{moved.length > 0 ? (
-					<DataTable
-						columns={
-							[
-								{
-									key: "entityId",
-									label: "Entity",
-									render: (m) => (
-										<span className="text-xs font-medium">{m.entityId}</span>
-									),
-								},
-								{ key: "runCluster", label: "Run group" },
-								{ key: "goldenCluster", label: "Reference group" },
-							] as Column<(typeof moved)[number]>[]
+			{zeroMismatches ? (
+				<div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/50 px-3.5 py-2 text-xs text-secondary-foreground">
+					<span className="font-semibold text-success" aria-hidden>
+						✓
+					</span>
+					<span className="tabular-nums">
+						0 missing reference items · 0 unmatched run-only items
+					</span>
+				</div>
+			) : (
+				<>
+					<Section
+						title={
+							<>
+								Missing from run{" "}
+								<Badge
+									variant="outline"
+									className="ml-1 h-5 px-2 text-[11px] tabular-nums"
+								>
+									{missing.length}
+								</Badge>
+							</>
 						}
-						rows={moved}
-						rowKey={(m) => m.entityId}
-						size="sm"
-					/>
-				) : (
-					<p className="text-xs text-muted-foreground">
-						No matched entity changed group versus the reference.
-					</p>
-				)}
-			</Section>
+						subtitle="Reference items where no run item passed every applicable field gate"
+					>
+						{missing.length > 0 ? (
+							<DataTable
+								columns={missingColumns}
+								rows={missing}
+								rowKey={(r) => r.goldenId}
+								stickyFirst
+								size="sm"
+							/>
+						) : (
+							<p className="text-xs text-muted-foreground">
+								Every reference item is matched by this run.
+							</p>
+						)}
+					</Section>
 
+					<RunOnlyTable
+						rows={runOnlyRows}
+						threshold={threshold}
+						title="Run-only"
+						subtitle="values present in this run but absent from the reference"
+					/>
+				</>
+			)}
+
+			{report.partition != null && (
+				<Section
+					title={
+						<>
+							Moved ({clusterLabel}){" "}
+							<Badge
+								variant="outline"
+								className="ml-1 h-5 px-2 text-[11px] tabular-nums"
+							>
+								{moved.length}
+							</Badge>
+						</>
+					}
+				>
+					{moved.length > 0 ? (
+						<DataTable
+							columns={
+								[
+									{
+										key: "entityId",
+										label: "Entity",
+										render: (m) => (
+											<span className="text-xs font-medium">{m.entityId}</span>
+										),
+									},
+									{ key: "runCluster", label: `Run ${clusterLabel}` },
+									{ key: "goldenCluster", label: `Reference ${clusterLabel}` },
+								] as Column<(typeof moved)[number]>[]
+							}
+							rows={moved}
+							rowKey={(m) => m.entityId}
+							size="sm"
+						/>
+					) : (
+						<p className="text-xs text-muted-foreground">
+							No matched entity changed {clusterLabel} versus the reference.
+						</p>
+					)}
+				</Section>
+			)}
+
+			<ConfusionMatricesSection report={report} />
 			<FieldCoverageTable fields={report.fields} rows={report.rows} />
-			<GoldenItemsTable items={items} />
+			<GoldenItemsTable
+				items={items}
+				report={report}
+				fieldContent={run.golden.fieldContent}
+				baseRef={baseRef}
+			/>
 		</div>
 	);
 }

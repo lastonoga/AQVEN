@@ -51,7 +51,7 @@ const templateDir = path.join(pkgRoot, "template");
 const selfPkg = JSON.parse(
 	readFileSync(path.join(pkgRoot, "package.json"), "utf8"),
 );
-const aqvenVersion = selfPkg.version ?? "0.1.0";
+const aqvenVersion = selfPkg.version ?? "0.1.1";
 
 if (
 	existsSync(resolvedTarget) &&

@@ -92,12 +92,12 @@ Every project created with `npm create @aqven@latest` ships with a runnable **Su
 | Package | Purpose |
 |---|---|
 | **`@aqven/create`** | Zero-dependency project scaffolder (`npm create @aqven@latest <dir>`), bundling starter probes, MCP configs, and the 6-skill suite. |
-| **`@aqven/patterns`** | Declarative agent/prompt/inference/workflow SDK (`defineAgent`, `definePrompt`, `defineInference`, `defineWorkflow`, `andForEach`, `andMerge`, `andCriticLoop`, `andDivergent`, `promptedEnum`, `allowedField`, `withCompleteness`). |
-| **`@aqven/matching`** | Type-agnostic `FieldMatcher` primitives (normalized text, token Jaccard, cosine embeddings, custom matchers) for deduplication and Golden alignment. |
-| **`@aqven/runtime`** | `defineProbe`, `aqven` CLI, stdio MCP server (`aqven mcp`), local React Studio (`aqven studio`), `LlmQueue`, Golden evaluation (`ari`/`f1`), and 3-layer `StabilityReport` (`pass^m`). |
+| **`@aqven/patterns`** | Declarative agent/prompt/inference/workflow SDK (`defineAgent`, `definePrompt`, `defineInference`, `defineWorkflow`, `andForEach`, `andMerge`, `andCriticLoop`, `andDivergent`, `promptedEnum`, `allowedField`, `withCompleteness`, multimodal `mediaPath`/`mediaUrl`/`mediaBase64`, and merge-graph/shard helpers). |
+| **`@aqven/matching`** | Type-agnostic `FieldMatcher` primitives (normalized text, token Jaccard, cosine embeddings, `identifierSafeEmbeddingMatcher`, `aliasField`, custom matchers) for deduplication and Golden alignment. |
+| **`@aqven/runtime`** | `defineProbe`, relational `check.*` & typed `metric.*` algebras, `aqven` CLI, stdio MCP server (`aqven mcp`), local React Studio (`aqven studio`), `LlmQueue`, Golden evaluation (`Recall`/`Precision`/`F1`/`ARI`), and 3-layer `StabilityReport` (`pass^m`). |
 | **`@aqven/harness`** | The 6-skill coding-agent suite (`aqven-docs`, `aqven-loop`, `aqven-models`, `aqven-build`, `aqven-evaluate`, `aqven-debug`) + `aqven-skills sync` CLI. |
 | **`@aqven/docs`** | Compact single-file `llm.txt` library reference shipped inside `node_modules/@aqven/docs/llm.txt`. |
-| **`@aqven/journal`** | Append-only LibSQL + `.aqven/` artifact store for runs, steps, attempts, checkpoints, Golden versions, and stability matrices. |
+| **`@aqven/journal`** | Append-only LibSQL + `.aqven/` artifact & content-addressed media blob store for runs, steps, attempts, checkpoints, Golden versions, and stability matrices. |
 | **`@aqven/db`** | Canonical database schemas and single-source-of-truth status/verdict enums (`VERDICTS`, `RUN_STATUSES`). |
 | **`@aqven/shared`** | Shared TypeScript DTO contracts between `@aqven/runtime` and Studio UI. |
 | **`@aqven/core`** | Content hashing, deterministic serialization, error classification, and concurrency/retry policies. |

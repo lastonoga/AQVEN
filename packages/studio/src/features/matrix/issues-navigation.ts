@@ -2,7 +2,7 @@ export interface IssueFieldsTarget {
 	id: string;
 	text: string;
 	problemField: string;
-	kind: "blind" | "flaky";
+	kind: string;
 }
 
 /** Issues → Fields deep link. Entity id disambiguates equal display names;

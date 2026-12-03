@@ -10,7 +10,13 @@
  * a controlled local stub only where a test needs one.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -30,13 +36,14 @@ import {
 	withNullish,
 } from "@aqven/matching";
 import type { Client } from "@libsql/client";
+import { check, evaluateProbe, metric } from "../components";
 import { probeContractSnapshot } from "../contract-snapshot";
 import { loadGoldenState, stabilityFingerprintBase } from "../lifecycle";
 import type { StabilityReportPayload } from "../lifecycle";
 import type { RunGoldenComparisonDto } from "../run-golden";
 import type { ProbeDefinition } from "../runtime";
 import { normalizeText, toStabilityItem } from "../stability";
-import { itemDiffOf } from "./compare";
+import { inferUniqueKeyField, itemDiffOf } from "./compare";
 import { type ApiContext, embedderModelOf, embedderOf } from "./context";
 import {
 	fieldRuleTexts,
@@ -63,29 +70,75 @@ import { diffLines } from "./versions";
 
 /* ---------- unit: headline ---------- */
 
-test("headline picks the largest numeric metric value, never a probe literal", () => {
-	const headline = deriveHeadline([
+test("headline selects primary: true metric and headlineKey before declaration-order fallback (never Math.max)", () => {
+	// Without primary, first declared metric wins in declaration order — never Math.max across dropped/inputCandidates.
+	const declFallback = deriveHeadline([
 		{
 			name: "clean-dedup-counts",
-			value: { dropped: 34, groups: 8, zones: 71 },
+			value: { groups: 8, dropped: 34, inputCandidates: 500 },
 		},
-		{ name: "errorRate", value: { failed: 0, total: 0, value: 0 } },
+		{ name: "errorRate", value: { failed: 0, total: 500, value: 0 } },
 	]);
-	assert.equal(headline.value, 71);
-	assert.equal(headline.source, "clean-dedup-counts.zones");
+	assert.equal(declFallback.value, 8);
+	assert.equal(declFallback.source, "clean-dedup-counts.groups");
+
+	// With primary: true + headlineKey on funnel/object/stats/ratio
+	const primaryFunnel = deriveHeadline(
+		[
+			{ name: "rawCount", value: 999 },
+			{
+				name: "pipeline",
+				value: {
+					stages: [
+						{ stage: "candidates", value: 500 },
+						{ stage: "accepted", value: 42 },
+					],
+				},
+			},
+		],
+		[
+			{ name: "rawCount", kind: "scalar" },
+			{
+				name: "pipeline",
+				kind: "funnel",
+				primary: true,
+				headlineKey: "accepted",
+			},
+		],
+	);
+	assert.equal(primaryFunnel.value, 42);
+	assert.equal(primaryFunnel.source, "pipeline.accepted");
+
+	// Ratio extracts .value (never denominator!), and 0/0 vacuum ratio yields null
+	const primaryRatio = deriveHeadline(
+		[
+			{
+				name: "passRate",
+				value: { value: 0.875, numerator: 7, denominator: 8 },
+			},
+		],
+		[{ name: "passRate", kind: "ratio", primary: true }],
+	);
+	assert.equal(primaryRatio.value, 0.875);
+	assert.equal(primaryRatio.source, "passRate.value");
+
+	const vacuumRatio = deriveHeadline(
+		[{ name: "passRate", value: { value: 0, numerator: 0, denominator: 0 } }],
+		[{ name: "passRate", kind: "ratio", primary: true }],
+	);
+	assert.equal(vacuumRatio.value, null);
 });
 
-test("vacuum errorRate is skipped even when its total dwarfs the headline", () => {
-	// Mutant target: removing the errorRate skip makes total=500 win over 377.
+test("vacuum 0/0 ratio is skipped in fallback while primary vacuum ratio stays null", () => {
 	const headline = deriveHeadline([
+		{ name: "errorRate", value: { failed: 0, total: 0, value: 0 } },
 		{ name: "mentions", value: { mentions: 377 } },
-		{ name: "errorRate", value: { failed: 0, total: 500, value: 0 } },
 	]);
 	assert.equal(headline.value, 377);
 	assert.equal(headline.source, "mentions.mentions");
 });
 
-test("real errorRate participates; plain numbers work; no metric stays honest", () => {
+test("real ratio participates; plain numbers work; no metric stays honest", () => {
 	assert.equal(
 		deriveHeadline([
 			{ name: "errorRate", value: { failed: 1, total: 4, value: 0.25 } },
@@ -108,7 +161,7 @@ test("literal dotted metric names have an unambiguous escaped headline source", 
 	assert.deepEqual(headline, { label: "A.b", value: 5, source: "a\\.b" });
 });
 
-test("headline ties are deterministic across locales and insertion orders", () => {
+test("headline ties are deterministic across locales in declaration order", () => {
 	const original = String.prototype.localeCompare;
 	try {
 		for (const locale of ["en-US", "sv-SE"]) {
@@ -124,7 +177,7 @@ test("headline ties are deterministic across locales and insertion orders", () =
 			);
 			assert.equal(
 				deriveHeadline([{ name: "root", value: { ä: 1, z: 1 } }]).source,
-				"root.z",
+				"root.ä",
 			);
 		}
 	} finally {
@@ -132,9 +185,36 @@ test("headline ties are deterministic across locales and insertion orders", () =
 	}
 });
 
-test("query metrics keep flat key-values and mark arrays/nested objects n/a", () => {
-	assert.deepEqual(
-		toMetricValues([
+test("toMetricValues preserves all 5 canonical v0.1.1 metric shapes, nested objects, and ContractMetric metadata", () => {
+	const result = toMetricValues(
+		[
+			{ name: "latencyMs", value: 120 },
+			{
+				name: "passRate",
+				value: { value: 0.9, numerator: 9, denominator: 10 },
+			},
+			{ name: "categories", value: { hotel: 4, spa: 6 } },
+			{
+				name: "funnel",
+				value: {
+					stages: [
+						{ stage: "raw", value: 20 },
+						{ stage: "kept", value: 10 },
+					],
+				},
+			},
+			{
+				name: "tokenStats",
+				value: {
+					count: 3,
+					sum: 300,
+					mean: 100,
+					min: 80,
+					p50: 100,
+					p95: 120,
+					max: 120,
+				},
+			},
 			{
 				name: "workflow-result",
 				value: {
@@ -144,16 +224,47 @@ test("query metrics keep flat key-values and mark arrays/nested objects n/a", ()
 					list: [1, 2],
 				},
 			},
-			{ name: "arrayMetric", value: [1, 2] },
-		]),
+		],
 		[
 			{
-				name: "workflow-result",
-				value: { flat: 2, text: "ok", nested: "n/a", list: "n/a" },
+				name: "latencyMs",
+				kind: "scalar",
+				unit: "ms",
+				polarity: "lower",
+				target: 200,
 			},
-			{ name: "arrayMetric", value: { value: "n/a" } },
+			{
+				name: "passRate",
+				kind: "ratio",
+				primary: true,
+				polarity: "higher",
+				target: 0.95,
+			},
+			{ name: "categories", kind: "distribution" },
+			{ name: "funnel", kind: "funnel", headlineKey: "kept" },
+			{ name: "tokenStats", kind: "stats", headlineKey: "p95", unit: "tokens" },
 		],
 	);
+	assert.equal(result[0]?.value, 120);
+	assert.equal(result[0]?.polarity, "lower");
+	assert.equal(result[0]?.unit, "ms");
+	assert.equal(result[0]?.target, 200);
+	assert.equal(result[1]?.primary, true);
+	assert.equal(result[1]?.kind, "ratio");
+	assert.deepEqual(result[3]?.value, {
+		stages: [
+			{ stage: "raw", value: 20 },
+			{ stage: "kept", value: 10 },
+		],
+	});
+	assert.equal(result[4]?.headlineKey, "p95");
+	assert.deepEqual(result[5]?.value, {
+		flat: 2,
+		text: "ok",
+		nested: { acceptedRecords: 91 },
+		list: [1, 2],
+	});
+	assert.equal(JSON.stringify(result).includes('"n/a"'), false);
 });
 
 /* ---------- unit: staleReasons attribution ---------- */
@@ -1976,4 +2087,953 @@ test("itemDiffOf handles duplicate goldenIds, agnostic cluster fields, and runOn
 				r.name === "X1" && r.change === "moved" && r.a === "b1" && r.b === "b2",
 		),
 	);
+});
+
+test("rgToContract projects precision, f1, unlinkedRunOnly, confusionMatrices, rule/method/content, and partition.clusterBy", () => {
+	const dto: RunGoldenComparisonDto = {
+		runId: "r-v011",
+		probeId: "probe.v011",
+		goldenTarget: "golden.json",
+		embeddingModel: null,
+		totals: {
+			golden: 4,
+			matched: 3,
+			missing: 1,
+			runItems: 5,
+			runOnlyClusters: 2,
+			runOnlyLinked: 1,
+		},
+		fields: [
+			{
+				field: "id",
+				passed: 3,
+				missing: 1,
+				type: "exact",
+				threshold: 1,
+				missingGoldenIds: ["g4"],
+			},
+			{
+				field: "severity",
+				passed: 2,
+				missing: 1,
+				type: "exact",
+				threshold: 1,
+				missingGoldenIds: ["g2"],
+			},
+		],
+		rows: [
+			{
+				goldenId: "g1",
+				goldenText: "Item 1",
+				matched: true,
+				candidateText: "Item 1",
+				nearestScore: 1,
+				candidateRunOnlyIndex: null,
+				goldenFields: { id: "g1", severity: "high" },
+				candidateFields: { id: "g1", severity: "high" },
+				fieldScores: [
+					{
+						field: "severity",
+						score: 1,
+						threshold: 1,
+						notApplicable: false,
+						passed: true,
+					},
+				],
+			},
+			{
+				goldenId: "g2",
+				goldenText: "Item 2",
+				matched: true,
+				candidateText: "Item 2",
+				nearestScore: 1,
+				candidateRunOnlyIndex: null,
+				goldenFields: { id: "g2", severity: "high" },
+				candidateFields: { id: "g2", severity: "low" },
+				fieldScores: [
+					{
+						field: "severity",
+						score: 0,
+						threshold: 1,
+						notApplicable: false,
+						passed: false,
+					},
+				],
+			},
+			{
+				goldenId: "g3",
+				goldenText: "Item 3",
+				matched: true,
+				candidateText: "Item 3",
+				nearestScore: 1,
+				candidateRunOnlyIndex: null,
+				goldenFields: { id: "g3", severity: "low" },
+				candidateFields: { id: "g3", severity: "low" },
+				fieldScores: [
+					{
+						field: "severity",
+						score: 1,
+						threshold: 1,
+						notApplicable: false,
+						passed: true,
+					},
+				],
+			},
+			{
+				goldenId: "g4",
+				goldenText: "Item 4",
+				matched: false,
+				candidateText: null,
+				nearestScore: null,
+				candidateRunOnlyIndex: null,
+				goldenFields: { id: "g4", severity: "low" },
+				candidateFields: null,
+				fieldScores: [],
+			},
+		],
+		runOnly: [
+			{
+				text: "Extra A",
+				count: 1,
+				nearestOf: [
+					{
+						goldenId: "g4",
+						goldenText: "Item 4",
+						score: 0.7,
+						failedFields: [],
+					},
+				],
+			},
+			{ text: "Extra B", count: 1, nearestOf: [] },
+		],
+		partition: {
+			status: "ok",
+			ari: 0.9,
+			f1: 0.92,
+			universeSize: 3,
+			runClusters: 2,
+			goldenClusters: 2,
+			degenerate: false,
+			meanEntityJaccard: 0.95,
+			minEntityJaccard: 0.9,
+			entities: [],
+			moved: [],
+			missing: [],
+		},
+	};
+	const view = rgToContract(
+		dto,
+		"fresh",
+		"2026-12-01T00:00:00.000Z",
+		undefined,
+		{
+			identityFields: ["id"],
+			clusterBy: "bucketId",
+			fieldRules: [
+				{
+					field: "severity",
+					type: "exact",
+					threshold: 1,
+					rule: "exact match",
+					method: "exact",
+					content: { kind: "text", mediaType: "text/plain" },
+				},
+			],
+		},
+	);
+	// precision = 3 / (3 + 2) = 0.6; recall = 3 / 4 = 0.75; f1 = 2 * 3 / (4 + 5) = 0.6667
+	assert.equal(view.totals.precision, 0.6);
+	assert.equal(view.totals.f1, 0.6667);
+	assert.equal(view.totals.unlinkedRunOnly, 1);
+	assert.equal(view.partition?.clusterBy, "bucketId");
+	const sev = view.fields.find((f) => f.field === "severity");
+	assert.equal(sev?.rule, "exact match");
+	assert.equal(sev?.method, "exact");
+	assert.equal(sev?.content?.kind, "text");
+	// Confusion matrix computed for non-identity exact field 'severity' (not identity 'id')
+	assert.equal(view.confusionMatrices?.length, 1);
+	assert.equal(view.confusionMatrices?.[0]?.field, "severity");
+	assert.deepEqual(view.confusionMatrices?.[0]?.labels, ["high", "low"]);
+	assert.deepEqual(view.confusionMatrices?.[0]?.matrix, [
+		[1, 1],
+		[0, 1],
+	]);
+});
+
+test("compare endpoint populates polarity/invert, primary, unit, valueLabel, checkDiffs, round4 delta, and rejects non-unique array keys", async (t) => {
+	const dir = mkdtempSync(path.join(tmpdir(), "api-compare-v011-"));
+	const dbUrl = `file:${path.join(dir, "platform.db")}`;
+	const writer = await createPlatformDb(dbUrl);
+	try {
+		const defContent = JSON.stringify({
+			id: "probe.cmp",
+			version: "1",
+			contract: {
+				metrics: [
+					{
+						name: "latencyMs",
+						kind: "scalar",
+						unit: "ms",
+						polarity: "lower",
+						primary: true,
+					},
+					{
+						name: "score",
+						kind: "scalar",
+						polarity: "higher",
+					},
+				],
+			},
+		});
+		await writer.execute({
+			sql: "INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('hash-cmp', 'probe', 'probe.cmp', '1', ?)",
+			args: [defContent],
+		});
+		for (const [id, ts, latency, score, checkStatus, artifactJson] of [
+			[
+				"run-cmp-a",
+				"2026-12-01T10:00:00.000Z",
+				120.12345,
+				0.8,
+				"failed",
+				// Duplicate id='dup' and duplicate category='same' -> inferUniqueKeyField MUST return null!
+				JSON.stringify({
+					items: [
+						{ id: "dup", category: "same" },
+						{ id: "dup", category: "same" },
+					],
+				}),
+			],
+			[
+				"run-cmp-b",
+				"2026-12-01T10:01:00.000Z",
+				90.00001,
+				0.9,
+				"passed",
+				JSON.stringify({
+					items: [{ id: "dup", category: "same" }],
+				}),
+			],
+		] as const) {
+			await writer.execute({
+				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, resolved_policy_json, started_at, finished_at)
+				      VALUES (?, 'hash-cmp', 'probe.cmp', 'smoke', 'done', 'ds.json', 'in', '{}', ?, ?)`,
+				args: [id, ts, ts],
+			});
+			await writer.execute({
+				sql: "INSERT INTO metrics (run_id, name, value_json) VALUES (?, 'latencyMs', ?), (?, 'score', ?)",
+				args: [id, String(latency), id, String(score)],
+			});
+			await writer.execute({
+				sql: "INSERT INTO checks (check_id, run_id, name, status, created_at) VALUES (?, ?, 'nonempty', ?, ?)",
+				args: [`chk-${id}`, id, checkStatus, ts],
+			});
+			await writer.execute({
+				sql: "INSERT INTO artifacts (run_id, name, json) VALUES (?, 'result', ?)",
+				args: [id, artifactJson],
+			});
+		}
+	} finally {
+		writer.close();
+	}
+
+	const client = await createPlatformReadDb(dbUrl);
+	t.after(() => client.close());
+	const app = createApiApp({
+		client,
+		dbUrl,
+		cwd: dir,
+		probes: new Map(),
+		probeErrors: [],
+		config: undefined,
+		probeDir: dir,
+	});
+	const res = await app.request("/api/compare?a=run-cmp-a&b=run-cmp-b");
+	assert.equal(res.status, 200);
+	const body = (await res.json()) as {
+		a: { headline: { label: string; value: number | null; source: string } };
+		b: { headline: { label: string; value: number | null; source: string } };
+		verdict: { tone: string; sentence: string };
+		metricsAB: Array<{
+			name: string;
+			invert: boolean;
+			primary?: boolean;
+			polarity?: string;
+			unit?: string;
+		}>;
+		checkDiffs?: Array<{
+			name: string;
+			changed: boolean;
+			statusA: string | null;
+			statusB: string | null;
+		}>;
+		itemDiff: {
+			removed: number;
+			added: number;
+			moved: number;
+			unchanged: number;
+			valueLabel?: string;
+			rows: Array<{ name: string; change: string }>;
+		};
+	};
+	assert.equal(body.b.headline.source, "latencyMs");
+	assert.equal(body.verdict.tone, "success");
+	assert.match(body.verdict.sentence, /^Lower latency ms .* -30\.1234\)/);
+	const latRow = body.metricsAB.find((m) => m.name === "latencyMs");
+	assert.equal(latRow?.primary, true);
+	assert.equal(latRow?.polarity, "lower");
+	assert.equal(latRow?.unit, "ms");
+	assert.equal(latRow?.invert, true);
+	assert.equal(body.checkDiffs?.length, 1);
+	assert.equal(body.checkDiffs?.[0]?.changed, true);
+	// Duplicate keys across all properties -> keyField: null, zero false item alignments
+	assert.equal(
+		inferUniqueKeyField(
+			[
+				{ id: "dup", category: "same" },
+				{ id: "dup", category: "same" },
+			],
+			[{ id: "dup", category: "same" }],
+		),
+		null,
+	);
+	// When id is duplicated but another property is 100% unique across both arrays, agnostic inference selects it:
+	assert.equal(
+		inferUniqueKeyField(
+			[
+				{ id: "dup", category: "A" },
+				{ id: "dup", category: "B" },
+			],
+			[{ id: "dup", category: "A" }],
+		),
+		"category",
+	);
+	assert.deepEqual(body.itemDiff, {
+		removed: 0,
+		added: 0,
+		moved: 0,
+		unchanged: 0,
+		rows: [],
+	});
+});
+
+test("explainability & matrix metrics: auto-derived formula/desc, checks.json live fallback, identitySource, and /api/matrix/:id probeMetrics + probeChecks", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "api-matrix-metrics-"));
+	const dbUrl = `file:${path.join(dir, "platform.db")}`;
+	const writer = await createPlatformDb(dbUrl);
+	const probeId = "probe.matrix-explain";
+	const matrixId = "stab-matrix-explain";
+	const hash = "hash-matrix-explain";
+
+	type EvalResult = {
+		decisions: Array<{ imageId: string; action: string; valid: boolean }>;
+		retained: number;
+		dropped: number;
+		merged: number;
+	};
+	type EvalInput = { images: Array<{ id: string }> };
+
+	const liveProbe: ProbeDefinition = {
+		id: probeId,
+		version: 1,
+		sourceHash: hash,
+		contractMeta: {
+			metrics: [
+				{
+					name: "summaryCounts",
+					primary: true,
+					headlineKey: "retained",
+					unit: "count",
+					polarity: "neutral",
+					desc: "Retained items, dropped items, and merge groups",
+					formula:
+						"{ retained: result.retained, dropped: result.dropped, merged: result.merged }",
+				},
+			],
+		},
+		stability: {
+			items: (raw) =>
+				(
+					(raw as { items?: Array<{ code: string; label: string }> })?.items ??
+					[]
+				).map((entry) => ({ code: entry.code, label: entry.label })),
+			identity: (fields) => `${String(fields.code)}:${String(fields.label)}`,
+			fields: {
+				code: exactMatcher(),
+				label: normalizedMatcher(),
+			},
+		},
+		golden: {
+			set: "gset",
+		},
+		evaluate: evaluateProbe<EvalResult, EvalInput>({
+			checks: [
+				check.everyItem({
+					name: "valid-decisions",
+					items: ({ result }) => result.decisions,
+					key: (decision) => decision.imageId,
+					where: (decision) => decision.valid,
+				}),
+			],
+			metrics: [
+				metric.scalar({
+					name: "retainedScalar",
+					unit: "count",
+					polarity: "higher",
+					target: { min: 50 },
+					value: ({ result }) => result.retained,
+				}),
+				metric.ratio({
+					name: "keepRatio",
+					polarity: "higher",
+					target: { min: 0.7 },
+					over: ({ result }) => result.decisions,
+					where: (d) => d.action === "keep",
+				}),
+				metric.distribution({
+					name: "actionDist",
+					domain: ["keep", "drop"],
+					items: ({ result }) => result.decisions,
+					by: (d) => d.action,
+				}),
+				metric.funnel({
+					name: "stageFunnel",
+					stages: [
+						{ stage: "raw", value: ({ input }) => input.images.length },
+						{ stage: "kept", value: ({ result }) => result.retained },
+					],
+				}),
+				metric.stats({
+					name: "scoreStats",
+					values: () => [0.5, 0.8, 0.95],
+				}),
+				{
+					name: "summaryCounts",
+					primary: true,
+					run: ({ result }) => ({
+						retained: result.retained,
+						dropped: result.dropped,
+						merged: result.merged,
+					}),
+				},
+			],
+		}),
+	};
+
+	try {
+		// Simulate an OLD historical definitions row that predates checks.json headlineKey and formula/desc!
+		await writer.execute({
+			sql: "INSERT INTO definitions (hash, kind, id, version, content_json, created_at) VALUES (?, 'probe', ?, '1', ?, '2026-12-03T10:00:00.000Z')",
+			args: [
+				hash,
+				probeId,
+				JSON.stringify({
+					id: probeId,
+					version: "1",
+					contract: {
+						metrics: [{ name: "summaryCounts", primary: true }],
+					},
+				}),
+			],
+		});
+		await writer.execute({
+			sql: "INSERT INTO golden_sets (golden_id, name, version, status, created_at) VALUES ('g1', 'gset', 1, 'approved', '2026-12-03T09:00:00.000Z')",
+		});
+		await writer.execute({
+			sql: 'INSERT INTO golden_items (golden_id, item_key, payload_json) VALUES (\'g1\', \'k1\', \'{"code":"c1","label":"Alpha"}\')',
+		});
+
+		const reps = [
+			{
+				id: "rep-run-1",
+				rep: 1,
+				ts: "2026-12-03T10:01:00.000Z",
+				retained: 53,
+				dropped: 9,
+				merged: 21,
+				keepNum: 8,
+				keepDen: 10,
+				checkStatus: "passed",
+				outcome: "approved",
+			},
+			{
+				id: "rep-run-2",
+				rep: 2,
+				ts: "2026-12-03T10:02:00.000Z",
+				retained: 49,
+				dropped: 11,
+				merged: 19,
+				keepNum: 6,
+				keepDen: 10,
+				checkStatus: "passed",
+				outcome: "approved",
+			},
+			{
+				id: "rep-run-3",
+				rep: 3,
+				ts: "2026-12-03T10:03:00.000Z",
+				retained: 54,
+				dropped: 8,
+				merged: 22,
+				keepNum: 7,
+				keepDen: 10,
+				checkStatus: "failed",
+				outcome: "exhausted",
+			},
+		] as const;
+
+		for (const r of reps) {
+			await writer.execute({
+				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, matrix_id, variant_json, input_hash, resolved_policy_json, started_at, finished_at)
+				      VALUES (?, ?, ?, 'full', 'done', 'ds.json', ?, ?, 'in', '{}', ?, ?)`,
+				args: [
+					r.id,
+					hash,
+					probeId,
+					matrixId,
+					JSON.stringify({ rep: r.rep }),
+					r.ts,
+					r.ts,
+				],
+			});
+			await writer.execute({
+				sql: "INSERT INTO artifacts (run_id, name, json) VALUES (?, 'result', ?)",
+				args: [
+					r.id,
+					JSON.stringify({ items: [{ code: "c1", label: "Alpha" }] }),
+				],
+			});
+			// Alphabetically sorted keys (like stableStringify) where "dropped" comes before "retained"!
+			await writer.execute({
+				sql: `INSERT INTO metrics (run_id, name, value_json) VALUES
+				      (?, 'retainedScalar', ?),
+				      (?, 'keepRatio', ?),
+				      (?, 'actionDist', ?),
+				      (?, 'stageFunnel', ?),
+				      (?, 'scoreStats', ?),
+				      (?, 'summaryCounts', ?)`,
+				args: [
+					r.id,
+					JSON.stringify(r.retained),
+					r.id,
+					JSON.stringify({
+						value: r.keepNum / r.keepDen,
+						numerator: r.keepNum,
+						denominator: r.keepDen,
+					}),
+					r.id,
+					JSON.stringify({
+						total: r.keepDen,
+						counts: { keep: r.keepNum, drop: r.keepDen - r.keepNum },
+					}),
+					r.id,
+					JSON.stringify({
+						stages: [
+							{ stage: "raw", value: 100 },
+							{ stage: "kept", value: r.retained },
+						],
+					}),
+					r.id,
+					JSON.stringify({
+						count: 10,
+						sum: 8,
+						mean: r.keepNum / 10,
+						min: 0.5,
+						p50: 0.8,
+						p95: 0.95,
+						max: 0.99,
+					}),
+					r.id,
+					JSON.stringify({
+						dropped: r.dropped,
+						merged: r.merged,
+						outcome: r.outcome,
+						retained: r.retained,
+					}),
+				],
+			});
+			await writer.execute({
+				sql: "INSERT INTO checks (check_id, run_id, name, status, details_json) VALUES (?, ?, 'valid-decisions', ?, '{\"total\":10}')",
+				args: [`chk-${r.id}`, r.id, r.checkStatus],
+			});
+		}
+
+		// Persist run_golden for rep-run-1 and matrix report for stab-matrix-explain
+		await writer.execute({
+			sql: "INSERT INTO stability_reports (scope_id, report_kind, probe_id, fingerprint, report_json, computed_at) VALUES ('rep-run-1', 'run_golden', ?, 'fp-rg', ?, '2026-12-03T10:05:00.000Z')",
+			args: [
+				probeId,
+				JSON.stringify({
+					runId: "rep-run-1",
+					probeId,
+					goldenTarget: "golden_set: gset",
+					embeddingModel: null,
+					totals: {
+						golden: 1,
+						matched: 1,
+						missing: 0,
+						runItems: 1,
+						runOnlyClusters: 0,
+						runOnlyLinked: 0,
+					},
+					fields: [],
+					rows: [],
+					runOnly: [],
+					partition: null,
+				}),
+			],
+		});
+
+		const matrixPayload: StabilityReportPayload = {
+			schemaVersion: 1,
+			report: {
+				itemsTotal: 1,
+				stableCount: 1,
+				flakyCount: 0,
+				passAt1: 1,
+				passAtM: 1,
+				gap: 0,
+				meanPairwiseSimilarity: 1,
+				identicalPairs: 3,
+				totalPairs: 3,
+				fieldStability: [],
+				infra: {
+					runs: 3,
+					done: 3,
+					error: 0,
+					totalCost: 0,
+					retries: 0,
+					errorAttempts: 0,
+					runawayAttempts: 0,
+				},
+			} as unknown as StabilityReportPayload["report"],
+			goldenItems: [],
+			itemAnalysis: [],
+			itemsByRun: {
+				"rep-run-1": [],
+				"rep-run-2": [],
+				"rep-run-3": [],
+			},
+			display: {
+				itemSetup: {
+					item: "items",
+					id: "normalizeText(identity(fields))",
+				},
+				comparisonRule: "exact & normalized",
+				customMatch: false,
+				fieldRules: { code: "exact", label: "normalized" },
+				fieldThresholds: { code: 1, label: 1 },
+				fieldDescriptions: { code: "exact", label: "normalized" },
+			},
+		};
+		await writer.execute({
+			sql: "INSERT INTO stability_reports (scope_id, report_kind, probe_id, fingerprint, report_json, computed_at) VALUES (?, 'matrix', ?, 'fp-mat', ?, '2026-12-03T10:06:00.000Z')",
+			args: [matrixId, probeId, JSON.stringify(matrixPayload)],
+		});
+	} finally {
+		writer.close();
+	}
+
+	const client = await createPlatformReadDb(dbUrl);
+	const app = createApiApp({
+		client,
+		dbUrl,
+		cwd: dir,
+		probes: new Map([[probeId, { definition: liveProbe, dir: "explain" }]]),
+		probeErrors: [],
+		config: undefined,
+		probeDir: dir,
+	});
+	try {
+		// 1. /api/probes/:id/definition exposes metrics[], check rules, and identitySource
+		const defRes = await app.request(`/api/probes/${probeId}/definition`);
+		assert.equal(defRes.status, 200);
+		const defBody = await defRes.json();
+		assert.equal(
+			defBody.identitySource,
+			"`${String(fields.code)}:${String(fields.label)}`",
+		);
+		assert.equal(
+			defBody.checks[0]?.rule,
+			"for all in result.decisions (key: decision.imageId): decision.valid",
+		);
+		assert.equal(defBody.metrics?.length, 6);
+
+		// 2. /api/runs/:id propagates formula & desc AND live checks.json headlineKey ("Retained: 53", never "Dropped: 9"!)
+		const runRes = await app.request("/api/runs/rep-run-1");
+		assert.equal(runRes.status, 200);
+		const runBody = await runRes.json();
+		assert.equal(runBody.headline.label, "Retained");
+		assert.equal(runBody.headline.value, 53);
+		assert.equal(runBody.headline.source, "summaryCounts.retained");
+		const keepRatioMetric = runBody.metrics.find(
+			(m: { name: string }) => m.name === "keepRatio",
+		);
+		assert.equal(
+			keepRatioMetric?.formula,
+			'count(result.decisions where d.action === "keep") / count(result.decisions)',
+		);
+		assert.equal(keepRatioMetric?.desc, undefined);
+		assert.equal(
+			runBody.checkResults[0]?.info.details,
+			"total",
+			"check details shape must never leak internal SQLite column prefix details_json:",
+		);
+		assert.equal(
+			runBody.goldenReport?.resolvedIdentity,
+			"normalizeText(identity(fields))",
+		);
+		assert.equal(
+			runBody.goldenReport?.identitySource,
+			"`${String(fields.code)}:${String(fields.label)}`",
+		);
+
+		// 3. /api/matrix/:id aggregates probeMetrics (scalar, ratio, distribution, recordFields) & probeChecks
+		const matRes = await app.request(`/api/matrix/${matrixId}`);
+		assert.equal(matRes.status, 200);
+		const matBody = await matRes.json();
+		assert.equal(
+			matBody.matchingRules.identitySource,
+			"`${String(fields.code)}:${String(fields.label)}`",
+		);
+		// Matrix run rows ALSO pick up checks.json headlineKey ("Retained", not "Dropped")!
+		assert.equal(matBody.runs[0]?.headline.label, "Retained");
+		assert.equal(matBody.runs[0]?.headline.value, 53);
+
+		assert.equal(matBody.probeChecks?.length, 1);
+		assert.deepEqual(matBody.probeChecks[0], {
+			name: "valid-decisions",
+			desc: "Every item satisfies the predicate",
+			rule: "for all in result.decisions (key: decision.imageId): decision.valid",
+			threshold: "0 violations",
+			evaluatedRuns: 3,
+			passedRuns: 2,
+			failedRuns: 1,
+			skippedRuns: 0,
+			byRun: [
+				{ rep: 1, runId: "rep-run-1", status: "passed" },
+				{ rep: 2, runId: "rep-run-2", status: "passed" },
+				{ rep: 3, runId: "rep-run-3", status: "failed" },
+			],
+		});
+
+		const scalarSum = matBody.probeMetrics?.find(
+			(m: { name: string }) => m.name === "retainedScalar",
+		);
+		assert.equal(scalarSum?.formula, "result.retained");
+		assert.equal(scalarSum?.scalar?.evaluatedRuns, 3);
+		assert.equal(scalarSum?.scalar?.min, 49);
+		assert.equal(scalarSum?.scalar?.p50, 53);
+		assert.equal(scalarSum?.scalar?.max, 54);
+		assert.equal(scalarSum?.scalar?.targetMetRuns, 2);
+
+		const ratioSum = matBody.probeMetrics?.find(
+			(m: { name: string }) => m.name === "keepRatio",
+		);
+		assert.equal(ratioSum?.ratio?.numeratorSum, 21);
+		assert.equal(ratioSum?.ratio?.denominatorSum, 30);
+		assert.equal(ratioSum?.ratio?.pooledValue, 0.7);
+		assert.equal(ratioSum?.ratio?.targetMetRuns, 2);
+
+		const distSum = matBody.probeMetrics?.find(
+			(m: { name: string }) => m.name === "actionDist",
+		);
+		assert.equal(distSum?.distribution?.totalMean, 10);
+		assert.deepEqual(distSum?.distribution?.buckets, [
+			{ key: "keep", mean: 7, min: 6, max: 8, share: 0.7 },
+			{ key: "drop", mean: 3, min: 2, max: 4, share: 0.3 },
+		]);
+
+		const funnelSum = matBody.probeMetrics?.find(
+			(m: { name: string }) => m.name === "stageFunnel",
+		);
+		assert.deepEqual(funnelSum?.funnel?.stages, [
+			{ stage: "raw", mean: 100, min: 100, max: 100 },
+			{ stage: "kept", mean: 52, min: 49, max: 54 },
+		]);
+
+		const statsSum = matBody.probeMetrics?.find(
+			(m: { name: string }) => m.name === "scoreStats",
+		);
+		assert.equal(statsSum?.stats?.countMean, 10);
+		assert.equal(statsSum?.stats?.min, 0.5);
+		assert.equal(statsSum?.stats?.max, 0.99);
+
+		const recSum = matBody.probeMetrics?.find(
+			(m: { name: string }) => m.name === "summaryCounts",
+		);
+		assert.equal(recSum?.headlineKey, "retained");
+		// headlineKey ("retained") leads recordFields.numeric despite alphabetical "dropped" in JSON!
+		assert.equal(recSum?.recordFields?.numeric[0]?.key, "retained");
+		assert.equal(recSum?.recordFields?.numeric[0]?.p50, 53);
+		assert.deepEqual(recSum?.recordFields?.categorical, [
+			{ key: "outcome", counts: { approved: 2, exhausted: 1 } },
+		]);
+	} finally {
+		client.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("probe revisions: definition excludes historical ghost metrics, matrix omits 0-run ghost metrics, single primary enforced, and empty check details never leak details_json", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "api-ghost-metrics-"));
+	const dbUrl = `file:${path.join(dir, "platform.db")}`;
+	const writer = await createPlatformDb(dbUrl);
+	const probeId = "probe.revisions";
+	const matrixId = "stab-rev-old";
+	const oldHash = "hash-rev-v1";
+	const currentHash = "hash-rev-v2";
+
+	const liveProbe: ProbeDefinition = {
+		id: probeId,
+		version: 2,
+		sourceHash: currentHash,
+		evaluate: evaluateProbe<{ currentCount: number }>({
+			checks: [
+				{
+					name: "pass-no-details",
+					desc: "Always passes without details payload",
+					rule: "true",
+					threshold: "0 failures",
+					run: () => ({ status: "passed" }),
+				},
+			],
+			metrics: [
+				metric.errorRate(),
+				metric.scalar({
+					name: "currentPrimaryMetric",
+					primary: true,
+					unit: "count",
+					value: ({ result }) => result.currentCount,
+				}),
+			],
+		}),
+	};
+
+	try {
+		// Persisted older snapshot v1 had legacyPrimaryMetric as primary: true
+		await writer.execute({
+			sql: "INSERT INTO definitions (hash, kind, id, version, content_json, created_at) VALUES (?, 'probe', ?, '1', ?, '2026-12-03T08:00:00.000Z')",
+			args: [
+				oldHash,
+				probeId,
+				JSON.stringify({
+					id: probeId,
+					version: "1",
+					contract: {
+						checks: [
+							{
+								name: "pass-no-details",
+								desc: "Old",
+								rule: "true",
+								threshold: "0",
+							},
+						],
+						metrics: [
+							{ name: "errorRate", kind: "ratio", unit: "ratio" },
+							{
+								name: "legacyPrimaryMetric",
+								kind: "scalar",
+								unit: "count",
+								primary: true,
+							},
+						],
+					},
+				}),
+			],
+		});
+		// Historical matrix run executed under oldHash recorded ONLY legacyPrimaryMetric (NOT currentPrimaryMetric!)
+		await writer.execute({
+			sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, matrix_id, variant_json, input_hash, resolved_policy_json, started_at, finished_at)
+			      VALUES ('hist-run-1', ?, ?, 'full', 'done', 'ds.json', ?, '{"rep":1}', 'in', '{}', '2026-12-03T08:01:00.000Z', '2026-12-03T08:02:00.000Z')`,
+			args: [oldHash, probeId, matrixId],
+		});
+		await writer.execute({
+			sql: "INSERT INTO metrics (run_id, name, value_json) VALUES ('hist-run-1', 'errorRate', '{\"value\":0,\"total\":5,\"failed\":0}'), ('hist-run-1', 'legacyPrimaryMetric', '42')",
+		});
+		await writer.execute({
+			sql: "INSERT INTO checks (check_id, run_id, name, status, details_json) VALUES ('chk-empty-1', 'hist-run-1', 'pass-no-details', 'passed', NULL)",
+		});
+
+		// Second run recorded BOTH legacyPrimaryMetric and currentPrimaryMetric
+		await writer.execute({
+			sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, resolved_policy_json, started_at, finished_at)
+			      VALUES ('dual-run-2', ?, ?, 'smoke', 'done', 'ds.json', 'in', '{}', '2026-12-03T09:01:00.000Z', '2026-12-03T09:02:00.000Z')`,
+			args: [oldHash, probeId],
+		});
+		await writer.execute({
+			sql: "INSERT INTO metrics (run_id, name, value_json) VALUES ('dual-run-2', 'legacyPrimaryMetric', '40'), ('dual-run-2', 'currentPrimaryMetric', '45')",
+		});
+		await writer.execute({
+			sql: "INSERT INTO checks (check_id, run_id, name, status, details_json) VALUES ('chk-empty-2', 'dual-run-2', 'pass-no-details', 'passed', NULL)",
+		});
+	} finally {
+		writer.close();
+	}
+
+	const client = await createPlatformReadDb(dbUrl);
+	const app = createApiApp({
+		client,
+		dbUrl,
+		cwd: dir,
+		probes: new Map([[probeId, { definition: liveProbe, dir: "rev" }]]),
+		probeErrors: [],
+		config: undefined,
+		probeDir: dir,
+	});
+	try {
+		// 1. Definition endpoint returns ONLY current probe declared metrics (no legacyPrimaryMetric ghost) and no details_json: (none)
+		const defBody = await (
+			await app.request(`/api/probes/${probeId}/definition`)
+		).json();
+		assert.deepEqual(
+			defBody.metrics.map((m: { name: string }) => m.name),
+			["errorRate", "currentPrimaryMetric"],
+		);
+		assert.equal(
+			defBody.metrics.filter((m: { primary?: boolean }) => m.primary === true)
+				.length,
+			1,
+		);
+		assert.equal(defBody.checks[0]?.details, "");
+
+		// 2. Historical matrix omits 0-run currentPrimaryMetric ghost card and keeps single primary on legacyPrimaryMetric
+		const matBody = await (await app.request(`/api/matrix/${matrixId}`)).json();
+		assert.deepEqual(
+			matBody.probeMetrics.map((m: { name: string }) => m.name),
+			["errorRate", "legacyPrimaryMetric"],
+		);
+		assert.equal(
+			matBody.probeMetrics.every(
+				(m: { evaluatedRuns: number }) => m.evaluatedRuns > 0,
+			),
+			true,
+		);
+		assert.equal(
+			matBody.probeMetrics.filter(
+				(m: { primary?: boolean }) => m.primary === true,
+			).length,
+			1,
+		);
+		assert.equal(
+			matBody.probeMetrics.find(
+				(m: { name: string }) => m.name === "legacyPrimaryMetric",
+			)?.primary,
+			true,
+		);
+
+		// 3. Run that recorded BOTH legacy and live primary metrics exposes ONLY ONE primary: true (currentPrimaryMetric)
+		const dualRunBody = await (
+			await app.request("/api/runs/dual-run-2")
+		).json();
+		const primaries = dualRunBody.metrics.filter(
+			(m: { primary?: boolean }) => m.primary === true,
+		);
+		assert.equal(primaries.length, 1);
+		assert.equal(primaries[0]?.name, "currentPrimaryMetric");
+		assert.equal(dualRunBody.checkResults[0]?.info.details, "");
+	} finally {
+		client.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

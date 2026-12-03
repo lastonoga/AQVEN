@@ -16,7 +16,7 @@ export type RepSquare = {
 	n: number;
 	present: boolean;
 	group?: string | null;
-	state?: PresenceState;
+	state?: PresenceState | (string & {});
 };
 
 const PRESENT_STYLE: React.CSSProperties = {
@@ -78,11 +78,12 @@ export function RunChip({
 	present: boolean;
 	group?: string | null;
 	/** R52: explicit presence state; overrides the present/absent binary. */
-	state?: PresenceState;
+	state?: PresenceState | (string & {});
 	className?: string;
 }) {
-	const effective: PresenceState = state ?? (present ? "present" : "absent");
-	const word = STATE_WORD[effective];
+	const effective = state ?? (present ? "present" : "absent");
+	const word =
+		(STATE_WORD as Record<string, string>)[effective] ?? String(effective);
 	const tip = group
 		? `Rep ${n}: ${word} in group ${group}`
 		: `Rep ${n}: ${word}`;

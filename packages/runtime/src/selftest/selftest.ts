@@ -2,7 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createPlatformDb } from "@aqven/db";
-import { collectPromptedEnums, isWithCompleteness } from "@aqven/patterns";
+import {
+	collectPromptVariables,
+	collectPromptedEnums,
+	isWithCompleteness,
+} from "@aqven/patterns";
 import { z } from "zod";
 import type { ProbeDefinition } from "../runtime";
 import { createProbeRuntime } from "../runtime";
@@ -42,6 +46,25 @@ interface AttemptRow {
 	parsed_output: string | null;
 }
 
+function stringLeavesOf(value: unknown, out: string[] = []): string[] {
+	if (typeof value === "string") {
+		out.push(value);
+	} else if (Array.isArray(value)) {
+		for (const item of value) stringLeavesOf(item, out);
+	} else if (value && typeof value === "object") {
+		for (const child of Object.values(value)) stringLeavesOf(child, out);
+	}
+	return out;
+}
+
+function parseStringsOrRaw(rawJson: string): string[] {
+	if (!rawJson) return [];
+	try {
+		return stringLeavesOf(JSON.parse(rawJson));
+	} catch {
+		return [rawJson];
+	}
+}
 function tokensOf(value: unknown, tokens: string[] = []): string[] {
 	if (typeof value === "string" && value.length >= 8) {
 		tokens.push(value);
@@ -97,13 +120,17 @@ export function checkResultMatchesSchema(
 	}
 	const parsed = resultSchema.safeParse(result);
 	if (parsed.success) return undefined;
+	const totalIssues = parsed.error.issues.length;
+	const previewLimit = 5;
 	const detail = parsed.error.issues
-		.slice(0, 5)
+		.slice(0, previewLimit)
 		.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
 		.join("; ");
+	const moreSuffix =
+		totalIssues > previewLimit ? ` (+${totalIssues - previewLimit} more)` : "";
 	return {
 		check: "result-matches-schema",
-		detail: `result artifact failed workflow.result schema validation: ${detail}`,
+		detail: `result artifact failed workflow.result schema validation: ${detail}${moreSuffix}`,
 		why: "the final workflow result must match workflow.result",
 	};
 }
@@ -196,12 +223,15 @@ export async function runProbeSelfTest(
 		const result = artifactRow
 			? JSON.parse(String(artifactRow.json))
 			: undefined;
-		const resultItems = Array.isArray(result)
-			? result
+		const resultArrays: unknown[][] = Array.isArray(result)
+			? [result]
 			: result && typeof result === "object"
-				? Object.values(result).find(Array.isArray)
-				: undefined;
-		if (Array.isArray(resultItems) && resultItems.length === 0) {
+				? Object.values(result).filter(Array.isArray)
+				: [];
+		if (
+			resultArrays.length > 0 &&
+			resultArrays.every((arr) => arr.length === 0)
+		) {
 			issues.push({
 				check: "non-empty-result",
 				detail: "result artifact is an empty array",
@@ -209,16 +239,22 @@ export async function runProbeSelfTest(
 			});
 		}
 
-		// 4. input-coverage: every collected item has an attempt
+		// 4. input-coverage: every collected item across any result array has an attempt
 		const attemptKeys = new Set(
 			attempts.map((row) => row.item_key).filter(Boolean),
 		);
-		if (Array.isArray(resultItems)) {
-			for (const item of resultItems as { itemKey?: string }[]) {
-				if (item.itemKey && !attemptKeys.has(item.itemKey)) {
+		const checkedItemKeys = new Set<string>();
+		for (const arr of resultArrays) {
+			for (const entry of arr) {
+				if (!entry || typeof entry !== "object") continue;
+				const itemKey = (entry as { itemKey?: unknown }).itemKey;
+				if (typeof itemKey !== "string" || itemKey.length === 0) continue;
+				if (checkedItemKeys.has(itemKey)) continue;
+				checkedItemKeys.add(itemKey);
+				if (!attemptKeys.has(itemKey)) {
 					issues.push({
 						check: "input-coverage",
-						detail: `item "${item.itemKey}" has no LLM attempt`,
+						detail: `item "${itemKey}" has no LLM attempt`,
 						why: "every planned item must actually reach the model",
 					});
 				}
@@ -310,8 +346,8 @@ export async function runProbeSelfTest(
 				const key = attempt.item_key ?? "_";
 				byItem.set(key, [...(byItem.get(key) ?? []), attempt]);
 			}
-			// Свидетельство ретрая: строка "retried" (старая семантика VoltAgent)
-			// ИЛИ событие llm_retry (model-слой владеет ретраем с 2026-11-20).
+			// Retry evidence: status "retried" (legacy VoltAgent semantics)
+			// OR an llm_retry event (model layer owns retries since 2026-11-20).
 			const retryEvents = (
 				await client.execute({
 					sql: "SELECT COUNT(*) AS n FROM run_events WHERE type = 'llm_retry'",
@@ -374,11 +410,20 @@ export async function runProbeSelfTest(
 			const itemInput = attempt.item_key
 				? (stepInputs.get(attempt.item_key) ?? "")
 				: "";
-			const matches = [
-				...messagesText.matchAll(/\{\{\s*[A-Za-z_][A-Za-z0-9_.-]*\s*\}\}/g),
-			]
-				.map((m) => m[0])
-				.filter((token) => !itemInput.includes(token));
+			const itemInputLeaves = parseStringsOrRaw(itemInput);
+			const messageLeaves = parseStringsOrRaw(messagesText);
+			const matches: string[] = [];
+			for (const leaf of messageLeaves) {
+				for (const varName of collectPromptVariables(leaf)) {
+					const token = `{{${varName}}}`;
+					const fromInput =
+						itemInput.includes(token) ||
+						itemInputLeaves.some((s) => s.includes(token));
+					if (!fromInput) {
+						matches.push(token);
+					}
+				}
+			}
 			if (matches.length > 0) {
 				issues.push({
 					check: "no-unresolved-placeholders",

@@ -9,15 +9,15 @@
  * entity and the audit records — is callbacks:
  *
  *   const { kept, dropped, needsReview, status } = applyPartition({
- *     items: input.zones,
- *     idOf: (z) => z.zoneId,
+ *     items: input.items,
+ *     idOf: (item) => item.itemId,
  *     decisions: output,
- *     idsOf: (m) => m.zoneIds,
- *     idOfDecision: { keep: (k) => k.zoneId, drop: (d) => d.zoneId, review: (r) => r.zoneId },
+ *     idsOf: (m) => m.itemIds,
+ *     idOfDecision: { keep: (k) => k.itemId, drop: (d) => d.itemId, review: (r) => r.itemId },
  *     onMerge: (members, merge) => ({ ... }),   // domain merge body
- *     onKeep: (zone, keep) => ({ ...zone, name: keep.canonicalName }),
- *     onDrop: (zone, drop) => ({ ...zone, rationale: drop.rationale }),
- *     onReview: (zone, review) => ({ ...zone, rationale: review.rationale }),
+ *     onKeep: (item, keep) => ({ ...item, label: keep.label }),
+ *     onDrop: (item, drop) => ({ ...item, rationale: drop.rationale }),
+ *     onReview: (item, review) => ({ ...item, rationale: review.rationale }),
  *   });
  *
  * Pair with exactCover to VALIDATE the partition before applying it —

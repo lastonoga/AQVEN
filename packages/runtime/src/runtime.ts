@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import path from "node:path";
 import { contentHash, currentScope, withScope } from "@aqven/core";
 import {
 	AttemptTimeoutError,
@@ -20,6 +21,13 @@ import type {
 	WorkflowResources,
 	WorkflowStabilityConfig,
 } from "@aqven/patterns";
+import type {
+	GoldenTargets,
+	MetricKind,
+	MetricPolarity,
+	MetricTarget,
+	MetricUnit,
+} from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
@@ -100,6 +108,7 @@ export interface ProbeEvaluateContext {
 	journal: Journal;
 	runId: string;
 	result: unknown;
+	input?: unknown;
 }
 
 export type { DefinedWorkflow as WorkflowDefinition } from "@aqven/patterns";
@@ -124,7 +133,17 @@ export interface ProbeDefinition {
 			rule?: string;
 			threshold?: string;
 		}>;
-		metrics?: Array<{ name: string; primary?: boolean }>;
+		metrics?: Array<{
+			name: string;
+			desc?: string;
+			formula?: string;
+			kind?: MetricKind;
+			unit?: MetricUnit | (string & {});
+			polarity?: MetricPolarity;
+			target?: number | MetricTarget;
+			primary?: boolean;
+			headlineKey?: string;
+		}>;
 	};
 	/**
 	 * The reusable workflow (business logic: agents, prompts, inferences,
@@ -164,18 +183,20 @@ export interface ProbeDefinition {
 		inputData?: (originalResult: unknown, originalInput: unknown) => unknown;
 	};
 	/**
-	 * Stability comparison (docs/stability-run.md): как извлекать сравнимые
-	 * айтемы из результата пробы и каким ядром их сличать (per-niche —
-	 * владелец: «каждый проект со своими понятиями сверки»). Без спеки
-	 * matrix-страница и stabilize работают на generic envelope.
+	 * Stability comparison (docs/stability-run.md): how to extract comparable
+	 * items from the probe result and which kernel compares them (per-domain:
+	 * each project defines its own matching rules). Without a spec, the matrix
+	 * page and `stabilize` operate on the generic envelope.
 	 */
-	stability?: import("./stability").StabilitySpec;
+	stability?: import("./stability").StabilitySpec & {
+		schema?: z.ZodType;
+	};
 	/**
-	 * Golden-эталон пробы — ОДНА привязка на пробу (owner 2026-11-20: «golden
-	 * один на пробу, эталон указывать не надо»). Потребители (evaluate,
-	 * stability) читают её из одного места; stability-режим включается
-	 * автоматически, когда привязка есть. set — имя сета в журнальной БД,
-	 * file — golden-файл (JSON: массив или {services|items|cases: [...]}).
+	 * Probe golden reference — ONE binding per probe (owner 2026-11-20: "one
+	 * golden per probe, no separate reference flag"). Consumers (`evaluate`,
+	 * `stability`) read it from a single place; golden stability enables
+	 * automatically when bound. `set` is a journal DB set name; `file` is a
+	 * JSON file (array or `{ items|cases|records|entities: [...] }`).
 	 */
 	golden?: {
 		set?: string;
@@ -183,12 +204,13 @@ export interface ProbeDefinition {
 		/** Adapt a golden payload into bare stability fields. */
 		// biome-ignore lint/suspicious/noExplicitAny: allows callers to annotate a narrower payload shape cleanly
 		adapt?: (payload: any, itemKey: string) => Record<string, unknown>;
-		/** Адаптер golden payload → голый fields-объект, как stability.items
-		 * (default: defaultGoldenItem). */
+		/** Adapt a golden payload into bare stability fields matching `stability.items`
+		 * (default: `defaultGoldenItem`). */
 		stabilityItemAdapter?: (
 			payload: unknown,
 			itemKey: string,
 		) => Record<string, unknown>;
+		targets?: GoldenTargets;
 	};
 }
 
@@ -281,8 +303,8 @@ async function writeRunFile(
 }
 
 /**
- * Полная структура пробы для UI: workflow (вход/выход), инференсы, агенты.
- * Best-effort: любая ошибка суммаризации → пустые поля, ран не ломается.
+ * Full probe structure for UI display: workflow (input/output), inferences, agents.
+ * Best-effort: any summarization error falls back to empty fields without breaking the run.
  */
 function summarizeProbeDefinition(
 	probe: ProbeDefinition,
@@ -352,7 +374,7 @@ function summarizeProbeDefinition(
 		const summarizeOutput = (output: unknown): unknown => {
 			if (typeof output === "function") return { factory: true };
 			if (output && typeof output === "object" && "schema" in output) {
-				// withCompleteness wrapper: schema + проверка покрытия allowed-сета.
+				// withCompleteness wrapper: schema + allowed-set coverage check.
 				const wrapper = output as { schema: unknown; universe?: unknown };
 				return {
 					completeness: true,
@@ -412,6 +434,7 @@ export interface ProbeRuntime {
 export async function createProbeRuntime(
 	options: {
 		dbUrl?: string;
+		blobsDir?: string;
 		openrouterApiKey?: string;
 		/** Model factory override (selftests: deterministic mock instead of
 		 * OpenRouter). Receives the requested model id. */
@@ -483,15 +506,15 @@ export async function createProbeRuntime(
 	const llmQueue = new LlmQueue(
 		options.llmQueue ?? queueOptionsOf(projectConfig ?? {}),
 	);
-	// Lifecycle hooks (docs/stability-run.md): built-in platform.stability
-	// первым и неперезаписываем; проектные — из aqven.config hooks.
+	// Lifecycle hooks (docs/stability-run.md): built-in platform.stability runs
+	// first and cannot be overridden; project hooks come from aqven.config hooks.
 	const lifecycle = createLifecycleRegistry(projectConfig?.hooks ?? []);
 	const journal = new Journal(client, {
-		// Полный io шагов, превышающих DB-кап: файлы = истина, БД хранит
-		// маркер со ссылкой (пользователь смотрит контент через UI).
+		blobsDir: options.blobsDir ?? path.resolve(".aqven", "blobs"),
+		// Full I/O for steps exceeding the DB cap: files are the source of truth
+		// while the DB stores a reference marker (viewed through the UI).
 		stepIoWriter: async ({ runId, stepRowId, kind, payloadJson }) => {
 			const { mkdir, rename, writeFile } = await import("node:fs/promises");
-			const { default: path } = await import("node:path");
 			const probe = await client.execute({
 				sql: "SELECT probe_id FROM runs WHERE run_id = ?",
 				args: [runId],
@@ -779,9 +802,9 @@ export async function createProbeRuntime(
 			},
 			model: timedModel as never,
 			memory: false,
-			// Ретрай принадлежит платформе (timedModel): каждый retry журналируется
-			// событием llm_retry. VoltAgent-уровень выключен — его ретраи не
-			// журналируются (продакшн-инцидент 2026-11-20: 6 невидимых ретраев).
+			// Retries belong to the platform (timedModel): every retry is journaled
+			// via an llm_retry event. VoltAgent-level retries are disabled because
+			// they bypass journaling (incident 2026-11-20: 6 invisible retries).
 			maxRetries: 0,
 			hooks: mergedHooks as never,
 		});
@@ -968,6 +991,7 @@ export async function createProbeRuntime(
 		runId: string;
 		probeHash: string;
 		policy: ResolvedPolicy;
+		input?: unknown;
 		execute: () => Promise<DurableExecutionResult>;
 		reuseResultArtifact?: boolean;
 	}): Promise<RunSummary> {
@@ -984,8 +1008,8 @@ export async function createProbeRuntime(
 			if (status === "done") {
 				await journal.recordIterationDelta(runId, probe.id, probeHash);
 			}
-			// Lifecycle: reporting-хук не должен менять терминальный статус
-			// рана — ошибку логируем отдельно (docs/stability-run.md §finalize).
+			// Lifecycle: reporting hooks must never alter the terminal run status;
+			// log hook errors separately (docs/stability-run.md §finalize).
 			try {
 				await lifecycle.runCompleted(
 					{ runId, probeId: probe.id },
@@ -1079,8 +1103,15 @@ export async function createProbeRuntime(
 			}
 			await journal.setRunStatus(runId, "evaluating");
 
+			const evaluateInput =
+				args.input !== undefined ? args.input : persistedState.input;
 			if (probe.evaluate) {
-				await probe.evaluate({ journal, runId, result: outputPayload });
+				await probe.evaluate({
+					journal,
+					runId,
+					result: outputPayload,
+					input: evaluateInput,
+				});
 			}
 			const checks = await journal.listChecks(runId);
 			const failed = checks.filter((check) => check.status !== "passed");
@@ -1155,15 +1186,21 @@ export async function createProbeRuntime(
 		});
 		activeRunId = runId;
 		await markUiProcessLaunch(runId);
-		// Вход рана — файл-истина наравне с результатом; пишется сразу,
-		// чтобы пережить падение рана.
-		await writeRunFile(probe.id, runId, "input", input);
+		// Run input is persisted as a source-of-truth file alongside the result;
+		// written immediately so it survives a mid-run crash.
+		await writeRunFile(
+			probe.id,
+			runId,
+			"input",
+			await journal.offloadMedia(input),
+		);
 
 		return executeAndFinalize({
 			probe,
 			runId,
 			probeHash,
 			policy,
+			input,
 			execute: () =>
 				workflow.run(input, { executionId: runId, checkpointInterval: 1 }),
 		});
@@ -1299,6 +1336,7 @@ export async function createProbeRuntime(
 			runId,
 			probeHash,
 			policy,
+			input,
 			execute: () =>
 				workflowMemory.withReplayRecovery(
 					{

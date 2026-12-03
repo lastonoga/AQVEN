@@ -105,7 +105,7 @@ export function decisionKpis(r: StabilityReport): DecisionKpiDescriptor[] {
 			value: groupingAvailable ? fmtScore(pr.ari.mean) : "n/a",
 			meter: { kind: "ari", value: groupingAvailable ? pr.ari.mean : null },
 			explanation: groupingAvailable
-				? `How similarly items are grouped across ${pr.pairCount} completed-run ${pr.pairCount === 1 ? "pair" : "pairs"} (1.0 = identical).`
+				? `How similarly items are grouped across ${pr.pairCount} completed-run ${pr.pairCount === 1 ? "pair" : "pairs"} (1.0 = identical${r.matchingRules?.partition?.clusterBy ? `, grouped by ${r.matchingRules.partition.clusterBy}` : ""}).`
 				: "Grouping similarity is not available for this matrix.",
 			secondary: groupingAvailable
 				? `F1 ${fmtScore(pr.f1.mean)} · range ${fmtScore(pr.ari.min)}–${fmtScore(pr.ari.max)} · identical run pairs ${pr.exactPairs}/${pr.pairCount}.`

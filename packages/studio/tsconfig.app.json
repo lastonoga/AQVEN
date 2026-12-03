@@ -21,7 +21,10 @@
 		"noUncheckedSideEffectImports": true,
 		"baseUrl": ".",
 		"paths": {
-			"@/*": ["./src/*"]
+			"@/*": ["./src/*"],
+			"@aqven/db": ["../db/src/index.ts"],
+			"@aqven/db/enums": ["../db/src/enums.ts"],
+			"@aqven/shared": ["../shared/src/index.ts"]
 		}
 	},
 	"include": ["src"]

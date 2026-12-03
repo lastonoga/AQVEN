@@ -5,21 +5,27 @@ import {
 	FieldStructure,
 	JsonViewer,
 	Section,
+	Segmented,
 	StateBlock,
 	StatusBadge,
+	StructuredContentView,
+	containsMediaBlobRef,
+	extractTabularMediaPreview,
+	hasSchemaMedia,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { NotFound, ScreenError } from "@/features/shared/screen";
-import { fmtDateTime } from "@/lib/format";
-import { datasetCardForLabel, useDataset } from "@/mocks";
+import { useDataset } from "@/lib/api";
+import { datasetCardOf, fmtDateTime } from "@/lib/format";
 /**
  * Dataset detail (/datasets/:ref) — file content preview IMMEDIATELY (R13:
- * pretty JSON open + structure), runs-using with INLINE full access (R68).
- * States: present / run-result / absent (ENOENT) / no-runs — all from data.
+ * pretty JSON open + structure; Table preview | Pretty JSON when inputSchema
+ * or preview items carry media descriptors), runs-using with INLINE full
+ * access (R68). States: present / run-result / absent (ENOENT) / no-runs.
  */
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 export default function DatasetScreen() {
@@ -27,11 +33,20 @@ export default function DatasetScreen() {
 	const ref = params["*"] ?? "";
 	const dataset = useDataset(ref);
 	const [runsExpanded, setRunsExpanded] = useState(false);
+	const [previewMode, setPreviewMode] = useState<"table" | "json">("table");
+
+	const d = dataset.data;
+	const hasMediaPreview = useMemo(() => {
+		if (!d?.preview.exists) return false;
+		if (hasSchemaMedia(d.inputSchema)) return true;
+		if (containsMediaBlobRef(d.preview.json)) return true;
+		const tab = extractTabularMediaPreview(d.preview.json, d.inputSchema);
+		return Boolean(tab && tab.columnDescriptors.size > 0);
+	}, [d]);
 
 	if (dataset.loading) return <ScreenSkeleton />;
 	if (dataset.error)
 		return <ScreenError error={dataset.error} reload={dataset.reload} />;
-	const d = dataset.data;
 	if (!d)
 		return (
 			<NotFound what="Dataset" to="/datasets" toLabel="Back to Datasets" />
@@ -73,8 +88,7 @@ export default function DatasetScreen() {
 		document
 			.getElementById(id)
 			?.scrollIntoView({ behavior: "smooth", block: "start" });
-	/* R46: name and source are separate fields, never one «name · source» line. */
-	const card = datasetCardForLabel(d.label);
+	const card = datasetCardOf(d);
 
 	return (
 		<div className="space-y-[var(--sp-5)]">
@@ -151,7 +165,22 @@ export default function DatasetScreen() {
 			/>
 
 			<div id="dataset-preview" className="scroll-mt-20 space-y-[var(--sp-4)]">
-				<Section title="File content preview">
+				<Section
+					title="File content preview"
+					actions={
+						d.preview.exists && hasMediaPreview ? (
+							<Segmented
+								items={[
+									{ id: "table", label: "Table preview" },
+									{ id: "json", label: "Pretty JSON" },
+								]}
+								value={previewMode}
+								onChange={(m) => setPreviewMode(m as "table" | "json")}
+								ariaLabel="Dataset preview mode"
+							/>
+						) : undefined
+					}
+				>
 					{d.preview.exists ? (
 						<>
 							{d.preview.structure && (
@@ -176,11 +205,19 @@ export default function DatasetScreen() {
 									]}
 								/>
 							)}
-							<JsonViewer
-								data={d.preview.json}
-								title="dataset content (pretty)"
-								defaultOpen
-							/>
+							{hasMediaPreview && previewMode === "table" ? (
+								<StructuredContentView
+									data={d.preview.json}
+									schema={d.inputSchema}
+									baseRef={d.ref}
+								/>
+							) : (
+								<JsonViewer
+									data={d.preview.json}
+									title="dataset content (pretty)"
+									defaultOpen
+								/>
+							)}
 						</>
 					) : (
 						<StateBlock

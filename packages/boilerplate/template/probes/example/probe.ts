@@ -3,14 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { exactMatcher, normalizedMatcher } from "@aqven/matching";
 import { prepareJsonItems } from "@aqven/patterns";
-import {
-	defineProbe,
-	errorRate,
-	exactCoverCheck,
-	fail,
-	pass,
-} from "@aqven/runtime";
-import * as R from "remeda";
+import { check, defineProbe, metric } from "@aqven/runtime";
 import type { ExampleItem } from "../../schemas/index";
 import {
 	type ExampleResult,
@@ -57,7 +50,6 @@ export const probe = defineProbe({
 			label: normalizedMatcher({ threshold: 0.5 }),
 		},
 		partition: {
-			of: "ticket",
 			clusterBy: "incidentGroup",
 		},
 	},
@@ -87,39 +79,38 @@ export const probe = defineProbe({
 	},
 	evaluate: {
 		checks: [
-			exactCoverCheck<ExampleResult>({
+			check.setCover<ExampleResult>({
 				name: "ticket-id-conservation",
-				universe: ({ result }) => result.universe,
-				refs: ({ result }) => result.records.map((record) => record.itemId),
+				mode: "bijection",
+				expected: ({ result }) => result.universe,
+				observed: ({ result }) => result.records.map((r) => r.itemId),
 			}),
-			{
+			check.everyItem<ExampleResult, ExampleResult["records"][number]>({
 				name: "nonempty-incident-clusters",
-				run: ({ result }) => {
-					const invalid = result.records
-						.filter((record) => record.incidentGroup.trim().length === 0)
-						.map((record) => record.itemId);
-					return invalid.length === 0 ? pass() : fail({ invalid });
-				},
-			},
+				items: ({ result }) => result.records,
+				key: (r) => r.itemId,
+				where: (r) => r.incidentGroup.trim().length > 0,
+			}),
+			check.attempts({ maxFailed: 0, maxRunaway: 0 }),
 		],
 		metrics: [
-			errorRate(),
-			{
+			metric.errorRate(),
+			metric.scalar<ExampleResult>({
 				name: "urgent-tickets",
 				primary: true,
-				run: ({ result }) =>
-					result.records.filter((record) => record.priority === "urgent")
-						.length,
-			},
-			{
+				value: ({ result }) =>
+					result.records.filter((r) => r.priority === "urgent").length,
+			}),
+			metric.scalar<ExampleResult>({
 				name: "incident-clusters",
-				run: ({ result }) => result.clusters.length,
-			},
-			{
-				name: "priority-counts",
-				run: ({ result }) =>
-					R.countBy(result.records, (record) => record.priority),
-			},
+				value: ({ result }) => result.clusters.length,
+			}),
+			metric.distribution<ExampleResult, ExampleResult["records"][number]>({
+				name: "priority-distribution",
+				items: ({ result }) => result.records,
+				by: (r) => r.priority,
+				domain: priorityEnum.values,
+			}),
 		],
 	},
 });

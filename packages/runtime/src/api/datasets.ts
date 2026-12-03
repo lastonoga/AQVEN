@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { DatasetDetail, DatasetSummary } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import { decodeStoredBody, storedJson } from "../journal-read/dto";
 import { type RunRecord, datasetMeta, paginate } from "./journal";
 
 type Row = Record<string, unknown>;
@@ -24,10 +25,12 @@ export async function datasetCatalog(
 	).rows as unknown as Row[];
 	return rows.map((row) => {
 		const ref = String(row.ref);
+		const meta = datasetMeta(ref);
 		const isRunResult = ref.startsWith(".aqven/runs/");
 		return {
 			ref,
-			label: `${datasetMeta(ref).label} · ${datasetMeta(ref).note}`,
+			label: `${meta.label} · ${meta.note}`,
+			note: meta.note,
 			type: isRunResult ? "run result" : "dataset",
 			runs: Number(row.runs),
 			probes: Number(row.probes),
@@ -56,39 +59,89 @@ export function filterDatasets(
 	return out;
 }
 
-/** Preview structure heuristic — the loadDatasetPreview mechanic (Phase A
- *  extraction): count items in the known envelope shapes. */
-function previewStructure(
+/** Generic preview structure over top-level arrays — zero domain field hardcodes. */
+export function previewStructure(
 	parsed: unknown,
 	ref: string,
 ): { items: number; fields: string[]; source: string } {
+	if (Array.isArray(parsed)) {
+		const sample = parsed.find(
+			(el): el is Record<string, unknown> =>
+				!!el && typeof el === "object" && !Array.isArray(el),
+		);
+		return {
+			items: parsed.length,
+			fields: sample ? Object.keys(sample) : [],
+			source: ref,
+		};
+	}
 	const record =
-		parsed && typeof parsed === "object" && !Array.isArray(parsed)
+		parsed && typeof parsed === "object"
 			? (parsed as Record<string, unknown>)
 			: null;
-	const arrayOf = (value: unknown): unknown[] | null =>
-		Array.isArray(value) ? value : null;
-	const items = Array.isArray(parsed)
-		? parsed.length
-		: (arrayOf(record?.items)?.length ??
-			arrayOf(record?.zones)?.length ??
-			arrayOf(record?.mentions)?.length ??
-			arrayOf(record?.preview)?.length ??
-			(arrayOf(record?.batchResults)
-				? (
-						record?.batchResults as Array<{ output?: { mentions?: unknown[] } }>
-					).reduce(
-						(sum, batch) => sum + (batch?.output?.mentions?.length ?? 0),
-						0,
-					)
-				: null) ??
-			arrayOf(record?.pages)?.length ??
-			0);
+	if (!record) {
+		return { items: 0, fields: [], source: ref };
+	}
+	let items = 0;
+	if (Array.isArray(record.items)) {
+		items = record.items.length;
+	} else {
+		const topArrays = Object.values(record).filter((v): v is unknown[] =>
+			Array.isArray(v),
+		);
+		if (topArrays.length > 0) {
+			const primary = topArrays[0] as unknown[];
+			// If top-level array holds batch envelopes `{ output: { <key>: [...] } }`, sum child items generically.
+			const batchCounts = primary.map((el) => {
+				if (!el || typeof el !== "object" || Array.isArray(el)) return null;
+				const out = (el as { output?: unknown }).output;
+				if (!out || typeof out !== "object" || Array.isArray(out)) return null;
+				const childArr = Object.values(out as Record<string, unknown>).find(
+					(v): v is unknown[] => Array.isArray(v),
+				);
+				return childArr ? childArr.length : null;
+			});
+			items =
+				batchCounts.every((c): c is number => c !== null) &&
+				batchCounts.length > 0
+					? batchCounts.reduce((a, b) => a + b, 0)
+					: primary.length;
+		}
+	}
 	return {
 		items,
-		fields: record ? Object.keys(record) : [],
+		fields: Object.keys(record),
 		source: ref,
 	};
+}
+
+async function resolveDatasetInputSchema(
+	client: Client,
+	matchingRuns: RunRecord[],
+): Promise<unknown | undefined> {
+	for (const run of matchingRuns) {
+		const row = (
+			await client.execute({
+				sql: `SELECT CAST(content_json AS BLOB) AS content_json,
+				             typeof(content_json) AS content_json_storage
+				      FROM definitions WHERE hash = ? LIMIT 1`,
+				args: [run.probeHash],
+			})
+		).rows[0] as unknown as Row | undefined;
+		if (!row) continue;
+		const content = storedJson(
+			decodeStoredBody(row.content_json, row.content_json_storage),
+		) as Record<string, unknown> | null;
+		const workflow = content?.workflow as { input?: unknown } | undefined;
+		if (workflow?.input !== undefined && workflow.input !== null) {
+			return workflow.input;
+		}
+		const contract = content?.contract as { inputSchema?: unknown } | undefined;
+		if (contract?.inputSchema !== undefined && contract.inputSchema !== null) {
+			return contract.inputSchema;
+		}
+	}
+	return undefined;
 }
 
 export async function datasetDetailOf(
@@ -117,16 +170,17 @@ export async function datasetDetailOf(
 	} catch {
 		/* ENOENT — honest exists:false */
 	}
+	const matchingRuns = index.filter((run) => run.datasetRef === ref);
+	const inputSchema = await resolveDatasetInputSchema(client, matchingRuns);
 	return {
 		...summary,
+		...(inputSchema !== undefined ? { inputSchema } : {}),
 		preview,
-		runsUsing: index
-			.filter((run) => run.datasetRef === ref)
-			.map((run) => ({
-				runId: run.id,
-				probeId: run.probeId,
-				status: run.status as DatasetDetail["runsUsing"][number]["status"],
-			})),
+		runsUsing: matchingRuns.map((run) => ({
+			runId: run.id,
+			probeId: run.probeId,
+			status: run.status as DatasetDetail["runsUsing"][number]["status"],
+		})),
 	};
 }
 

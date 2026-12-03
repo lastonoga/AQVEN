@@ -367,6 +367,7 @@ function byFieldStats<Item>(
 				aggregate = { count: 0, matches: 0, sum: 0, min: 0, max: 0 };
 				aggregates.set(name, aggregate);
 			}
+			if (field.notApplicable) continue;
 			aggregate.count += 1;
 			if (field.passed) aggregate.matches += 1;
 			aggregate.sum += field.score;
@@ -479,6 +480,18 @@ function normalizeCustomComponents(
 	return groups;
 }
 
+export interface BuildMergeResultOptions {
+	readonly groupIdPrefix?: string;
+}
+
+function validateGroupIdPrefix(prefix: string | undefined): string {
+	if (prefix === undefined) return "group";
+	if (typeof prefix !== "string" || prefix.trim().length === 0) {
+		throw new Error("groupIdPrefix must be a non-empty string");
+	}
+	return prefix.trim();
+}
+
 /** Assemble a complete, validated `MergeResult<Item>` from indexed items,
  * pairwise comparisons, and either a `ClusteringPolicy` or custom `clusterFn`. */
 export function buildMergeResult<Item>(
@@ -486,7 +499,9 @@ export function buildMergeResult<Item>(
 	comparisons: readonly MatchRelation<Item>[],
 	clustering: ClusteringPolicy | ClusterIndicesFn<Item> = "connected",
 	fieldNames: readonly string[] = [],
+	options?: BuildMergeResultOptions,
 ): MergeResult<Item> {
+	const groupPrefix = validateGroupIdPrefix(options?.groupIdPrefix);
 	const components =
 		typeof clustering === "function"
 			? normalizeCustomComponents(items.length, clustering(items, comparisons))
@@ -503,7 +518,7 @@ export function buildMergeResult<Item>(
 		const first = component[0];
 		const members = new Set(component);
 		return {
-			groupId: `group-${first}`,
+			groupId: `${groupPrefix}-${first}`,
 			items: component.map((index) => items[index].item),
 			relations: comparisons.filter(
 				(comparison) =>
@@ -864,6 +879,7 @@ export async function mergeItems<Item>(
 		throw new Error("mergeItems fields must declare at least one field");
 	}
 	const clustering = validateClusteringPolicy(logic.clustering);
+	const groupIdPrefix = validateGroupIdPrefix(logic.groupIdPrefix);
 	const rawFields = entries.map(([name, entry]) => eraseField(name, entry));
 	const fields = rawFields.map((field) => {
 		if (resources !== undefined || hasDeferredMatcher(field.matcher)) {
@@ -883,5 +899,6 @@ export async function mergeItems<Item>(
 		comparisons,
 		clustering,
 		fields.map((field) => field.name),
+		{ groupIdPrefix },
 	);
 }

@@ -4,8 +4,8 @@
  * The first computation of a report (run finalize hook / first derive) pays
  * the embedder and writes the vectors here; every later derive — recompute
  * via API/CLI, hook re-runs — reuses them, so a recompute makes NO embedder
- * call for already-seen texts (owner: «embedding-вызовов при recompute быть
- * не должно»). Side effect: reports become deterministic across recomputes
+ * call for already-seen texts (owner: "there must be zero embedding calls
+ * during recompute"). Side effect: reports become deterministic across recomputes
  * (the hosted embedder jitters ~1e-4 between identical batches — pitfall
  * embeddings--api-jitter-flips-near-threshold-matches).
  *

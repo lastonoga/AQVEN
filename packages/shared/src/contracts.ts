@@ -1,24 +1,52 @@
 /**
- * Shared API/DTO contracts — единый источник типов для бэкенда (runtime endpoint-ы)
- * и фронтенда (packages/studio). Mock-слой studio реализует эти типы; реальные
- * JSON-эндпоинты runtime будут возвращать их же. Enum-домены — @aqven/db/enums.
- * Источник: docs/ui-review/component-architecture.md §3 (24.11.2026).
+ * Shared API/DTO contracts — single source of truth for backend runtime
+ * endpoints and the Studio frontend (packages/studio). Enum domains come from
+ * @aqven/db/enums.
  */
 import type {
 	AttemptStatus,
 	CheckStatus,
+	ContentKind,
 	GoldenSetStatus,
+	IssueKind,
+	ItemStabilityState,
+	MetricKind,
+	MetricPolarity,
+	MetricUnit,
 	NoteKind,
 	PartitionErrorCode,
 	PartitionReportStatus,
 	RunKind,
 	RunStatus,
+	SetRelationMode,
 	StabilityReportState,
 	StepStatus,
 	Verdict,
 } from "@aqven/db/enums";
+import type { ContentDescriptor } from "./media";
 
-/* ---------- общие value-объекты ---------- */
+export type {
+	AttemptStatus,
+	CheckStatus,
+	ContentKind,
+	GoldenSetStatus,
+	IssueKind,
+	ItemStabilityState,
+	MetricKind,
+	MetricPolarity,
+	MetricUnit,
+	NoteKind,
+	PartitionErrorCode,
+	PartitionReportStatus,
+	RunKind,
+	RunStatus,
+	SetRelationMode,
+	StabilityReportState,
+	StepStatus,
+	Verdict,
+};
+
+/* ---------- Common value objects ---------- */
 export type Tone = "success" | "warning" | "error" | "info" | "neutral";
 /** Generic run metric selected for headline display. null = no finite numeric
  *  metric was recorded; label/source keep that absence visible, never fake 0. */
@@ -56,9 +84,62 @@ export type Paginated<T> = {
 	page: number;
 	perPage: number;
 };
+export type MetricTarget = {
+	min?: number;
+	max?: number;
+};
+export type MetricContract = {
+	name: string;
+	desc?: string;
+	formula?: string;
+	kind?: MetricKind;
+	unit?: MetricUnit | (string & {});
+	polarity?: MetricPolarity;
+	target?: number | MetricTarget;
+	primary?: boolean;
+	headlineKey?: string;
+};
+export type RatioMetricPayload = {
+	value: number | null;
+	numerator: number;
+	denominator: number;
+};
+export type DistributionMetricPayload = {
+	total: number;
+	counts: Record<string, number>;
+};
+export type FunnelMetricPayload = {
+	stages: { stage: string; value: number }[];
+};
+export type SummaryStatsMetricPayload = {
+	count: number;
+	sum: number;
+	mean: number | null;
+	min: number | null;
+	p50: number | null;
+	p95: number | null;
+	max: number | null;
+	bins?: { le: number | "+Inf"; count: number }[];
+};
 export type MetricValue = {
 	name: string;
-	value: number | Record<string, number | string>;
+	value:
+		| number
+		| null
+		| Record<string, number | string>
+		| RatioMetricPayload
+		| DistributionMetricPayload
+		| FunnelMetricPayload
+		| SummaryStatsMetricPayload
+		| Record<string, unknown>;
+	desc?: string;
+	formula?: string;
+	kind?: MetricKind;
+	unit?: MetricUnit | (string & {});
+	polarity?: MetricPolarity;
+	target?: number | MetricTarget;
+	primary?: boolean;
+	headlineKey?: string;
 };
 export type FieldRule = {
 	field: string;
@@ -67,12 +148,12 @@ export type FieldRule = {
 	rule: string;
 	method: string;
 	features?: { name: string; threshold: number }[];
+	content?: ContentDescriptor;
 };
-/** Owner decision §8.3 (24.11): the runtime model is a SINGLE partition spec
- *  (0…1), not an array; clusterBy is one field. entityField/entityDisplay/
- *  clusterDisplay were runtime conventions, not declaration — removed. */
+/** Single partition spec (0…1); `of` is optional for homogeneous entity universes. */
 export type PartitionSpec = {
-	of: string;
+	of?: string;
+	discriminatorField?: string;
 	clusterBy: string;
 };
 export type Variant = Record<string, string | number>;
@@ -102,7 +183,7 @@ export function isLazyBodyRef(value: unknown): value is LazyBodyRef {
 export type ProbeSummary = {
 	id: string;
 	description: string;
-	datasets: { ref: string; label: string }[];
+	datasets: { ref: string; label: string; note?: string }[];
 	latestRun: { id: string; status: RunStatus; startedAt: string } | null;
 	runsTotal: number;
 	runsOk: number;
@@ -141,11 +222,16 @@ export type ProbeDetail = {
 export type ProbeDefinition = {
 	fields: FieldRule[];
 	resolvedIdentity: string;
+	identitySource?: string;
 	pipeline: StepContract[];
 	/** Single partition spec (0…1) — owner decision §8.3. */
 	partition: PartitionSpec | null;
 	checks: CheckContract[];
+	metrics?: MetricContract[];
 	golden: GoldenBinding;
+	goldenTargets?: GoldenTargets;
+	/** Non-gate display field content descriptors inherited from Zod schemas. */
+	itemContent?: Record<string, ContentDescriptor>;
 	/** Probe-level contract (R47): shape of the WHOLE probe's dataset input
 	 *  and of its result — distinct from the per-step schemas in pipeline. */
 	inputSchema?: unknown;
@@ -180,6 +266,21 @@ export type ProbeVersion = {
 	hash: string;
 	date: string;
 	changes: string;
+};
+export type VersionDiffLine = {
+	kind: "added" | "removed" | "context";
+	text: string;
+};
+export type VersionDiff = {
+	hash: string;
+	label: string;
+	date: string;
+	summary: string;
+	added: number;
+	removed: number;
+	lines: VersionDiffLine[];
+	definition: unknown | null;
+	contractIncomplete?: boolean;
 };
 /** Probe definition validation (R75): the SAME checks as `aqven probe
  *  validate` (runtime/probe-validate.ts), projected onto the probe DTO.
@@ -216,7 +317,9 @@ export type RunSummary = {
 	status: RunStatus;
 	kind: RunKind;
 	startedAt: string;
+	datasetRef?: string;
 	datasetLabel: string;
+	datasetNote?: string;
 	matrixId: string | null;
 	rep: number | null;
 	variant: Variant | null;
@@ -242,8 +345,11 @@ export type RunDetail = RunSummary & {
 	resultJson: unknown | null;
 	inputJson: unknown | null;
 	files: string[];
-	notes: { kind: NoteKind; text: string; at: string }[];
-	events: { at: string; text: string }[];
+	notes: { kind: NoteKind | (string & {}); text: string; at: string }[];
+	events: { at: string; text: string; type?: string; payload?: unknown }[];
+	model?: string;
+	previousRunId?: string | null;
+	previousShortId?: string | null;
 	/** Real resolved_policy_json shape (owner decision §8.8) — the old
 	 *  {maxAttempts,timeoutS,repairRounds} form never existed in the journal. */
 	policy: {
@@ -349,15 +455,23 @@ export type CheckResult = {
 };
 
 /* ---------- Golden ---------- */
+export type GoldenTargets = {
+	recall?: number;
+	precision?: number;
+	f1?: number;
+	ari?: number;
+};
 export type GoldenBinding = {
 	bound: boolean;
 	kind: "file" | "set";
 	target?: string;
-	status?: GoldenSetStatus;
+	status?: GoldenSetStatus | (string & {});
 	asOf?: string;
 	itemsCount?: number;
 	fileAvailable?: boolean;
 	items?: GoldenItem[];
+	targets?: GoldenTargets;
+	fieldContent?: Record<string, ContentDescriptor>;
 	deriveStatus?:
 		| "no_probe"
 		| "no_golden_binding"
@@ -370,13 +484,15 @@ export type GoldenBinding = {
 export type GoldenItem = {
 	id: string;
 	name: string;
-	kind: string;
-	group: string;
+	kind?: string;
+	group?: string;
+	/** Data-first stability fields from probe.golden.adapt / loadGoldenItems. */
+	fields?: Record<string, unknown>;
 	matched?: boolean;
 };
 export type GoldenSetVersion = {
 	version: number;
-	status: GoldenSetStatus;
+	status: GoldenSetStatus | (string & {});
 	itemsCount: number;
 };
 export type GoldenSetItem = {
@@ -384,9 +500,13 @@ export type GoldenSetItem = {
 	/** Source verdict from the review pipeline; «unreviewed» when the item
 	 *  has no source verdict row — honest raw state, never a fabricated keep
 	 *  (unknown values render as a neutral badge, owner rule 2026-11-21). */
-	verdict: Verdict | "unreviewed";
+	verdict: Verdict | "unreviewed" | (string & {});
 	rationale: string;
 	sourceRunId: string;
+};
+export type GoldenSetData = {
+	versions: GoldenSetVersion[];
+	items: GoldenSetItem[];
 };
 
 /* ---------- RunGoldenReport ---------- */
@@ -405,6 +525,8 @@ export type RunGoldenReport = {
 	staleReasons?: string[];
 	goldenTarget?: string;
 	embeddingModel?: string;
+	resolvedIdentity?: string;
+	identitySource?: string;
 	totals: {
 		golden: number;
 		matched: number;
@@ -412,15 +534,26 @@ export type RunGoldenReport = {
 		runItems: number;
 		runOnlyClusters: number;
 		runOnlyLinked: number;
+		precision?: number | null;
+		f1?: number | null;
+		unlinkedRunOnly?: number;
 	};
 	fields: {
 		field: string;
 		type: string;
 		threshold: number;
+		rule?: string;
+		method?: string;
+		content?: ContentDescriptor;
 		passed: number;
 		total: number;
 		missing: number;
 		missingGoldenIds: string[];
+	}[];
+	confusionMatrices?: {
+		field: string;
+		labels: string[];
+		matrix: number[][];
 	}[];
 	rows: {
 		goldenId: string;
@@ -445,6 +578,7 @@ export type RunGoldenReport = {
 	}[];
 	partition: {
 		status?: string;
+		clusterBy?: string;
 		universeSize: number;
 		ari: number;
 		f1: number;
@@ -503,7 +637,7 @@ export type PresenceState =
 export type IssueItem = {
 	id: string;
 	text: string;
-	kind: "blind" | "flaky";
+	kind: IssueKind | (string & {});
 	present: number;
 	runs: number;
 	problemField: string;
@@ -523,6 +657,74 @@ export type FieldStability = {
 	majorityAgreement?: number | null;
 	goldenPassRate?: number | null;
 	goldenMeanScore?: number | null;
+};
+export type MatrixNumericSeriesSummary = {
+	evaluatedRuns: number;
+	mean: number | null;
+	min: number | null;
+	p50: number | null;
+	max: number | null;
+	targetMetRuns?: number;
+	byRun: { rep: number; runId: string; value: number | null }[];
+};
+export type MatrixMetricSummary = MetricContract & {
+	evaluatedRuns: number;
+	scalar?: MatrixNumericSeriesSummary;
+	ratio?: MatrixNumericSeriesSummary & {
+		numeratorSum: number;
+		denominatorSum: number;
+		pooledValue: number | null;
+	};
+	distribution?: {
+		totalMean: number | null;
+		buckets: {
+			key: string;
+			mean: number;
+			min: number;
+			max: number;
+			share: number | null;
+		}[];
+	};
+	funnel?: {
+		stages: {
+			stage: string;
+			mean: number;
+			min: number;
+			max: number;
+		}[];
+	};
+	stats?: {
+		countMean: number;
+		meanOfMeans: number | null;
+		p50Mean: number | null;
+		p95Mean: number | null;
+		min: number | null;
+		max: number;
+	};
+	recordFields?: {
+		numeric: {
+			key: string;
+			mean: number;
+			min: number;
+			p50: number;
+			max: number;
+		}[];
+		categorical: {
+			key: string;
+			counts: Record<string, number>;
+		}[];
+	};
+};
+export type MatrixCheckSummary = {
+	name: string;
+	desc: string;
+	rule: string;
+	threshold: string;
+	evaluatedRuns: number;
+	passedRuns: number;
+	failedRuns: number;
+	skippedRuns: number;
+	byRun: { rep: number; runId: string; status: CheckStatus }[];
 };
 export type StabilityReport = {
 	id: string;
@@ -564,7 +766,23 @@ export type StabilityReport = {
 		model: string;
 		datasetLabel: string;
 	};
-	matchingRules: { identity: string; comparison: string; gates: FieldRule[] };
+	matchingRules: {
+		identity: string;
+		identitySource?: string;
+		comparison: string;
+		gates: FieldRule[];
+		partition?: PartitionSpec | null;
+		itemContent?: Record<string, ContentDescriptor>;
+	};
+	probeMetrics?: MatrixMetricSummary[];
+	probeChecks?: MatrixCheckSummary[];
+	intraRunSplits?: {
+		entityId: string;
+		text: string;
+		runsWithDuplicates: number;
+		totalRuns: number;
+		examples: { runId: string; values: string[] }[];
+	}[];
 	/** Planned repeat count from the launch (owner @52: full rep grid with
 	 *  grey placeholders even before reps run). Old reports: runs.length. */
 	repeatsPlanned: number;
@@ -585,11 +803,12 @@ export type StabilityReport = {
 		byItem: {
 			entityId: string;
 			name: string;
-			state: "stable" | "flaky";
+			state: ItemStabilityState | (string & {});
 			present: number;
 			cells: {
 				rep: number;
 				value: string | null;
+				fields?: Record<string, string | null>;
 				nearest?: boolean;
 				differsFromMajority?: boolean;
 			}[];
@@ -708,15 +927,35 @@ export type CompareResult = {
 		b: number | null;
 		delta: number | null;
 		invert?: boolean;
+		polarity?: MetricPolarity;
+		unit?: string;
+		primary?: boolean;
 		/** Additive discriminator for synthetic rows; user metrics omit it. */
 		origin?: "infrastructure";
 	}[];
-	goldenAB: { measure: string; a: number; b: number; delta: number }[];
+	goldenAB: {
+		measure: string;
+		a: number;
+		b: number;
+		delta: number;
+		invert?: boolean;
+	}[];
+	checkDiffs?: {
+		name: string;
+		statusA: CheckStatus | null;
+		statusB: CheckStatus | null;
+		changed: boolean;
+		detailsA?: unknown;
+		detailsB?: unknown;
+	}[];
 	itemDiff: {
 		removed: number;
 		added: number;
 		moved: number;
 		unchanged: number;
+		valueLabel?: string;
+		identityContent?: ContentDescriptor;
+		clusterContent?: ContentDescriptor;
 		rows: {
 			name: string;
 			change: "added" | "removed" | "moved";
@@ -737,6 +976,7 @@ export type CompareResult = {
 export type DatasetSummary = {
 	ref: string;
 	label: string;
+	note?: string;
 	type: "dataset" | "run result";
 	runs: number;
 	probes: number;
@@ -744,6 +984,7 @@ export type DatasetSummary = {
 	sourceProbeId?: string;
 };
 export type DatasetDetail = DatasetSummary & {
+	inputSchema?: unknown;
 	preview: {
 		exists: boolean;
 		json?: unknown;
@@ -796,3 +1037,41 @@ export type MatrixConfigOptions = {
 	matrixIdPreview: string;
 	ownerAcceptance: RunConfigOptions["ownerAcceptance"];
 };
+export type AcceptanceRecordView = {
+	reviewer: string;
+	acceptedAt: string;
+	rationale: string;
+	smokeRunId: string;
+};
+export type AcceptanceView = {
+	probeId: string;
+	probeHash: string;
+	datasetRef: string;
+	accepted: boolean;
+	record: AcceptanceRecordView | null;
+	latestSmoke: { runId: string; status: string; startedAt: string } | null;
+};
+export type AcceptSmokeInput = {
+	dataset?: string;
+	smokeRunId?: string;
+	reviewer: string;
+	rationale: string;
+};
+export type RunControlStatus = {
+	runId: string;
+	probeId: string;
+	status: string;
+	startedAt: string;
+	matrixId: string | null;
+	ownership: "ui" | "external";
+	alive: boolean;
+	pid: number | null;
+	orphan: boolean;
+};
+export type LaunchResult = {
+	launchId: string;
+	pid: number;
+	runId: string | null;
+	matrixIdPreview?: string;
+};
+export type RunActionName = "stop" | "resume" | "replay" | "pause" | "unpause";

@@ -7,6 +7,7 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { ratioTone } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import type { FieldStability, Tone } from "@aqven/shared";
 import { Info, Repeat, Target } from "lucide-react";
@@ -25,9 +26,22 @@ import { useRef, useState } from "react";
 import type * as React from "react";
 import { FIELD_AXIS_COPY, fieldStabilityCopy } from "./field-stability-copy";
 
-/** Same quality buckets the section always used (0.85 / 0.65). */
-function axisTone(v: number): Tone {
-	return v >= 0.85 ? "success" : v >= 0.65 ? "warning" : "error";
+/** Derive tone from the field's declared gate threshold (fallback 0.85 when undeclared). */
+export function axisTone(v: number, threshold?: number): Tone {
+	return ratioTone(v, threshold ?? 0.85);
+}
+
+function lookupGateThreshold(
+	field: string,
+	threshold?: number,
+	gateThresholds?: ReadonlyMap<string, number> | Record<string, number>,
+): number | undefined {
+	if (threshold !== undefined) return threshold;
+	if (!gateThresholds) return undefined;
+	if ("get" in gateThresholds && typeof gateThresholds.get === "function") {
+		return gateThresholds.get(field);
+	}
+	return (gateThresholds as Record<string, number>)[field];
 }
 
 /**
@@ -105,11 +119,20 @@ export function FieldStabilityCard({
 	f,
 	goldenBound,
 	isWeakest,
+	threshold,
+	gateThresholds,
 }: {
 	f: FieldStability;
 	goldenBound: boolean;
 	isWeakest: boolean;
+	threshold?: number;
+	gateThresholds?: ReadonlyMap<string, number> | Record<string, number>;
 }) {
+	const resolvedThreshold = lookupGateThreshold(
+		f.field,
+		threshold,
+		gateThresholds,
+	);
 	const copy = fieldStabilityCopy(f, goldenBound);
 	const { goldenNa, goldenReason } = copy;
 	return (
@@ -169,7 +192,7 @@ export function FieldStabilityCard({
 					</div>
 					<Meter
 						value={f.mean}
-						tone={axisTone(f.mean)}
+						tone={axisTone(f.mean, resolvedThreshold)}
 						className="mt-2 h-1.5"
 						label={`Between-run match among present pairs ${copy.betweenMean}`}
 					/>
@@ -204,7 +227,9 @@ export function FieldStabilityCard({
 					<Meter
 						value={f.goldenPassRate ?? null}
 						tone={
-							f.goldenPassRate == null ? "neutral" : axisTone(f.goldenPassRate)
+							f.goldenPassRate == null
+								? "neutral"
+								: axisTone(f.goldenPassRate, resolvedThreshold)
 						}
 						className="mt-2 h-1.5"
 						label={

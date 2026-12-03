@@ -1,13 +1,8 @@
 import { Drawer, KeyValue, Tip, ToneAlert } from "@/components/core";
 import { Button } from "@/components/ui/button";
 import { ScreenError } from "@/features/shared/screen";
-import {
-	datasetCardForLabel,
-	useApiMode,
-	useDatasets,
-	useLaunch,
-	useRunConfig,
-} from "@/mocks";
+import { useApiMode, useDatasets, useLaunchRun, useRunConfig } from "@/lib/api";
+import { datasetCardOf } from "@/lib/format";
 import type { RunKind } from "@aqven/db/enums";
 import type { RunConfigOptions, Variant } from "@aqven/shared";
 import { ArrowRight, Play } from "lucide-react";
@@ -69,7 +64,7 @@ export function RunConfigDrawer({
 	onSwitchToMatrix?: () => void;
 }) {
 	const config = useRunConfig(probeId, kind);
-	const datasets = useDatasets({ perPage: 50 });
+	const datasets = useDatasets({ perPage: 500 });
 	const mode = useApiMode();
 	const opts = config.data;
 
@@ -118,7 +113,11 @@ export function RunConfigDrawer({
 	/* §8.5: acceptance gates FULL launches only — a smoke is the review entry
 	   point and is never acceptance-gated (server agrees: kind smoke ungated). */
 	const accepted = kind !== "full" || (opts?.ownerAcceptance.accepted ?? false);
-	const { pending: launchPending, error: launchError, launchRun } = useLaunch();
+	const {
+		pending: launchPending,
+		error: launchError,
+		launchRun,
+	} = useLaunchRun();
 	/* Gap #14 LIVE: Launch POSTs RunConfigOptions; the server validates (400)
 	   and gates smoke + owner acceptance (403 + reason) BEFORE any spawn. Mock
 	   mode never launches (project rule) — disabled with an honest reason. */
@@ -215,18 +214,37 @@ export function RunConfigDrawer({
 				<>
 					<SmokeGateAlert gate={opts.smokeGate} kind={kind} />
 					<div className="space-y-[var(--sp-4)]">
-						<CfgRow label="Dataset" required hint="required">
+						<CfgRow
+							label="Dataset"
+							required
+							hint={
+								datasets.data &&
+								datasets.data.total > datasets.data.items.length
+									? `required · showing ${datasets.data.items.length} of ${datasets.data.total} datasets`
+									: "required"
+							}
+						>
 							<CfgSelect
 								ariaLabel="Dataset"
 								value={datasetRef}
 								onChange={setDatasetRef}
-								options={(datasets.data?.items ?? []).map((d) => {
-									const c = datasetCardForLabel(d.label);
-									return {
-										value: d.ref,
-										label: c.source ? `${c.name} (${c.source})` : c.name,
-									};
-								})}
+								options={(() => {
+									const items = datasets.data?.items ?? [];
+									const mapped = items.map((d) => {
+										const c = datasetCardOf(d);
+										return {
+											value: d.ref,
+											label: c.source ? `${c.name} (${c.source})` : c.name,
+										};
+									});
+									if (
+										datasetRef &&
+										!mapped.some((o) => o.value === datasetRef)
+									) {
+										mapped.unshift({ value: datasetRef, label: datasetRef });
+									}
+									return mapped;
+								})()}
 							/>
 						</CfgRow>
 						<CfgRow

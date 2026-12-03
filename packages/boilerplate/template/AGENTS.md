@@ -1,4 +1,4 @@
-<!-- aqven:begin 0.1.0 -->
+<!-- aqven:begin 0.1.1 -->
 # Rules for Coding Agents (AQVEN)
 
 This project runs on **AQVEN** (TypeScript + Zod v4 + VoltAgent).
@@ -26,7 +26,7 @@ Never guess `@aqven/*` APIs, OpenRouter quantizations, or diagnostic codes from 
 - **One variable per iteration:** Change at most one axis (`schema` | `prompt` | `model/provider` | `workflow` | `dataset`) per run, and record `aqven note --run <id>` before launching the next run.
 - **Zero deterministic semantic rewriting in AI workflows:** Never write code that renames canonical entities, inserts/strips domain words, or deduplicates LLM outputs by naive string equality. Code (`remeda`) owns validation, ID conservation, counts, and math; semantic naming and merge decisions belong to prompts, matchers, and models.
 - **Semantic coverage > exact wording:** Naming variants are acceptable unless downstream code keys on an enum/ID. Never overfit prompts merely to match Golden strings verbatim.
-- **Derive once, validate strictly:** Declare closed enums once via `promptedEnum` (auto-injected into prompts), constrain IDs via `allowedField` + `allowedSets` + `withCompleteness`, and make every output `z.object(...)` `.strict()`.
+- **Derive once, validate strictly:** Declare closed enums once via `promptedEnum` (auto-injected into prompts), constrain IDs via `allowedField` + `allowedSets` + `withCompleteness`, express invariants/metrics via `@aqven/runtime` `check.*` and `metric.*`, and make every output `z.object(...)` `.strict()`.
 - **Workflows stay pure:** Zero file/network I/O inside `workflow.ts` (all dataset loading lives in `probe.prepareInput`), and zero hardcoded `slice(0, N)` truncation in library/evaluation layers.
 
 ---

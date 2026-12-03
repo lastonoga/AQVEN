@@ -76,6 +76,7 @@ export function resolveApiProbeDir(explicit?: string): string {
 export async function createApiContext(options?: {
 	probeDir?: string;
 	dbUrl?: string;
+	cwd?: string;
 }): Promise<ApiContext> {
 	const probeDir = resolveApiProbeDir(options?.probeDir);
 	const dbUrl =
@@ -117,6 +118,7 @@ export async function createApiContext(options?: {
 		config,
 		probeDir,
 		dbUrl,
+		...(options?.cwd ? { cwd: options.cwd } : {}),
 		goldenStates,
 	};
 }

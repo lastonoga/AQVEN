@@ -1,85 +1,655 @@
 import {
+	Card,
 	EntityHeader,
 	FieldStructure,
+	JsonViewer,
 	KeyValue,
+	Meter,
+	NaBadge,
 	NoteCard,
+	Segmented,
 	StateBlock,
+	StructuredContentView,
 	Tabs,
 	Tip,
 	ToneAlert,
+	containsMediaBlobRef,
+	extractTabularMediaPreview,
+	hasSchemaMedia,
 } from "@/components/core";
+import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
+import { RunConfigDrawer } from "@/features/config/run-config-drawer";
 import { ChecksTable } from "@/features/shared/checks-table";
-import { fmtDateTime, fmtNumber } from "@/lib/format";
-import { glossaryEntry } from "@/lib/glossary";
-import { LazyJsonViewer } from "@/lib/lazy-body";
-import { runProgress } from "@/lib/live";
 import {
-	datasetCardForLabel,
+	DIST_PALETTE,
+	FormulaDisclosureBadge,
+	MetricHeader,
+	evaluateTargetTone,
+	formatMetricScalar,
+	resolveMetricDisplayLabel,
+	thresholdOfTarget,
+} from "@/features/shared/metric-helpers";
+import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
+import {
 	useApiMode,
+	useProbe,
 	useProbeRuns,
 	useRecompute,
 	useRun,
 	useRunAction,
-} from "@/mocks";
-import type { MetricValue } from "@aqven/shared";
+} from "@/lib/api";
+import {
+	datasetCardOf,
+	fmtDateTime,
+	fmtDuration,
+	fmtNumber,
+	fmtPct,
+	fmtScore,
+} from "@/lib/format";
+import { LazyJsonViewer, useLazyBody } from "@/lib/lazy-body";
+import { runInProgress, runProgress } from "@/lib/live";
+import { statusMeta } from "@/lib/tones";
+import { cn } from "@/lib/utils";
+import {
+	type DistributionMetricPayload,
+	type FunnelMetricPayload,
+	type MetricValue,
+	type RatioMetricPayload,
+	type SummaryStatsMetricPayload,
+	isLazyBodyRef,
+} from "@aqven/shared";
 import { ArrowRight, FileText, GitCompareArrows, RotateCw } from "lucide-react";
 /**
  * Run (/runs/:id) — unified EntityHeader with golden KPIs lifted into the
  * header (R4); tabs Steps / Result / Golden / Input & files / Events &
- * policy. Steps is a TABLE (no workflow graph here, R22); «Open stability
- * matrix →» is the run→matrix entry (R31). States are data variants.
+ * policy. Renders all 5 canonical v0.1.1 metric shapes (`scalar`, `ratio`,
+ * `distribution`, `funnel`, `stats`) plus legacy flat records, uses
+ * `previousRunId` / `previousShortId` for Compare previous, and offers
+ * `Preview | JSON` when `outputSchema` or `resultJson` carries media.
  */
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-
-import { ScreenSkeleton } from "@/components/layout/app-shell";
-import { RunConfigDrawer } from "@/features/config/run-config-drawer";
-import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
 import { GoldenTab } from "./golden-tab";
 import { StepsTab } from "./steps-tab";
 
 const TABS = ["steps", "result", "golden", "input", "events"] as const;
 
-function MetricStructure({ metrics }: { metrics: MetricValue[] }) {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+	return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function isRatioPayload(v: unknown): v is RatioMetricPayload {
 	return (
-		<div className="space-y-2">
+		isPlainObject(v) &&
+		typeof v.numerator === "number" &&
+		typeof v.denominator === "number"
+	);
+}
+
+function isDistributionPayload(v: unknown): v is DistributionMetricPayload {
+	return (
+		isPlainObject(v) && typeof v.total === "number" && isPlainObject(v.counts)
+	);
+}
+
+function isFunnelPayload(v: unknown): v is FunnelMetricPayload {
+	return (
+		isPlainObject(v) &&
+		Array.isArray(v.stages) &&
+		v.stages.every(
+			(s) =>
+				isPlainObject(s) &&
+				typeof s.stage === "string" &&
+				typeof s.value === "number",
+		)
+	);
+}
+
+function isStatsPayload(v: unknown): v is SummaryStatsMetricPayload {
+	return (
+		isPlainObject(v) && typeof v.count === "number" && "p50" in v && "p95" in v
+	);
+}
+
+export function MetricStructure({ metrics }: { metrics: MetricValue[] }) {
+	return (
+		<div className="space-y-2.5">
 			{metrics.map((m) => {
-				/* Data-first EN name + UI glossary term (§8.10) — no fabricated
-				   display metadata. errorRate is vacuumuous for non-batch probes
-				   (total=0): render «n/a», never as a quality signal (§8.4). */
-				const label = glossaryEntry(m.name).label;
-				if (typeof m.value === "number") {
+				const label = resolveMetricDisplayLabel(m.name);
+
+				// 1. Scalar (number | null | kind === "scalar")
+				if (
+					m.kind === "scalar" ||
+					typeof m.value === "number" ||
+					m.value === null
+				) {
+					const numVal = typeof m.value === "number" ? m.value : null;
+					const tone = evaluateTargetTone(numVal, m.target, m.polarity);
 					return (
-						<FieldStructure
-							key={m.name}
-							title={label}
-							rows={[{ key: m.name, value: fmtNumber(m.value), mono: true }]}
-						/>
+						<Card key={m.name} className="gap-1.5 px-3.5 py-2.5">
+							<MetricHeader
+								m={m}
+								label={label}
+								effectiveKind="scalar"
+								evaluatedValue={numVal}
+							/>
+							<div className="flex items-baseline gap-2">
+								{numVal == null ? (
+									<NaBadge reason="no applicable items" />
+								) : (
+									<span
+										className={cn(
+											"text-base font-semibold tabular-nums",
+											tone === "error" && "text-error",
+											tone === "success" &&
+												m.target !== undefined &&
+												"text-success",
+										)}
+									>
+										{formatMetricScalar(numVal, m.unit)}
+									</span>
+								)}
+								{m.unit === "ms" && numVal != null && numVal >= 1000 && (
+									<span className="text-[11px] text-muted-foreground tabular-nums">
+										({fmtDuration(numVal)})
+									</span>
+								)}
+							</div>
+						</Card>
 					);
 				}
-				if (m.name === "errorRate" && m.value.total === 0) {
+
+				// 2. Ratio (kind === "ratio" | { numerator, denominator } | legacy { total: 0 })
+				if (m.kind === "ratio" || isRatioPayload(m.value)) {
+					const payload = m.value as RatioMetricPayload;
+					const denom = payload.denominator ?? 0;
+					const numer = payload.numerator ?? 0;
+					const ratio =
+						denom === 0
+							? null
+							: (payload.value ?? (denom > 0 ? numer / denom : null));
+					if (denom === 0 || ratio == null) {
+						return (
+							<div
+								key={m.name}
+								data-metric={m.name}
+								className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-card/50 px-3.5 py-2 text-xs text-muted-foreground"
+							>
+								<span className="inline-flex flex-wrap items-center gap-2">
+									<span className="font-medium text-secondary-foreground">
+										{label}
+									</span>
+									<NaBadge reason="denominator is 0 — no applicable items" />
+									<span className="tabular-nums">
+										0 / 0 — 0 batched items evaluated
+									</span>
+								</span>
+								{m.formula && (
+									<FormulaDisclosureBadge
+										expression={m.formula}
+										rawKey={m.name !== label ? m.name : undefined}
+									/>
+								)}
+							</div>
+						);
+					}
+					const tone = evaluateTargetTone(ratio, m.target, m.polarity);
 					return (
-						<FieldStructure
-							key={m.name}
-							title={label}
-							rows={[{ key: "value", value: "n/a (no batch items)" }]}
-						/>
+						<Card key={m.name} className="gap-1.5 px-3.5 py-2.5">
+							<MetricHeader
+								m={m}
+								label={label}
+								effectiveKind="ratio"
+								evaluatedValue={ratio}
+							/>
+							<div className="flex flex-wrap items-baseline gap-2">
+								<span className="text-base font-semibold tabular-nums">
+									{fmtPct(ratio, 1)}
+								</span>
+								<span className="font-mono text-xs text-secondary-foreground tabular-nums">
+									({fmtNumber(numer)} / {fmtNumber(denom)})
+								</span>
+							</div>
+							<Meter
+								value={ratio}
+								threshold={thresholdOfTarget(m.target)}
+								tone={tone}
+								label={`${label}: ${fmtPct(ratio, 1)}`}
+							/>
+						</Card>
 					);
 				}
+
+				// 3. Distribution (kind === "distribution" | { total, counts })
+				if (m.kind === "distribution" || isDistributionPayload(m.value)) {
+					const payload = m.value as DistributionMetricPayload;
+					const entries = Object.entries(payload.counts ?? {});
+					const total = payload.total ?? 0;
+					return (
+						<Card key={m.name} className="gap-2 px-3.5 py-2.5">
+							<MetricHeader m={m} label={label} effectiveKind="distribution" />
+							{total > 0 && entries.length > 0 ? (
+								<>
+									<div
+										role="img"
+										aria-label={`${label} distribution (${total} total)`}
+										className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
+									>
+										{entries.map(([cat, count], idx) => {
+											const pct = total > 0 ? (count / total) * 100 : 0;
+											if (pct <= 0) return null;
+											return (
+												<div
+													key={cat}
+													title={`${cat}: ${count} (${pct.toFixed(1)}%)`}
+													style={{
+														width: `${pct}%`,
+														background: DIST_PALETTE[idx % DIST_PALETTE.length],
+													}}
+													className="h-full"
+												/>
+											);
+										})}
+									</div>
+									<div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
+										{entries.map(([cat, count], idx) => (
+											<span
+												key={cat}
+												className="inline-flex items-center gap-1.5"
+											>
+												<span
+													aria-hidden
+													style={{
+														background: DIST_PALETTE[idx % DIST_PALETTE.length],
+													}}
+													className="size-2 rounded-full"
+												/>
+												<span className="font-mono text-[11px]">{cat}</span>
+												<span className="font-semibold tabular-nums">
+													{fmtNumber(count)}
+												</span>
+												<span className="text-[11px] text-muted-foreground tabular-nums">
+													({fmtPct(count / total, 1)})
+												</span>
+											</span>
+										))}
+									</div>
+								</>
+							) : (
+								<span className="text-xs text-muted-foreground tabular-nums">
+									0 total
+									{entries.length > 0
+										? ` (${entries.map(([k, v]) => `${k}: ${v}`).join(", ")})`
+										: ""}
+								</span>
+							)}
+						</Card>
+					);
+				}
+
+				// 4. Funnel (kind === "funnel" | { stages: [{ stage, value }] })
+				if (m.kind === "funnel" || isFunnelPayload(m.value)) {
+					const payload = m.value as FunnelMetricPayload;
+					const stages = payload.stages ?? [];
+					const topVal = stages[0]?.value ?? 0;
+					const maxStageVal = Math.max(1, ...stages.map((s) => s.value));
+					const headlineStageVal = m.headlineKey
+						? (stages.find((s) => s.stage === m.headlineKey)?.value ?? null)
+						: null;
+					return (
+						<Card key={m.name} className="gap-2 px-3.5 py-2.5">
+							<MetricHeader
+								m={m}
+								label={label}
+								effectiveKind="funnel"
+								evaluatedValue={headlineStageVal}
+							/>
+							{stages.length > 0 ? (
+								<div className="space-y-1.5">
+									{stages.map((st, idx) => {
+										const prevVal = idx > 0 ? stages[idx - 1]?.value : null;
+										const stepRet =
+											prevVal != null && prevVal > 0
+												? st.value / prevVal
+												: null;
+										const totalRet =
+											idx > 0 && topVal > 0 ? st.value / topVal : null;
+										const widthPct = Math.min(
+											100,
+											Math.max(0, (st.value / maxStageVal) * 100),
+										);
+										return (
+											<div
+												key={`${st.stage}-${idx}`}
+												className="grid grid-cols-[minmax(110px,160px)_1fr_auto] items-center gap-3 text-xs"
+											>
+												<span
+													className={cn(
+														"truncate font-mono text-[11px]",
+														m.headlineKey === st.stage &&
+															"font-semibold text-accent",
+													)}
+												>
+													{st.stage}
+												</span>
+												<div className="h-2 overflow-hidden rounded-full bg-muted">
+													<div
+														style={{
+															width: `${widthPct}%`,
+															background: "var(--accent)",
+														}}
+														className="h-full rounded-full"
+													/>
+												</div>
+												<span className="font-mono text-[11px] whitespace-nowrap tabular-nums">
+													<b className="text-foreground">
+														{fmtNumber(st.value)}
+													</b>
+													{stepRet != null && (
+														<span className="ml-1.5 text-muted-foreground">
+															{fmtPct(stepRet, 1)}
+															{totalRet != null && idx > 1
+																? ` (${fmtPct(totalRet, 1)} total)`
+																: ""}
+														</span>
+													)}
+												</span>
+											</div>
+										);
+									})}
+								</div>
+							) : (
+								<NaBadge reason="no funnel stages" />
+							)}
+						</Card>
+					);
+				}
+
+				// 5. Summary stats (kind === "stats" | { count, min, p50, mean, p95, max, bins? })
+				if (m.kind === "stats" || isStatsPayload(m.value)) {
+					const st = m.value as SummaryStatsMetricPayload;
+					const bins = st.bins ?? [];
+					const maxBin = Math.max(1, ...bins.map((b) => b.count));
+					const headlineStatVal =
+						m.headlineKey &&
+						typeof (st as Record<string, unknown>)[m.headlineKey] === "number"
+							? ((st as Record<string, unknown>)[m.headlineKey] as number)
+							: st.mean;
+					return (
+						<Card key={m.name} className="gap-2 px-3.5 py-2.5">
+							<MetricHeader
+								m={m}
+								label={label}
+								effectiveKind="stats"
+								evaluatedValue={headlineStatVal}
+							/>
+							{st.count === 0 ? (
+								<NaBadge reason="empty sample (count = 0)" />
+							) : (
+								<>
+									<div className="grid grid-cols-3 gap-2 text-xs sm:grid-cols-7">
+										{(
+											[
+												["count", st.count, "count"],
+												["sum", st.sum, m.unit],
+												["min", st.min, m.unit],
+												["p50", st.p50, m.unit],
+												["mean", st.mean, m.unit],
+												["p95", st.p95, m.unit],
+												["max", st.max, m.unit],
+											] as const
+										).map(([statName, statVal, statUnit]) => {
+											const isHeadline = m.headlineKey === statName;
+											return (
+												<div
+													key={statName}
+													className={cn(
+														"rounded border px-2 py-1",
+														isHeadline
+															? "border-accent/60 bg-accent/5"
+															: "border-border/60 bg-background/50",
+													)}
+												>
+													<div
+														className={cn(
+															"font-mono text-[10px]",
+															isHeadline
+																? "font-semibold text-accent"
+																: "text-muted-foreground",
+														)}
+													>
+														{statName}
+													</div>
+													<div className="font-semibold tabular-nums">
+														{statVal == null
+															? "—"
+															: statName === "mean" && statUnit === undefined
+																? fmtScore(statVal, 2)
+																: formatMetricScalar(statVal, statUnit)}
+													</div>
+												</div>
+											);
+										})}
+									</div>
+									{bins.length > 0 && (
+										<div className="space-y-1 pt-1">
+											<div className="text-[10px] font-medium text-muted-foreground">
+												Histogram bins
+											</div>
+											<div className="space-y-1">
+												{bins.map((b) => (
+													<div
+														key={String(b.le)}
+														className="grid grid-cols-[72px_1fr_48px] items-center gap-2 text-[11px]"
+													>
+														<span className="font-mono text-muted-foreground tabular-nums">
+															≤ {b.le}
+														</span>
+														<div className="h-1.5 overflow-hidden rounded-full bg-muted">
+															<div
+																style={{
+																	width: `${(b.count / maxBin) * 100}%`,
+																	background: "var(--info)",
+																}}
+																className="h-full rounded-full"
+															/>
+														</div>
+														<span className="text-right font-mono tabular-nums">
+															{fmtNumber(b.count)}
+														</span>
+													</div>
+												))}
+											</div>
+										</div>
+									)}
+								</>
+							)}
+						</Card>
+					);
+				}
+
+				// 6. Legacy flat record (with generic zero-denominator n/a guard — never checking metric name!)
+				if (isPlainObject(m.value)) {
+					const rec = m.value;
+					const zeroDenom =
+						(rec.total === 0 || rec.denominator === 0) &&
+						(rec.rate === null ||
+							rec.rate === 0 ||
+							rec.value === null ||
+							rec.errors === 0);
+					if (zeroDenom) {
+						return (
+							<div
+								key={m.name}
+								data-metric={m.name}
+								className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-card/50 px-3.5 py-2 text-xs text-muted-foreground"
+							>
+								<span className="inline-flex flex-wrap items-center gap-2">
+									<span className="font-medium text-secondary-foreground">
+										{label}
+									</span>
+									<NaBadge reason="0 / 0 — no applicable items" />
+									<span className="tabular-nums">
+										0 / 0 — 0 applicable items evaluated
+									</span>
+								</span>
+								{m.formula && (
+									<FormulaDisclosureBadge
+										expression={m.formula}
+										rawKey={m.name !== label ? m.name : undefined}
+									/>
+								)}
+							</div>
+						);
+					}
+					const headlineNumericVal =
+						m.headlineKey && typeof rec[m.headlineKey] === "number"
+							? (rec[m.headlineKey] as number)
+							: undefined;
+					const orderedEntries = Object.entries(rec).sort(([a], [b]) =>
+						a === m.headlineKey ? -1 : b === m.headlineKey ? 1 : 0,
+					);
+					return (
+						<Card key={m.name} className="gap-2 px-3.5 py-2.5">
+							<MetricHeader
+								m={m}
+								label={label}
+								evaluatedValue={headlineNumericVal}
+							/>
+							<div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 md:grid-cols-4">
+								{orderedEntries.map(([key, value]) => {
+									const isHeadline = m.headlineKey === key;
+									const displayVal =
+										typeof value === "number"
+											? fmtNumber(value)
+											: value == null
+												? "n/a"
+												: Array.isArray(value)
+													? value.length === 0
+														? "—"
+														: value.every(
+																	(item) =>
+																		item == null || typeof item !== "object",
+																)
+															? value.map((item) => String(item)).join(", ")
+															: JSON.stringify(value)
+													: typeof value === "object"
+														? JSON.stringify(value)
+														: String(value);
+									return (
+										<div
+											key={key}
+											className={cn(
+												"rounded border px-2.5 py-1.5",
+												isHeadline
+													? "border-accent/60 bg-accent/5"
+													: "border-border/60 bg-background/50",
+											)}
+										>
+											<div className="flex items-center justify-between gap-1 font-mono text-[10px]">
+												<span
+													className={cn(
+														isHeadline
+															? "font-semibold text-accent"
+															: "text-muted-foreground",
+													)}
+												>
+													{key}
+												</span>
+												{isHeadline && (
+													<span className="text-[9px] text-accent">
+														headline
+													</span>
+												)}
+											</div>
+											<div className="mt-0.5 font-mono text-sm font-semibold break-words tabular-nums">
+												{displayVal}
+											</div>
+										</div>
+									);
+								})}
+							</div>
+						</Card>
+					);
+				}
+
 				return (
-					<FieldStructure
-						key={m.name}
-						title={label}
-						rows={Object.entries(m.value).map(([key, value]) => ({
-							key,
-							value:
-								typeof value === "number" ? fmtNumber(value) : String(value),
-							mono: true,
-						}))}
-					/>
+					<Card key={m.name} className="gap-1.5 px-3.5 py-2.5">
+						<MetricHeader m={m} label={label} />
+						<span className="font-mono text-xs tabular-nums">
+							{String(m.value)}
+						</span>
+					</Card>
 				);
 			})}
+		</div>
+	);
+}
+
+function ResultArtifactSection({
+	data,
+	outputSchema,
+	baseRef,
+}: {
+	data: unknown;
+	outputSchema?: unknown;
+	baseRef?: string;
+}) {
+	const [mode, setMode] = useState<"preview" | "json">("preview");
+	const schemaHasMedia = hasSchemaMedia(outputSchema);
+	const lazy = isLazyBodyRef(data);
+	const {
+		data: resolved,
+		loading,
+		error,
+		reload,
+	} = useLazyBody(data, schemaHasMedia || !lazy);
+
+	const dataHasMedia =
+		schemaHasMedia ||
+		(resolved != null &&
+			(containsMediaBlobRef(resolved) ||
+				Boolean(
+					extractTabularMediaPreview(resolved, outputSchema)?.columnDescriptors
+						.size,
+				)));
+
+	if (!dataHasMedia) {
+		return <LazyJsonViewer data={data} title="result.json" defaultOpen />;
+	}
+
+	return (
+		<div className="space-y-2">
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div className="text-[13px] font-semibold">Result artifact</div>
+				<Segmented
+					items={[
+						{ id: "preview", label: "Preview" },
+						{ id: "json", label: "JSON" },
+					]}
+					value={mode}
+					onChange={(m) => setMode(m as "preview" | "json")}
+					ariaLabel="Result view mode"
+				/>
+			</div>
+			{mode === "json" ? (
+				resolved != null && !lazy ? (
+					<JsonViewer data={resolved} title="result.json" defaultOpen />
+				) : (
+					<LazyJsonViewer data={data} title="result.json" defaultOpen />
+				)
+			) : loading ? (
+				<KeyValue>Loading result preview…</KeyValue>
+			) : error ? (
+				<ScreenError error={error} reload={reload} />
+			) : (
+				<StructuredContentView
+					data={resolved}
+					schema={outputSchema}
+					baseRef={baseRef}
+				/>
+			)}
 		</div>
 	);
 }
@@ -88,51 +658,63 @@ export default function RunScreen() {
 	const { id = "" } = useParams();
 	const navigate = useNavigate();
 	const run = useRun(id);
-	const siblings = useProbeRuns(run.data?.probeId ?? "", {
-		page: 1,
-		perPage: 50,
-	});
+	const probe = useProbe(run.data?.probeId ?? "");
+	const needsSiblingsFallback =
+		run.data != null && run.data.previousRunId === undefined;
+	const siblings = useProbeRuns(
+		needsSiblingsFallback ? (run.data?.probeId ?? "") : "",
+		{
+			page: 1,
+			perPage: 50,
+		},
+	);
 	const [tab, setTab] = useTabParam(TABS, "steps");
 	const {
 		pending: recomputePending,
 		error: recomputeError,
 		recompute,
 	} = useRecompute();
-	/* R76: Resume from the failed step — the SAME control the matrix uses
-	   (useRunAction); refusals are data (409 disabledReason), never a fake
-	   success. Availability comes from the run DTO (the server guard). */
 	const { pending: controlPending, error: controlError, act } = useRunAction();
 	const mode = useApiMode();
 	const [resumeLaunched, setResumeLaunched] = useState(false);
 	const [restartOpen, setRestartOpen] = useState(false);
 
 	const r = run.data;
-	const prev = r
-		? ((siblings.data?.items ?? []).find(
-				(x) =>
-					x.id !== r.id && Date.parse(x.startedAt) < Date.parse(r.startedAt),
-			) ?? null)
+	const fallbackPrev =
+		r && r.previousRunId === undefined
+			? ((siblings.data?.items ?? []).find(
+					(x) =>
+						x.id !== r.id && Date.parse(x.startedAt) < Date.parse(r.startedAt),
+				) ?? null)
+			: null;
+	const prevId = r
+		? r.previousRunId !== undefined
+			? r.previousRunId
+			: (fallbackPrev?.id ?? null)
+		: null;
+	const prevShort = r
+		? r.previousShortId !== undefined
+			? r.previousShortId
+			: (fallbackPrev?.shortId ?? (prevId ? prevId.slice(0, 8) : null))
 		: null;
 
 	if (run.loading) return <ScreenSkeleton />;
 	if (run.error) return <ScreenError error={run.error} reload={run.reload} />;
 	if (!r) return <NotFound what="Run" />;
 
-	const live = r.status === "running" || r.status === "evaluating";
-	const dsCard = datasetCardForLabel(r.datasetLabel);
-	/* §A.5: determinate progress from steps done/total + heartbeat; the
-	   backend progress field (gap #16) wins when present. Updates arrive
-	   by polling — no page reload (Phase D). */
+	const live = runInProgress(r.status);
+	const isFailed = statusMeta("run", r.status).tone === "error";
+	const dsCard = datasetCardOf({
+		ref: r.datasetRef,
+		label: r.datasetLabel,
+		note: r.datasetNote,
+	});
 	const prog = runProgress(r);
-	/* R49: immediate action, no drawer. Failure surfaces as data (gap #13). */
 	const doRecompute = () => {
 		void recompute("run_golden", r.id).then((ok) => {
 			if (ok) run.reload();
 		});
 	};
-	/* Owner @564: the hardcoded extract/evaluate/checks phase strip was a
-	   fabricated abstraction — the Steps table already shows the REAL steps
-	   (running/success). Running state = determinate progress + heartbeat only. */
 	const stateBlock = live ? (
 		<StateBlock
 			kind="running"
@@ -145,15 +727,12 @@ export default function RunScreen() {
 					: undefined
 			}
 		/>
-	) : r.status === "error" || r.status === "aborted" ? (
+	) : isFailed ? (
 		<StateBlock
 			kind="error"
 			reason={r.headlineVerdict?.sentence}
 			actions={
 				<>
-					{/* R76: Resume from the failed step (control resume) — the
-					    DTO carries the server guard's availability/reason;
-					    absent field (old API / healthy run) → no button. */}
 					{r.resume &&
 						(r.resume.available && !controlPending && mode !== "mocks" ? (
 							<Button
@@ -222,6 +801,24 @@ export default function RunScreen() {
 		else if (drawerId === "attempt") setTab("steps");
 	};
 
+	const isSameTabDrawer = (drawer?: string) =>
+		Boolean(
+			drawer &&
+				((tab === "golden" && drawer === "golden") ||
+					(tab === "steps" && (drawer === "steps" || drawer === "attempt"))),
+		);
+	const headerKpis = r.qualityKpis.map((kpi) =>
+		isSameTabDrawer(kpi.link?.drawer) ? { ...kpi, link: undefined } : kpi,
+	);
+	const headerVerdict = r.headlineVerdict
+		? {
+				...r.headlineVerdict,
+				links: r.headlineVerdict.links?.filter(
+					(link) => !isSameTabDrawer(link.drawer),
+				),
+			}
+		: r.headlineVerdict;
+
 	return (
 		<div className="space-y-[var(--sp-5)]">
 			<EntityHeader
@@ -260,8 +857,8 @@ export default function RunScreen() {
 				onRecompute={doRecompute}
 				recomputePending={recomputePending}
 				golden={r.golden}
-				headline={r.headlineVerdict}
-				kpis={r.qualityKpis}
+				headline={headerVerdict}
+				kpis={headerKpis}
 				secondary={r.processKpis}
 				onDrawer={onDrawer}
 				stateBlock={stateBlock}
@@ -272,14 +869,14 @@ export default function RunScreen() {
 							size="sm"
 							onClick={() =>
 								navigate(
-									prev
-										? `/compare?a=${prev.id}&b=${r.id}`
+									prevId
+										? `/compare?a=${prevId}&b=${r.id}`
 										: `/compare?a=${r.id}`,
 								)
 							}
 						>
 							<GitCompareArrows aria-hidden /> Compare previous
-							{prev ? ` ${prev.shortId}` : ""}
+							{prevShort ? ` ${prevShort}` : ""}
 						</Button>
 						{r.matrixId && (
 							<Button size="sm" variant="outline" asChild>
@@ -292,13 +889,11 @@ export default function RunScreen() {
 				}
 			/>
 
-			{/* Recompute failure is data (gap #13 endpoint live: gated/conflict errors). */}
 			{recomputeError && (
 				<ToneAlert tone="error" title="Recompute failed">
 					{recomputeError.message}
 				</ToneAlert>
 			)}
-			{/* R76: run-control refusal is data (gap #15: durable-state guards). */}
 			{controlError && (
 				<ToneAlert tone="error" title="Run control refused">
 					{controlError.message}
@@ -316,7 +911,6 @@ export default function RunScreen() {
 				</ToneAlert>
 			)}
 
-			{/* R48/R50: never repeat the verdict sentence verbatim below the header. */}
 			{r.summary && !r.headlineVerdict?.sentence.includes(r.summary) && (
 				<p className="text-[13px] text-secondary-foreground">{r.summary}</p>
 			)}
@@ -358,10 +952,10 @@ export default function RunScreen() {
 									<ChecksTable checks={r.checkResults} />
 								</div>
 								{r.resultJson != null ? (
-									<LazyJsonViewer
+									<ResultArtifactSection
 										data={r.resultJson}
-										title="result.json"
-										defaultOpen
+										outputSchema={probe.data?.definition.outputSchema}
+										baseRef={r.datasetRef}
 									/>
 								) : (
 									<StateBlock
@@ -435,9 +1029,9 @@ export default function RunScreen() {
 							<div className="space-y-[var(--sp-4)]">
 								{r.notes.length > 0 && (
 									<div className="space-y-2">
-										{r.notes.map((n) => (
+										{r.notes.map((n, i) => (
 											<NoteCard
-												key={n.at}
+												key={`${n.at}-${i}`}
 												kind={n.kind}
 												text={n.text}
 												meta={fmtDateTime(n.at)}
@@ -494,8 +1088,8 @@ export default function RunScreen() {
 
 			<RunConfigDrawer
 				probeId={r.probeId}
-				kind="full"
-				probeModel={r.probeHash}
+				kind={r.kind}
+				probeModel={r.model ?? probe.data?.model ?? ""}
 				open={restartOpen}
 				onOpenChange={setRestartOpen}
 			/>

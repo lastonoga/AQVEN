@@ -90,13 +90,28 @@ export function lastPresentIndex(values: (number | null)[]): number {
 	return -1;
 }
 
-/** Bar value formats (mockup CHART_FMT): int / seconds / USD 3 decimals. */
+/** Bar value formats (compact top labels + exact hover tooltips). */
 export type FmtKind = "int" | "s" | "usd3";
 
 export const CHART_FMT: Record<FmtKind, (x: number) => string> = {
 	int: (x) => fmtNumber(x),
-	s: (x) => `${x}s`,
+	s: (x) => {
+		if (!Number.isFinite(x)) return "—";
+		if (Math.abs(x) >= 10) return `${Math.round(x)}s`;
+		if (Number.isInteger(x)) return `${x}s`;
+		return `${Number(x.toFixed(1))}s`;
+	},
 	usd3: (x) => fmtUsd(x, 3),
+};
+
+export const CHART_EXACT_FMT: Record<FmtKind, (x: number) => string> = {
+	int: (x) => fmtNumber(x),
+	s: (x) => {
+		if (!Number.isFinite(x)) return "—";
+		if (Number.isInteger(x)) return `${x}s`;
+		return `${Number(x.toFixed(2))}s`;
+	},
+	usd3: (x) => fmtUsd(x, x !== 0 && Math.abs(x) < 0.01 ? 4 : 3),
 };
 
 export function pointsAttr(seg: Pt[]): string {

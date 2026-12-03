@@ -16,6 +16,11 @@ import {
 	ATTEMPT_STATUSES,
 	CHECK_STATUSES,
 	GOLDEN_SET_STATUSES,
+	ISSUE_KINDS,
+	ITEM_STABILITY_STATES,
+	METRIC_KINDS,
+	METRIC_POLARITIES,
+	NOTE_KINDS,
 	PARTITION_REPORT_STATUSES,
 	RUN_KINDS,
 	RUN_STATUSES,
@@ -36,7 +41,10 @@ export type StatusDomain =
 	| "report"
 	| "partition"
 	| "verdict"
-	| "goldenSet";
+	| "goldenSet"
+	| "note"
+	| "issueKind"
+	| "itemStability";
 
 export type StatusMeta = {
 	tone: Tone;
@@ -178,6 +186,60 @@ const GOLDEN_SET: Record<(typeof GOLDEN_SET_STATUSES)[number], StatusMeta> = {
 	},
 };
 
+const NOTE_KIND: Record<(typeof NOTE_KINDS)[number], StatusMeta> = {
+	human: {
+		tone: "info",
+		glyph: "✎",
+		icon: "MessageSquare",
+		label: "Human note",
+	},
+	auto: {
+		tone: "neutral",
+		glyph: "⚙",
+		icon: "Bot",
+		label: "Auto note",
+	},
+};
+
+const ISSUE_KIND: Record<(typeof ISSUE_KINDS)[number], StatusMeta> = {
+	blind: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "blind spot",
+	},
+	flaky: {
+		tone: "info",
+		glyph: "↻",
+		icon: "RotateCw",
+		label: "flaky",
+	},
+};
+
+const ITEM_STABILITY: Record<
+	(typeof ITEM_STABILITY_STATES)[number],
+	StatusMeta
+> = {
+	stable: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "stable",
+	},
+	flaky: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "flaky",
+	},
+	never: {
+		tone: "error",
+		glyph: "×",
+		icon: "CircleX",
+		label: "never",
+	},
+};
+
 export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	run: RUN_STATUS,
 	runKind: RUN_KIND,
@@ -188,6 +250,9 @@ export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	partition: PARTITION_STATUS,
 	verdict: VERDICT,
 	goldenSet: GOLDEN_SET,
+	note: NOTE_KIND,
+	issueKind: ISSUE_KIND,
+	itemStability: ITEM_STABILITY,
 };
 
 /** Enum list per domain — the guard source for unknown values. */
@@ -201,6 +266,9 @@ export const DOMAIN_ENUMS: Record<StatusDomain, readonly string[]> = {
 	partition: PARTITION_REPORT_STATUSES,
 	verdict: VERDICTS,
 	goldenSet: GOLDEN_SET_STATUSES,
+	note: NOTE_KINDS,
+	issueKind: ISSUE_KINDS,
+	itemStability: ITEM_STABILITY_STATES,
 };
 
 /**
@@ -241,6 +309,63 @@ export function retryClassMeta(value: string): { label: string; tone: Tone } {
 	return label ? { label, tone: "warning" } : { label: value, tone: "neutral" };
 }
 
+/* ---------- Metric kind & polarity presentation ---------- */
+
+const METRIC_KIND_MAP: Record<
+	(typeof METRIC_KINDS)[number],
+	{ label: string; tone: Tone }
+> = {
+	scalar: { label: "scalar", tone: "neutral" },
+	ratio: { label: "ratio", tone: "neutral" },
+	distribution: { label: "distribution", tone: "neutral" },
+	funnel: { label: "funnel", tone: "neutral" },
+	stats: { label: "stats", tone: "neutral" },
+};
+
+export function metricKindMeta(value: string): {
+	label: string;
+	tone: Tone;
+	known: boolean;
+} {
+	if (isOneOf(METRIC_KINDS, value)) {
+		return { ...METRIC_KIND_MAP[value], known: true };
+	}
+	return { label: value, tone: "neutral", known: false };
+}
+
+const METRIC_POLARITY_MAP: Record<
+	(typeof METRIC_POLARITIES)[number],
+	{ label: string; shortLabel: string; tone: Tone }
+> = {
+	higher: {
+		label: "↑ higher is better",
+		shortLabel: "↑ higher",
+		tone: "neutral",
+	},
+	lower: {
+		label: "↓ lower is better",
+		shortLabel: "↓ lower",
+		tone: "neutral",
+	},
+	neutral: {
+		label: "neutral",
+		shortLabel: "neutral",
+		tone: "neutral",
+	},
+};
+
+export function metricPolarityMeta(value: string): {
+	label: string;
+	shortLabel: string;
+	tone: Tone;
+	known: boolean;
+} {
+	if (isOneOf(METRIC_POLARITIES, value)) {
+		return { ...METRIC_POLARITY_MAP[value], known: true };
+	}
+	return { label: value, shortLabel: value, tone: "neutral", known: false };
+}
+
 /* ---------- platform buckets (redesign-spec §2, mockup as-is) ---------- */
 
 /** Heatmap bucket index b0…b6: <0, <0.3, <0.65, <0.8, <0.9, <0.95, ≥0.95. */
@@ -269,7 +394,12 @@ export function ariTone(v: number): Tone {
 	return "success";
 }
 
-export function ratioTone(r: number): Tone {
+export function ratioTone(r: number, threshold?: number): Tone {
+	if (threshold !== undefined && Number.isFinite(threshold)) {
+		if (r >= threshold) return "success";
+		if (r >= threshold * 0.85) return "warning";
+		return "error";
+	}
 	if (r >= 0.95) return "success";
 	if (r >= 0.8) return "warning";
 	return "error";

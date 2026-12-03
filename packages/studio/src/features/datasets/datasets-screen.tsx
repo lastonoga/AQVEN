@@ -13,9 +13,9 @@ import { TONE_BADGE_SOFT } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { ScreenError } from "@/features/shared/screen";
-import { fmtDateTime } from "@/lib/format";
+import { useDatasets } from "@/lib/api";
+import { datasetCardOf, fmtDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { datasetCardForLabel, useDatasets } from "@/mocks";
 import type { DatasetSummary } from "@aqven/shared";
 /**
  * Datasets (/datasets) — catalog: search + type filter + pagination,
@@ -41,7 +41,7 @@ export default function DatasetsScreen() {
 			label: "Dataset",
 			render: (d) => {
 				/* R46: name and source are separate lines, not «name · source». */
-				const card = datasetCardForLabel(d.label);
+				const card = datasetCardOf(d);
 				return (
 					<div className="min-w-48">
 						<Link

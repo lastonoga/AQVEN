@@ -88,15 +88,17 @@ function pageRows<T>(
 	rows: Row[],
 	limit: number,
 	map: (row: Row) => T,
+	offset = 0,
 ): CollectionDto<T> {
 	const hasMore = rows.length > limit;
-	return collection(rows.slice(0, limit).map(map), limit, hasMore);
+	return collection(rows.slice(0, limit).map(map), limit, hasMore, offset);
 }
 
 export async function listRuns(
 	client: Client,
 	filters: RunFilters,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<RunSummaryDto>> {
 	const where: string[] = [];
 	const args: Array<string | number> = [];
@@ -132,10 +134,10 @@ export async function listRuns(
 	const result = await client.execute({
 		sql: `SELECT ${RUN_SUMMARY_COLUMNS} FROM runs
 		      ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-		      ORDER BY started_at DESC, run_id DESC LIMIT ?`,
-		args: [...args, limit + 1],
+		      ORDER BY started_at DESC, run_id DESC LIMIT ? OFFSET ?`,
+		args: [...args, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, runSummary);
+	return pageRows(result.rows as unknown as Row[], limit, runSummary, offset);
 }
 
 export async function getRun(
@@ -162,6 +164,7 @@ export async function listSteps(
 	client: Client,
 	runId: string,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<StepDto>> {
 	const result = await client.execute({
 		sql: `SELECT step_row_id, step_id, step_type,
@@ -176,22 +179,27 @@ export async function listSteps(
 		             COALESCE(length(CAST(output_json AS BLOB)), 0) AS output_bytes,
 		             CASE WHEN output_json IS NULL THEN NULL ELSE json_valid(output_json) END AS output_json_valid
 		      FROM steps WHERE run_id = ?
-		      ORDER BY started_at, step_row_id LIMIT ?`,
-		args: [runId, limit + 1],
+		      ORDER BY started_at, step_row_id LIMIT ? OFFSET ?`,
+		args: [runId, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, (row) => ({
-		stepRowId: String(row.step_row_id),
-		stepId: String(row.step_id),
-		stepType: String(row.step_type),
-		name: nullableStoredText(row.name, row.name_storage, "steps.name"),
-		parentStepRowId: nullableString(row.parent_step_row_id),
-		status: String(row.status),
-		startedAt: String(row.started_at),
-		finishedAt: nullableString(row.finished_at),
-		error: nullableStoredText(row.error, row.error_storage, "steps.error"),
-		input: storedDescriptor(row, "input", true),
-		output: storedDescriptor(row, "output", true),
-	}));
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		(row) => ({
+			stepRowId: String(row.step_row_id),
+			stepId: String(row.step_id),
+			stepType: String(row.step_type),
+			name: nullableStoredText(row.name, row.name_storage, "steps.name"),
+			parentStepRowId: nullableString(row.parent_step_row_id),
+			status: String(row.status),
+			startedAt: String(row.started_at),
+			finishedAt: nullableString(row.finished_at),
+			error: nullableStoredText(row.error, row.error_storage, "steps.error"),
+			input: storedDescriptor(row, "input", true),
+			output: storedDescriptor(row, "output", true),
+		}),
+		offset,
+	);
 }
 
 export interface AttemptFilters {
@@ -321,6 +329,7 @@ export async function listAttempts(
 	runId: string,
 	filters: AttemptFilters,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<AttemptMetadataDto>> {
 	const where = ["run_id = ?"];
 	const args: Array<string | number> = [runId];
@@ -344,10 +353,15 @@ export async function listAttempts(
 		             COALESCE(length(CAST(parsed_output AS BLOB)), 0) AS parsed_bytes,
 		             CASE WHEN parsed_output IS NULL THEN NULL ELSE json_valid(parsed_output) END AS parsed_json_valid
 		      FROM attempts WHERE ${where.join(" AND ")}
-		      ORDER BY started_at, attempt_seq, attempt_id LIMIT ?`,
-		args: [...args, limit + 1],
+		      ORDER BY started_at, attempt_seq, attempt_id LIMIT ? OFFSET ?`,
+		args: [...args, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, attemptMetadata);
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		attemptMetadata,
+		offset,
+	);
 }
 
 export async function getAttempt(
@@ -434,84 +448,110 @@ export async function listChecks(
 	client: Client,
 	runId: string,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<CheckDto>> {
 	const result = await client.execute({
 		sql: `SELECT check_id, name, status,
 		             CAST(details_json AS BLOB) AS details_json, typeof(details_json) AS details_json_storage,
 		             created_at FROM checks
-		      WHERE run_id = ? ORDER BY created_at, check_id LIMIT ?`,
-		args: [runId, limit + 1],
+		      WHERE run_id = ? ORDER BY created_at, check_id LIMIT ? OFFSET ?`,
+		args: [runId, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, (row) => ({
-		checkId: String(row.check_id),
-		name: String(row.name),
-		status: String(row.status),
-		details: storedJson(
-			decodeStoredBody(row.details_json, row.details_json_storage),
-		),
-		createdAt: String(row.created_at),
-	}));
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		(row) => ({
+			checkId: String(row.check_id),
+			name: String(row.name),
+			status: String(row.status),
+			details: storedJson(
+				decodeStoredBody(row.details_json, row.details_json_storage),
+			),
+			createdAt: String(row.created_at),
+		}),
+		offset,
+	);
 }
 
 export async function listMetrics(
 	client: Client,
 	runId: string,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<MetricDto>> {
 	const result = await client.execute({
 		sql: `SELECT name, CAST(value_json AS BLOB) AS value_json,
 		             typeof(value_json) AS value_json_storage
-		      FROM metrics WHERE run_id = ? ORDER BY name LIMIT ?`,
-		args: [runId, limit + 1],
+		      FROM metrics WHERE run_id = ? ORDER BY name LIMIT ? OFFSET ?`,
+		args: [runId, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, (row) => ({
-		name: String(row.name),
-		value: storedJson(decodeStoredBody(row.value_json, row.value_json_storage)),
-	}));
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		(row) => ({
+			name: String(row.name),
+			value: storedJson(
+				decodeStoredBody(row.value_json, row.value_json_storage),
+			),
+		}),
+		offset,
+	);
 }
 
 export async function listNotes(
 	client: Client,
 	runId: string,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<NoteDto>> {
 	const result = await client.execute({
 		sql: `SELECT note_id, kind, CAST(text AS BLOB) AS text, typeof(text) AS text_storage,
 		             created_at FROM run_notes WHERE run_id = ?
-		      ORDER BY created_at, note_id LIMIT ?`,
-		args: [runId, limit + 1],
+		      ORDER BY created_at, note_id LIMIT ? OFFSET ?`,
+		args: [runId, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, (row) => ({
-		noteId: String(row.note_id),
-		kind: String(row.kind),
-		text: String(
-			nullableStoredText(row.text, row.text_storage, "run_notes.text"),
-		),
-		createdAt: String(row.created_at),
-	}));
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		(row) => ({
+			noteId: String(row.note_id),
+			kind: String(row.kind),
+			text: String(
+				nullableStoredText(row.text, row.text_storage, "run_notes.text"),
+			),
+			createdAt: String(row.created_at),
+		}),
+		offset,
+	);
 }
 
 export async function listArtifacts(
 	client: Client,
 	runId: string,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<ArtifactDescriptorDto>> {
 	const result = await client.execute({
 		sql: `SELECT name, created_at,
 		             COALESCE(length(CAST(json AS BLOB)), 0) AS bytes,
 		             json_valid(json) AS json_valid
-		      FROM artifacts WHERE run_id = ? ORDER BY name LIMIT ?`,
-		args: [runId, limit + 1],
+		      FROM artifacts WHERE run_id = ? ORDER BY name LIMIT ? OFFSET ?`,
+		args: [runId, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, (row) => ({
-		name: String(row.name),
-		createdAt: String(row.created_at),
-		body: {
-			absent: false,
-			bytes: Number(row.bytes),
-			jsonValid: Number(row.json_valid) === 1,
-		},
-	}));
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		(row) => ({
+			name: String(row.name),
+			createdAt: String(row.created_at),
+			body: {
+				absent: false,
+				bytes: Number(row.bytes),
+				jsonValid: Number(row.json_valid) === 1,
+			},
+		}),
+		offset,
+	);
 }
 
 export async function getArtifact(
@@ -567,6 +607,7 @@ export async function listEvents(
 	runId: string,
 	types: string[] | undefined,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<EventDto>> {
 	const where = ["run_id = ?"];
 	const args: Array<string | number> = [runId];
@@ -577,23 +618,29 @@ export async function listEvents(
 	const result = await client.execute({
 		sql: `SELECT event_id, type, CAST(payload_json AS BLOB) AS payload_json,
 		             typeof(payload_json) AS payload_json_storage, created_at FROM run_events
-		      WHERE ${where.join(" AND ")} ORDER BY event_id LIMIT ?`,
-		args: [...args, limit + 1],
+		      WHERE ${where.join(" AND ")} ORDER BY event_id LIMIT ? OFFSET ?`,
+		args: [...args, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, (row) => ({
-		eventId: Number(row.event_id),
-		type: String(row.type),
-		payload: storedJson(
-			decodeStoredBody(row.payload_json, row.payload_json_storage),
-		),
-		createdAt: String(row.created_at),
-	}));
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		(row) => ({
+			eventId: Number(row.event_id),
+			type: String(row.type),
+			payload: storedJson(
+				decodeStoredBody(row.payload_json, row.payload_json_storage),
+			),
+			createdAt: String(row.created_at),
+		}),
+		offset,
+	);
 }
 
 export async function listMatrices(
 	client: Client,
 	probe: string | undefined,
 	limit: number,
+	offset = 0,
 ): Promise<CollectionDto<MatrixSummaryDto>> {
 	const result = await client.execute({
 		sql: `SELECT r.matrix_id, COUNT(*) AS run_count,
@@ -608,10 +655,16 @@ export async function listMatrices(
 		      WHERE r.matrix_id IS NOT NULL
 		      ${probe === undefined ? "" : "AND r.probe_id = ?"}
 		      GROUP BY r.matrix_id, s.fingerprint, s.computed_at
-		      ORDER BY last_started_at DESC, r.matrix_id LIMIT ?`,
-		args: probe === undefined ? [limit + 1] : [probe, limit + 1],
+		      ORDER BY last_started_at DESC, r.matrix_id LIMIT ? OFFSET ?`,
+		args:
+			probe === undefined ? [limit + 1, offset] : [probe, limit + 1, offset],
 	});
-	return pageRows(result.rows as unknown as Row[], limit, matrixSummary);
+	return pageRows(
+		result.rows as unknown as Row[],
+		limit,
+		matrixSummary,
+		offset,
+	);
 }
 
 export async function getMatrixSummary(
@@ -662,6 +715,7 @@ export async function getMatrixSummary(
 export interface JournalStoredReport {
 	fingerprint: string;
 	computedAt: string;
+	raw: unknown;
 	payload: StabilityReportPayload;
 }
 
@@ -683,12 +737,12 @@ export async function getStoredStabilityReport(
 			`Matrix "${matrixId}" has no stored stability report`,
 		);
 	}
+	const raw = decodeStoredBody(row.report_json, row.report_json_storage);
 	return {
 		fingerprint: String(row.fingerprint),
 		computedAt: String(row.computed_at),
-		payload: storedJson(
-			decodeStoredBody(row.report_json, row.report_json_storage),
-		) as StabilityReportPayload,
+		raw,
+		payload: storedJson(raw) as StabilityReportPayload,
 	};
 }
 

@@ -16,17 +16,23 @@ import {
 	BindingCard,
 	type GoldenReportRow,
 } from "@/features/shared/binding-card";
-import { GoldenItemsTable } from "@/features/shared/golden-tables";
+import {
+	GoldenItemsTable,
+	deriveGoldenItemFieldKeys,
+	getGoldenItemFieldText,
+} from "@/features/shared/golden-tables";
 import { RunCardList } from "@/features/shared/run-card";
 import { VersionsTable } from "@/features/shared/versions-table";
-import { ratioFraction } from "@/lib/format";
 import {
 	useProbe,
 	useProbeRuns,
 	useProbeVersions,
 	useRecompute,
 	useRun,
-} from "@/mocks";
+} from "@/lib/api";
+import { datasetCardOf, ratioFraction } from "@/lib/format";
+import { runInProgress } from "@/lib/live";
+import { statusMeta } from "@/lib/tones";
 import { ArrowRight, GitCompareArrows, Play, Settings2 } from "lucide-react";
 /**
  * Probe (/probes/:id) — unified EntityHeader (dataset = LABEL, R38),
@@ -114,7 +120,7 @@ export default function ProbeScreen() {
 					</Button>
 				}
 			/>
-		) : p.status === "running" ? (
+		) : runInProgress(p.status) ? (
 			<StateBlock
 				kind="running"
 				pct={
@@ -124,7 +130,7 @@ export default function ProbeScreen() {
 				}
 				partial={`${p.rollup.running} run(s) in progress, results appear as steps complete`}
 			/>
-		) : p.status === "error" ? (
+		) : statusMeta("run", p.status).tone === "error" ? (
 			<StateBlock
 				kind="error"
 				reason={p.headline?.sentence}
@@ -145,7 +151,7 @@ export default function ProbeScreen() {
 					</Button>
 				}
 			/>
-		) : /* R63 (@572, отмена @569): NO stale StateBlock here — the freshness
+		) : /* R63 (@572): NO stale StateBlock here — the freshness
 		       strip is the ONE place with the stale badge + reasons + Recompute;
 		       a second block below duplicated them. */
 		!p.golden.bound ? (
@@ -205,11 +211,7 @@ export default function ProbeScreen() {
 						? [{ label: "Running", value: p.rollup.running }]
 						: []),
 				]}
-				dataset={{
-					name: p.dataset.label,
-					source: p.dataset.note || undefined,
-					ref: p.dataset.ref || undefined,
-				}}
+				dataset={datasetCardOf(p.dataset)}
 				status={p.status}
 				freshness={p.freshness}
 				onRecompute={doRecompute}
@@ -283,24 +285,33 @@ export default function ProbeScreen() {
 						count: p.rollup.runs,
 						content: (
 							<div className="space-y-[var(--sp-4)]">
-								{trendValues.some((v) => v != null) && (
-									<ChartBox
-										title={
-											<GlossaryTerm termKey="coverage">
-												Coverage across the series
-											</GlossaryTerm>
-										}
-										hint="axis 0–1, target 0.95"
-									>
-										<TrendLine
-											values={trendValues}
-											min={0}
-											max={1}
-											target={0.95}
-											labels={trendLabels}
-										/>
-									</ChartBox>
-								)}
+								{trendValues.some((v) => v != null) &&
+									(() => {
+										const recallTarget =
+											p.definition.goldenTargets?.recall ??
+											p.golden.targets?.recall;
+										const shownRuns =
+											series.data?.items.length ?? trendValues.length;
+										const totalRuns = series.data?.total ?? p.rollup.runs;
+										return (
+											<ChartBox
+												title={
+													<GlossaryTerm termKey="coverage">
+														Coverage across the series
+													</GlossaryTerm>
+												}
+												hint={`latest ${shownRuns} of ${totalRuns} runs · axis 0–1${recallTarget != null ? `, target ${recallTarget}` : ""}`}
+											>
+												<TrendLine
+													values={trendValues}
+													min={0}
+													max={1}
+													target={recallTarget}
+													labels={trendLabels}
+												/>
+											</ChartBox>
+										);
+									})()}
 								{runs.loading ? (
 									<KeyValue>Loading runs…</KeyValue>
 								) : runs.error ? (
@@ -348,6 +359,9 @@ export default function ProbeScreen() {
 													(r) => r.goldenId === i.id,
 												)?.matched,
 											}))}
+											report={latestReport ?? undefined}
+											fieldContent={p.golden.fieldContent}
+											baseRef={p.golden.target}
 											matchedLabel="In latest run"
 										/>
 									)}
@@ -429,8 +443,17 @@ export default function ProbeScreen() {
 											<span className="text-xs font-medium">{i.name}</span>
 										),
 									},
-									{ key: "kind", label: "Kind" },
-									{ key: "group", label: "Group" },
+									...deriveGoldenItemFieldKeys(missingItems).map(
+										(fieldKey): Column<(typeof missingItems)[number]> => ({
+											key: `field:${fieldKey}`,
+											label: fieldKey,
+											render: (i) => (
+												<span className="text-xs text-secondary-foreground">
+													{getGoldenItemFieldText(i, fieldKey)}
+												</span>
+											),
+										}),
+									),
 								] as Column<(typeof missingItems)[number]>[]
 							}
 							rows={missingItems}
@@ -512,8 +535,14 @@ export default function ProbeScreen() {
 												</span>
 											),
 										},
-										{ key: "runCluster", label: "Run group" },
-										{ key: "goldenCluster", label: "Reference group" },
+										{
+											key: "runCluster",
+											label: `Run ${partition.clusterBy ?? p.definition.partition?.clusterBy ?? "cluster"}`,
+										},
+										{
+											key: "goldenCluster",
+											label: `Reference ${partition.clusterBy ?? p.definition.partition?.clusterBy ?? "cluster"}`,
+										},
 									] as Column<(typeof partition.moved)[number]>[]
 								}
 								rows={partition.moved}

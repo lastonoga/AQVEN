@@ -56,9 +56,18 @@ import {
 	type WorkflowNode,
 } from "@/components/viz";
 import { fmtNumber, fmtRatio, fmtScore, fmtUsd } from "@/lib/format";
-import { DOMAIN_ENUMS, type StatusDomain } from "@/lib/tones";
-import { useCompare, useMatrix, useOverview, useProbe } from "@/mocks";
-import { MATRIX_ID_10, PROBE_ID, RUN_A_ID, RUN_B_ID } from "@/mocks/fixtures";
+import { DOMAIN_ENUMS, type StatusDomain, statusMeta } from "@/lib/tones";
+import {
+	MATRIX_ID_10,
+	PROBE_ID,
+	RUN_A_ID,
+	RUN_B_ID,
+	overviewData,
+	useCompare,
+	useMatrix,
+	useOverview,
+	useProbe,
+} from "@/mocks";
 import type {
 	KpiDescriptor,
 	MatrixRunRow,
@@ -117,9 +126,11 @@ function findNode(steps: WorkflowNode[], id: string): WorkflowNode | null {
 	return null;
 }
 
+const SECONDARY_PROBE_ID = overviewData().probes[1]?.id ?? PROBE_ID;
+
 export function Gallery() {
 	const probe = useProbe(PROBE_ID);
-	const serviceProbe = useProbe("service.clean-dedup");
+	const secondaryProbe = useProbe(SECONDARY_PROBE_ID);
 	const matrix = useMatrix(MATRIX_ID_10);
 	const overview = useOverview();
 	const compare = useCompare(RUN_A_ID, RUN_B_ID);
@@ -199,7 +210,7 @@ export function Gallery() {
 		matrix.loading ||
 		overview.loading ||
 		compare.loading ||
-		serviceProbe.loading
+		secondaryProbe.loading
 	) {
 		return (
 			<div className="space-y-4 p-6">
@@ -493,20 +504,12 @@ export function Gallery() {
 							{
 								id: "kind",
 								label: "Kind",
-								items: [
-									{
-										id: "blind",
-										label: "Blind spots",
-										count: report.issues.filter((i) => i.kind === "blind")
-											.length,
-									},
-									{
-										id: "flaky",
-										label: "Flaky",
-										count: report.issues.filter((i) => i.kind === "flaky")
-											.length,
-									},
-								],
+								items: DOMAIN_ENUMS.issueKind.map((k) => ({
+									id: k,
+									label: statusMeta("issueKind", k).label,
+									count: report.issues.filter((i) => String(i.kind) === k)
+										.length,
+								})),
 							},
 						]}
 						value={filters}
@@ -545,9 +548,10 @@ export function Gallery() {
 										label: "Kind",
 										render: (r) => (
 											<StatusBadge
-												domain="verdict"
-												value={r.kind === "blind" ? "drop" : "fix"}
+												domain="issueKind"
+												value={String(r.kind)}
 												size="xs"
+												soft
 											/>
 										),
 									},
@@ -938,13 +942,13 @@ export function Gallery() {
 					</Card>
 					<Card>
 						<span className="text-[13px] font-medium">
-							{serviceProbe.data
-								? `${serviceProbe.data.id} · foreach children`
+							{secondaryProbe.data
+								? `${secondaryProbe.data.id} · foreach children`
 								: "foreach example"}
 						</span>
-						{serviceProbe.data && (
+						{secondaryProbe.data && (
 							<WorkflowGraph
-								steps={serviceProbe.data.definition.pipeline}
+								steps={secondaryProbe.data.definition.pipeline}
 								onNodeClick={(id) => setDrawer({ kind: "step", id })}
 								className="mt-2"
 							/>
@@ -1110,8 +1114,8 @@ export function Gallery() {
 					(() => {
 						const node =
 							findNode(p.definition.pipeline, drawer.id) ??
-							(serviceProbe.data
-								? findNode(serviceProbe.data.definition.pipeline, drawer.id)
+							(secondaryProbe.data
+								? findNode(secondaryProbe.data.definition.pipeline, drawer.id)
 								: null);
 						if (!node)
 							return <StateBlock kind="no-data" title="Step not found" />;

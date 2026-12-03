@@ -519,8 +519,8 @@ test("R84 @418/@422: no partition disables filtering byte-for-byte, including go
 	assert.ok(Math.abs((axes.get("name")?.goldenPassRate ?? 0) - 8 / 9) < 1e-12);
 });
 
-test("R84 @416: missing/unknown discriminator stays visible instead of being dropped", () => {
-	for (const discriminatorValue of [undefined, "unknown"]) {
+test("R84 @416: missing/empty discriminator stays visible instead of being dropped", () => {
+	for (const discriminatorValue of [undefined, ""]) {
 		const p = payload(true, true);
 		p.itemAnalysis = p.itemAnalysis.map((entry) =>
 			entry.id === GROUP_BLIND.id

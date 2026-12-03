@@ -25,7 +25,7 @@ export function exactCoverage<O>(
 ): ResolveValidator<O> {
 	const validator: ResolveValidator<O> = (ctx) =>
 		exactlyCovers(refs, () => ctx.valuesOf(universe));
-	// Introspection: UI и журналирование показывают валидатор явно.
+	// Introspection: expose validator metadata explicitly to the UI and journal.
 	(validator as { meta?: unknown }).meta = {
 		kind: "exactCoverage",
 		universe,

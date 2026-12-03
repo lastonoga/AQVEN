@@ -1,4 +1,6 @@
 import {
+	type Column,
+	DataTable,
 	Drawer,
 	FieldStructure,
 	Grid2,
@@ -7,17 +9,24 @@ import {
 	Section,
 	StateBlock,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
+import { TONE_BADGE_SOFT, Tip } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { WorkflowGraph } from "@/components/viz";
 import { ChecksTable } from "@/features/shared/checks-table";
 import {
+	FormulaDisclosureBadge,
+	formatTargetValueOnly,
+	resolveMetricDisplayLabel,
+} from "@/features/shared/metric-helpers";
+import {
 	FieldRulesList,
 	PartitionSection,
 } from "@/features/shared/partition-section";
+import { metricKindMeta, metricPolarityMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import type {
+	MetricContract,
 	ProbeDefinition,
 	ProbeValidation,
 	ProbeValidationItem,
@@ -192,6 +201,15 @@ export function DefinitionTab({
 					title="Resolved identity"
 					rows={[
 						{ key: "identity", value: definition.resolvedIdentity, mono: true },
+						...(definition.identitySource
+							? [
+									{
+										key: "identitySource",
+										value: definition.identitySource,
+										mono: true,
+									},
+								]
+							: []),
 						{
 							key: "method",
 							value:
@@ -284,12 +302,219 @@ export function DefinitionTab({
 				<PartitionSection partition={definition.partition} probeId={probeId} />
 			</div>
 
+			<div id="def-metrics" className="scroll-mt-20">
+				<Section
+					title={`Declared metrics (${definition.metrics?.length ?? 0})`}
+					subtitle="Each probe metric with its kind, formula / field sources, polarity, unit, and target"
+				>
+					{(definition.metrics ?? []).length > 0 ? (
+						<DataTable
+							columns={
+								[
+									{
+										key: "name",
+										label: "Metric",
+										render: (m: MetricContract) => {
+											const display = resolveMetricDisplayLabel(m.name);
+											const slugDiffers = display !== m.name;
+											return (
+												<span
+													data-metric={m.name}
+													className="inline-flex flex-wrap items-center gap-1.5"
+												>
+													{slugDiffers ? (
+														<Tip
+															content={
+																<span className="font-mono text-[11px]">
+																	{m.name}
+																</span>
+															}
+														>
+															<span
+																// biome-ignore lint/a11y/noNoninteractiveTabindex: focusable tooltip anchor
+																tabIndex={0}
+																className="cursor-help text-xs font-semibold text-foreground"
+															>
+																{display}
+															</span>
+														</Tip>
+													) : (
+														<span className="text-xs font-semibold text-foreground">
+															{display}
+														</span>
+													)}
+													{m.primary ? (
+														<Badge
+															variant="outline"
+															className={cn(
+																"h-4 px-1.5 text-[10px]",
+																TONE_BADGE_SOFT.info,
+															)}
+														>
+															{m.headlineKey
+																? `primary · ${m.headlineKey}`
+																: "primary"}
+														</Badge>
+													) : m.headlineKey ? (
+														<Badge
+															variant="outline"
+															className={cn(
+																"h-4 px-1.5 text-[10px]",
+																TONE_BADGE_SOFT.neutral,
+															)}
+														>
+															headline · {m.headlineKey}
+														</Badge>
+													) : null}
+												</span>
+											);
+										},
+									},
+									{
+										key: "kind",
+										label: "Kind",
+										render: (m: MetricContract) => {
+											if (!m.kind) {
+												return (
+													<span className="text-xs text-muted-foreground">
+														—
+													</span>
+												);
+											}
+											const km = metricKindMeta(m.kind);
+											if (!km.known) {
+												return (
+													<Badge
+														variant="outline"
+														data-unknown="true"
+														className={cn(
+															"h-5 px-2 font-mono text-[11px]",
+															TONE_BADGE_SOFT[km.tone],
+														)}
+													>
+														{km.label}
+													</Badge>
+												);
+											}
+											return (
+												<span className="font-mono text-xs text-secondary-foreground">
+													{km.label}
+												</span>
+											);
+										},
+									},
+									{
+										key: "formula",
+										label: "Description & formula",
+										render: (m: MetricContract) => {
+											const display = resolveMetricDisplayLabel(m.name);
+											const showDesc = Boolean(
+												m.desc &&
+													(!m.formula || m.desc.trim() !== m.formula.trim()),
+											);
+											if (!showDesc && !m.formula) {
+												return (
+													<span className="text-xs text-muted-foreground">
+														—
+													</span>
+												);
+											}
+											return (
+												<span className="inline-flex flex-wrap items-center gap-2">
+													{showDesc && (
+														<span className="text-xs text-secondary-foreground">
+															{m.desc}
+														</span>
+													)}
+													{m.formula && (
+														<FormulaDisclosureBadge
+															expression={m.formula}
+															rawKey={m.name !== display ? m.name : undefined}
+														/>
+													)}
+												</span>
+											);
+										},
+									},
+									{
+										key: "polarity",
+										label: "Polarity & unit",
+										render: (m: MetricContract) => {
+											const km = m.kind ? metricKindMeta(m.kind) : null;
+											const pm = m.polarity
+												? metricPolarityMeta(m.polarity)
+												: null;
+											const dedupUnit =
+												m.unit && m.unit !== km?.label ? m.unit : undefined;
+											const parts: string[] = [];
+											if (pm?.known && m.polarity !== "neutral") {
+												parts.push(pm.label);
+											}
+											if (dedupUnit) {
+												parts.push(dedupUnit);
+											}
+											if (parts.length === 0 && (!pm || pm.known)) {
+												return (
+													<span className="text-xs text-muted-foreground">
+														—
+													</span>
+												);
+											}
+											return (
+												<span className="inline-flex flex-wrap items-center gap-1.5 text-xs text-secondary-foreground">
+													{pm && !pm.known && (
+														<Badge
+															variant="outline"
+															data-unknown="true"
+															className={cn(
+																"h-5 px-2 font-mono text-[11px]",
+																TONE_BADGE_SOFT[pm.tone],
+															)}
+														>
+															{pm.label}
+														</Badge>
+													)}
+													{parts.length > 0 && <span>{parts.join(" · ")}</span>}
+												</span>
+											);
+										},
+									},
+									{
+										key: "target",
+										label: "Target",
+										render: (m: MetricContract) => {
+											const t = formatTargetValueOnly(m.target, m.unit);
+											return t ? (
+												<span className="font-mono text-xs tabular-nums">
+													{t}
+												</span>
+											) : (
+												<span className="text-xs text-muted-foreground">—</span>
+											);
+										},
+									},
+								] as Column<MetricContract>[]
+							}
+							rows={definition.metrics ?? []}
+							rowKey={(m) => m.name}
+							stickyFirst
+							size="sm"
+						/>
+					) : (
+						<p className="text-xs text-muted-foreground">
+							No probe metrics declared.
+						</p>
+					)}
+				</Section>
+			</div>
+
 			<div id="def-checks" className="scroll-mt-20">
 				<Section
 					title={`Contract checks (${definition.checks.length})`}
 					subtitle="Each check with its rule and threshold"
 				>
 					<ChecksTable
+						mode="definition"
 						checks={definition.checks.map((info) => ({
 							name: info.name,
 							info,

@@ -1,6 +1,6 @@
 import { StateBlock } from "@/components/core";
 import { Button } from "@/components/ui/button";
-import type { AsyncState } from "@/mocks";
+import type { AsyncState } from "@/lib/api";
 /**
  * Screen-level state helpers: loading/error/not-found wrappers and the
  * URL-backed tab param (deep links like /runs/:id?tab=golden from DTO

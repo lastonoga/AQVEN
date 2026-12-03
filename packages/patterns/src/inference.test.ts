@@ -323,7 +323,7 @@ const stubbornFixed = {
 test("stubborn model repeats the invalid reference until the repair prompt lists valid alternatives", async () => {
 	const prompts: string[] = [];
 	const events: Array<{ type: string; payload: unknown }> = [];
-	// Deterministic «упрямая модель»: byte-identical invalid output every round
+	// Deterministic stubborn model: returns byte-identical invalid output every round
 	// UNLESS the prompt carries the derived valid-target list (not merely the
 	// raw previous output, which also contains "e1").
 	const agent = {
@@ -351,7 +351,7 @@ test("stubborn model repeats the invalid reference until the repair prompt lists
 	assert.match(prompts[1] ?? "", /Valid targets \(action=retain\): e1/);
 	assert.match(
 		prompts[1] ?? "",
-		/Target e3 currently has action=discard \(removal marker\)/,
+		/Target e3 currently has action=discard \(rejected target state\)/,
 	);
 	assert.match(
 		prompts[1] ?? "",
@@ -1102,4 +1102,182 @@ test("allowed_sets journal event preserves raw selector arrays including duplica
 	const allowedEvent = events.find((e) => e.type === "allowed_sets")
 		?.payload as { sets?: Record<string, string[]> };
 	assert.deepEqual(allowedEvent?.sets, { choice: ["a", "a", "b"] });
+});
+
+test("runDetailed performs 1 clean retry on finishReason=length without repair feedback", async () => {
+	const prompts: string[] = [];
+	const events: Array<{ type: string; payload: unknown }> = [];
+	const agent = {
+		generateText: async (prompt: string) => {
+			prompts.push(prompt);
+			if (prompts.length === 1) {
+				throw Object.assign(
+					new Error(
+						"Structured output was requested but no final output was generated (finishReason: length). Ensure the model emits a final response that matches the requested output schema.",
+					),
+					{
+						usage: {
+							inputTokens: 100,
+							outputTokens: 49152,
+							totalTokens: 49252,
+							raw: { cost: 0.03 },
+						},
+					},
+				);
+			}
+			return {
+				output: validCover,
+				usage: {
+					inputTokens: 100,
+					outputTokens: 500,
+					totalTokens: 600,
+					raw: { cost: 0.01 },
+				},
+			};
+		},
+	} as unknown as Agent;
+	const inference = defineInference({
+		agent,
+		prompt: () => "Original cover prompt",
+		output: coverSchema,
+	});
+
+	const detailed = await inTestScope(events, () => inference.runDetailed({}));
+	assert.deepEqual(detailed.output, validCover);
+	assert.equal(prompts.length, 2);
+	assert.equal(
+		prompts[1],
+		prompts[0],
+		"clean retry must keep the exact original prompt without repair feedback",
+	);
+	assert.deepEqual(detailed.usage, {
+		inputTokens: 200,
+		outputTokens: 49652,
+		totalTokens: 49852,
+		raw: { cost: 0.04 },
+	});
+	const retries = events.filter((e) => e.type === "llm_retry");
+	assert.equal(retries.length, 1);
+	assert.deepEqual(retries[0]?.payload, {
+		class: "truncated",
+		retryable: true,
+		message:
+			"[truncated] Structured output was requested but no final output was generated (finishReason: length). Ensure the model emits a final response that matches the requested output schema.",
+		stage: undefined,
+		itemKey: undefined,
+		stepRowId: null,
+		attempt: 1,
+		maxRetries: 1,
+		retryBudget: "bounded",
+		details: {
+			repair: false,
+			round: 1,
+		},
+	});
+});
+
+test("runDetailed stops after 1 truncated retry when finishReason=length persists", async () => {
+	let calls = 0;
+	const events: Array<{ type: string; payload: unknown }> = [];
+	const agent = {
+		generateText: async () => {
+			calls += 1;
+			throw Object.assign(new Error("No object generated: hit token limit"), {
+				name: "AI_NoObjectGeneratedError",
+				finishReason: "length",
+			});
+		},
+	} as unknown as Agent;
+	const inference = defineInference({
+		agent,
+		prompt: () => "Cover",
+		output: coverSchema,
+	});
+
+	await assert.rejects(
+		inTestScope(events, () => inference.runDetailed({})),
+		/hit token limit/,
+	);
+	assert.equal(calls, 2, "one initial call plus one clean truncated retry");
+	assert.equal(events.filter((e) => e.type === "llm_retry").length, 1);
+});
+
+test("truncated retry respects retry.truncated=0 and agent retryPolicy=none / maxRetries=0", async () => {
+	let specCalls = 0;
+	const noRetryInference = defineInference({
+		agent: {
+			generateText: async () => {
+				specCalls += 1;
+				throw Object.assign(new Error("truncated"), { finishReason: "length" });
+			},
+		} as unknown as Agent,
+		prompt: () => "Cover",
+		output: coverSchema,
+		retry: { truncated: 0 },
+	});
+	await assert.rejects(
+		inTestScope([], () => noRetryInference.run({})),
+		/truncated/,
+	);
+	assert.equal(specCalls, 1);
+
+	let agentCalls = 0;
+	const agentNoRetry = defineInference(
+		{
+			agent: () =>
+				({
+					generateText: async () => {
+						agentCalls += 1;
+						throw Object.assign(new Error("truncated"), {
+							finishReason: "length",
+						});
+					},
+				}) as unknown as Agent,
+		},
+		{
+			agent: defineAgent({
+				name: "no-retry-agent",
+				model: "mock",
+				instructions: "Test",
+				retryPolicy: "none",
+			}),
+			prompt: () => "Cover",
+			output: coverSchema,
+		},
+	);
+	await assert.rejects(
+		inTestScope([], () => agentNoRetry.run({})),
+		/truncated/,
+	);
+	assert.equal(agentCalls, 1);
+
+	let zeroMaxCalls = 0;
+	const agentZeroMax = defineInference(
+		{
+			agent: () =>
+				({
+					generateText: async () => {
+						zeroMaxCalls += 1;
+						throw Object.assign(new Error("truncated"), {
+							finishReason: "length",
+						});
+					},
+				}) as unknown as Agent,
+		},
+		{
+			agent: defineAgent({
+				name: "zero-max-agent",
+				model: "mock",
+				instructions: "Test",
+				maxRetries: 0,
+			}),
+			prompt: () => "Cover",
+			output: coverSchema,
+		},
+	);
+	await assert.rejects(
+		inTestScope([], () => agentZeroMax.run({})),
+		/truncated/,
+	);
+	assert.equal(zeroMaxCalls, 1);
 });

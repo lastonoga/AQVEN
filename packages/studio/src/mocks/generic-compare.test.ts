@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveApi } from "./data-access";
+import { mockApi } from "./data-access";
 import { RUN_A_ID, RUN_B_ID, findRun } from "./fixtures";
 
 test("mock compare never treats different headline sources as like-for-like regression", async () => {
@@ -26,11 +26,7 @@ test("mock compare never treats different headline sources as like-for-like regr
 			value: 90,
 			source: "workflow-result.rejectedRecords",
 		};
-		const result = await (await resolveApi()).getCompare(
-			a.id,
-			b.id,
-			"comparable",
-		);
+		const result = await mockApi.getCompare(a.id, b.id, "comparable");
 		assert.ok(result);
 		assert.equal(result.verdict.tone, "neutral");
 		assert.ok(

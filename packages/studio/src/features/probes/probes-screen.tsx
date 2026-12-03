@@ -7,7 +7,7 @@ import {
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { ProbeTable } from "@/features/shared/probe-table";
 import { ScreenError } from "@/features/shared/screen";
-import { useOverview } from "@/mocks";
+import { useOverview } from "@/lib/api";
 /**
  * Probes (/probes) — the probe catalog: attention filter chips (counts from
  * data) + the shared ProbeTable. Deep target of the Overview attention

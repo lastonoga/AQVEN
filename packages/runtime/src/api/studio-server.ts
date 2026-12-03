@@ -80,7 +80,12 @@ export async function startStudioServer(options?: {
 					if (typeof value === "string") headers.set(key, value);
 				}
 				const method = req.method ?? "GET";
-				const hasBody = method !== "GET" && method !== "HEAD";
+				const hasBody =
+					method !== "GET" &&
+					method !== "HEAD" &&
+					(req.headers["transfer-encoding"] !== undefined ||
+						(req.headers["content-length"] !== undefined &&
+							req.headers["content-length"] !== "0"));
 				const init: RequestInit & { duplex?: "half" } = {
 					method,
 					headers,
@@ -96,7 +101,22 @@ export async function startStudioServer(options?: {
 					response.status,
 					Object.fromEntries(response.headers) as Record<string, string>,
 				);
-				res.end(Buffer.from(await response.arrayBuffer()));
+				if (!response.body || method === "HEAD") {
+					res.end();
+				} else {
+					const bodyStream = Readable.fromWeb(
+						response.body as import("node:stream/web").ReadableStream,
+					);
+					const cleanup = () => {
+						if (!bodyStream.destroyed) bodyStream.destroy();
+					};
+					req.on("close", cleanup);
+					res.on("close", cleanup);
+					bodyStream.on("error", () => {
+						if (!res.destroyed) res.destroy();
+					});
+					bodyStream.pipe(res);
+				}
 				return;
 			}
 
@@ -153,6 +173,7 @@ export async function startStudioServer(options?: {
 	return {
 		port: boundPort,
 		close: () => {
+			server.closeAllConnections?.();
 			server.close();
 			closeApiContext(ctx);
 		},

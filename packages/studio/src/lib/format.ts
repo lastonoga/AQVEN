@@ -87,3 +87,48 @@ export function fmtDateTime(iso: string): string {
 	});
 	return `${date}, ${time}`;
 }
+
+/**
+ * Pure, domain-agnostic dataset header/card fields from DTO metadata.
+ * Never looks up hardcoded fixture labels: uses explicit `note` when present,
+ * falling back to splitting legacy `"name · source"` labels only when `note`
+ * is omitted.
+ */
+export function datasetCardOf(input: {
+	ref?: string;
+	label: string;
+	note?: string;
+}): {
+	name: string;
+	source?: string;
+	ref?: string;
+} {
+	const ref = input.ref || undefined;
+	if (input.note) {
+		const note = input.note.trim();
+		const suffix = ` · ${note}`;
+		const rawLabel = input.label.trim();
+		const strippedName = rawLabel.endsWith(suffix)
+			? rawLabel.slice(0, -suffix.length).trim() || rawLabel
+			: rawLabel;
+		return {
+			name: strippedName,
+			...(note && strippedName !== note ? { source: note } : {}),
+			...(ref ? { ref } : {}),
+		};
+	}
+	const split = input.label.split(" · ");
+	if (split.length > 1) {
+		const name = split[0]?.trim() || input.label;
+		const source = split.slice(1).join(" · ").trim() || undefined;
+		return {
+			name,
+			...(source && source !== name ? { source } : {}),
+			...(ref ? { ref } : {}),
+		};
+	}
+	return {
+		name: input.label,
+		...(ref ? { ref } : {}),
+	};
+}

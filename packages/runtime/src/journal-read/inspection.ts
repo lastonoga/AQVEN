@@ -279,13 +279,18 @@ export async function getStepAttemptPayloads(
 export async function getRunTrace(
 	client: Client,
 	idOrPrefix: string,
-	options: { includeAttempts?: boolean; stepLimit?: number } = {},
+	options: {
+		includeAttempts?: boolean;
+		stepLimit?: number;
+		stepOffset?: number;
+	} = {},
 ): Promise<RunTraceDto> {
 	const includeAttempts = options.includeAttempts ?? true;
 	const stepLimit = options.stepLimit ?? FULL;
+	const stepOffset = options.stepOffset ?? 0;
 	const run = await getRun(client, idOrPrefix);
 	const [stepsPage, allAttempts, eventsPage, graphMeta] = await Promise.all([
-		listSteps(client, run.runId, stepLimit),
+		listSteps(client, run.runId, stepLimit, stepOffset),
 		listRunStepAttempts(client, run.runId),
 		listEvents(client, run.runId, undefined, FULL),
 		loadRunGraphMeta(client, run.probeHash),
@@ -410,6 +415,9 @@ export async function getRunTrace(
 		fallbackCount,
 		error: run.error,
 		steps: roots,
+		...(stepOffset > 0 || stepsPage.page.hasMore
+			? { stepsPage: stepsPage.page }
+			: {}),
 		unassignedAttempts: includeAttempts ? unassignedAttempts : [],
 		keyEvents,
 	};

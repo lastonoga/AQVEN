@@ -106,7 +106,57 @@ verify(assembledResult, [
 ]);
 ```
 
+## Variation D: Schema-driven multimodal & rich-text content (`@aqven/patterns`)
+
+Declare media and rich-text semantics directly in your Zod schemas so **AQVEN Studio** renders `<MediaValue>` previews automatically across Run traces, Step I/O, Golden tables, `/compare`, and Stability heatmaps—without leaking non-standard JSON Schema keywords to strict LLM providers:
+
+- **`mediaPath(mediaType, { timeRange?, description? })`** — Workspace- or dataset-relative file path (e.g. `"images/01.jpg"`, `"clips/call.mp4#t=12.5,24"`).
+- **`mediaUrl(mediaType, { timeRange?, description? })`** — `https://...`, `data:...`, or `/api/media/...` URI, supporting `#t=start,end` media fragments and `#page=N` PDF anchors.
+- **`mediaBase64(mediaType, { description? })`** — Inline base64 payload; payloads exceeding `4096` chars are offloaded automatically on journal write to content-addressed `.aqven/blobs` (`{ __media: { sha256, mediaType, sizeBytes, href } }`) so SQLite and step JSON files stay fast.
+- **`contentText("markdown" | "code" | "plain", { language?, allowEmpty?, description? })`** — Sanitized Markdown, syntax-highlighted source code, or plain text.
+- **`withContent(schema, meta)`** — Attaches content metadata to an existing schema such as `allowedField("assetId")` or a composite `z.object(...)` clip descriptor (`fields: { src, mediaType?, startSec?, endSec?, page?, label? }`).
+
+```ts
+import {
+  allowedField,
+  contentText,
+  mediaBase64,
+  mediaPath,
+  mediaUrl,
+  withContent,
+} from "@aqven/patterns";
+import { z } from "zod";
+
+export const mediaAssetInputSchema = z.object({
+  assetId: z.string(),
+  framePath: mediaPath("image/jpeg", { description: "Inspection camera frame" }),
+  manualPdfUrl: mediaUrl("application/pdf", { description: "Reference manual (#page=N)" }),
+  scanBase64: mediaBase64("image/png").optional(),
+  clip: withContent(
+    z.object({
+      clipPath: z.string(),
+      startSec: z.number(),
+      endSec: z.number(),
+      label: z.string(),
+    }).strict(),
+    {
+      mediaType: "video/mp4",
+      fields: { src: "clipPath", startSec: "startSec", endSec: "endSec", label: "label" },
+    },
+  ),
+}).strict();
+
+export const inspectionOutputSchema = z.object({
+  assetId: allowedField("assetId"),
+  reportMarkdown: contentText("markdown"),
+  patchSnippet: contentText("code", { language: "typescript" }).nullable(),
+}).strict();
+```
+
+> **Automatic provider sanitization (`sanitizeProviderJsonSchema`):** Before calling structured-output providers, `defineInference` strips UI/annotation-only JSON Schema keywords (`contentMediaType`, `contentEncoding`, `x-content`, `x-prompted-enum`, `x-allowed-set`, and `format: "uri-reference"` / content-annotated `format: "uri"`), preventing `OUTPUT_SCHEMA_REJECTED` errors on strict OpenAI, Gemini, and OpenRouter endpoints while keeping full `ContentDescriptor` metadata in the probe contract snapshot for Studio `<MediaValue>` (images, HTTP Range-streamed audio/video, PDFs, Markdown, and code).
+
 ## See also
 
 - [Agents, prompts & inferences](/core/agents-prompts-inferences/)
+- [Playbooks C & D: Extraction & multimodal assembly](/playbooks/extraction-and-multimodal/)
 - [Production LLM failure modes & mitigations](/core/llm-failure-modes/)

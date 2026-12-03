@@ -8,9 +8,15 @@ import {
 	weighted,
 	withNullish,
 } from "./combinators";
+import type {
+	FactoryFieldRule,
+	FieldMatcher,
+	NullishPolicy,
+} from "./declarations";
 import { embeddingMatcher } from "./embedding";
 import {
 	identifierStemExtractor,
+	identifiersExtractor,
 	identityExtractor,
 	numbersExtractor,
 	stemExtractor,
@@ -40,6 +46,7 @@ export {
 	type Extractor,
 	type FactoryDescriptor,
 	type FactoryDescriptorEntry,
+	type FactoryFieldRule,
 	type FactoryOptionValue,
 	type FieldComparisonValues,
 	type FieldExtractor,
@@ -75,6 +82,7 @@ export {
 	numbersExtractor,
 	stemExtractor,
 	tokensExtractor,
+	type IdentifierExtractorOptions,
 } from "./extractors";
 export {
 	assertNullishPolicy,
@@ -147,6 +155,7 @@ export {
 	mergeComponents,
 	mergeItems,
 	pickRepresentatives,
+	type BuildMergeResultOptions,
 	type ClusterIndicesFn,
 } from "./merge";
 export {
@@ -154,12 +163,91 @@ export {
 	matchingImplementationHash,
 } from "./implementation-hash";
 
+export interface IdentifierSafeEmbeddingMatcherOptions {
+	readonly threshold?: number;
+	readonly numbersOnly?: boolean;
+	readonly nullish?: NullishPolicy;
+}
+
+/** Composite embedding + structural identifier AND-veto matcher. */
+export function identifierSafeEmbeddingMatcher(
+	options?: IdentifierSafeEmbeddingMatcherOptions,
+): FieldMatcher<string> {
+	const extractorOptions =
+		options?.numbersOnly === undefined
+			? undefined
+			: { numbersOnly: options.numbersOnly };
+	const core = features<string>({
+		stem: by(
+			identifierStemExtractor<string>(extractorOptions),
+			embeddingMatcher<string>({ threshold: options?.threshold ?? 0.85 }),
+		),
+		ids: by(identifiersExtractor<string>(extractorOptions), exactSetMatcher()),
+	}) as unknown as FieldMatcher<string>;
+	return options?.nullish !== undefined
+		? withNullish(options.nullish, core)
+		: core;
+}
+
+/** Collect trimmed non-blank surface forms `[primary, ...aliases]`, deduplicating
+ * case-insensitively (NFKC) while preserving `primary` first. */
+export function surfaceFormsOf(
+	primary: string | null | undefined,
+	aliases?: readonly (string | null | undefined)[] | null,
+): string[] {
+	const candidates = [primary, ...(aliases ?? [])];
+	const seen = new Set<string>();
+	const forms: string[] = [];
+	for (const raw of candidates) {
+		if (typeof raw !== "string") continue;
+		const trimmed = raw.trim();
+		if (trimmed.length === 0) continue;
+		const key = trimmed.normalize("NFKC").toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		forms.push(trimmed);
+	}
+	return forms;
+}
+
+export interface AliasFieldOptions<TItem extends Record<string, unknown>> {
+	readonly primary: (item: Readonly<TItem>) => string | null | undefined;
+	readonly aliases?: (
+		item: Readonly<TItem>,
+	) => readonly (string | null | undefined)[] | null | undefined;
+	readonly matcher?: FieldMatcher<string>;
+	readonly nullish?: NullishPolicy;
+}
+
+/** Build a field rule matching `[primary, ...aliases]` via best-pair (`mode: "any"`)
+ * comparison while keeping `primary` first and enforcing per-pair identifier safety. */
+export function aliasField<TItem extends Record<string, unknown>>(
+	options: AliasFieldOptions<TItem>,
+): FactoryFieldRule<TItem> {
+	const elementMatcher = options.matcher ?? identifierSafeEmbeddingMatcher();
+	const matcher = withNullish(
+		options.nullish ?? "mismatch",
+		arrayMatcher(elementMatcher, { mode: "any" }),
+	);
+	return {
+		select: (item: Readonly<TItem>) => {
+			const forms = surfaceFormsOf(
+				options.primary(item),
+				options.aliases?.(item),
+			);
+			return forms.length > 0 ? forms : null;
+		},
+		matcher: matcher as unknown as FactoryFieldRule<TItem>["matcher"],
+	};
+}
+
 export const match = Object.freeze({
 	exact: exactMatcher,
 	normalized: normalizedMatcher,
 	set: setMatcher,
 	exactSet: exactSetMatcher,
 	embedding: embeddingMatcher,
+	identifierSafeEmbedding: identifierSafeEmbeddingMatcher,
 	custom: customMatcher,
 	by,
 	features,
@@ -175,6 +263,7 @@ export const extract = Object.freeze({
 	identity: identityExtractor,
 	stem: stemExtractor,
 	identifierStem: identifierStemExtractor,
+	identifiers: identifiersExtractor,
 	tokens: tokensExtractor,
 	numbers: numbersExtractor,
 	custom: customExtractor,

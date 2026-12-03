@@ -170,6 +170,7 @@ export default defineConfig({
 					label: "Evaluate",
 					items: [
 						{ slug: "evaluate" },
+						{ slug: "evaluate/checks-and-metrics" },
 						{ slug: "evaluate/golden-datasets" },
 						{ slug: "evaluate/stability" },
 						{ slug: "evaluate/experiments-and-gates" },

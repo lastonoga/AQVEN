@@ -21,6 +21,7 @@ import {
 } from "@/components/viz";
 import { EntityDrawer } from "@/features/shared/item-drawer";
 import { fmtPct, fmtScore } from "@/lib/format";
+import { runInProgress } from "@/lib/live";
 import { ariWord } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import type {
@@ -187,6 +188,7 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 	const [pair, setPair] = useState<Pair | null>(null);
 	/* R68 (owner @52): full tables expand INLINE (RunOnlyTable pattern). */
 	const [pairsExpanded, setPairsExpanded] = useState(false);
+	const [movedExpanded, setMovedExpanded] = useState(false);
 	const [crispOpen, setCrispOpen] = useState(false);
 	const [shapesOpen, setShapesOpen] = useState(false);
 	const [missingExpanded, setMissingExpanded] = useState(false);
@@ -287,6 +289,7 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 	const presenceOf = (m: Membership, i: number): PresenceState => {
 		if (m.clusters[i] != null) return "present";
 		const run = runById.get(runIds[i] ?? "");
+		if (run && runInProgress(run.status)) return "running";
 		if (run?.status === "error") return "error";
 		if (run?.status === "done") return "absent";
 		return "no-result";
@@ -305,24 +308,37 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 		.sort((a, b) => a.ari - b.ari)
 		.slice(0, 5);
 
+	const identityKey =
+		report.matchingRules.gates.find(
+			(g) => g.field === report.matchingRules.identity,
+		)?.field ?? report.matchingRules.gates[0]?.field;
+	const entityLabel = (m: Membership): string => {
+		if (identityKey && m.fields?.[identityKey] != null) {
+			return String(m.fields[identityKey]);
+		}
+		return m.entityId;
+	};
+
 	const movedColumns: Column<(typeof moved)[number]>[] = [
 		{
 			key: "entity",
 			label: "Entity",
-			render: ({ m }) => (
-				<div>
-					<span className="text-xs font-medium text-accent">
-						{String(m.fields?.name ?? m.entityId)}
-					</span>
-					{/* structured field lines — not a «kind X · group Y» text row */}
-					<div className="mt-0.5 text-[10px] text-muted-foreground">
-						kind: {String(m.fields?.kind ?? "—")}
+			render: ({ m }) => {
+				const label = entityLabel(m);
+				const extraFields = Object.entries(m.fields ?? {}).filter(
+					([k, v]) => v != null && !(k === identityKey && String(v) === label),
+				);
+				return (
+					<div>
+						<span className="text-xs font-medium text-accent">{label}</span>
+						{extraFields.map(([k, v]) => (
+							<div key={k} className="text-[10px] text-muted-foreground">
+								{k}: {typeof v === "object" ? JSON.stringify(v) : String(v)}
+							</div>
+						))}
 					</div>
-					<div className="text-[10px] text-muted-foreground">
-						group: {String(m.fields?.group ?? "—")}
-					</div>
-				</div>
-			),
+				);
+			},
 		},
 		{
 			key: "groups",
@@ -347,9 +363,7 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 			key: "entityId",
 			label: "Entity",
 			render: (m) => (
-				<span className="text-xs font-medium">
-					{String(m.fields?.name ?? m.entityId)}
-				</span>
+				<span className="text-xs font-medium">{entityLabel(m)}</span>
 			),
 		},
 		{
@@ -412,7 +426,12 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 			termKey: "degenerate",
 			render: (p) =>
 				p.degenerate ? (
-					<StatusBadge domain="partition" value="measurement_error" size="xs" />
+					<Badge
+						variant="outline"
+						className={cn("h-4 px-1.5 text-[10px]", TONE_BADGE_SOFT.warning)}
+					>
+						degenerate
+					</Badge>
 				) : (
 					<span className="text-xs text-muted-foreground">no</span>
 				),
@@ -503,14 +522,25 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 				>
 					<DataTable
 						columns={movedColumns}
-						rows={moved.slice(0, 6)}
+						rows={movedExpanded ? moved : moved.slice(0, 6)}
 						rowKey={({ m }, i) => `${m.entityId}#${i}`}
 						stickyFirst
 						size="sm"
 						total={moved.length}
 						onRowClick={({ m }) => setEntityId(m.entityId)}
 						footer={
-							<span>click a row for the full group-by-run breakdown</span>
+							<span className="flex flex-wrap items-center gap-3">
+								<span>click a row for the full cluster-by-run breakdown</span>
+								{moved.length > 6 && (
+									<Button
+										size="xs"
+										variant="outline"
+										onClick={() => setMovedExpanded((e) => !e)}
+									>
+										{movedExpanded ? "Collapse" : `Show all (${moved.length})`}
+									</Button>
+								)}
+							</span>
 						}
 					/>
 					<LegendRow className="mt-2" items={REP_SQUARES_LEGEND} />
@@ -638,6 +668,10 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 				entityId={entityId}
 				partition={partition}
 				runs={report.runs}
+				report={report}
+				gates={report.matchingRules.gates}
+				itemContent={report.matchingRules.itemContent}
+				baseRef={report.golden.target}
 				open={entityId != null}
 				onOpenChange={(o) => !o && setEntityId(null)}
 			/>
@@ -725,11 +759,15 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 								label: "Degenerate",
 								render: (r) =>
 									r.degenerate ? (
-										<StatusBadge
-											domain="partition"
-											value="measurement_error"
-											size="xs"
-										/>
+										<Badge
+											variant="outline"
+											className={cn(
+												"h-4 px-1.5 text-[10px]",
+												TONE_BADGE_SOFT.warning,
+											)}
+										>
+											degenerate
+										</Badge>
 									) : (
 										<span className="text-xs text-muted-foreground">no</span>
 									),

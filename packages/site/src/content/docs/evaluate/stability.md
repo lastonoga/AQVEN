@@ -1,11 +1,11 @@
 ---
 title: Multi-run stability matrices
-description: Quantify non-determinism across N identical runs in three separate layers—infrastructure health, pass@1 vs. pass^m item flakiness, and semantic field or clustering consistency (ARI / F1).
+description: Quantify non-determinism across N identical runs in three separate layers—infrastructure health, strict 1-entity-1-state flakiness + intra-run splits, and semantic field or clustering consistency (ARI / F1).
 ---
 
 ## The problem
 
-Even at `temperature: 0`, LLM outputs vary across runs. Passing one test run proves nothing if a workflow silently drops key records or flips decisions in 3 out of 10 identical executions.
+Even at `temperature: 0`, LLM outputs vary across runs. Passing one test run proves nothing if a workflow silently drops key records, splits one entity into two duplicate rows within the same run, or flips cluster assignments in 3 out of 10 identical executions.
 
 ## Running a stability matrix
 
@@ -22,40 +22,60 @@ npm run aqven -- stabilize example.triage --dataset datasets/triage.json -n 10
 AQVEN never mixes network/provider noise with semantic model instability:
 
 1. **Layer 1 — Infrastructure stability:** Attempt error rate, `llm_retry` counts, timeouts, `finish_reason="length"` runaways, circuit-breaker trips, and duration/cost spread (`min / avg / max`).
-2. **Layer 2 — Structural stability:**
-   - **`pass@1`**: average success/presence rate per run.
-   - **`pass^m`**: fraction of items stable across **all** `m` runs. The gap `pass@1 - pass^m` directly measures instability.
-   - **Flaky items (`presence-mask`)**: exact items appearing in `0 < c < m` runs—your highest-signal candidates for targeted prompt or Golden updates.
-   - **Check flips**: `evaluate.checks` oscillating between pass and fail across repetitions.
+2. **Layer 2 — Structural stability & strict entity accounting:**
+   - **`pass@1` vs. `pass^m`:** Average per-run presence rate (`pass@1`) vs. fraction of entities present across **all** `m` runs (`pass^m`). The gap `pass@1 - pass^m` directly quantifies between-run instability.
+   - **Strict 1-entity-1-state accounting:** Every tracked entity belongs to exactly one mutually exclusive state (`"stable" | "flaky" | "never"`), guaranteeing `stableCount + flakyCount + neverCount === itemsTotal` when bound to a Golden reference (or `stableCount + flakyCount === itemsTotal` with `neverCount: null` when reference-free).
+   - **Intra-run duplicate splits (`intraRunSplits`):** Separates *within-run* duplication (a single run emitting 2+ items that align to the same entity cluster, reported with `{ entityId, text, runsWithDuplicates, totalRuns, examples }`) from *between-run* flakiness (`0 < present < m`).
+   - **Check flips:** `evaluate.checks` oscillating between pass and fail across repetitions.
 3. **Layer 3 — Semantic field & partition stability:**
-   - Compares items across runs using your probe's `stability.fields` (`@aqven/matching` algebra—tolerating harmless wording drift while catching semantic changes).
-   - For grouping/clustering tasks, `stability.partition` computes **Adjusted Rand Index (ARI)** and **pairwise F1**.
+   - Aligns and scores items across runs using your probe's `stability.fields` (`@aqven/matching` algebra—tolerating harmless wording drift while vetoing conflicting identifiers).
+   - Measures label-free clustering agreement across runs via **Adjusted Rand Index (`ARI`)** and **pairwise `F1`**.
 
 ## Configuring `stability` on `defineProbe`
 
+Use `identifierSafeEmbeddingMatcher` and `aliasField` from `@aqven/matching` so semantic paraphrases align cleanly across runs without falsely merging numbered/lettered siblings (`"Unit 2"` vs. `"Unit 3"`, `"Phase II"` vs. `"Phase III"`):
+
 ```ts
-import { by, embeddingMatcher, exactMatcher, exactSetMatcher, features, numbersExtractor, stemExtractor } from "@aqven/matching";
+import {
+  aliasField,
+  exactMatcher,
+  identifierSafeEmbeddingMatcher,
+  normalizedMatcher,
+} from "@aqven/matching";
 
 stability: {
-  items: (result) => result.items.map((x) => ({ title: x.title, category: x.category, group: x.group, memberId: x.id })),
-  identity: "title", // Autocompleted against keyof TItem; aligned via its field matcher across runs
+  items: (result) =>
+    result.items.map((x) => ({
+      title: x.title,
+      aliases: x.aliases,
+      category: x.category,
+      group: x.group,
+    })),
+  identity: "title", // Autocompleted against keyof TItem; aligned via its field rule across runs
   fields: {
     category: exactMatcher(),
-    title: features({
-      stem: by(stemExtractor(), embeddingMatcher({ threshold: 0.85 })),
-      numbers: by(numbersExtractor(), exactSetMatcher()),
+    // Matches [primary, ...aliases] via best-pair ("any") comparison with per-pair identifier veto:
+    title: aliasField({
+      primary: (item) => item.title,
+      aliases: (item) => item.aliases,
+      matcher: identifierSafeEmbeddingMatcher({ threshold: 0.85 }),
     }),
     group: normalizedMatcher(),
   },
-  // Optional: measure clustering/grouping consistency across runs (ARI + pairwise F1)
+  // Homogeneous items share one kind, so `of` can be omitted:
   partition: {
-    of: "memberId",
     clusterBy: "group",
   },
 }
 ```
 
-Inspect stability reports visually in **Studio UI → Matrix (`/matrix/:id`)** (`FieldsTab`, `PartitionTab`, `IssuesTab`, `PresenceStrip`, `RepSquares`) or recompute reports after tuning matchers with `aqven stability recompute <matrix-id>`.
+### Key matching & partition options
+
+- **`identifierSafeEmbeddingMatcher({ threshold?, numbersOnly?, nullish? })`** (also `match.identifierSafeEmbedding`): Combines `identifierStemExtractor` + `embeddingMatcher` (default `threshold: 0.85`) with an AND-gate `identifiersExtractor` + `exactSetMatcher()` veto over numbers, standalone identifier letters, and Roman numerals.
+- **`aliasField({ primary, aliases?, matcher?, nullish? })`**: Collects deduplicated surface forms via `surfaceFormsOf(primary, aliases)` (keeping `primary` first for identity/display) and compares `[primary, ...aliases]` with `arrayMatcher(matcher, { mode: "any" })` (defaulting `matcher` to `identifierSafeEmbeddingMatcher()`).
+- **Optional `partition.of`:** Omit `of` (`partition: { clusterBy: "group" }`) whenever every item returned by `stability.items` represents a single homogeneous entity kind. Specify `of` (and optional `discriminatorField`, default `"kind"`) only when `items` mixes multiple entity kinds and partition ARI/F1 should measure a specific subset (e.g., `{ of: "member", discriminatorField: "kind", clusterBy: "groupId" }`).
+
+Inspect stability reports visually in **Studio UI → Matrix (`/matrix/:id`)** (`FieldsTab`, `PartitionTab`, `IssuesTab`, `IntraRunSplits`, `PresenceStrip`, `RepSquares`) or recompute reports after tuning matchers with `aqven stability recompute <matrix-id>`.
 
 ### Per-field repeatability heatmap (`Fields` tab)
 
@@ -69,5 +89,7 @@ Inspect stability reports visually in **Studio UI → Matrix (`/matrix/:id`)** (
 
 ## See also
 
+- [Checks & metrics](/evaluate/checks-and-metrics/)
+- [Golden datasets](/evaluate/golden-datasets/)
 - [Composable matching & merging](/workflows/matching-and-merge/)
 - [Variant matrices & the Smoke Gate](/evaluate/experiments-and-gates/)

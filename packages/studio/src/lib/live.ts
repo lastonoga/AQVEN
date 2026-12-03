@@ -3,7 +3,7 @@
  * is in progress; settled data is static (research-states-density §A.4,
  * GitLab sync-panel reference). Determinate running progress + heartbeat
  * (§A.5). Pure helpers + a framework-agnostic LivePoller so the scheduling
- * contract is unit-testable without React; the hooks in mocks/data-access
+ * contract is unit-testable without React; the hooks in lib/api
  * wrap it (stale-while-revalidate, focus/visibility refetch, cleanup).
  *
  * In-progress detection derives from the enum presentation maps (lib/tones,

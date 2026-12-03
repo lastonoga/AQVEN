@@ -1,4 +1,4 @@
-import { JsonViewer, ToneAlert } from "@/components/core";
+import { JsonViewer, MediaValue, ToneAlert } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,7 +9,7 @@ import {
 import { formatJsonText } from "@/lib/json-text";
 import { fmtBytes, useLazyBody } from "@/lib/lazy-body";
 import { cn } from "@/lib/utils";
-import { isLazyBodyRef } from "@aqven/shared";
+import { isLazyBodyRef, isMediaBlobRef } from "@aqven/shared";
 import { ChevronRight, MessageSquare } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
@@ -75,34 +75,73 @@ function metadataOf(
 
 function MessageContent({ content }: { content: unknown }) {
 	if (typeof content === "string") return <JsonText text={content} />;
+	if (isMediaBlobRef(content)) {
+		return <MediaValue value={content} variant="card" />;
+	}
 	if (Array.isArray(content)) {
 		return content.map((part, index) => {
+			if (isMediaBlobRef(part)) {
+				return (
+					<MediaValue
+						// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
+						key={index}
+						value={part}
+						variant="card"
+					/>
+				);
+			}
 			if (
 				part != null &&
 				typeof part === "object" &&
 				!Array.isArray(part) &&
-				"type" in part &&
-				part.type === "text" &&
-				"text" in part &&
-				typeof part.text === "string"
+				"type" in part
 			) {
-				const metadata = metadataOf(part, ["type", "text"]);
-				return (
-					<div
-						// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
-						key={index}
-						className="space-y-2"
-					>
-						<JsonText text={part.text} />
-						{metadata && (
-							<JsonViewer
-								data={metadata}
-								title={`Content part ${index + 1} metadata`}
-								defaultOpen
-							/>
-						)}
-					</div>
-				);
+				const rec = part as Record<string, unknown>;
+				if (rec.type === "text" && typeof rec.text === "string") {
+					const metadata = metadataOf(rec, ["type", "text"]);
+					return (
+						<div
+							// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
+							key={index}
+							className="space-y-2"
+						>
+							<JsonText text={rec.text} />
+							{metadata && (
+								<JsonViewer
+									data={metadata}
+									title={`Content part ${index + 1} metadata`}
+									defaultOpen
+								/>
+							)}
+						</div>
+					);
+				}
+				if (rec.type === "image" || rec.type === "file") {
+					const metadata = metadataOf(rec, [
+						"type",
+						"image",
+						"data",
+						"mediaType",
+						"mimeType",
+						"filename",
+					]);
+					return (
+						<div
+							// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
+							key={index}
+							className="space-y-2"
+						>
+							<MediaValue value={rec} variant="card" />
+							{metadata && (
+								<JsonViewer
+									data={metadata}
+									title={`Content part ${index + 1} metadata`}
+									defaultOpen
+								/>
+							)}
+						</div>
+					);
+				}
 			}
 			return (
 				<JsonViewer

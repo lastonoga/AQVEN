@@ -15,17 +15,20 @@ import {
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
 import { BindingCard } from "@/features/shared/binding-card";
-import { GoldenItemsTable } from "@/features/shared/golden-tables";
+import {
+	GoldenItemsTable,
+	deriveGoldenItemFieldKeys,
+} from "@/features/shared/golden-tables";
 import { NotFound, ScreenError } from "@/features/shared/screen";
-import { fmtDateTime, fmtRatio } from "@/lib/format";
 import {
 	useGoldenBinding,
 	useGoldenSet,
 	useProbe,
 	useProbeRuns,
 	useRun,
-} from "@/mocks";
-import { VERDICTS } from "@aqven/db/enums";
+} from "@/lib/api";
+import { fmtDateTime, fmtRatio } from "@/lib/format";
+import { VERDICTS, isOneOf } from "@aqven/db/enums";
 import type { GoldenSetItem } from "@aqven/shared";
 import { ArrowRight } from "lucide-react";
 /**
@@ -41,6 +44,12 @@ import { Link, useParams } from "react-router-dom";
 function GoldenSetTable({ items }: { items: GoldenSetItem[] }) {
 	const [verdict, setVerdict] = useState<string>("all");
 	const [page, setPage] = useState(1);
+	const extraVerdicts = [
+		...new Set(
+			items.map((i) => String(i.verdict)).filter((v) => !isOneOf(VERDICTS, v)),
+		),
+	];
+	const allVerdicts = [...VERDICTS, ...extraVerdicts];
 	const rows =
 		verdict === "all" ? items : items.filter((i) => i.verdict === verdict);
 	const pageRows = rows.slice((page - 1) * 10, page * 10);
@@ -80,7 +89,7 @@ function GoldenSetTable({ items }: { items: GoldenSetItem[] }) {
 	return (
 		<Section
 			title={`Journal set (${items.length} items)`}
-			subtitle="keep / drop / fix verdicts from the review pipeline"
+			subtitle="verdicts from the review pipeline"
 		>
 			<FilterChips
 				groups={[
@@ -90,7 +99,7 @@ function GoldenSetTable({ items }: { items: GoldenSetItem[] }) {
 						single: true,
 						items: [
 							{ id: "all", label: `All (${items.length})` },
-							...VERDICTS.map((v) => ({
+							...allVerdicts.map((v) => ({
 								id: v,
 								label: `${v} (${items.filter((i) => i.verdict === v).length})`,
 							})),
@@ -198,7 +207,11 @@ export default function GoldenScreen() {
 						label: "Reference items",
 						value: b.itemsCount ?? 0,
 						meter: { kind: "ratio", value: b.itemsCount ? 1 : null },
-						secondary: `keys kind/name, ${b.kind === "set" ? "journal set" : `file ${b.status ?? "unbound"}`}`,
+						secondary: `${
+							b.items && b.items.length > 0
+								? `fields ${deriveGoldenItemFieldKeys(b.items).join("/") || "reference"}`
+								: "reference"
+						}, ${b.kind === "set" ? "journal set" : `file ${b.status ?? "unbound"}`}`,
 					},
 					{
 						label: "Coverage (latest run)",
@@ -272,6 +285,9 @@ export default function GoldenScreen() {
 							(r) => r.goldenId === i.id,
 						)?.matched,
 					}))}
+					report={latestDetail.data?.goldenReport ?? undefined}
+					fieldContent={b.fieldContent}
+					baseRef={b.target}
 					matchedLabel="In latest run"
 				/>
 			)}
@@ -323,7 +339,12 @@ export default function GoldenScreen() {
 								File: <b className="text-foreground">{b.target}</b>
 							</KeyValue>
 							<KeyValue>
-								Status: <b className="text-foreground">{b.status ?? "—"}</b>
+								Status:{" "}
+								{b.status ? (
+									<StatusBadge domain="goldenSet" value={b.status} size="xs" />
+								) : (
+									<b className="text-foreground">—</b>
+								)}
 							</KeyValue>
 							<KeyValue>
 								asOf:{" "}

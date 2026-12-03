@@ -7,7 +7,7 @@ body:
     attributes:
       label: "@aqven/* & Node version"
       description: "`node -v` and `npm ls @aqven/runtime`"
-      placeholder: "Node v24.x, @aqven/runtime 0.1.0"
+      placeholder: "Node v24.x, @aqven/runtime 0.1.1"
     validations:
       required: true
   - type: input

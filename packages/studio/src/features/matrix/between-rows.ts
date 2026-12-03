@@ -1,16 +1,12 @@
 /**
- * Between-runs raw VALUE universe rows (owner @310/@321, R80): «в between
- * runs мы показываем все значения … и относительно этого смотрим». For a
- * SINGLE selected field, rows = the VALUE clusters of that field over ALL
- * reps (run-only values included), aligned by the derive's matcher gate —
- * NEVER entities, NEVER a golden or reference anchor. The first column is
- * the canonical (majority) value; rep columns carry the surface form in
- * that rep (null = absent); heat = presence fraction.
+ * Between-runs raw VALUE universe rows (R80): for a SINGLE selected field,
+ * rows are the VALUE clusters of that field over ALL reps (run-only values
+ * included), aligned by the derive's matcher gate — never entities and never
+ * a golden or reference anchor.
  *
- * «All» in Between runs is NOT this view: it shows entity-aligned matcher
- * clusters with multi-field cells (owner @318 — «чтобы были объекты для
- * сравнения»), reusing the byItem rows/columns. Vs golden keeps the
- * golden-keyed field-rows.ts path.
+ * «All» in Between runs shows entity-aligned matcher clusters with multi-field
+ * cells (objects to compare), reusing the byItem rows/columns. Vs golden keeps
+ * the golden-keyed field-rows.ts path.
  *
  * The additive payload field `fieldsData.betweenValues` is persisted by the
  * matrix derive (lifecycle.ts), passed through by the mapper and carried by

@@ -31,6 +31,7 @@ export type RunGoldenReportDto =
 
 export interface PageDto {
 	limit: number;
+	offset?: number;
 	returned: number;
 	hasMore: boolean;
 }
@@ -213,6 +214,7 @@ export interface MatrixDetailDto extends Omit<MatrixSummaryDto, "report"> {
 	report?: unknown;
 	goldenReport?: unknown;
 	items?: unknown;
+	itemsPage?: PageDto;
 }
 
 export interface GoldenSetDto {
@@ -384,6 +386,7 @@ export interface RunTraceDto {
 	fallbackCount: number;
 	error: string | null;
 	steps: RunTraceStepNodeDto[];
+	stepsPage?: PageDto;
 	unassignedAttempts: StepAttemptDto[];
 	keyEvents: EventDto[];
 }
@@ -515,10 +518,16 @@ export function collection<T>(
 	items: T[],
 	limit: number,
 	hasMore: boolean,
+	offset?: number,
 ): CollectionDto<T> {
 	return {
 		items,
-		page: { limit, returned: items.length, hasMore },
+		page: {
+			limit,
+			...(offset !== undefined && offset > 0 ? { offset } : {}),
+			returned: items.length,
+			hasMore,
+		},
 	};
 }
 

@@ -102,6 +102,7 @@ const AREAS = [
 		(page) => page.slug.startsWith("evaluate/"),
 		[
 			"evaluate/index.md",
+			"evaluate/checks-and-metrics.md",
 			"evaluate/golden-datasets.md",
 			"evaluate/stability.md",
 			"evaluate/experiments-and-gates.md",

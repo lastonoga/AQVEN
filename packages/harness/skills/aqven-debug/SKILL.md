@@ -29,11 +29,11 @@ Diagnose any run in **at most 3 calls**:
 - *Note:* Append `#1`, `#2`, … for cyclic `andCriticLoop` iterations so you inspect the full progression across writer/critic turns rather than only the last turn.
 
 ### 3. Read exact `prompt`, `raw`, or `errorDetails` slices on the failing attempt
-- **MCP:** `aqven_attempt_content({ attemptId, field: "prompt" | "raw" | "parsed" | "errorDetails", offset: 0, limit: 16384 })` (or `aqven_step_content` for full step input/output).
+- **MCP:** `aqven_attempt_content({ attemptId, field: "prompt" | "raw" | "parsed" | "errorDetails", offset: 0, limit: 16384 })` (or `aqven_step_content` for full step input/output; paginate large list/trace/run/matrix reads via `offset` + `limit`).
 - **Run summary, Golden diff & stability matrix:**
-  - `npm run aqven -- conclude <runId>` — checks, metrics, failed attempts, and metric delta vs previous run.
-  - `npm run aqven -- run <runId> --golden --json` — persisted Run-vs-Golden report (`totals.matched`, `missing`, `runOnlyClusters`, `runOnlyLinked`, `failedFields`, `partition.moved`; add `--recompute` if `state === "stale"`). See **`aqven-evaluate`** for full metric interpretation rules.
-  - MCP `aqven_matrix_get({ matrixId, include: ["infra", "report", "items"] })` — persisted 3-layer stability report (`infra`, `passAt1`, `passAtM`, `gap`, `flaky[]`, `fieldStability[]`; run `aqven stability recompute <matrixId>` if `reportState === "stale"`).
+  - `npm run aqven -- conclude <runId>` — checks (including `check.attempts` failed/runaway/retry bounds), metrics, failed attempts, and metric delta vs previous run.
+  - `npm run aqven -- run <runId> --golden --json` — persisted Run-vs-Golden report (`totals.matched`, `missing`, `precision`, `f1`, `runOnlyClusters`, `runOnlyLinked`, `unlinkedRunOnly`, `confusionMatrices`, `failedFields`, `partition.moved`; add `--recompute` if `state === "stale"`). See **`aqven-evaluate`** for full metric interpretation rules.
+  - MCP `aqven_matrix_get({ matrixId, selectors: ["infra", "report", "items"], limit?, offset? })` — persisted 3-layer stability report (`infra`, `passAt1`, `passAtM`, `gap`, `flaky[]`, `intraRunSplits[]`, `fieldStability[]`; run `aqven stability recompute <matrixId>` if `reportState === "stale"`). For oversized matrix payloads, stream exact byte ranges via `aqven_matrix_content({ matrixId, part: "full" | "report" | "goldenReport" | "items" | "betweenValues", byteOffset, maxBytes })`.
 
 ---
 
@@ -45,6 +45,8 @@ Diagnose any run in **at most 3 calls**:
 | `attempt.raw` is cut off mid-JSON (`finish_reason: length`) | **Token / Reasoning truncation** | Check `usage`: if hidden reasoning ate `max_tokens`, set `reasoning: { effort: "none" }` (or raise `maxOutputTokens` in `aqven-models`). |
 | `OUTPUT_SCHEMA_REJECTED` ("too many states" / grammar error) | **Schema state-space** | Shrink enum list to consumer's real needs, flatten deeply nested objects, batch items via `andForEach`, or pin an upstream with full `structured_outputs` support (`aqven-models`). |
 | `allowed-set` or `exact-cover` repair loop exhausted | **ID / Coverage failure** | Inspect `raw`: if model invented IDs, ensure source IDs are clearly rendered in `prompt`; if tail items were dropped on a huge list, split into smaller batches (`andForEach`). |
+| Cyclic `mergeIntoId`, self-merge, or merge into `"drop"` node | **Broken merge graph** | Wire `validate: ({ output }) => validateMergeGraph(output.decisions, spec)` on `defineInference` so structural graph errors trigger bounded LLM auto-repair before `resolveMergeGraph`. |
+| `check.attempts` fails (`failedAttempts > 0` or `runawayAttempts > 0`) | **Hidden retry / truncation debt** | Inspect `aqven_run_trace` for repaired/retried attempts or `finish_reason: "length"` runaways — fix schema/token budget so runs pass cleanly on attempt 1. |
 | `modelObserved` or `providerObserved` differs from agent config | **Unpinned routing** | Pin upstream via `pinOpenRouter` in `agents/providers.ts` (`aqven-models`). |
 | Run aborted mid-pipeline on `429`, `502`, or provider timeout | **Transient infra abort** | Tune rate-limit lane in `aqven.config.ts` if needed, then **resume from the failed step** (`--resume`) instead of restarting from step 1. |
 | `andCriticLoop` hits `stalled` or `exhausted` repeating same critique | **Critic overloop** | Inspect `#1`, `#2`, `#3` steps: either critic asks for something the schema/input forbids (fix spec) or `shouldStop` needs repeat-critique detection. |

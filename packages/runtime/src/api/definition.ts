@@ -1,9 +1,11 @@
-import type {
-	CheckContract,
-	FieldRule,
-	PartitionSpec,
-	ProbeDefinition,
-	StepContract,
+import {
+	type CheckContract,
+	type ContentDescriptor,
+	type FieldRule,
+	type PartitionSpec,
+	type ProbeDefinition,
+	type StepContract,
+	collectLeafContentDescriptors,
 } from "@aqven/shared";
 /**
  * ProbeDefinition read (backend-gaps #5/#6, owner §8.3/§8.10, R47).
@@ -23,7 +25,12 @@ import type {
  *    latest result artifact (output schema is not persisted — gap #5).
  */
 import type { Client } from "@libsql/client";
-import type { ProbeContractSnapshot } from "../contract-snapshot";
+import { z } from "zod";
+import {
+	type ProbeContractSnapshot,
+	identitySourceOf,
+	probeContractSnapshot,
+} from "../contract-snapshot";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
 import {
 	projectFieldComparisonDeclaration,
@@ -35,7 +42,14 @@ import type { FieldComparison, StabilitySpec } from "../stability";
 import { embedderModelOf, embedderOf, probeOf } from "./context";
 import type { ApiContext } from "./context";
 import { goldenBindingOf } from "./golden";
-import { schemaOf } from "./journal";
+import {
+	type PersistedCheckContract,
+	enforceSinglePrimaryMetric,
+	parseContractChecks,
+	parseContractGoldenTargets,
+	parseContractMetrics,
+	schemaOf,
+} from "./journal";
 
 type Row = Record<string, unknown>;
 
@@ -238,16 +252,45 @@ export function fieldRuleTexts(
 	}
 }
 
+export function contentDescriptorsOf(
+	outputSchema: unknown,
+	definition?: ReturnType<typeof probeOf>,
+): Record<string, ContentDescriptor> {
+	const out: Record<string, ContentDescriptor> = {};
+	const collectFrom = (schema: unknown) => {
+		if (!schema || typeof schema !== "object") return;
+		for (const [key, desc] of collectLeafContentDescriptors(schema)) {
+			if (desc !== "conflict" && !(key in out)) {
+				out[key] = desc;
+			}
+		}
+	};
+	collectFrom(outputSchema);
+	if (Object.keys(out).length === 0 && definition?.workflow?.result) {
+		try {
+			collectFrom(z.toJSONSchema(definition.workflow.result as z.ZodType));
+		} catch {
+			/* ignore non-Zod result schemas */
+		}
+	}
+	return out;
+}
+
 export function fieldRulesOf(
 	spec: StabilitySpec | undefined,
 	embeddingModel?: string | null,
+	contentByField?: Readonly<Record<string, ContentDescriptor>>,
 ): FieldRule[] {
 	const rules = spec ? resolveCompareRules(spec) : undefined;
 	if (!rules) return [];
-	return Object.entries(rules).map(([field, comparison]) =>
-		fieldRuleTexts(field, comparison, embeddingModel),
-	);
+	return Object.entries(rules).map(([field, comparison]) => {
+		const rule = fieldRuleTexts(field, comparison, embeddingModel);
+		const content = contentByField?.[field];
+		return content ? { ...rule, content } : rule;
+	});
 }
+
+export { identitySourceOf };
 
 export function resolvedIdentityOf(spec: StabilitySpec | undefined): string {
 	if (!spec?.identity) return "join of all fields (runtime default)";
@@ -262,11 +305,21 @@ export function resolvedIdentityOf(spec: StabilitySpec | undefined): string {
 export function partitionSpecOf(
 	spec: StabilitySpec | undefined,
 ): PartitionSpec | null {
-	const partition = spec?.partition;
+	const partition = spec?.partition as
+		| {
+				of?: string;
+				discriminatorField?: string;
+				clusterBy: string | readonly string[];
+		  }
+		| { extract: unknown }
+		| undefined;
 	if (!partition || "extract" in partition) return null;
 	const clusterBy = partition.clusterBy;
 	return {
-		of: partition.of,
+		...(typeof partition.of === "string" ? { of: partition.of } : {}),
+		...(typeof partition.discriminatorField === "string"
+			? { discriminatorField: partition.discriminatorField }
+			: {}),
 		clusterBy: typeof clusterBy === "string" ? clusterBy : clusterBy.join(", "),
 	};
 }
@@ -366,7 +419,7 @@ const NOT_PERSISTED =
  *  contract (pre-migration hash) the honest «not persisted» marker stays. */
 function checkContractsOf(
 	evidence: LatestRunEvidence | null,
-	contract: ProbeContractSnapshot | undefined,
+	checks: readonly PersistedCheckContract[],
 ): CheckContract[] {
 	const detailsKeys = (name: string): string => {
 		const check = evidence?.checks.find((c) => c.name === name);
@@ -374,10 +427,10 @@ function checkContractsOf(
 			check?.details && typeof check.details === "object"
 				? Object.keys(check.details as object).join(", ")
 				: "";
-		return keys ? `details_json: ${keys}` : "details_json: (none)";
+		return keys;
 	};
-	if (contract && contract.checks.length > 0) {
-		return contract.checks.map((check) => ({
+	if (checks.length > 0) {
+		return checks.map((check) => ({
 			name: check.name,
 			desc: check.desc ?? "",
 			rule: check.rule ?? "",
@@ -403,8 +456,13 @@ function checkContractsOf(
 export function fieldRulesFromContract(
 	fields: NonNullable<ProbeContractSnapshot["stability"]>["fields"],
 	embeddingModel?: string | null,
+	contentByField?: Readonly<Record<string, ContentDescriptor>>,
 ): FieldRule[] {
 	return fields.map((field) => {
+		const persistedContent = (field as { content?: ContentDescriptor }).content;
+		const content = persistedContent ?? contentByField?.[field.field];
+		const withContent = (rule: FieldRule): FieldRule =>
+			content ? { ...rule, content } : rule;
 		if (field.type === "features") {
 			const features = (field.features ?? []).map((feature) => ({
 				name: feature.name,
@@ -423,61 +481,61 @@ export function fieldRulesFromContract(
 				field.threshold,
 				embeddingModel,
 			);
-			return {
+			return withContent({
 				field: field.field,
 				type: "features",
 				threshold: field.threshold,
 				rule,
 				method,
 				features,
-			};
+			});
 		}
 		if (field.type === "custom") {
-			return {
+			return withContent({
 				field: field.field,
 				type: "custom",
 				threshold: field.threshold,
 				rule: `custom fn ≥ ${field.threshold}`,
 				method: "custom fn(a, b) → number",
-			};
+			});
 		}
 		const base = { field: field.field, threshold: field.threshold };
 		switch (field.type) {
 			case "exact":
-				return {
+				return withContent({
 					...base,
 					type: "exact",
 					rule: "exact string equality",
 					method: "exact",
-				};
+				});
 			case "normalized":
-				return {
+				return withContent({
 					...base,
 					type: "normalized",
 					rule: "normalized equality (NFKC + lowercase)",
 					method: "normalizeText",
-				};
+				});
 			case "set":
-				return {
+				return withContent({
 					...base,
 					type: "set",
 					rule: `set Jaccard ≥ ${field.threshold}`,
 					method: "Jaccard over sets (|A ∩ B| / |A ∪ B|)",
-				};
+				});
 			case "embedding":
-				return {
+				return withContent({
 					...base,
 					type: "embedding",
 					rule: `embedding ≥ ${field.threshold}`,
 					method: `cosineKernel (cosine); model ${embeddingModel ?? "project config"}`,
-				};
+				});
 			default:
-				return {
+				return withContent({
 					...base,
 					type: field.type,
 					rule: `${field.type} ≥ ${field.threshold}`,
 					method: field.type,
-				};
+				});
 		}
 	});
 }
@@ -486,11 +544,22 @@ export function fieldRulesFromContract(
 export function partitionFromContract(
 	stability: ProbeContractSnapshot["stability"],
 ): PartitionSpec | null {
-	const partition = stability?.partition;
+	const partition = stability?.partition as
+		| {
+				of?: string;
+				discriminatorField?: string;
+				clusterBy: string | readonly string[];
+		  }
+		| { custom: true }
+		| null
+		| undefined;
 	if (!partition || "custom" in partition) return null;
 	const clusterBy = partition.clusterBy;
 	return {
-		of: partition.of,
+		...(typeof partition.of === "string" ? { of: partition.of } : {}),
+		...(typeof partition.discriminatorField === "string"
+			? { discriminatorField: partition.discriminatorField }
+			: {}),
 		clusterBy: typeof clusterBy === "string" ? clusterBy : clusterBy.join(", "),
 	};
 }
@@ -824,23 +893,63 @@ export async function probeDefinitionOf(
 	// registered before the contract existed (honest, never fabricated).
 	const contract = content.contract as ProbeContractSnapshot | undefined;
 	const contractStability = contract?.stability ?? null;
+	const outputSchema =
+		contract?.outputSchema !== undefined
+			? contract.outputSchema
+			: evidence?.result != null
+				? schemaOf(evidence.result)
+				: null;
+	const contentByField = contentDescriptorsOf(outputSchema, definition);
+	const fields = contractStability
+		? fieldRulesFromContract(
+				contractStability.fields,
+				embeddingModel,
+				contentByField,
+			)
+		: fieldRulesOf(spec, embeddingModel, contentByField);
+	const liveSnapshot = definition
+		? probeContractSnapshot(definition)
+		: undefined;
+	const golden = await goldenBindingOf(ctx, probeId);
+	const hasDeclarativeLiveMetrics =
+		definition !== undefined &&
+		((typeof definition.evaluate === "function" &&
+			"components" in definition.evaluate) ||
+			definition.contractMeta?.metrics !== undefined);
+	const metrics = enforceSinglePrimaryMetric(
+		hasDeclarativeLiveMetrics
+			? (liveSnapshot?.metrics ?? [])
+			: parseContractMetrics(content),
+	);
+	const hasDeclarativeLiveChecks =
+		definition !== undefined &&
+		((typeof definition.evaluate === "function" &&
+			"components" in definition.evaluate) ||
+			definition.contractMeta?.checks !== undefined);
+	const declaredChecks = hasDeclarativeLiveChecks
+		? (liveSnapshot?.checks ?? [])
+		: parseContractChecks(content);
+	const goldenTargets =
+		parseContractGoldenTargets(content) ??
+		liveSnapshot?.goldenTargets ??
+		golden.targets;
+	const identitySource = contract?.identitySource ?? identitySourceOf(spec);
 	return {
-		fields: contractStability
-			? fieldRulesFromContract(contractStability.fields, embeddingModel)
-			: fieldRulesOf(spec, embeddingModel),
+		fields,
 		resolvedIdentity: contract?.resolvedIdentity ?? resolvedIdentityOf(spec),
+		...(identitySource !== undefined ? { identitySource } : {}),
 		pipeline: pipelineOf(content, evidence),
 		partition: contract
 			? partitionFromContract(contractStability)
 			: partitionSpecOf(spec),
-		checks: checkContractsOf(evidence, contract),
-		golden: await goldenBindingOf(ctx, probeId),
-		inputSchema: workflow?.input ?? null,
-		outputSchema:
-			contract?.outputSchema !== undefined
-				? contract.outputSchema
-				: evidence?.result != null
-					? schemaOf(evidence.result)
-					: null,
+		checks: checkContractsOf(evidence, declaredChecks),
+		...(metrics.length > 0 ? { metrics } : {}),
+		golden,
+		...(goldenTargets ? { goldenTargets } : {}),
+		...(Object.keys(contentByField).length > 0
+			? { itemContent: contentByField }
+			: {}),
+		inputSchema: workflow?.input ?? liveSnapshot?.inputSchema ?? null,
+		outputSchema,
 	};
 }

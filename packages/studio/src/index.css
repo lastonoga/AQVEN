@@ -3,8 +3,8 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* aqvendark theme — перенесено из packages/runtime/ui-src/input.css.
-   Dark-only приложение (html class="dark"); :root и .dark совпадают. */
+/* aqvendark theme — ported from packages/runtime/ui-src/input.css.
+   Dark-only application (html class="dark"); :root and .dark match. */
 :root,
 .dark {
 	--background: #0f1115;

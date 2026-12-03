@@ -260,3 +260,32 @@ test("present cell shows the matched value; no candidate → honestly absent", (
 		undefined,
 	);
 });
+
+test("between-rows handles arbitrary multimodal/service field keys without schema assumptions", () => {
+	const customBetween: BetweenValues = {
+		speakerRole: [
+			{
+				value: "clinician",
+				cells: [
+					{ rep: 1, value: "clinician" },
+					{ rep: 2, value: "clinician" },
+				],
+			},
+			{
+				value: "observer",
+				cells: [
+					{ rep: 1, value: null },
+					{ rep: 2, value: "observer" },
+				],
+			},
+		],
+	};
+	const rows = buildBetweenRows({
+		betweenValues: customBetween,
+		field: "speakerRole",
+		search: "",
+	});
+	assert.equal(rows?.length, 2);
+	assert.equal(rows?.[0]?.fraction, 1);
+	assert.equal(rows?.[1]?.fraction, 0.5);
+});

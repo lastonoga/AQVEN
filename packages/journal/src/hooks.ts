@@ -1,5 +1,10 @@
-import { currentScope } from "@aqven/core";
+import {
+	errorDetails as coreErrorDetails,
+	currentScope,
+	errorMessage,
+} from "@aqven/core";
 import type { AgentHooks } from "@voltagent/core";
+import { type MediaBlobWriter, offloadMediaInValue } from "./blobs";
 import type { Journal } from "./journal";
 
 interface OperationState {
@@ -26,10 +31,9 @@ interface StepLike {
 	providerMetadata?: unknown;
 }
 
-// Классификация и детали ошибок — из единого реестра @aqven/core:
-// типизированный класс (retryable, statusCode, responseBody…) журналируется
-// рядом с коротким сообщением (error_details_json).
-import { errorDetails as coreErrorDetails, errorMessage } from "@aqven/core";
+// Error classification and structured error details come from the unified
+// @aqven/core registry: typed class, retryable flag, statusCode, and
+// responseBody are journaled alongside the concise error message.
 
 function finishReasonOf(step: StepLike): string | undefined {
 	const value = step.finishReason;
@@ -112,7 +116,11 @@ function extractPrompt(modelMessages: unknown): string | undefined {
  */
 export function createJournalHooks(
 	journal: Journal,
-	agentInfo: { agentName: string; modelRequested?: string },
+	agentInfo: {
+		agentName: string;
+		modelRequested?: string;
+		mediaBlobWriter?: MediaBlobWriter;
+	},
 ): Pick<
 	AgentHooks,
 	"onPrepareModelMessages" | "onStepFinish" | "onRetry" | "onFallback" | "onEnd"
@@ -148,8 +156,13 @@ export function createJournalHooks(
 		const scope = currentScope();
 		if (!scope) return; // agent used outside a aqven run: do not journal
 		const prompt = extractPrompt(modelMessages);
+		const preparedMessages = agentInfo.mediaBlobWriter
+			? await offloadMediaInValue(modelMessages, agentInfo.mediaBlobWriter)
+			: typeof journal.offloadMedia === "function"
+				? await journal.offloadMedia(modelMessages)
+				: modelMessages;
 		state.lastSnapshot = {
-			modelMessages,
+			modelMessages: preparedMessages,
 			input: scope.input,
 			stage: scope.stage,
 			itemKey: scope.itemKey,
@@ -163,7 +176,7 @@ export function createJournalHooks(
 			modelRequested: agentInfo.modelRequested,
 			input: scope.input,
 			prompt,
-			modelMessages,
+			modelMessages: preparedMessages,
 		});
 	}
 

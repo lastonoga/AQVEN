@@ -532,3 +532,71 @@ test("selftest fails result-matches-schema when a done run produces no result ar
 		JSON.stringify(report.issues),
 	);
 });
+
+test("H5 & H7 fixes: selftest catches non-ASCII {{var}}, reports (+N more) schema issues, and checks itemKey across all result arrays", async () => {
+	// 1. (+N more) suffix when >5 schema issues occur
+	const sevenFieldSchema = z.object({
+		f1: z.string(),
+		f2: z.string(),
+		f3: z.string(),
+		f4: z.string(),
+		f5: z.string(),
+		f6: z.string(),
+		f7: z.string(),
+	});
+	const dummyProbe = defineProbe({
+		version: 1,
+		workflow: defineWorkflow({
+			id: "test.seven-fields",
+			input: itemInputSchema,
+			result: sevenFieldSchema,
+			inferences: {},
+			build: (_deps, { chain }) => chain,
+		}),
+	});
+	const schemaIssue = checkResultMatchesSchema(dummyProbe, "done", {});
+	assert.equal(schemaIssue?.check, "result-matches-schema");
+	assert.match(schemaIssue?.detail ?? "", /\(\+2 more\)$/);
+
+	// 2. Non-ASCII unresolved placeholder caught & secondary result array itemKey checked
+	const probe = makeHealthySelftestProbe({
+		prompt: (i: { items: Array<{ id: string; label: string }> }) =>
+			`Обработай {{неизвестнаяПеременная}} для ${JSON.stringify(i.items)}`,
+		resultSchema: z.object({
+			emptyDropped: z.array(z.string()),
+			batches: z.array(z.object({ itemKey: z.string(), status: z.string() })),
+		}),
+		collectFn: () => ({
+			emptyDropped: [],
+			batches: [{ itemKey: "unattempted-batch-key", status: "ok" }],
+		}),
+	});
+
+	const report = await runProbeSelfTest(probe, {
+		datasetRef: "dataset.json",
+		limit: 1,
+	});
+	assert.equal(report.passed, false);
+	// Must NOT falsely report non-empty-result because `batches` is non-empty!
+	assert.equal(
+		report.issues.some((i) => i.check === "non-empty-result"),
+		false,
+		JSON.stringify(report.issues),
+	);
+	assert.ok(
+		report.issues.some(
+			(i) =>
+				i.check === "no-unresolved-placeholders" &&
+				i.detail.includes("{{неизвестнаяПеременная}}"),
+		),
+		JSON.stringify(report.issues),
+	);
+	assert.ok(
+		report.issues.some(
+			(i) =>
+				i.check === "input-coverage" &&
+				i.detail.includes("unattempted-batch-key"),
+		),
+		JSON.stringify(report.issues),
+	);
+});

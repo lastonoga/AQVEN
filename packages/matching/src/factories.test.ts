@@ -88,7 +88,7 @@ describe("extractor factories", () => {
 		assert.deepEqual(extractor(undefined), []);
 	});
 
-	test("identifiers match uppercase Roman, numeric/alphanumeric and Unicode single-letter semantics", () => {
+	test("identifiers match uppercase Roman, numeric/alphanumeric and structural single-letter designator semantics", () => {
 		const identifiers = identifiersExtractor();
 		const stem = identifierStemExtractor();
 		const input =
@@ -99,7 +99,6 @@ describe("extractor factories", () => {
 			"4",
 			"504",
 			"10",
-			"letter:x",
 			"letter:a",
 			"letter:я",
 			"12",
@@ -108,7 +107,7 @@ describe("extractor factories", () => {
 			"1",
 			"1999",
 		]);
-		assert.equal(stem(input), "iv mix mix div ix iv iiii");
+		assert.equal(stem(input), "iv mix mix div x a я ix iv iiii");
 		assert.deepEqual(identifiers("mix div"), []);
 		assert.equal(stem("mix div"), "mix div");
 		assert.deepEqual(identifiers("MIX DIV"), ["1009", "504"]);

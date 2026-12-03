@@ -800,3 +800,146 @@ test("distinct entities with identical display names do not collapse in neighbor
 	assert.deepEqual(anchor.worstPair.added, ["Pool"]);
 	assert.deepEqual(anchor.worstPair.removed, ["Pool"]);
 });
+
+test("partition {of, clusterBy} keeps an entity that switches groups as one membership row without false null cells", () => {
+	const items = (result: unknown): Array<Record<string, unknown>> =>
+		(result as { items: Array<Record<string, unknown>> }).items;
+	const stability = computeStability(
+		partitionOutcomes([
+			{
+				items: [
+					{ name: "Парк", kind: "zone", group: "Территория" },
+					{ name: "Площадь «Виктория»", kind: "zone", group: "Территория" },
+					{ name: "Клуб", kind: "zone", group: "Досуг" },
+				],
+			},
+			{
+				items: [
+					{ name: "Парк", kind: "zone", group: "Территория" },
+					{ name: "Площадь «Виктория»", kind: "zone", group: "Досуг" },
+					{ name: "Клуб", kind: "zone", group: "Досуг" },
+				],
+			},
+		]),
+		{
+			items,
+			identity: (item) => `${item.name} ${item.kind}`,
+			fields: {
+				name: "normalized",
+				kind: "exact",
+				group: "normalized",
+			},
+			partition: { of: "zone", clusterBy: "group" },
+		},
+	);
+	const report = stability.partitionReport;
+	assert.equal(report?.status, "ok");
+	if (report?.status !== "ok") return;
+	assert.equal(report.universeSize, 3);
+	const ploshad = report.memberships?.find(
+		(m) => m.entityId === "Площадь «Виктория»",
+	);
+	assert.ok(ploshad);
+	assert.deepEqual(ploshad.clusters, ["Территория", "Досуг"]);
+});
+
+test("H4: partition { clusterBy } works without an `of` or `kind` field and computes majorityAgreement", () => {
+	const items = (result: unknown): Array<Record<string, unknown>> =>
+		(result as { items: Array<Record<string, unknown>> }).items;
+	const spec = {
+		items,
+		identity: "id",
+		fields: {
+			id: "exact" as const,
+			bucket: "exact" as const,
+		},
+		partition: { clusterBy: "bucket" },
+	};
+	assert.deepEqual(stabilitySpecDiagnostics(spec).issues, []);
+	const stability = computeStability(
+		partitionOutcomes([
+			{
+				items: [
+					{ id: "img-1", bucket: "exterior" },
+					{ id: "img-2", bucket: "exterior" },
+					{ id: "img-3", bucket: "interior" },
+					{ id: "header-only", bucket: null },
+				],
+			},
+			{
+				items: [
+					{ id: "img-1", bucket: "exterior" },
+					{ id: "img-2", bucket: "interior" },
+					{ id: "img-3", bucket: "interior" },
+					{ id: "header-only", bucket: null },
+				],
+			},
+		]),
+		spec,
+	);
+	const report = stability.partitionReport;
+	assert.equal(report?.status, "ok");
+	if (report?.status !== "ok") return;
+	assert.equal(report.universeSize, 3);
+	const moved = report.memberships?.find((m) => m.entityId === "img-2");
+	assert.deepEqual(moved?.clusters, ["exterior", "interior"]);
+	const bucketField = stability.fieldStability?.find(
+		(f) => f.field === "bucket",
+	);
+	assert.ok(bucketField?.majorityAgreement !== undefined);
+});
+
+test("H4: partition supports custom discriminatorField when `of` is specified", () => {
+	const items = (result: unknown): Array<Record<string, unknown>> =>
+		(result as { items: Array<Record<string, unknown>> }).items;
+	const invalid = stabilitySpecDiagnostics({
+		fields: { name: "exact", layer: "exact" },
+		partition: {
+			of: "component",
+			discriminatorField: "nodeType",
+			clusterBy: "layer",
+		},
+	});
+	assert.deepEqual(invalid.issues, [
+		'partition field "nodeType" is not declared in stability.fields',
+	]);
+
+	const validSpec = {
+		items,
+		identity: "name",
+		fields: {
+			nodeType: "exact" as const,
+			name: "exact" as const,
+			layer: "exact" as const,
+		},
+		partition: {
+			of: "component",
+			discriminatorField: "nodeType",
+			clusterBy: "layer",
+		},
+	};
+	assert.deepEqual(stabilitySpecDiagnostics(validSpec).issues, []);
+	const report = computeStability(
+		partitionOutcomes([
+			{
+				items: [
+					{ nodeType: "component", name: "Auth", layer: "domain" },
+					{ nodeType: "component", name: "Api", layer: "domain" },
+					{ nodeType: "layer-def", name: "domain", layer: "root" },
+				],
+			},
+			{
+				items: [
+					{ nodeType: "component", name: "Auth", layer: "core" },
+					{ nodeType: "component", name: "Api", layer: "core" },
+					{ nodeType: "layer-def", name: "domain", layer: "other" },
+				],
+			},
+		]),
+		validSpec,
+	).partitionReport;
+	assert.equal(report?.status, "ok");
+	if (report?.status !== "ok") return;
+	assert.equal(report.universeSize, 2);
+	assert.equal(report.ari.mean, 1);
+});

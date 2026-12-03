@@ -1,14 +1,7 @@
 import type { DefinitionDiffEntry } from "./dto";
 
-const KEY_FIELDS = [
-	"itemKey",
-	"zoneId",
-	"sourceId",
-	"batchId",
-	"id",
-	"key",
-	"name",
-];
+const KEY_FIELDS = ["itemKey", "id", "key"];
+const KEY_SUFFIX_RE = /(?:Id|_id|Key|_key)$/;
 const DIFF_CAP = 1000;
 
 export function diffDefinitionContent(
@@ -28,15 +21,86 @@ export function diffDefinitionContent(
 	};
 }
 
-function arrayKeyOf(value: unknown): string | undefined {
+function arrayKeyOf(
+	value: unknown,
+	explicitField?: string,
+): string | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		return undefined;
 	const record = value as Record<string, unknown>;
+	if (explicitField !== undefined) {
+		const candidate = record[explicitField];
+		if (typeof candidate === "string" && candidate)
+			return `${explicitField}=${candidate}`;
+		if (typeof candidate === "number" && Number.isFinite(candidate))
+			return `${explicitField}=${candidate}`;
+		return undefined;
+	}
 	for (const field of KEY_FIELDS) {
 		const candidate = record[field];
 		if (typeof candidate === "string" && candidate)
 			return `${field}=${candidate}`;
-		if (typeof candidate === "number") return `${field}=${candidate}`;
+		if (typeof candidate === "number" && Number.isFinite(candidate))
+			return `${field}=${candidate}`;
+	}
+	for (const field of Object.keys(record)) {
+		if (!KEY_SUFFIX_RE.test(field)) continue;
+		const candidate = record[field];
+		if (typeof candidate === "string" && candidate)
+			return `${field}=${candidate}`;
+		if (typeof candidate === "number" && Number.isFinite(candidate))
+			return `${field}=${candidate}`;
+	}
+	return undefined;
+}
+
+function resolveAlignedArrayKeys(
+	beforeArray: unknown[],
+	afterArray: unknown[],
+): { beforeKeys: string[]; afterKeys: string[] } | undefined {
+	if (beforeArray.length === 0 || afterArray.length === 0) return undefined;
+	const firstBefore = beforeArray[0];
+	const firstAfter = afterArray[0];
+	if (
+		!firstBefore ||
+		typeof firstBefore !== "object" ||
+		Array.isArray(firstBefore) ||
+		!firstAfter ||
+		typeof firstAfter !== "object" ||
+		Array.isArray(firstAfter)
+	) {
+		return undefined;
+	}
+	const sampleProps: string[] = [];
+	const seenProps = new Set<string>();
+	for (const el of [...beforeArray, ...afterArray]) {
+		if (!el || typeof el !== "object" || Array.isArray(el)) continue;
+		for (const key of Object.keys(el as Record<string, unknown>)) {
+			if (!seenProps.has(key)) {
+				seenProps.add(key);
+				sampleProps.push(key);
+			}
+		}
+	}
+	const candidates = [
+		...KEY_FIELDS,
+		...sampleProps.filter((k) => KEY_SUFFIX_RE.test(k)),
+		...sampleProps,
+	];
+	for (const field of new Set(candidates)) {
+		const beforeKeys = beforeArray.map((el) => arrayKeyOf(el, field));
+		const afterKeys = afterArray.map((el) => arrayKeyOf(el, field));
+		if (
+			beforeKeys.every(Boolean) &&
+			afterKeys.every(Boolean) &&
+			new Set(beforeKeys).size === beforeArray.length &&
+			new Set(afterKeys).size === afterArray.length
+		) {
+			return {
+				beforeKeys: beforeKeys as string[],
+				afterKeys: afterKeys as string[],
+			};
+		}
 	}
 	return undefined;
 }
@@ -77,21 +141,13 @@ function diffJson(
 	if (beforeIsArray && afterIsArray) {
 		const beforeArray = before as unknown[];
 		const afterArray = after as unknown[];
-		const beforeKeys = beforeArray.map(arrayKeyOf);
-		const afterKeys = afterArray.map(arrayKeyOf);
-		const aligned =
-			beforeArray.length > 0 &&
-			afterArray.length > 0 &&
-			beforeKeys.every(Boolean) &&
-			afterKeys.every(Boolean) &&
-			new Set(beforeKeys).size === beforeArray.length &&
-			new Set(afterKeys).size === afterArray.length;
+		const aligned = resolveAlignedArrayKeys(beforeArray, afterArray);
 		if (aligned) {
 			const beforeMap = new Map(
-				beforeKeys.map((key, index) => [key as string, index]),
+				aligned.beforeKeys.map((key, index) => [key, index]),
 			);
 			const afterMap = new Map(
-				afterKeys.map((key, index) => [key as string, index]),
+				aligned.afterKeys.map((key, index) => [key, index]),
 			);
 			for (const [key, index] of beforeMap) {
 				if (atCap(out, state)) return;

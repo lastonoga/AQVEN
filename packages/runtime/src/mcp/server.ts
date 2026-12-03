@@ -16,6 +16,7 @@ import { JournalCliError } from "../journal-read/errors";
 import {
 	readArtifactContent,
 	readAttemptContent,
+	readMatrixContent,
 	readProbeValidation,
 	readRunTrace,
 	readStepContent,
@@ -139,6 +140,18 @@ const runTraceSchema = z
 		runId: boundedText,
 		includeAttempts: z.boolean().default(true),
 		limit: z.number().int().min(1).max(500).default(200),
+		offset: chunkOffset,
+	})
+	.strict();
+
+const matrixContentSchema = z
+	.object({
+		matrixId: boundedText,
+		part: z
+			.enum(["full", "report", "goldenReport", "items", "betweenValues"])
+			.default("full"),
+		byteOffset: chunkOffset,
+		maxBytes: chunkLimit,
 	})
 	.strict();
 
@@ -184,6 +197,7 @@ export function createPlatformMcpServer(
 					hash: boundedText.optional(),
 					since: boundedText.optional(),
 					limit: listLimit,
+					offset: chunkOffset,
 				})
 				.strict(),
 			annotations: READ_ONLY,
@@ -198,6 +212,7 @@ export function createPlatformMcpServer(
 			hash,
 			since,
 			limit,
+			offset,
 		}) =>
 			handleEnvelope(async () => {
 				if (matrixOnly && matrix !== undefined) {
@@ -206,7 +221,10 @@ export function createPlatformMcpServer(
 						"matrixOnly cannot be combined with a matrix id",
 					);
 				}
-				const flags = new Map<string, string>([["--limit", String(limit)]]);
+				const flags = new Map<string, string>([
+					["--limit", String(limit)],
+					...(offset > 0 ? ([["--offset", String(offset)]] as const) : []),
+				]);
 				setFlag(flags, "--probe", probe);
 				setFlag(flags, "--status", statuses?.join(","));
 				setFlag(flags, "--kind", kind);
@@ -237,6 +255,7 @@ export function createPlatformMcpServer(
 					stage: boundedText.optional(),
 					eventTypes: z.array(boundedText).max(20).optional(),
 					limit: detailLimit,
+					offset: chunkOffset,
 				})
 				.strict(),
 			annotations: READ_ONLY,
@@ -249,9 +268,13 @@ export function createPlatformMcpServer(
 			stage,
 			eventTypes,
 			limit,
+			offset,
 		}) =>
 			handleEnvelope(async () => {
-				const flags = new Map<string, string>([["--limit", String(limit)]]);
+				const flags = new Map<string, string>([
+					["--limit", String(limit)],
+					...(offset > 0 ? ([["--offset", String(offset)]] as const) : []),
+				]);
 				for (const selector of selectors) {
 					flags.set(`--${selector}`, "true");
 				}
@@ -325,13 +348,17 @@ export function createPlatformMcpServer(
 				.object({
 					probe: boundedText.optional(),
 					limit: listLimit,
+					offset: chunkOffset,
 				})
 				.strict(),
 			annotations: READ_ONLY,
 		},
-		async ({ probe, limit }) =>
+		async ({ probe, limit, offset }) =>
 			handleEnvelope(async () => {
-				const flags = new Map<string, string>([["--limit", String(limit)]]);
+				const flags = new Map<string, string>([
+					["--limit", String(limit)],
+					...(offset > 0 ? ([["--offset", String(offset)]] as const) : []),
+				]);
 				setFlag(flags, "--probe", probe);
 				return readJournal("matrices", [], flags, options.dbUrl);
 			}),
@@ -347,18 +374,42 @@ export function createPlatformMcpServer(
 					matrixId: boundedText,
 					selectors: matrixSelectors,
 					limit: detailLimit,
+					offset: chunkOffset,
 				})
 				.strict(),
 			annotations: READ_ONLY,
 		},
-		async ({ matrixId, selectors, limit }) =>
+		async ({ matrixId, selectors, limit, offset }) =>
 			handleEnvelope(async () => {
-				const flags = new Map<string, string>([["--limit", String(limit)]]);
+				const flags = new Map<string, string>([
+					["--limit", String(limit)],
+					...(offset > 0 ? ([["--offset", String(offset)]] as const) : []),
+				]);
 				for (const selector of selectors) {
 					flags.set(`--${selector}`, "true");
 				}
 				return readJournal("matrix", [matrixId], flags, options.dbUrl);
 			}),
+	);
+
+	server.registerTool(
+		"aqven_matrix_content",
+		{
+			description:
+				"Read bounded base64 byte ranges of a stored matrix stability report (full JSON or report/goldenReport/items/betweenValues slice) with sha256 descriptor.",
+			inputSchema: matrixContentSchema,
+			annotations: READ_ONLY,
+		},
+		async ({ matrixId, part, byteOffset, maxBytes }) =>
+			handleEnvelope(() =>
+				readMatrixContent({
+					dbUrl: options.dbUrl,
+					matrixId,
+					part,
+					byteOffset,
+					maxBytes,
+				}),
+			),
 	);
 
 	server.registerTool(
@@ -412,13 +463,14 @@ export function createPlatformMcpServer(
 			inputSchema: runTraceSchema,
 			annotations: READ_ONLY,
 		},
-		async ({ runId, includeAttempts, limit }) =>
+		async ({ runId, includeAttempts, limit, offset }) =>
 			handleEnvelope(() =>
 				readRunTrace({
 					dbUrl: options.dbUrl,
 					runId,
 					includeAttempts,
 					limit,
+					offset,
 				}),
 			),
 	);

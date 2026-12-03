@@ -210,9 +210,9 @@ CREATE TABLE IF NOT EXISTS run_events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON run_events(run_id, event_id);
 
--- Вывод рана: авто (метрики/дельта checks против предыдущего done-рана) и
--- человеческий (гипотеза/решение на этапе ресерча). Цепочка выводов по
--- probe id — рабочая память итераций (заменяет статичный INVARIANTS.md).
+-- Run notes: auto (metric/check deltas vs previous done run) and human
+-- (research hypothesis/decision). The note chain per probe id serves as
+-- iterative working memory across experiments.
 CREATE TABLE IF NOT EXISTS run_notes (
   note_id    TEXT PRIMARY KEY,
   run_id     TEXT NOT NULL REFERENCES runs(run_id),

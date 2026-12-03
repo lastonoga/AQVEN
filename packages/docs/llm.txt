@@ -30,21 +30,29 @@ Invariants:
 - @aqven/core — ALS scope (withScope/currentScope), concurrency/retry
   policies, classifyError / PlatformError, contentHash, stableStringify.
 - @aqven/shared — shared wire/DTO contracts (StepRetryTraceEntry, etc.).
-- @aqven/matching — composable FieldMatcher / FieldExtractor algebra,
+- @aqven/matching — composable FieldMatcher / FieldExtractor algebra
+  (including identifierSafeEmbeddingMatcher, aliasField, surfaceFormsOf),
   prepared embeddings (AiSdkEmbeddingAdapter / EmbeddingAdapterLike), and
   mergeItems / buildMergeResult / mergeComponents / pickRepresentatives used
   by andMerge and runtime stability.
 - @aqven/db — LibSQL client + platform schema (.aqven/platform.db).
-- @aqven/journal — Journal (append-only), createJournalHooks (including
-  onFallback → llm_fallback), golden store, compare, iteration notes.
+- @aqven/journal — Journal (append-only) + content-addressed .aqven/blobs
+  media offload, createJournalHooks (including onFallback → llm_fallback),
+  golden store, compare, iteration notes.
 - @aqven/patterns — defineAgent, definePrompt, defineInference,
   defineWorkflow, createWorkflowChain (andAgent, andForEach, andDivergent,
   andMerge, andCriticLoop, andWorkflow, andTap, andMap, andGuardrail),
   promptedEnum, allowedField, withCompleteness, exactCover, exactCoverCheck,
-  applyPartition, validators, dataset helpers.
-- @aqven/runtime — defineProbe, evaluateProbe, pass/fail/skip,
-  exactCoverCheck, defineAqvenConfig, createProbeRuntime, validateProbeDefinition,
-  runProbeSelfTest, stability/lifecycle, CLI, MCP stdio server, UI.
+  mediaPath/mediaUrl/mediaBase64/contentText/withContent/buildInterleavedMediaMessages,
+  validateMergeGraph/resolveMergeGraph/packMergeShards/selectCrossShardGroups/
+  uniqueByKey/pickMostFrequent/parseHhMmToMinute/formatMinuteToHhMm/validateScheduleSlots,
+  applyPartition, validators, dataset helpers (DatasetRef.only).
+- @aqven/runtime — defineProbe, check.* (coverage, setCover, everyItem,
+  cardinality, uniqueBy, foreignKey, functionalDependency, attempts),
+  metric.* (errorRate, scalar, ratio, distribution, funnel, stats/summaryStats),
+  evaluateProbe, pass/fail/skip, exactCoverCheck, defineAqvenConfig,
+  createProbeRuntime, validateProbeDefinition, runProbeSelfTest,
+  stability/lifecycle, CLI, MCP stdio server (incl. aqven_matrix_content), UI.
 
 Provider configuration (e.g. pinOpenRouter) lives at PROJECT level
 (agents/providers.ts or src/probes/_shared/providers.ts), NOT in the library.
@@ -75,7 +83,7 @@ export const categoryEnum = promptedEnum("category", [
 ]);
 
 export const decisionSchema = z.object({
-  itemId: allowedField("itemId").pipe(z.string()),
+  itemId: allowedField("itemId"),
   category: categoryEnum.schema,
   label: nonBlankString,
   tags: z.array(z.string()).min(1),
@@ -177,60 +185,69 @@ Rules:
 
 3.3 Probe (probe.ts) — prepareInput + workflow + typed stability/golden + evaluate
 
-import { arrayMatcher, by, embeddingMatcher, exactMatcher, exactSetMatcher, features, normalizedMatcher, numbersExtractor, stemExtractor } from "@aqven/matching";
+import { arrayMatcher, exactMatcher, identifierSafeEmbeddingMatcher, normalizedMatcher } from "@aqven/matching";
 import { prepareJsonItems } from "@aqven/patterns";
-import { defineProbe, errorRate, exactCoverCheck, fail, pass } from "@aqven/runtime";
-import * as R from "remeda";
+import { defineProbe } from "@aqven/runtime";
 
 export const probe = defineProbe({
   // `id` is optional and defaults to `workflow.id` ("example.classify")
   version: 1,
   description: "Classify items into categories, labels, and tags.",
   workflow: exampleWorkflow,
-  prepareInput: prepareJsonItems<{ items: ExampleItem[] }, ExampleItem>({ select: (dataset) => dataset.items }),
+  prepareInput: prepareJsonItems<{ items: ExampleItem[] }, ExampleItem>({
+    select: (dataset) => dataset.items,
+    keyOf: (item) => item.id, // honors DatasetRef.only subset filtering automatically
+  }),
   stability: {
     items: (result) => result.records.map((r) => ({ category: r.category, label: r.label, tags: r.tags })),
     identity: "label", // autocompleted against keyof TItem & string (must be in fields if string)
     fields: {
       category: exactMatcher(),
-      label: features({
-        stem: by(stemExtractor(), embeddingMatcher({ threshold: 0.85 })),
-        numbers: by(numbersExtractor(), exactSetMatcher()),
-      }),
+      label: identifierSafeEmbeddingMatcher({ threshold: 0.85 }),
       tags: arrayMatcher(normalizedMatcher(), { mode: "bipartite", threshold: 0.5 }),
     },
   },
   golden: {
     set: "example-golden", // or file: "path/to/golden.json"
+    targets: { recall: 0.95, precision: 0.95, f1: 0.95 },
     adapt: (payload: { category?: Category; label?: string; tags?: string[] }, key) => ({
       category: payload.category ?? "primary",
       label: payload.label ?? key,
       tags: payload.tags ?? [],
     }), // return type checked against TItem from stability.items!
   },
-  evaluate: {
+  evaluate: ({ check, metric }) => ({
     checks: [
-      exactCoverCheck<ExampleResult>({
+      check.attempts({ maxFailed: 0, maxRunaway: 0 }),
+      check.setCover({
         name: "item-id-conservation",
-        universe: ({ result }) => result.universe,
-        refs: ({ result }) => result.records.map((r) => r.itemId),
+        mode: "bijection",
+        observed: ({ result }) => result.records.map((r) => r.itemId),
+        expected: ({ result }) => result.universe,
       }),
-      {
+      check.everyItem({
         name: "nonempty-tags",
-        run: ({ result }) => {
-          const bad = result.records.filter((r) => r.tags.length === 0).map((r) => r.itemId);
-          return bad.length === 0 ? pass() : fail({ bad });
-        },
-      },
+        items: ({ result }) => result.records,
+        key: (r) => r.itemId,
+        where: (r) => r.tags.length > 0,
+      }),
     ],
     metrics: [
-      errorRate(),
-      { name: "category-counts", primary: true, run: ({ result }) => R.countBy(result.records, (r) => r.category) },
+      metric.errorRate(),
+      metric.distribution({
+        name: "category-counts",
+        primary: true,
+        items: ({ result }) => result.records,
+        by: (r) => r.category,
+        domain: categoryEnum.values,
+      }),
     ],
-  },
+  }),
 });
 
-No registration needed: the runner discovers probes/*/probe.ts automatically.
+No registration needed: the runner discovers probes/*/probe.ts automatically
+(plus optional `probes/<name>/checks.json` sidecar for hash-safe check/metric
+metadata updates without changing `probe_hash`).
 Legacy `probeInputSchema` and `loadJsonItems` remain deprecated compatibility
 surfaces only.
 
@@ -255,7 +272,20 @@ surfaces only.
   - `messages?: (input: I, renderedPrompt: string) => ModelMessage[]` — build
     multimodal or custom `ModelMessage[]` turns from the fully rendered prompt
     (including schema format, `promptedEnum`s, and `allowedSets`); schema repair
-    rounds append feedback automatically.
+    rounds append feedback automatically. Use
+    `buildInterleavedMediaMessages(renderedPrompt, items, { label?, data | src, mediaType, filename?, epilogue? } | { toParts, epilogue? })`
+    to interleave `ImagePart` (`image/*`) and `FilePart` (PDF/audio/video) items.
+  - Schema-driven multimodal & rich-text annotations (`@aqven/patterns`):
+    `mediaPath(mediaType, { timeRange?, description? })`,
+    `mediaUrl(mediaType, { timeRange?, description? })`,
+    `mediaBase64(mediaType, { description? })` (offloaded to `.aqven/blobs` on
+    journal write when `> 4096` chars),
+    `contentText("markdown" | "code" | "plain", { language?, allowEmpty?, description? })`,
+    and `withContent(schema, { mediaType, source?, language?, timeRange?, fields? })`.
+    `defineInference` automatically runs `sanitizeProviderJsonSchema` to strip
+    UI-only annotations (`contentMediaType`, `contentEncoding`, `x-content`,
+    `format: "uri-reference"`) on strict provider schemas, while Studio renders
+    `<MediaValue>` previews automatically.
   - `validate: ({ output, input, valuesOf, allowed }) => ValidateResult`:
     returns `undefined | true | false | string | ValidateIssue | ValidateIssue[] | { valid|pass|ok, issues? }`.
   - Inline `prompt: { template, vars?, variables? }` auto-fills `vars[k]` for
@@ -358,9 +388,16 @@ and work identically in `mergeItems`, `andMerge`, and `stability.fields`:
     `AiSdkEmbeddingAdapter` normalized via `resolveEmbedder`; identity key via
     `embedderIdentityKey`; empty/whitespace strings handled deterministically
     before provider API calls).
+  - `identifierSafeEmbeddingMatcher({ threshold?, numbersOnly?, nullish? })`
+    (`match.identifierSafeEmbedding`) — composite `identifierStemExtractor` +
+    `embeddingMatcher` with AND-gate `identifiersExtractor` + `exactSetMatcher()`
+    veto so numbered/lettered/Roman-numeral siblings never falsely collide.
+  - `aliasField({ primary, aliases?, matcher?, nullish? })` & `surfaceFormsOf(primary, aliases?)` —
+    deduplicates `[primary, ...aliases]` (NFKC case-insensitive, keeping `primary`
+    first) and matches via `arrayMatcher(matcher ?? identifierSafeEmbeddingMatcher(), { mode: "any" })`.
 - Built-in extractors:
   `identityExtractor()`, `stemExtractor()`, `numbersExtractor()`,
-  `tokensExtractor()`, `identifiersExtractor()`, `identifierStemExtractor()`,
+  `tokensExtractor()`, `identifiersExtractor({ numbersOnly? })`, `identifierStemExtractor({ numbersOnly? })`,
   `normalizeText(s)`.
 - Structural & logical combinators (all propagate `.prepare` single-batch
   deduplication and recursive `bindMatcher(matcher, resources)` / `hasDeferredMatcher(matcher)`):
@@ -376,9 +413,10 @@ and work identically in `mergeItems`, `andMerge`, and `stability.fields`:
     flattens & deduplicates all element `.prepare` values into one batch.
   - `withNullish(policy, matcher)` — non-mutating `NullishPolicy` override.
 - Namespaces: `match` (`exact`, `normalized`, `set`, `exactSet`, `embedding`,
-  `custom`, `by`, `features`, `allOf`, `weighted`, `anyOf`, `object`, `array`,
-  `withNullish`) and `extract` (`identity`, `stem`, `identifierStem`, `tokens`,
-  `numbers`, `custom`) provide concise grouped access to all factories.
+  `identifierSafeEmbedding`, `custom`, `by`, `features`, `allOf`, `weighted`,
+  `anyOf`, `object`, `array`, `withNullish`) and `extract` (`identity`, `stem`,
+  `identifierStem`, `identifiers`, `tokens`, `numbers`, `custom`) provide
+  concise grouped access to all factories.
 - First-class custom escape hatches & engine helpers:
   - `customMatcher({ name, threshold?, nullish?, prepare?, score })`
   - `customExtractor({ name, extract, prepare? })`
@@ -387,8 +425,20 @@ and work identically in `mergeItems`, `andMerge`, and `stability.fields`:
   - `mergeComponents(result)`, `pickRepresentatives(result, pick?)`
   - `MATCHING_ALGORITHM_VERSION`, `matchingImplementationHash` (pinning report freshness).
 
-4.6 `applyPartition` & `exactCover` / `exactCoverCheck`
+4.6 Directed Merge Graphs, Sharding, `applyPartition` & `exactCover` (`@aqven/patterns`)
 
+- `validateMergeGraph(decisions, spec?)` → `ValidateIssue[]`: checks `keep | merge | drop`
+  decision graphs for duplicate IDs, missing/unknown `universe` IDs, self-merges,
+  empty/dropped targets, and transitive cycles (plugs directly into `defineInference({ validate })`).
+- `resolveMergeGraph(decisions, spec?)` → `{ rootById, membersByRootId, keptIds, droppedIds, groups, dropped }`:
+  validates and transitively resolves every `keep` and `merge` chain to its `keep` root.
+- `packMergeShards(mergeResult, items, { idOf, maxShardSize, shardIdPrefix?, padWidth?, sortKey? })` →
+  `MergeShard<TItem>[]` (deterministic First-Fit bin packing of connected components with `exactCover` assertion).
+- `selectCrossShardGroups(mergeResult, { shardOf, idOf?, groupIdPrefix?, padWidth? })` →
+  `CrossShardGroup<TEntry>[]` (clusters spanning >=2 items across >=2 distinct shards).
+- Materialization & 24-hour schedule helpers:
+  `uniqueByKey(lists, keyOf?)`, `pickMostFrequent(candidates)`,
+  `parseHhMmToMinute(value)`, `formatMinuteToHhMm(minute)`, `validateScheduleSlots(slots)`.
 - `exactCover<T>({ refs, universe })` → `.asZodCheck()`, `.assert(data)`,
   `.report(data)`, `.asCheck({ name, data })`.
 - `exactCoverCheck` (exported from `@aqven/patterns` and `@aqven/runtime`):
@@ -400,15 +450,32 @@ and work identically in `mergeItems`, `andMerge`, and `stability.fields`:
 - `applyPartition({ items, idOf, decisions, idsOf, idOfDecision, onMerge, onKeep, onDrop?, onReview? })` —
   deterministic application of `{ merges?, keeps, drops?, reviews? }`.
 
-4.7 Evaluation Helpers (`@aqven/runtime`)
+4.7 Evaluation Checks & Metrics (`@aqven/runtime`)
 
-`evaluateProbe({ checks, metrics, artifacts })` (or plain object `{ checks, metrics, artifacts }`
-passed to `defineProbe({ evaluate })`):
-- Check helpers: `pass(msgOrDetails?)`, `fail(msgOrDetails?, details?)`, `skip(reason?, details?)`;
-  checks may also return a plain `boolean` or `{ passed, details?, message? }`.
-- Built-in checks: `coverage(opts?)`, `resultsCarryInputId(opts?)`, `noFailedAttempts()`,
-  `exactCoverCheck({ name, universe, refs })`.
-- Built-in metrics: `errorRate()`. Set `primary: true` on at least one custom metric.
+Pass typed `evaluate: ({ check, metric }) => ({ checks, metrics, artifacts? })`
+(where `TResult` and `TInput` are inferred from `workflow`, receiving
+`CheckContext<TResult, TInput>` `{ result, input, items, runId, journal }`) or a
+plain `{ checks, metrics, artifacts? }` object to `defineProbe`. Optional
+`probes/<name>/checks.json` sidecar updates `desc`, `rule`, `threshold`, and
+`primary` without changing `probe_hash`.
+
+- Built-in relational `check.*` invariants (also exported standalone; accept `{ name, desc?, rule?, threshold? }`):
+  - `check.coverage()` or `check.coverage({ expect, cover? })` (batch item `status === "ok"` or keyed coverage; fails on 0 items).
+  - `check.setCover({ name, mode: "bijection" | "setEqual" | "superset" | "subset" | "disjoint", observed, expected, onEmptyExpected? })` (plus `exactCoverCheck`).
+  - `check.everyItem({ name, items, key, where, onEmpty? })` (`where` returns `boolean | { ok | passed, reason?, details? }`).
+  - `check.cardinality({ name, items, of?, key?, min?, max?, onEmpty? })` (collection or per-item child count bounds).
+  - `check.uniqueBy({ name, items, key? | keys?, itemId?, nullish? })` (scalar/composite `UNIQUE` or fan-out `keys` disjointness).
+  - `check.foreignKey({ name, from, fromId?, ref? | refs?, to, toKey, consistent?, nullish? })` (referential integrity + optional equi-join predicate).
+  - `check.functionalDependency({ name, items, determinant, dependent, itemId?, nullish? })` (Codd `X -> Y` consistency).
+  - `check.attempts({ name?, maxFailed?, maxRunaway?, maxRetries? })` (also `attemptInvariant` and `noFailedAttempts()`).
+  - Custom check escape hatch: `{ name, run: (ctx) => pass(...) | fail(msgOrDetails?, details?) | skip(reason?, details?) }` (plus `resultsCarryInputId`).
+- Built-in `metric.*` factories (accept `{ name, primary?, headlineKey?, polarity?: "higher" | "lower" | "neutral", unit?: "count" | "ratio" | "ms" | "s" | "usd" | "tokens" | "bytes" | string, target?: number | { min?, max? } }`):
+  - `metric.errorRate()` — `{ value, total, failed }` (`kind: "ratio"`, `polarity: "lower"`, `target: { max: 0 }`).
+  - `metric.scalar({ name, value } | { name, items, of?, reduce: "count" | "sum" | "mean" | "min" | "max" })`.
+  - `metric.ratio({ name, numerator, denominator } | { name, over, where })` — `{ value, numerator, denominator }`.
+  - `metric.distribution({ name, items, by, domain? })` — `{ total, counts }` (`domain: myEnum.values` preserves `0`-count categories).
+  - `metric.funnel({ name, stages: [{ stage, value }] })` — `{ stages }`.
+  - `metric.stats({ name, values, bins? })` (`summaryStats`) — `{ count, sum, mean, min, p50, p95, max, bins? }`.
 
 4.8 Step I/O > 256KB & Error Registry
 
@@ -472,7 +539,15 @@ export default defineAqvenConfig({
     OR `{ matcher, extractor?, select? }`.
   - `identity`: field key (`keyof TItem & string`, must be in `fields` if string) or
     `(fields: TItem) => string`; default joins all bare field values.
-  - `partition`: `{ of, clusterBy }` (ARI + pairwise F1, crisp collapse of multi-item clusters).
+  - `partition`: `{ of?, discriminatorField?, clusterBy }` (ARI + pairwise F1;
+    omit `of` when all items share one homogeneous entity kind; non-discriminator
+    fields outside `partition.of` are marked `notApplicable: true`).
+  - Stability & Golden report diagnostics: strict 1-entity-1-state accounting
+    (`stableCount + flakyCount + neverCount == itemsTotal`), `intraRunSplits`
+    (within-run duplicate entity splits vs. between-run flakiness), Golden
+    `Recall`, `Precision`, `F1`, `runOnlyLinked` (near-misses with `failedFields`)
+    vs. `unlinkedRunOnly` (unlinked extras), and automatic `confusionMatrices`
+    for categorical non-identity `exact` fields (`2..20` labels).
   - Embedder precedence: `probe.stability.embedder ?? aqvenConfig.resources?.embedder`.
 - Fingerprint v2 pins `matchingImplementationHash` from `@aqven/matching`.
 
@@ -553,14 +628,15 @@ Debugging trace flags:
 5.1 MCP stdio server (`npm run aqven -- mcp [--enable-finalize]`)
 
 Read-only tools (all return `{ schemaVersion: 1, data, page }`; summary cap 128KiB; ranged reads max 32KiB/chunk):
-- `aqven_runs_list`: filter runs by probe/matrix/matrixOnly/statuses/kind/dataset/hash/since/limit.
-- `aqven_run_get`: run summary + selectors (`steps`, `attempts`, `checks`, `metrics`, `notes`, `artifacts`, `events`).
-- `aqven_run_trace`: `{ runId, includeAttempts?, limit? }` — hierarchical execution trace (step tree, `providerObserved`, `error.code`, `retryTrace`, `llm_fallback`).
+- `aqven_runs_list`: filter/paginate runs by probe/matrix/matrixOnly/statuses/kind/dataset/hash/since/limit/offset.
+- `aqven_run_get`: run summary + selectors (`steps`, `attempts`, `checks`, `metrics`, `notes`, `artifacts`, `events`) + `limit`/`offset`.
+- `aqven_run_trace`: `{ runId, includeAttempts?, limit?, offset? }` — hierarchical execution trace (step tree, `providerObserved`, `error.code`, `retryTrace`, `llm_fallback`).
 - `aqven_step_get`: `{ step, runId?, includeAttempts?, previewBytes? }` — inspect step by `stepRowId` or `<runId>:<stepId>[#<N>]` with hierarchy, attempts, and previews.
 - `aqven_step_content`: `{ step, runId?, part: "input" | "output" | "attempts", offset?, limit? }` — bounded base64 byte range of full step I/O or linked attempt payloads.
 - `aqven_attempt_get` / `aqven_attempt_content`: attempt metadata & bounded base64 byte ranges (`input|prompt|messages|raw|parsed|errorDetails|usage`).
-- `aqven_artifact_get`: artifact descriptor or bounded base64 byte range.
-- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & stored stability reports.
+- `aqven_artifact_get`: artifact descriptor or bounded base64 byte range (`offset`, `limit`).
+- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & paginated stored stability reports (`limit`, `offset`).
+- `aqven_matrix_content`: `{ matrixId, part?: "full" | "report" | "goldenReport" | "items" | "betweenValues", byteOffset?, maxBytes? }` — bounded base64 byte-range reads of stored matrix stability reports.
 - `aqven_probe_validate`: `{ probeId, checkGoldenSet? }` — runs `validateProbeDefinition` with loaded `AqvenConfig`.
 Write tool (only when `--enable-finalize` is passed; uses form elicitation):
 - `aqven_run_finalize_orphaned`: `{ runId, orphaned: true, reason, apply? }` (dry-run by default).

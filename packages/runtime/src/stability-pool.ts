@@ -2,9 +2,7 @@
  * AdaptiveRepPool — bounded parallel-reps pool for `aqven stabilize
  * --parallel-reps K` (owner @101, data-reconciliation §9.4).
  *
- * Mechanics follow the VERIFIED adaptive-concurrency policy
- * (.memory/pitfalls/batching--adaptive-concurrency.md; reference
- * implementation src/zone-mentions/batched/scheduler.ts, commit 0c81615):
+ * Mechanics follow the VERIFIED adaptive-concurrency policy:
  * - waves of `limit` reps; on 429/rate-limit halve (floor/min 1) and reset
  *   the success credit to zero;
  * - growth +1 per increaseEvery full successes — EVERY complete success

@@ -1416,6 +1416,27 @@ export function arrayMatcher<Element = unknown, Prepared = unknown>(
 	);
 }
 
+function unwrapDescriptorThreshold(
+	descriptor: FactoryDescriptor | undefined,
+): number | undefined {
+	let current = descriptor;
+	while (current) {
+		if (typeof current.options.threshold === "number") {
+			return current.options.threshold;
+		}
+		if (
+			(current.factory === "by" || current.factory === "withNullish") &&
+			Array.isArray(current.children) &&
+			current.children.length === 1
+		) {
+			current = current.children[0];
+			continue;
+		}
+		break;
+	}
+	return undefined;
+}
+
 /** Override the nullish policy of any `FieldMatcher` without mutating it. */
 export function withNullish<Extracted, Prepared = unknown>(
 	policy: NullishPolicy,
@@ -1424,9 +1445,7 @@ export function withNullish<Extracted, Prepared = unknown>(
 	const resolvedPolicy = assertNullishPolicy(policy);
 	assertBrandedMatcher(matcher, "withNullish matcher");
 	const childDescriptor = descriptorOf(matcher);
-	const descriptorThreshold = childDescriptor?.options.threshold;
-	const fallbackThreshold =
-		typeof descriptorThreshold === "number" ? descriptorThreshold : 1;
+	const fallbackThreshold = unwrapDescriptorThreshold(childDescriptor) ?? 1;
 
 	const compareDetailed = (
 		left: Extracted,
@@ -1463,7 +1482,7 @@ export function withNullish<Extracted, Prepared = unknown>(
 		built,
 		createFactoryDescriptor(
 			"withNullish",
-			{ nullish: resolvedPolicy },
+			{ nullish: resolvedPolicy, threshold: fallbackThreshold },
 			undefined,
 			childDescriptor ? { children: [childDescriptor] } : undefined,
 		),

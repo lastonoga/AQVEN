@@ -2,12 +2,12 @@ import { Drawer, KeyValue, Tip, ToneAlert } from "@/components/core";
 import { Button } from "@/components/ui/button";
 import { ScreenError } from "@/features/shared/screen";
 import {
-	datasetCardForLabel,
 	useApiMode,
 	useDatasets,
-	useLaunch,
+	useLaunchMatrix,
 	useMatrixConfig,
-} from "@/mocks";
+} from "@/lib/api";
+import { datasetCardOf } from "@/lib/format";
 import type { MatrixConfigOptions } from "@aqven/shared";
 import { ArrowRight, Rocket } from "lucide-react";
 /**
@@ -42,7 +42,7 @@ export function MatrixConfigDrawer({
 	onOpenChange: (open: boolean) => void;
 }) {
 	const config = useMatrixConfig(probeId);
-	const datasets = useDatasets({ perPage: 50 });
+	const datasets = useDatasets({ perPage: 500 });
 	const mode = useApiMode();
 	const opts = config.data;
 
@@ -91,7 +91,7 @@ export function MatrixConfigDrawer({
 		pending: launchPending,
 		error: launchError,
 		launchMatrix,
-	} = useLaunch();
+	} = useLaunchMatrix();
 	/* Gap #14 LIVE: Launch POSTs MatrixConfigOptions; the server validates
 	   (repeats 2..100) and gates smoke + owner acceptance (403 + reason) BEFORE
 	   any spawn. Mock mode never launches (project rule). */
@@ -191,18 +191,37 @@ export function MatrixConfigDrawer({
 						</span>
 					</p>
 					<div className="space-y-[var(--sp-4)]">
-						<CfgRow label="Dataset" required hint="required (CLI --dataset)">
+						<CfgRow
+							label="Dataset"
+							required
+							hint={
+								datasets.data &&
+								datasets.data.total > datasets.data.items.length
+									? `required (CLI --dataset) · showing ${datasets.data.items.length} of ${datasets.data.total} datasets`
+									: "required (CLI --dataset)"
+							}
+						>
 							<CfgSelect
 								ariaLabel="Dataset"
 								value={datasetRef}
 								onChange={setDatasetRef}
-								options={(datasets.data?.items ?? []).map((d) => {
-									const c = datasetCardForLabel(d.label);
-									return {
-										value: d.ref,
-										label: c.source ? `${c.name} (${c.source})` : c.name,
-									};
-								})}
+								options={(() => {
+									const items = datasets.data?.items ?? [];
+									const mapped = items.map((d) => {
+										const c = datasetCardOf(d);
+										return {
+											value: d.ref,
+											label: c.source ? `${c.name} (${c.source})` : c.name,
+										};
+									});
+									if (
+										datasetRef &&
+										!mapped.some((o) => o.value === datasetRef)
+									) {
+										mapped.unshift({ value: datasetRef, label: datasetRef });
+									}
+									return mapped;
+								})()}
 							/>
 						</CfgRow>
 						<CfgRow

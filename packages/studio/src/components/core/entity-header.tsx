@@ -264,11 +264,13 @@ export function EntityHeader({
 										{dataset.name}
 									</span>
 								)}
-								{dataset.source && (
-									<span className="block text-[11px] text-secondary-foreground">
-										{dataset.source}
-									</span>
-								)}
+								{dataset.source &&
+									dataset.source !== dataset.name &&
+									!dataset.name.endsWith(` · ${dataset.source}`) && (
+										<span className="block text-[11px] text-secondary-foreground">
+											{dataset.source}
+										</span>
+									)}
 							</div>
 						))}
 				</div>
@@ -295,7 +297,7 @@ export function EntityHeader({
 								}
 							: undefined
 					}
-					suppressStaleReasons={!!(stateBlockAfterFreshness && stateBlock)}
+					suppressStaleReasons={false}
 				/>
 			)}
 			{!freshness && golden && (

@@ -73,6 +73,55 @@ export const PARTITION_ERROR_CODES = list(
 );
 export type PartitionErrorCode = (typeof PARTITION_ERROR_CODES)[number];
 
+export const SET_RELATIONS = list(
+	"bijection",
+	"setEqual",
+	"superset",
+	"subset",
+	"disjoint",
+);
+export type SetRelationMode = (typeof SET_RELATIONS)[number];
+
+export const METRIC_KINDS = list(
+	"scalar",
+	"ratio",
+	"distribution",
+	"funnel",
+	"stats",
+);
+export type MetricKind = (typeof METRIC_KINDS)[number];
+
+export const METRIC_POLARITIES = list("higher", "lower", "neutral");
+export type MetricPolarity = (typeof METRIC_POLARITIES)[number];
+
+export const METRIC_UNITS = list(
+	"count",
+	"ratio",
+	"ms",
+	"s",
+	"usd",
+	"tokens",
+	"bytes",
+);
+export type MetricUnit = (typeof METRIC_UNITS)[number];
+
+export const CONTENT_KINDS = list(
+	"image",
+	"video",
+	"audio",
+	"pdf",
+	"markdown",
+	"code",
+	"text",
+);
+export type ContentKind = (typeof CONTENT_KINDS)[number];
+
+export const ISSUE_KINDS = list("blind", "flaky");
+export type IssueKind = (typeof ISSUE_KINDS)[number];
+
+export const ITEM_STABILITY_STATES = list("stable", "flaky", "never");
+export type ItemStabilityState = (typeof ITEM_STABILITY_STATES)[number];
+
 /** Type guard helper for rendering paths that must not drop unknowns. */
 export const isOneOf = <T extends readonly string[]>(
 	values: T,

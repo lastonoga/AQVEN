@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/runtime",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "AQVEN probe runner, stability engine, CLI, MCP server, and bundled local Studio UI.",
@@ -26,12 +26,12 @@
 		"build": "tsdown src/index.ts src/cli.ts src/recompute-worker.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},
 	"dependencies": {
-		"@aqven/core": "^0.1.0",
-		"@aqven/db": "^0.1.0",
-		"@aqven/journal": "^0.1.0",
-		"@aqven/matching": "^0.1.0",
-		"@aqven/patterns": "^0.1.0",
-		"@aqven/shared": "^0.1.0",
+		"@aqven/core": "^0.1.1",
+		"@aqven/db": "^0.1.1",
+		"@aqven/journal": "^0.1.1",
+		"@aqven/matching": "^0.1.1",
+		"@aqven/patterns": "^0.1.1",
+		"@aqven/shared": "^0.1.1",
 		"@libsql/client": "^0.15.15",
 		"@modelcontextprotocol/server": "2.4.0",
 		"@openrouter/ai-sdk-provider": "^2.9.1",

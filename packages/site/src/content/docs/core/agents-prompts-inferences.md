@@ -104,27 +104,36 @@ export const auditClausesReasoning = auditClauses.with({ agent: reasoningAgent }
 
 `validate()` accepts flexible return shapes: `undefined`, `boolean`, `string`, `ValidateIssue`, `ValidateIssue[]`, or `{ valid | pass | ok, issues? }`.
 
-### Variation C: Multimodal & custom `ModelMessage[]` turns
+### Variation C: Multimodal & interleaved media turns (`buildInterleavedMediaMessages`)
 
-Use `messages: (input, renderedPrompt) => ModelMessage[]` to attach images, audio, PDFs, or multi-turn examples while keeping schema format, `promptedEnum`, `allowedSets`, and automatic schema repair intact:
+Use `messages: (input, renderedPrompt) => ModelMessage[]` with `buildInterleavedMediaMessages(renderedPrompt, items, options)` from `@aqven/patterns` to interleave per-item labels with typed `ImagePart` (`image/*`) or `FilePart` (PDF, audio, video) payloads—while keeping input schema format, `promptedEnum` glossaries, dynamic `allowedSets`, and automatic schema repair intact:
 
 ```ts
-export const inspectReceipt = defineInference({
+import { buildInterleavedMediaMessages, defineInference } from "@aqven/patterns";
+
+export const inspectAssets = defineInference({
   agent: visionAgent,
-  input: receiptInputSchema,
-  prompt: { template: "Verify line items for vendor {{vendorName}}." },
-  output: receiptOutputSchema,
-  messages: (input, renderedPrompt) => [
-    {
-      role: "user",
-      content: [
-        { type: "text", text: renderedPrompt },
-        { type: "image", image: input.imageBase64 },
-      ],
-    },
-  ],
+  input: assetBatchInputSchema,
+  prompt: { template: "Classify every visual asset against catalog {{catalogName}}." },
+  allowedSets: {
+    assetId: (input) => input.assets.map((a) => a.id),
+    categoryId: (input) => input.categories.map((c) => c.id),
+  },
+  output: assetBatchOutputSchema,
+  messages: (input, renderedPrompt) =>
+    buildInterleavedMediaMessages(renderedPrompt, input.assets, {
+      label: (asset, idx) => `Asset #${idx + 1} (assetId="${asset.id}"):`,
+      data: (asset) => asset.bytesOrUrl, // string | Uint8Array | ArrayBuffer | URL (or `src`)
+      mediaType: (asset) => asset.mimeType, // "image/*" -> ImagePart; PDF/audio/video -> FilePart
+      filename: (asset) => asset.filename,
+      epilogue: "Return one decision per assetId.",
+    }),
 });
 ```
+
+- **Custom multi-part items:** Pass `toParts: (item, index) => InterleavedMediaPart[]` when a single item combines multiple images, PDFs, or text snippets.
+- **Content-addressed `.aqven/blobs` offload & Studio `<MediaValue>`:** Large base64/binary payloads in journaled `modelMessages`, step I/O, and run results are offloaded automatically to `.aqven/blobs` (`{ __media: { sha256, mediaType, sizeBytes, href } }`) and rendered in Studio's `LlmMessageTrace` via `<MediaValue>` (images, HTTP Range-streamed audio/video, PDFs) instead of raw base64 walls.
+- **Outbound schema sanitization:** `defineInference` runs `sanitizeProviderJsonSchema` automatically so `mediaPath` / `mediaUrl` / `mediaBase64` / `contentText` / `withContent` annotations never break strict provider JSON Schema grammars.
 
 ## Under the hood
 

@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/shared",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Shared API contracts and DTO types between AQVEN Runtime and AQVEN Studio.",
@@ -23,7 +23,7 @@
 		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},
 	"dependencies": {
-		"@aqven/db": "^0.1.0"
+		"@aqven/db": "^0.1.1"
 	},
 	"engines": {
 		"node": ">=20.19.0"

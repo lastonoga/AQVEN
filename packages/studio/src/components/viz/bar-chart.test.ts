@@ -51,3 +51,35 @@ test("all-negative series starts at zero and extends downward without hiding val
 	assert.ok(html.includes("Run 1: -2"));
 	assert.ok(html.includes("Run 2: -1"));
 });
+
+test("dense series (>6 bars) formats compact durations, prevents uniform/outlier label collisions, and preserves exact Rep tooltips", () => {
+	const uniformCostHtml = renderToStaticMarkup(
+		React.createElement(BarChart, {
+			values: Array.from({ length: 10 }, () => 0.0028),
+			fmtKind: "usd3",
+			labels: Array.from({ length: 10 }, (_, i) => String(i + 1)),
+		}),
+	);
+	const valueLabels = [
+		...uniformCostHtml.matchAll(
+			/<text[^>]*class="fill-foreground[^"]*"[^>]*>([^<]+)<\/text>/g,
+		),
+	].map((m) => m[1]);
+	assert.deepEqual(
+		valueLabels,
+		["$0.003", "$0.003"],
+		"uniform 10-bar series shows only first & last labels, never 10 overlapping labels",
+	);
+	assert.ok(uniformCostHtml.includes("Rep 5: $0.0028"));
+
+	const durationHtml = renderToStaticMarkup(
+		React.createElement(BarChart, {
+			values: [162.089, 2, 155.317, 150.246, 153.91, 2, 2, 2, 2, 7.804],
+			fmtKind: "s",
+			labels: Array.from({ length: 10 }, (_, i) => String(i + 1)),
+		}),
+	);
+	assert.ok(durationHtml.includes(">162s<"), "durations >=10s round compactly");
+	assert.ok(durationHtml.includes("Rep 3: 155.32s (outlier &gt;1.5×avg)"));
+	assert.ok(durationHtml.includes("Rep 10: 7.8s"));
+});

@@ -6,62 +6,34 @@ import {
 	type HeatCell,
 	KeyValue,
 	LegendRow,
+	MediaValue,
 	SearchInput,
+	Section,
 	Segmented,
 	StateBlock,
+	StatusBadge,
+	TONE_BADGE_SOFT,
 	Tip,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { QUEUED_LEGEND_ITEM, QUEUED_META } from "@/components/viz";
-import { RunOnlyTable } from "@/features/shared/golden-tables";
+import {
+	RunOnlyTable,
+	formatGoldenFieldValue,
+} from "@/features/shared/golden-tables";
 import { EntityDrawer } from "@/features/shared/item-drawer";
 import { fmtPct, fmtScore } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import type { StabilityReport } from "@aqven/shared";
+import type { ContentDescriptor, StabilityReport } from "@aqven/shared";
 /**
- * Matrix Fields tab (§1.5, R11/R12/R16/R35/R44): By item / Raw values
- * (whole-cell heat). R44: FIELD selector (All + every probe field, data-first
- * from matchingRules.gates, 1…N).
- *
- * R78 (owner @267/@260): Fields = ONLY field comparison between runs over
- * the zone compare universe. The selector picks WHICH field the per-rep
- * cells show — ONE row set for every field, never a row filter by kind.
- * Group-kind reference rows are excluded upstream (mapper fieldsData);
- * grouping/co-membership lives in the Partition tab only.
- *
- * R79 (owner @304): the Between-runs first column is a plain «Entity» —
- * no golden-set framing even when a golden set is bound; «Golden value» +
- * provenance stays in Vs golden only. By item is «Entity» as well.
- *
- * R80 (owner @310/@318/@321): Between runs and Vs golden are TWO DIFFERENT
- * things. Between runs per-field Raw values = the VALUE-CLUSTER universe
- * (fieldsData.betweenValues, derive-persisted): rows = ALL values of the
- * selected field from ALL reps incl run-only, embedding-aligned (exact for
- * exact fields); first column = canonical majority value (NEVER Entity or
- * Reference, even with a golden bound); rep cells = surface form or absent;
- * presence «k/N» under the value; heat = presence fraction. field=group →
- * rows are group VALUES (Лечение/Питание…), not zones. Between runs «All» =
- * entity-aligned matcher clusters with multi-field cells (owner @318 —
- * objects to compare), reusing the byItem rows/columns. Vs golden stays
- * golden-keyed AND always shows the model's output: a failed gate displays
- * the nearest candidate surface + warning score vs gate (owner @318), and
- * All fields shows per-field values + pass/fail badges even on fail.
- *
- * R67 (owner @52): columns span the FULL planned grid Rep 1…repeatsPlanned
- * (fallback runs.length); reps without a run show grey «queued» cells.
- * R68 (owner @52): Show all is INLINE expand (RunOnlyTable pattern), no drawer.
- * R69 (owner @52): Raw values has a comparison MODE — «Between runs» (values
- * across reps, heat = agreement with the reference) and «Vs golden» (first
- * column = the GOLDEN value with visible provenance; rep cells heat by the
- * persisted cells.golden[field].passed/score vs the gate). Old reports without
- * cells.golden → honest no-data marker + recompute hint. No golden binding →
- * Between runs only + note. No invented numbers: persisted data only.
- *
- * Per-field values are derived from the persisted DTO (field-rows.ts):
- * name → fieldsData cells; group → partitionReport.memberships clusters
- * (null = absent); kind/other → membership object fields.
+ * Matrix Fields tab (§1.5, R11/R12/R16/R35/R44/R78/R80):
+ * - Data-first field selector (All + 1…N declared gates, zero hardcoded names).
+ * - Reads per-cell `fields` / `candidate.fields` and `gi.fields[f]` directly,
+ *   falling back to `partition.clusterBy` + `memberships` only on legacy
+ *   snapshots without per-cell field maps.
+ * - Renders `<MediaValue>` when `gate.content` / `itemContent` / `fieldContent`
+ *   is declared, and surfaces `Intra-run duplicate splits` when present.
  */
 import {
 	type ReactNode,
@@ -92,7 +64,6 @@ const PREVIEW_N = 8;
 
 type RawCell = RawRow["cells"][number];
 
-/** Grey disabled placeholder for a planned repeat with no run yet (R67). */
 function QueuedCell({ rep }: { rep: number }) {
 	return (
 		<Tip content={`Rep ${rep}: queued — not run yet`}>
@@ -128,6 +99,110 @@ export function updateFieldsSearchParams(
 	return next;
 }
 
+function IntraRunSplitsSection({
+	splits,
+	runs,
+}: {
+	splits: NonNullable<StabilityReport["intraRunSplits"]>;
+	runs: StabilityReport["runs"];
+}) {
+	const [expanded, setExpanded] = useState(false);
+	if (splits.length === 0) return null;
+	const repByRunId = new Map(runs.map((r) => [r.runId, r.rep]));
+	type SplitRow = (typeof splits)[number];
+	const shown = expanded ? splits : splits.slice(0, PREVIEW_N);
+	const columns: Column<SplitRow>[] = [
+		{
+			key: "entity",
+			label: "Entity",
+			render: (s) => (
+				<div>
+					<span className="text-xs font-medium text-accent">{s.text}</span>
+					{s.entityId !== s.text && (
+						<div className="font-mono text-[10px] text-muted-foreground">
+							{s.entityId}
+						</div>
+					)}
+				</div>
+			),
+		},
+		{
+			key: "runs",
+			label: "Runs with duplicates",
+			num: true,
+			render: (s) => (
+				<Badge
+					variant="outline"
+					className={cn(
+						"h-5 px-2 font-mono text-[11px] tabular-nums",
+						TONE_BADGE_SOFT.warning,
+					)}
+				>
+					{s.runsWithDuplicates}/{s.totalRuns}
+				</Badge>
+			),
+		},
+		{
+			key: "examples",
+			label: "Duplicate surface forms within a single run",
+			render: (s) => (
+				<div className="space-y-0.5 text-xs">
+					{s.examples.map((ex) => {
+						const rep = repByRunId.get(ex.runId);
+						return (
+							<div
+								key={ex.runId}
+								className="flex flex-wrap items-center gap-1.5"
+							>
+								<span className="font-mono text-[10px] text-muted-foreground">
+									{rep != null ? `Rep ${rep}` : ex.runId.slice(0, 8)}:
+								</span>
+								<span>{ex.values.join(" · ")}</span>
+							</div>
+						);
+					})}
+				</div>
+			),
+		},
+	];
+
+	return (
+		<Section
+			title={
+				<>
+					Intra-run duplicate splits{" "}
+					<Badge
+						variant="outline"
+						className="ml-1 h-5 px-2 text-[11px] tabular-nums"
+					>
+						{splits.length}
+					</Badge>
+				</>
+			}
+			subtitle="Aligned entities where a single run produced ≥2 items mapped to the same cluster"
+			actions={
+				splits.length > PREVIEW_N ? (
+					<Button
+						size="xs"
+						variant="outline"
+						onClick={() => setExpanded((e) => !e)}
+					>
+						{expanded ? "Collapse" : `Show all (${splits.length})`}
+					</Button>
+				) : undefined
+			}
+		>
+			<DataTable
+				columns={columns}
+				rows={shown}
+				rowKey={(s, idx) => `${s.entityId}#${idx}`}
+				size="sm"
+				total={splits.length}
+			/>
+		</Section>
+	);
+}
+
 export function FieldsTab({ report }: { report: StabilityReport }) {
 	const [searchParams, setSearchParams] = useSearchParams();
 	const queryView = searchParams.get("view");
@@ -144,7 +219,7 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 	const [mode, setMode] = useState<"between" | "golden">(
 		queryMode === "golden" ? "golden" : "between",
 	);
-	// R85 Issues deep links update the URL without remounting the tab.
+
 	useEffect(() => {
 		if (queryView === "raw" || queryView === "byItem") setView(queryView);
 		if (queryField) setField(queryField);
@@ -210,19 +285,24 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 
 	const fd = report.fieldsData;
 	const partition = report.partitionReport;
-	/* Superseded runs (owner @245) stay in the Runs rows but never in the
-	   Fields grid: clusters/cells align to the ACTIVE rep universe. */
+	const partitionSpec = report.matchingRules.partition;
+	const gates = report.matchingRules.gates;
 	const activeRuns = useMemo(
 		() => report.runs.filter((r) => r.supersededBy === undefined),
 		[report.runs],
 	);
-	const nameGate =
-		report.matchingRules.gates.find((g) => g.field === "name") ??
-		report.matchingRules.gates[0];
-	const threshold = nameGate?.threshold ?? 1;
+	const threshold =
+		gates.find((g) => g.type === "embedding" || g.type === "features")
+			?.threshold ??
+		gates[0]?.threshold ??
+		1;
+	const identityGateField = useMemo(
+		() =>
+			gates.find((g) => g.field === report.matchingRules.identity)?.field ??
+			gates[0]?.field,
+		[gates, report.matchingRules.identity],
+	);
 
-	/* R67: full planned grid; cells are looked up BY REP (never by array
-	   index — persisted cells may skip reps without a result). */
 	const planned = report.repeatsPlanned ?? activeRuns.length;
 	const reps = useMemo(() => {
 		const maxRep = activeRuns.reduce((a, r) => Math.max(a, r.rep), 0);
@@ -234,16 +314,20 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 	);
 	const hasQueued = reps.some((rep) => !executedReps.has(rep));
 
-	/* R44: fields come from the probe definition (gates), 1…N — not literals. */
-	const fieldNames = useMemo(
-		() => report.matchingRules.gates.map((g) => g.field),
-		[report.matchingRules.gates],
-	);
+	const fieldNames = useMemo(() => gates.map((g) => g.field), [gates]);
 	const gateOf = useCallback(
-		(f: string) =>
-			report.matchingRules.gates.find((g) => g.field === f)?.threshold ?? 1,
-		[report.matchingRules.gates],
+		(f: string) => gates.find((g) => g.field === f)?.threshold ?? 1,
+		[gates],
 	);
+	const contentForField = useCallback(
+		(f: string): ContentDescriptor | undefined =>
+			gates.find((g) => g.field === f)?.content ??
+			report.matchingRules.itemContent?.[f] ??
+			report.golden.fieldContent?.[f],
+		[gates, report.matchingRules.itemContent, report.golden.fieldContent],
+	);
+	const baseRef = report.golden.target;
+
 	const memberships = partition?.memberships ?? [];
 	const doneRunIds = partition?.heatmap.runIds;
 	const doneIndexByRunId = useMemo(
@@ -254,15 +338,7 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 		() => new Map(memberships.map((m) => [m.entityId, m])),
 		[memberships],
 	);
-	const membershipByName = useMemo(
-		() =>
-			new Map(
-				memberships.map((m) => [String(m.fields?.name ?? m.entityId), m]),
-			),
-		[memberships],
-	);
 
-	/* R69: golden provenance + persisted per-cell golden gate results. */
 	const goldenBound = report.golden.bound;
 	const goldenItems = report.golden.items ?? [];
 	const goldenLabel = report.golden.target
@@ -276,23 +352,43 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 			),
 		[fd.rawValues],
 	);
+	const hasByItemCellFields = useMemo(
+		() => fd.byItem.some((r) => r.cells.some((c) => c.fields !== undefined)),
+		[fd.byItem],
+	);
+	const hasRawCandidateFields = useMemo(
+		() =>
+			fd.rawValues.some((r) =>
+				r.cells.some((c) => c.candidate?.fields !== undefined),
+			),
+		[fd.rawValues],
+	);
 	const goldenCellMap = useMemo(() => {
 		const m = new Map<string, Map<number, RawCell>>();
 		for (const r of fd.rawValues)
 			m.set(r.goldenId, new Map(r.cells.map((c) => [c.rep, c])));
 		return m;
 	}, [fd.rawValues]);
-	/* R80 (owner @310): Between runs per-field Raw values = the derive-persisted
-	   VALUE-CLUSTER universe — never the golden-keyed rawValues (those feed
-	   Vs golden only). undefined = old payload → honest recompute hint. */
+	const byItemCellMap = useMemo(() => {
+		const m = new Map<
+			string,
+			Map<
+				number,
+				StabilityReport["fieldsData"]["byItem"][number]["cells"][number]
+			>
+		>();
+		for (const r of fd.byItem) {
+			m.set(r.entityId, new Map(r.cells.map((c) => [c.rep, c])));
+		}
+		return m;
+	}, [fd.byItem]);
+
 	const betweenValues = readBetweenValues(fd);
 	const betweenRows = useMemo(
 		() => buildBetweenRows({ betweenValues, field, search }),
 		[betweenValues, field, search],
 	);
 
-	/* ---------- By item / Raw values: ONE row set for every field (R78).
-	   The selector changes only the per-rep cell values (field-rows.ts). */
 	const byItemRows = useMemo<FieldRow[]>(
 		() =>
 			buildByItemRows({
@@ -304,6 +400,8 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				fieldNames,
 				search,
 				entityId: pinnedEntity,
+				partition: partitionSpec,
+				identityField: identityGateField,
 			}),
 		[
 			fd.byItem,
@@ -314,6 +412,8 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 			fieldNames,
 			search,
 			pinnedEntity,
+			partitionSpec,
+			identityGateField,
 		],
 	);
 
@@ -325,8 +425,11 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				runs: activeRuns,
 				doneRunIds,
 				field,
+				fieldNames,
 				search,
 				entityId: pinnedEntity,
+				partition: partitionSpec,
+				identityField: identityGateField,
 			}),
 		[
 			fd.rawValues,
@@ -334,8 +437,11 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 			activeRuns,
 			doneRunIds,
 			field,
+			fieldNames,
 			search,
 			pinnedEntity,
+			partitionSpec,
+			identityGateField,
 		],
 	);
 
@@ -349,48 +455,83 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 		);
 	}
 
-	/* Per-field rep value for the «all fields» golden view (memberships). */
+	const renderFieldValue = (f: string, val: unknown): ReactNode => {
+		if (val == null || val === "") return null;
+		const desc = contentForField(f);
+		if (desc) {
+			return (
+				<MediaValue
+					value={val}
+					descriptor={desc}
+					variant="cell"
+					baseRef={baseRef}
+				/>
+			);
+		}
+		return formatGoldenFieldValue(val);
+	};
+
+	/* Per-field rep value for Vs-golden `all` view: reads persisted cell/candidate
+	   fields first, falling back to partition memberships only on legacy snapshots. */
 	const valueForField = (r: RawRow, rep: number, f: string): string | null => {
+		const rawCell = goldenCellMap.get(r.goldenId)?.get(rep);
+		if (rawCell?.candidate?.fields && f in rawCell.candidate.fields) {
+			return rawCell.candidate.fields[f] ?? null;
+		}
+		const byCell = byItemCellMap.get(r.goldenId)?.get(rep);
+		if (byCell?.fields && f in byCell.fields) {
+			return byCell.fields[f] ?? null;
+		}
 		const cell = r.cells.find((c) => c.rep === rep);
-		if (f === "name") return cell?.value ?? null;
+		if (f === identityGateField && cell?.value != null) return cell.value;
+		if (memberships.length === 0) return null;
 		const m =
 			membershipById.get(r.goldenId) ??
-			membershipForRaw(r, memberships, activeRuns, doneRunIds) ??
-			membershipByName.get(r.name);
+			membershipForRaw(r, memberships, activeRuns, doneRunIds);
 		const run = activeRuns.find((x) => x.rep === rep);
 		const clusterIdx = run ? doneIndexByRunId.get(run.runId) : undefined;
 		if (!m || clusterIdx === undefined) return null;
-		return f === "group"
-			? (m.clusters[clusterIdx] ?? null)
-			: m.clusters[clusterIdx] == null
-				? null
-				: String(m.fields?.[f] ?? "—");
+		const clusterBy = partitionSpec?.clusterBy;
+		if (clusterBy && f === clusterBy) {
+			return m.clusters[clusterIdx] ?? null;
+		}
+		return m.clusters[clusterIdx] == null ? null : String(m.fields?.[f] ?? "—");
 	};
 
-	/* ---------- By item columns ---------- */
 	const byItemColumns: Column<FieldRow>[] = [
 		{
-			key: "name",
+			key: "entity",
 			label: "Entity",
-			render: (r) => (
-				<div className="min-w-36">
-					<span className="text-xs font-medium text-accent">{r.name}</span>
-					<div className="mt-0.5 flex items-center gap-1.5">
-						<Badge
-							variant="outline"
-							className={cn(
-								"h-4 px-1.5 text-[10px]",
-								TONE_BADGE_SOFT[r.state === "stable" ? "success" : "warning"],
-							)}
-						>
-							{r.state}
-						</Badge>
-						<span className="text-[10px] text-muted-foreground tabular-nums">
-							{r.present}/{activeRuns.length}
-						</span>
+			render: (r) => {
+				const idDesc = identityGateField
+					? contentForField(identityGateField)
+					: undefined;
+				return (
+					<div className="min-w-36">
+						{idDesc ? (
+							<MediaValue
+								value={r.name}
+								descriptor={idDesc}
+								variant="cell"
+								baseRef={baseRef}
+							/>
+						) : (
+							<span className="text-xs font-medium text-accent">{r.name}</span>
+						)}
+						<div className="mt-0.5 flex items-center gap-1.5">
+							<StatusBadge
+								domain="itemStability"
+								value={String(r.state)}
+								size="xs"
+								soft
+							/>
+							<span className="text-[10px] text-muted-foreground tabular-nums">
+								{r.present}/{activeRuns.length}
+							</span>
+						</div>
 					</div>
-				</div>
-			),
+				);
+			},
 		},
 		...reps.map((rep) => ({
 			key: `rep-${rep}`,
@@ -400,24 +541,14 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				if (!cell)
 					return executedReps.has(rep) ? DASH : <QueuedCell rep={rep} />;
 				if (cell.multi) {
-					/* All fields at once: one labeled line per field (structured). */
 					if (cell.multi.every((f) => f.value == null)) return DASH;
 					return {
 						content: (
 							<span className="flex flex-col gap-0.5">
-								{cell.multi.map((f) => (
-									<span key={f.field} className="text-[11px] leading-snug">
-										{/* R70: on the warning heat bg muted ink is 2.8:1 */}
-										<span
-											className={
-												cell.differsFromMajority
-													? "text-heat-cell-ink"
-													: "text-muted-foreground"
-											}
-										>
-											{f.field}:
-										</span>{" "}
-										{f.value == null ? (
+								{cell.multi.map((f) => {
+									const rendered = renderFieldValue(f.field, f.value);
+									return (
+										<span key={f.field} className="text-[11px] leading-snug">
 											<span
 												className={
 													cell.differsFromMajority
@@ -425,18 +556,33 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 														: "text-muted-foreground"
 												}
 											>
-												—
-											</span>
-										) : (
-											f.value
-										)}
-									</span>
-								))}
+												{f.field}:
+											</span>{" "}
+											{rendered == null ? (
+												<span
+													className={
+														cell.differsFromMajority
+															? "text-heat-cell-ink"
+															: "text-muted-foreground"
+													}
+												>
+													—
+												</span>
+											) : (
+												rendered
+											)}
+										</span>
+									);
+								})}
 							</span>
 						),
+						bg: cell.differsFromMajority
+							? "color-mix(in srgb, var(--warning) 14%, var(--card))"
+							: undefined,
 					};
 				}
 				if (cell.value == null) return DASH;
+				const rendered = renderFieldValue(field, cell.value);
 				return {
 					content: (
 						<span
@@ -458,7 +604,7 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 									~
 								</span>
 							)}
-							{cell.value}
+							{rendered ?? cell.value}
 						</span>
 					),
 					bg: cell.differsFromMajority
@@ -469,8 +615,6 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 		})),
 	];
 
-	/* R69/R79: provenance of the VS-GOLDEN first column — the values ARE the
-	   golden set. Between runs never uses it (owner @304). */
 	const provenanceLabel = (main: string) => (
 		<span className="flex flex-col gap-0.5">
 			<span>{main}</span>
@@ -482,12 +626,6 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 		</span>
 	);
 
-	/* ---------- Raw values: Between runs = VALUE clusters (R80, owner @310).
-	   Rows are values of the selected field over ALL reps (run-only included).
-	   R82 (owner @351): NO leading column at all — the reps compare against
-	   EACH OTHER, so the table is ONLY Rep 1…Rep N. The canonical cluster
-	   value is not a column; it lives in the row tooltip/aria (rowTitle) and
-	   in each cell tip. Heat = presence fraction (red→green, @338). */
 	const betweenColumns: Column<BetweenRow>[] = [
 		...reps.map((rep) => ({
 			key: `rep-${rep}`,
@@ -505,31 +643,45 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 						),
 						bg: "var(--card)",
 					};
-				/* R82 (@351): canonical value lives in the tip, not a column. */
 				const tip =
 					cell.value === r.value
 						? `${r.value} — present in ${r.present}/${r.runs} reps`
 						: `${r.value} — surface form in this rep, present in ${r.present}/${r.runs} reps`;
+				const desc = contentForField(field);
 				return {
 					content: (
 						<span className="flex flex-col gap-0.5" title={tip}>
-							{/* @338: white heat-cell-ink on the red→green bg (≥4.5:1);
-							    inherited --foreground was only 3.3:1 on the green end. */}
-							<span className="text-xs text-heat-cell-ink">{cell.value}</span>
-							{/* @295 convention: presence count under the value. */}
+							<span className="text-xs text-heat-cell-ink">
+								{desc ? (
+									<MediaValue
+										value={cell.value}
+										descriptor={desc}
+										variant="cell"
+										baseRef={baseRef}
+									/>
+								) : (
+									cell.value
+								)}
+							</span>
 							<span className="font-mono text-[10px] text-heat-cell-ink tabular-nums">
 								{r.present}/{r.runs}
 							</span>
 						</span>
 					),
-					/* @338: continuous red→green by presence fraction (was all-green). */
 					bg: presenceHeatBg(r.fraction),
 				};
 			},
 		})),
 	];
 
-	/* ---------- Raw values: Vs golden (R69) ---------- */
+	const readGoldenItemField = (
+		gi: NonNullable<StabilityReport["golden"]["items"]>[number],
+		f: string,
+	): unknown => {
+		if (gi.fields && f in gi.fields) return gi.fields[f];
+		return (gi as unknown as Record<string, unknown>)[f];
+	};
+
 	const goldenColumns: Column<RawRow>[] = [
 		{
 			key: "golden",
@@ -549,14 +701,15 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 					return (
 						<span className="flex flex-col gap-0.5">
 							{fieldNames.map((f) => {
-								const v = (gi as unknown as Record<string, unknown>)[f];
+								const v = readGoldenItemField(gi, f);
+								const rendered = renderFieldValue(f, v);
 								return (
 									<span key={f} className="text-[11px] leading-snug">
 										<span className="text-muted-foreground">{f}:</span>{" "}
-										{v == null ? (
+										{rendered == null ? (
 											<span className="text-muted-foreground">—</span>
 										) : (
-											String(v)
+											rendered
 										)}
 									</span>
 								);
@@ -564,12 +717,9 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 						</span>
 					);
 				}
-				const v = (gi as unknown as Record<string, unknown>)[field];
-				return (
-					<span className="text-xs font-medium">
-						{v == null ? DASH : String(v)}
-					</span>
-				);
+				const v = readGoldenItemField(gi, field);
+				const rendered = renderFieldValue(field, v);
+				return <span className="text-xs font-medium">{rendered ?? DASH}</span>;
 			},
 		},
 		...reps.map((rep) => ({
@@ -579,14 +729,18 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				const cell = r.cells.find((c) => c.rep === rep);
 				if (!cell)
 					return executedReps.has(rep) ? DASH : <QueuedCell rep={rep} />;
-				const golden = goldenCellMap.get(r.goldenId)?.get(rep)?.golden;
+				const rawCell = goldenCellMap.get(r.goldenId)?.get(rep);
+				const golden = rawCell?.golden;
 				const hasGolden = !!golden && Object.keys(golden).length > 0;
-				/* R80 (owner @318): ALWAYS show what the model returned — the
-				   matched value, or the nearest candidate surface when the gate
-				   failed. Only a rep with no candidate at all is honestly absent. */
-				const display = goldenDisplayValue(cell);
-				const candidate = candidateOf(cell);
-				if (display == null && !hasGolden)
+				const candidate = candidateOf(rawCell ?? cell);
+				const singleFieldVal =
+					field === "all"
+						? goldenDisplayValue(rawCell ?? cell)
+						: (cell.value ??
+							(candidate?.fields && field in candidate.fields
+								? candidate.fields[field]
+								: goldenDisplayValue(cell)));
+				if (singleFieldVal == null && !hasGolden)
 					return { content: DASH, bg: "var(--card)" };
 				if (!hasGolden)
 					return {
@@ -595,7 +749,9 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 								className="text-xs"
 								title="golden comparison not persisted for this cell — recompute"
 							>
-								{display ?? "—"}
+								{field === "all"
+									? (singleFieldVal ?? "—")
+									: (renderFieldValue(field, singleFieldVal) ?? "—")}
 							</span>
 						),
 						bg: "var(--card)",
@@ -606,35 +762,39 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 						.map((f) => ({ f, g: golden[f] }));
 					if (entries.length === 0)
 						return {
-							content: <span className="text-xs">{display ?? "—"}</span>,
+							content: <span className="text-xs">{singleFieldVal ?? "—"}</span>,
 						};
-					const allPassed = entries.every((e) => e.g.passed);
+					const allPassed = entries.every((e) => e.g?.passed);
 					return {
 						content: (
 							<span className="flex flex-col gap-0.5">
-								{entries.map(({ f, g }) => (
-									<span
-										key={f}
-										className="flex flex-wrap items-center gap-1 text-[11px] leading-snug"
-										title={`${f}: score ${g.score == null ? "n/a" : fmtScore(g.score)} vs gate ${gateOf(f)} — ${g.passed ? "passed" : "failed"}`}
-									>
-										<span className="text-heat-cell-ink">{f}:</span>
-										{/* @318: the model's per-field value even on fail;
-										    membership fallback for old payloads. */}
-										<span>
-											{candidate?.fields[f] ?? valueForField(r, rep, f) ?? "—"}
-										</span>
-										<Badge
-											variant="outline"
-											className={cn(
-												"h-4 px-1 text-[10px]",
-												TONE_BADGE_SOFT[g.passed ? "success" : "error"],
-											)}
+								{entries.map(({ f, g }) => {
+									if (!g) return null;
+									const fv =
+										candidate?.fields && f in candidate.fields
+											? candidate.fields[f]
+											: valueForField(r, rep, f);
+									const rendered = renderFieldValue(f, fv);
+									return (
+										<span
+											key={f}
+											className="flex flex-wrap items-center gap-1 text-[11px] leading-snug"
+											title={`${f}: score ${g.score == null ? "n/a" : fmtScore(g.score)} vs gate ${gateOf(f)} — ${g.passed ? "passed" : "failed"}`}
 										>
-											{g.passed ? "pass" : "fail"}
-										</Badge>
-									</span>
-								))}
+											<span className="text-heat-cell-ink">{f}:</span>
+											<span>{rendered ?? "—"}</span>
+											<Badge
+												variant="outline"
+												className={cn(
+													"h-4 px-1 text-[10px]",
+													TONE_BADGE_SOFT[g.passed ? "success" : "error"],
+												)}
+											>
+												{g.passed ? "pass" : "fail"}
+											</Badge>
+										</span>
+									);
+								})}
 							</span>
 						),
 						bg: allPassed
@@ -650,20 +810,21 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 								className="text-xs"
 								title={`${field}: golden comparison not persisted for this cell — recompute`}
 							>
-								{display ?? "—"}
+								{renderFieldValue(field, singleFieldVal) ?? "—"}
 							</span>
 						),
 						bg: "var(--card)",
 					};
 				const gate = gateOf(field);
 				const absent = cell.value == null;
+				const rendered = renderFieldValue(field, singleFieldVal);
 				return {
 					content: (
 						<span
 							className="flex flex-col gap-0.5"
-							title={`${absent ? (display != null ? "absent — nearest candidate shown. " : "absent. ") : ""}${field}: score ${g.score == null ? "n/a" : fmtScore(g.score)} vs gate ${gate} — ${g.passed ? "passed" : "failed"}`}
+							title={`${absent ? (singleFieldVal != null ? "absent — nearest candidate shown. " : "absent. ") : ""}${field}: score ${g.score == null ? "n/a" : fmtScore(g.score)} vs gate ${gate} — ${g.passed ? "passed" : "failed"}`}
 						>
-							<span className="text-xs">{display ?? "—"}</span>
+							<span className="text-xs">{rendered ?? "—"}</span>
 							{g.score != null && (
 								<span className="font-mono text-[10px] text-heat-cell-ink tabular-nums">
 									{fmtScore(g.score)} / ≥{gate}
@@ -684,26 +845,22 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 		nearest: r.nearestReference ?? null,
 		score: r.score ?? null,
 	}));
-	const needsMemberships = field !== "name" && field !== "all";
-	/* R80: Between-runs per-field rows come from betweenValues (not
-	   memberships); «All» reuses the byItem entity rows. Memberships gate
-	   only byItem and the Vs-golden derived fields. */
+	const needsExtraFieldPersistence =
+		field !== "all" && field !== identityGateField;
 	const noFieldData =
-		(view === "byItem" || effMode === "golden") &&
-		needsMemberships &&
-		memberships.length === 0;
+		needsExtraFieldPersistence &&
+		memberships.length === 0 &&
+		(view === "byItem"
+			? !hasByItemCellFields && fd.byItem.length > 0
+			: effMode === "golden"
+				? !hasRawCandidateFields && !hasGoldenCells
+				: false);
 	const constantCards = fd.constantFields.filter(
 		(cf) => field === "all" || cf.field === field,
 	);
-	/* R78 (owner @267): selecting a field ALWAYS shows its per-rep values —
-	   the constant-field card is supplementary, never a replacement table. */
 	const showRawTable = view === "raw";
 	const goldenNoData =
 		view === "raw" && effMode === "golden" && !hasGoldenCells;
-	/* R80 (owner @318): Between runs «All» = entity-aligned matcher clusters
-	   with multi-field cells — objects to compare. A single field = the
-	   value-cluster universe; an old payload without betweenValues → honest
-	   recompute hint (never the golden-keyed rows, never invented values). */
 	const rawSource = betweenRawSource({
 		view,
 		mode: effMode,
@@ -726,28 +883,21 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 			: effMode === "golden"
 				? goldenColumns
 				: betweenColumns;
-	/* Index-qualified keys keep EVERY row even when a snapshot repeats an
-	   entityId (owner: never drop data; avoids stale-cell reconciliation). */
 	const rowKey = (r: FieldRow | RawRow | BetweenRow, i: number) =>
 		`${"goldenId" in r ? r.goldenId : "entityId" in r ? r.entityId : r.value}#${i}`;
 
-	/* R83 (@357): toolbar audit — every control stays visible in every mode;
-	   inapplicable ones are disabled WITH a reason, never silently hidden. */
 	const searchesValues = view === "raw" && effMode === "between" && !betweenAll;
 	const usesByItemCols = view === "byItem" || betweenAll;
 	const modeDisabledTip =
 		"Comparison mode applies to Raw values — By item always compares the same entities across runs.";
 	const noGoldenTip =
 		"No golden reference bound. Bind a golden set to compare against it.";
-	/* Legend follows the table: shown whenever a heat grid actually renders. */
 	const showTable =
 		!betweenNoData &&
 		!goldenNoData &&
 		!noFieldData &&
 		!(view === "byItem" && fd.byItem.length === 0 && !partition) &&
 		activeRows.length > 0;
-	/* R83 (@363): one legend per heat view, rendered INLINE in the toolbar
-	   (not a separate row) so the control block stays compact. */
 	const legendItems = !showTable
 		? null
 		: usesByItemCols
@@ -784,16 +934,26 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 						]
 					: null;
 
+	const resolveRowEntityId = (
+		r: FieldRow | RawRow | BetweenRow,
+	): string | null => {
+		if ("goldenId" in r) {
+			if (partition?.entities.some((e) => e.entityId === r.goldenId)) {
+				return r.goldenId;
+			}
+			const matchedMembership =
+				memberships.length > 0
+					? membershipForRaw(r, memberships, activeRuns, doneRunIds)
+					: undefined;
+			return matchedMembership?.entityId ?? r.goldenId;
+		}
+		if ("entityId" in r) return r.entityId;
+		return null;
+	};
+
 	return (
 		<div className="space-y-[var(--sp-4)]">
-			{/* R83 (@366): STABLE zones — control positions never depend on the
-			    number of fields/reps. Row 1: search + view + mode at fixed spots.
-			    Row 2: field chips ALONE (wrap/scroll stays inside this zone, moves
-			    nothing else). Legend: its own stable slot, never sharing the chips
-			    row. Minimal gaps between zones; @357 honest disabled, not hidden. */}
 			<div className="space-y-2">
-				{/* @372: search LEFT, view/mode controls RIGHT (ml-auto group);
-				    a clear gap separates the Field selector from the legend. */}
 				<div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
 					<SearchInput
 						value={search}
@@ -835,8 +995,6 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 					</div>
 				</div>
 
-				{/* R44/R78: field selector — data-first; selects WHICH field the
-				    cells show, never filters rows. @357: re-click keeps it. */}
 				{fieldNames.length > 0 && (
 					<FilterChips
 						groups={[
@@ -916,27 +1074,22 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				<StateBlock
 					kind="no-data"
 					title={`Per-run ${field} values not persisted`}
-					hint="The snapshot has no memberships for this field. Recompute to fill the breakdown."
+					hint="The snapshot has no persisted per-cell values or memberships for this field. Recompute to fill the breakdown."
 				/>
 			) : view === "byItem" && fd.byItem.length === 0 && !partition ? (
 				<StateBlock
 					kind="no-data"
 					title="No per-entity breakdown"
-					hint="This probe declares no group partition, so there is no per-entity membership grid. Between-run stability is shown in Runs and Issues."
+					hint="This snapshot has no aligned entities yet. Between-run stability is shown in Runs and Issues."
 				/>
 			) : activeRows.length > 0 ? (
-				/* R68: INLINE full access (RunOnlyTable pattern) — showing N of M
-				   + Show all (M)/Collapse; the table grows in place, no drawer. */
 				<DataTable
 					columns={activeColumns as Column<FieldRow | RawRow | BetweenRow>[]}
 					rows={expanded ? activeRows : activeRows.slice(0, PREVIEW_N)}
 					rowKey={rowKey}
-					/* R82 (@351): the rep-only Between-runs table has no anchor
-					   column, so nothing is sticky; other views keep theirs. */
 					stickyFirst={
 						!(view === "raw" && effMode === "between" && !betweenAll)
 					}
-					/* R82 (@351): canonical cluster value → row tooltip/aria. */
 					rowTitle={
 						view === "raw" && effMode === "between" && !betweenAll
 							? (r) =>
@@ -948,15 +1101,8 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 					size="sm"
 					onRowClick={
 						view === "raw" && effMode === "between" && !betweenAll
-							? undefined /* value clusters are not entities — no drawer */
-							: (r) =>
-									setEntityId(
-										"goldenId" in r
-											? r.name
-											: "entityId" in r
-												? r.entityId
-												: null,
-									)
+							? undefined
+							: (r) => setEntityId(resolveRowEntityId(r))
 					}
 					total={activeRows.length}
 					footer={
@@ -975,10 +1121,17 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				<StateBlock kind="no-results" />
 			)}
 
+			{report.intraRunSplits && report.intraRunSplits.length > 0 && (
+				<IntraRunSplitsSection
+					splits={report.intraRunSplits}
+					runs={activeRuns}
+				/>
+			)}
+
 			{view === "raw" &&
 				effMode === "golden" &&
 				report.goldenRepeatability != null &&
-				(field === "all" || field === "name") && (
+				(field === "all" || field === identityGateField) && (
 					<RunOnlyTable
 						rows={runOnlyRows}
 						threshold={threshold}
@@ -991,6 +1144,10 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				entityId={entityId}
 				partition={partition}
 				runs={report.runs}
+				report={report}
+				gates={gates}
+				itemContent={report.matchingRules.itemContent}
+				baseRef={baseRef}
 				open={entityId != null}
 				onOpenChange={(o) => !o && setEntityId(null)}
 				onOpenRawValues={() => {

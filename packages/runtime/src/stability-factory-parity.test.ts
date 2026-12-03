@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	arrayMatcher,
 	by,
 	embeddingMatcher,
 	exactSetMatcher,
@@ -165,7 +166,6 @@ test("characterization: normalization, sets, and every string extractor agree wi
 		"4",
 		"504",
 		"10",
-		"letter:x",
 		"letter:a",
 		"letter:я",
 		"12",
@@ -176,7 +176,7 @@ test("characterization: normalization, sets, and every string extractor agree wi
 	]);
 	assert.equal(
 		resolveFeatureExtractor("identifierStem").apply(input),
-		"iv mix mix div ix iv iiii",
+		"iv mix mix div x a я ix iv iiii",
 	);
 	assert.deepEqual(
 		resolveFeatureExtractor("identifiers").apply("mix div MIX DIV"),
@@ -1035,4 +1035,77 @@ test("factory parity: composable features() combinator matches legacy features p
 			legacyDerived.kernel(left, right),
 		);
 	}
+});
+
+test("factory select + arrayMatcher(mode='any') projects whole-item fields, batches deferred embeddings across elements, and enforces per-pair numeric veto", async () => {
+	const calls: string[][] = [];
+	const vectors: Record<string, number[]> = {
+		conference: [1, 0, 0],
+		salon: [0, 1, 0],
+		"music salon": [0.05, 0.99, 0],
+		unit: [0, 0, 1],
+	};
+	const embedder: Embedder = Object.assign(
+		async (texts: string[]) => {
+			calls.push([...texts]);
+			return texts.map((text) => vectors[text] ?? [0.5, 0.5, 0.5]);
+		},
+		{ model: "select-array-any" },
+	);
+	const compare: Record<string, FieldComparison> = {
+		kind: sharedExactMatcher(),
+		name: {
+			select: (fields: Record<string, unknown>) => {
+				const primary = typeof fields.name === "string" ? [fields.name] : [];
+				const aliases = Array.isArray(fields.aliases)
+					? fields.aliases.filter((v): v is string => typeof v === "string")
+					: [];
+				const all = [...new Set([...primary, ...aliases])];
+				return all.length > 0 ? all : undefined;
+			},
+			matcher: arrayMatcher(
+				features<string>({
+					stem: by(
+						stemExtractor<string>(),
+						embeddingMatcher({ threshold: 0.85 }),
+					),
+					numbers: by(numbersExtractor<string>(), exactSetMatcher()),
+				}),
+				{ mode: "any" },
+			),
+		},
+	};
+	assert.equal(resolveFieldRule(compare.name).threshold, 0.85);
+
+	const goldenHall = toStabilityItem(
+		{ name: "Conference", kind: "zone", aliases: ["Salon"] },
+		{ identity: (f) => `${String(f.name)} ${String(f.kind)}`, fields: compare },
+		"golden",
+	);
+	const runHall = toStabilityItem(
+		{ name: "Music salon", kind: "zone" },
+		{ identity: (f) => `${String(f.name)} ${String(f.kind)}`, fields: compare },
+		"run",
+	);
+	const unit1 = toStabilityItem(
+		{ name: "Unit 1", kind: "zone" },
+		{ identity: (f) => `${String(f.name)} ${String(f.kind)}`, fields: compare },
+		"golden",
+	);
+	const unit2 = toStabilityItem(
+		{ name: "Unit 2", kind: "zone" },
+		{ identity: (f) => `${String(f.name)} ${String(f.kind)}`, fields: compare },
+		"run",
+	);
+
+	assert.equal(goldenHall.id, "conference zone");
+	const derived = await prepareCompareMatcher(compare, embedder, [
+		goldenHall,
+		runHall,
+		unit1,
+		unit2,
+	]);
+	assert.deepEqual(calls, [["conference", "salon", "music salon", "unit"]]);
+	assert.equal(derived.match(goldenHall, runHall), true);
+	assert.equal(derived.match(unit1, unit2), false);
 });

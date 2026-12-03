@@ -2,11 +2,10 @@ import {
 	Drawer,
 	FieldStructure,
 	KeyValue,
+	MediaValue,
 	ScoreBar,
 	StatusBadge,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
 	DiffChip,
@@ -17,18 +16,19 @@ import {
 	RepSquares,
 } from "@/components/viz";
 import { fmtScore } from "@/lib/format";
-import { cn } from "@/lib/utils";
 /**
  * ItemDrawer / EntityDrawer (§1.5, MX): presence timeline + matching rules
- * plain + nearest candidate ScoreBar (item); object fields + mean/min J +
- * Group by run (group name ABOVE, RepSquares below — R8) + worst pair
- * added/removed chips (entity). Both ≤1 level; «Open in Raw values» closes
- * the drawer and switches the tab (no 3rd level).
+ * plain + nearest candidate ScoreBar (item); object fields (with <MediaValue>
+ * support when gate.content / itemContent is declared) + mean/min J +
+ * Cluster by run + worst pair added/removed chips (entity).
  */
-import type {
-	IssueItem,
-	PartitionReport,
-	StabilityReport,
+import {
+	type ContentDescriptor,
+	type FieldRule,
+	type IssueItem,
+	type PartitionReport,
+	type StabilityReport,
+	isMediaBlobRef,
 } from "@aqven/shared";
 
 /** Active-run labels aligned with `issue.presence` (superseded runs excluded). */
@@ -76,6 +76,10 @@ export function ItemDrawer({
 	onOpenChange: (open: boolean) => void;
 }) {
 	const labels = itemPresenceLabels(report.runs);
+	const problemDesc = issue
+		? (report.matchingRules.gates.find((g) => g.field === issue.problemField)
+				?.content ?? report.matchingRules.itemContent?.[issue.problemField])
+		: undefined;
 	return (
 		<Drawer
 			open={open}
@@ -86,15 +90,12 @@ export function ItemDrawer({
 			{issue && (
 				<>
 					<div className="flex flex-wrap items-center gap-2">
-						<Badge
-							variant="outline"
-							className={cn(
-								"h-5 px-2 text-[11px]",
-								TONE_BADGE_SOFT[issue.kind === "blind" ? "warning" : "info"],
-							)}
-						>
-							{issue.kind === "blind" ? "blind spot" : "flaky"}
-						</Badge>
+						<StatusBadge
+							domain="issueKind"
+							value={String(issue.kind)}
+							size="xs"
+							soft
+						/>
 						<KeyValue>
 							present in{" "}
 							<b className="text-foreground tabular-nums">
@@ -104,6 +105,14 @@ export function ItemDrawer({
 						</KeyValue>
 						<KeyValue className="font-mono text-[10px]">{issue.id}</KeyValue>
 					</div>
+					{problemDesc && (
+						<MediaValue
+							value={issue.text}
+							descriptor={problemDesc}
+							variant="card"
+							baseRef={report.golden.target}
+						/>
+					)}
 					<div>
 						<div className="mb-1.5 text-xs font-medium">
 							Presence across runs
@@ -154,6 +163,10 @@ export function EntityDrawer({
 	entityId,
 	partition,
 	runs,
+	report,
+	gates,
+	itemContent,
+	baseRef,
 	open,
 	onOpenChange,
 	onOpenRawValues,
@@ -161,6 +174,10 @@ export function EntityDrawer({
 	entityId: string | null;
 	partition: PartitionReport | null;
 	runs?: StabilityReport["runs"];
+	report?: StabilityReport;
+	gates?: FieldRule[];
+	itemContent?: Record<string, ContentDescriptor>;
+	baseRef?: string;
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	onOpenRawValues?: () => void;
@@ -169,55 +186,96 @@ export function EntityDrawer({
 		partition?.entities.find((e) => e.entityId === entityId) ?? null;
 	const membership =
 		partition?.memberships.find((m) => m.entityId === entityId) ?? null;
-	/* Group by run: majority group on top, squares below (R8). */
+
+	// Fallback object fields for non-partitioned probes
+	const fallbackFields = useFallbackEntityFields(entityId, entity, report);
+	const fieldsRecord = entity?.fields ?? fallbackFields;
+
 	let reps: RepSquare[] = [];
 	let majority: string | null = null;
 	if (membership) {
 		({ reps, majority } = entityRepSquares(membership, partition, runs));
 	}
+
+	const descriptorOf = (key: string): ContentDescriptor | undefined =>
+		itemContent?.[key] ??
+		gates?.find((g) => g.field === key)?.content ??
+		report?.golden.fieldContent?.[key];
+
 	return (
 		<Drawer
 			open={open}
 			onOpenChange={onOpenChange}
 			title={entityId ?? "Entity"}
-			description="Entity grouping across runs"
+			description="Entity details across runs"
 		>
-			{entity ? (
+			{entity || fieldsRecord ? (
 				<>
-					{entity.fields && (
+					{fieldsRecord && Object.keys(fieldsRecord).length > 0 && (
 						<FieldStructure
 							title="Object fields"
-							rows={Object.entries(entity.fields).map(([key, value]) => ({
-								key,
-								value: String(value),
-								mono: true,
-							}))}
+							rows={Object.entries(fieldsRecord).map(([key, value]) => {
+								const desc = descriptorOf(key);
+								const renderMedia =
+									(desc != null && value != null && value !== "") ||
+									isMediaBlobRef(value);
+								return {
+									key,
+									value: renderMedia ? (
+										<MediaValue
+											value={value}
+											descriptor={desc}
+											variant="card"
+											baseRef={baseRef}
+										/>
+									) : value == null ? (
+										"—"
+									) : typeof value === "object" ? (
+										JSON.stringify(value)
+									) : (
+										String(value)
+									),
+									mono: !renderMedia,
+								};
+							})}
 						/>
 					)}
-					<div className="grid grid-cols-2 gap-3">
-						<div>
-							<div className="mb-1 text-xs text-secondary-foreground">
-								Mean J
+					{entity && (
+						<>
+							<div className="grid grid-cols-2 gap-3">
+								<div>
+									<div className="mb-1 text-xs text-secondary-foreground">
+										Mean J
+									</div>
+									<ScoreBar
+										score={entity.meanJaccard}
+										threshold={1}
+										termKey="j"
+									/>
+								</div>
+								<div>
+									<div className="mb-1 text-xs text-secondary-foreground">
+										Min J
+									</div>
+									<ScoreBar
+										score={entity.minJaccard}
+										threshold={1}
+										termKey="j"
+									/>
+								</div>
 							</div>
-							<ScoreBar score={entity.meanJaccard} threshold={1} termKey="j" />
-						</div>
-						<div>
-							<div className="mb-1 text-xs text-secondary-foreground">
-								Min J
-							</div>
-							<ScoreBar score={entity.minJaccard} threshold={1} termKey="j" />
-						</div>
-					</div>
-					{entity.exactNeighborhoodAllRuns && (
-						<StatusBadge domain="check" value="passed" size="xs" />
+							{entity.exactNeighborhoodAllRuns && (
+								<StatusBadge domain="check" value="passed" size="xs" />
+							)}
+						</>
 					)}
 					{membership && reps.length > 0 && (
 						<div>
-							<div className="mb-1.5 text-xs font-medium">Group by run</div>
+							<div className="mb-1.5 text-xs font-medium">Cluster by run</div>
 							<RepSquares reps={reps} group={majority} />
 						</div>
 					)}
-					{entity.worstPair && (
+					{entity?.worstPair && (
 						<FieldStructure
 							title={`Worst pair (J ${fmtScore(entity.worstPair.jaccard)})`}
 							rows={[
@@ -241,7 +299,7 @@ export function EntityDrawer({
 							]}
 						/>
 					)}
-					{entity.worstPair && (
+					{entity?.worstPair && (
 						<div className="flex flex-wrap gap-1.5">
 							{entity.worstPair.added.map((n) => (
 								<DiffChip key={`a-${n}`} kind="added">
@@ -266,4 +324,28 @@ export function EntityDrawer({
 			)}
 		</Drawer>
 	);
+}
+
+function useFallbackEntityFields(
+	entityId: string | null,
+	entity: NonNullable<PartitionReport["entities"]>[number] | null,
+	report?: StabilityReport,
+): Record<string, unknown> | null {
+	if (!entityId || entity?.fields || !report) return null;
+	const byRow = report.fieldsData.byItem.find((r) => r.entityId === entityId);
+	if (byRow) {
+		const cellWithFields = byRow.cells.find((c) => c.fields !== undefined);
+		if (cellWithFields?.fields) return cellWithFields.fields;
+	}
+	const gi = report.golden.items?.find(
+		(i) => i.id === entityId || i.name === entityId,
+	);
+	if (gi?.fields) return gi.fields;
+	const rawRow = report.fieldsData.rawValues.find(
+		(r) => r.goldenId === entityId || r.name === entityId,
+	);
+	const cand = rawRow?.cells.find((c) => c.candidate?.fields)?.candidate
+		?.fields;
+	if (cand) return cand;
+	return null;
 }

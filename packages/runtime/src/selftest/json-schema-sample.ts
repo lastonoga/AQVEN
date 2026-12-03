@@ -44,9 +44,9 @@ export function sampleFromJsonSchema(schema: unknown): unknown {
 		case "array": {
 			const minItems = typeof node.minItems === "number" ? node.minItems : 0;
 			const itemSchema = node.items;
-			// Enum-keyed arrays (e.g. one decision per zoneId from an allowed
+			// Enum-keyed arrays (e.g. one decision per itemId from an allowed
 			// set): emit one element per enum value so completeness validators
-			// (one decision per zone, count == zones count) pass on mock output.
+			// (one decision per item, count == items count) pass on mock output.
 			// Emit the FULL enum, not a slice — a cap undercovers completeness
 			// (withCompleteness/exactlyCovers) for any universe larger than it.
 			const itemObject =
