@@ -110,7 +110,7 @@ Across fintech, customer support, legal review, e-commerce, and multimodal pipel
 
 ---
 
-## Part D: Planned First-Class Primitives (`[TODO: Roadmap]`)
+## Part D: Planned First-Class Primitives ([Roadmap](/roadmap/))
 
 | Item | Challenge | Today in AQVEN | Planned Primitive |
 |---|---|---|---|

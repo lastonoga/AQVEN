@@ -12,21 +12,21 @@ You will complete one full AQVEN iteration loop: reading real trace evidence, lo
 Never edit a prompt by guessing from the final JSON. Inspect the complete evidence bundle for your smoke run:
 
 ```bash
-PROBE_DIR=my-project/probes npm run aqven -- conclude <run-id>
+npm run aqven -- conclude <run-id>
 ```
 
 `conclude` prints checks, metrics, failed or repaired attempts (with rendered prompt and raw output), prior notes, and deltas against the previous run. To drill into a specific step and its attempts in one call:
 
 ```bash
-PROBE_DIR=my-project/probes npm run aqven -- step <run-id>:triage --input --output --attempts
+npm run aqven -- step <run-id>:triage --input --output --attempts
 ```
 
 ## 2. Classify the failure and pick ONE variable
 
-Before touching code, check `aqven history <probe-id>` so you do not repeat a rejected hypothesis. Then record what you learned and the **single** variable you are changing:
+Before touching code, check `npm run aqven -- history <probe-id>` so you do not repeat a rejected hypothesis. Then record what you learned and the **single** variable you are changing:
 
 ```bash
-PROBE_DIR=my-project/probes npm run aqven -- note --run <run-id> "Ticket #2 labeled urgent despite having a workaround. Hypothesis: clarify 'urgent' description in priorityEnum to exclude issues with an active workaround. Variable: promptedEnum description only."
+npm run aqven -- note --run <run-id> "Ticket #2 labeled urgent despite having a workaround. Hypothesis: clarify 'urgent' description in priorityEnum to exclude issues with an active workaround. Variable: promptedEnum description only."
 ```
 
 ## 3. Edit, validate, and re-run smoke
@@ -34,8 +34,8 @@ PROBE_DIR=my-project/probes npm run aqven -- note --run <run-id> "Ticket #2 labe
 Update only that single enum description in `schema.ts`. Editing any `.ts` file inside the probe folder automatically computes a new `probe_hash`—you never overwrite prior runs.
 
 ```bash
-PROBE_DIR=my-project/probes npm run aqven -- probe validate example.triage
-PROBE_DIR=my-project/probes npm run aqven -- run example.triage --dataset my-project/datasets/example.json --smoke 3
+npm run aqven -- probe validate example.triage
+npm run aqven -- run example.triage --dataset datasets/example.json --smoke 3
 ```
 
 ## 4. Inspect the delta

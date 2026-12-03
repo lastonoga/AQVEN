@@ -6,7 +6,9 @@ description: Input contracts, payload caps, and byte-range pagination for all aq
 ## Starting the MCP stdio server
 
 ```bash
-PROBE_DIR=<path-to-probes> npm run aqven -- mcp [--enable-finalize]
+npx aqven mcp [--enable-finalize]
+# Or via the pre-wired package.json script:
+npm run --silent mcp
 ```
 
 All read-only tools return `{ schemaVersion: 1, data, page }` with a `128 KiB` summary cap and `32 KiB` maximum chunk size for byte-ranged content reads.

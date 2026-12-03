@@ -15,4 +15,4 @@ AQVEN gives you composable TypeScript primitives that solve structural reliabili
 - [Agents, prompts & inferences](/core/agents-prompts-inferences/) — `defineAgent` + `.with()`, compile-time `definePrompt`, `defineInference`, custom `validate()`, automatic schema repair, and multimodal `messages()`.
 - [Workflows & probes](/core/workflows-and-probes/) — Pure `defineWorkflow`, `prepareInput`, typed `workflow.config`, and end-to-end type inference in `defineProbe`.
 - [Extensibility & overrides](/core/extensibility/) — Override anything with `.with()`, match any data type (including images via `customMatcher` + `prepare`), and drop down to native VoltAgent APIs.
-- [Universal LLM failure modes](/core/llm-failure-modes/) — A domain-agnostic catalog of how LLMs fail in production, which AQVEN or VoltAgent primitive fixes each class, and open roadmap `[TODO]` items.
+- [Universal LLM failure modes](/core/llm-failure-modes/) — A domain-agnostic catalog of how LLMs fail in production, which AQVEN or VoltAgent primitive fixes each class, and upcoming [Roadmap](/roadmap/) primitives.

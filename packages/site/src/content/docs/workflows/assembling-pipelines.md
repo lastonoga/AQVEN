@@ -104,7 +104,7 @@ export const probe = defineProbe({
 });
 ```
 
-> **Roadmap `[TODO]`:** First-class `chain.andProbe(stageProbe)` / `composeProbes` is planned so uniting probes automatically inherits and namespaces every sub-probe's `checks`, `metrics`, and stage-level Golden contracts with zero glue.
+> **On the [Roadmap](/roadmap/):** First-class `chain.andProbe(stageProbe)` / `composeProbes` is planned so uniting probes automatically inherits and namespaces every sub-probe's `checks`, `metrics`, and stage-level Golden contracts with zero glue.
 
 ## 4. Run in production
 

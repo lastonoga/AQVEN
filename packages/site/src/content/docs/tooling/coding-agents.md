@@ -47,7 +47,7 @@ Key tools exposed: `aqven_probe_validate`, `aqven_runs_list`, `aqven_run_get`, `
 ## 3. Agent-ready documentation (`/llms.txt` & `llm.txt`)
 
 - **Web docs index:** `https://aqvenstudio.com/llms.txt` maps every page to clean Markdown at `/llms/<slug>.md`, plus a single-file bundle at `https://aqvenstudio.com/llms-full.txt`.
-- **In-repo single-file guide:** `packages/docs/llm.txt` provides a compact, version-matched library reference coding agents can read locally in one call.
+- **Local single-file guide (`@aqven/docs`):** `node_modules/@aqven/docs/llm.txt` provides a compact, version-matched library reference coding agents can read offline in one call.
 
 ## See also
 

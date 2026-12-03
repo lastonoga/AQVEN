@@ -1,7 +1,6 @@
 @aqven/* — LLM guide (single-file library documentation)
 
-As-of: 2026-12-02. Sources: packages/{core,db,journal,matching,patterns,runtime,shared}/src, packages/harness/skills/probe-iteration/SKILL.md, packages/boilerplate/template.
-This single file is sufficient to write and iterate probes on the platform. Read it fully before your first probe.
+This single file is sufficient to author, validate, and iterate probes on AQVEN. Read it fully before writing your first probe.
 
 =====================================================================
 1. WHAT THIS IS
@@ -25,7 +24,7 @@ Invariants:
   to a prompt/schema is a new version.
 
 =====================================================================
-2. PACKAGES (monorepo, scope @aqven/*)
+2. PACKAGES (scope @aqven/*)
 =====================================================================
 
 - @aqven/core — ALS scope (withScope/currentScope), concurrency/retry
@@ -489,7 +488,7 @@ aqven probe test <id> --dataset <p> [--limit N] [--chaos N] [--keep-db]
 aqven run <id> --dataset <p> [--smoke N|--full] [--model <m>]
               [--concurrency max|safe|sequential|manual:N] [--retry standard|aggressive|none]
               [--matrix <id>] [--variant k=v,..] [--force]
-platform runs [--probe <id>] [--matrix [id]] [--status a,b] [--kind smoke|full]
+aqven runs [--probe <id>] [--matrix [id]] [--status a,b] [--kind smoke|full]
               [--dataset <ref>] [--hash <prefix>] [--since <iso>] [--limit N] [--json]
 aqven list …                        # alias of runs
 aqven run <run-id> [--trace] [--steps] [--attempts] [--checks] [--metrics]
@@ -498,16 +497,16 @@ aqven run <run-id> [--trace] [--steps] [--attempts] [--checks] [--metrics]
               [--stage <id>] [--limit N] [--golden [--recompute]] [--json]
 aqven step <step-row-id|run-id:step-id[#N]> [--input] [--output] [--attempts]
               [--out <path>] [--json]
-platform attempt <id> [--input] [--prompt] [--messages] [--raw] [--parsed]
+aqven attempt <id> [--input] [--prompt] [--messages] [--raw] [--parsed]
               [--error-details] [--usage] [--out <path>] [--json]
-platform artifact <run-id> <name> [--out <path>] [--json]
-platform definitions [--probe <id>] [--kind probe|agent] [--json]
+aqven artifact <run-id> <name> [--out <path>] [--json]
+aqven definitions [--probe <id>] [--kind probe|agent] [--json]
 aqven definition <hash> [--content|--graph] [--out <path>] [--json]
 aqven definition diff <hash-a> <hash-b> [--json]
 aqven db info [--counts] [--json]
 aqven db prune-checkpoints [--older-than Nd] [--dry-run]
-platform matrices [--probe <id>] [--limit N] [--json]
-platform matrix <id> [--runs] [--infra] [--report] [--items] [--json]
+aqven matrices [--probe <id>] [--limit N] [--json]
+aqven matrix <id> [--runs] [--infra] [--report] [--items] [--json]
 aqven run finalize <id> --orphaned --reason "…" [--yes] [--json]
 aqven resume <run-id> [--step <id>|--restart]
 aqven stabilize <id> --dataset <p> [-n 10]
@@ -517,6 +516,7 @@ aqven note --run <id> "<learning + hypothesis + ONE next variable>"
 aqven golden list|show|verdicts|queue|ingest|build|approve|fork
 aqven compare --run <run-id> --golden <name> [--version N]
 aqven stability recompute <matrix-id>
+aqven studio [--port 4174]
 aqven ui [--port 4173]
 aqven api [--port 4174]
 aqven mcp [--enable-finalize]
@@ -573,7 +573,7 @@ Golden flow:
 run → golden queue (JSONL) → verdict (keep|drop|fix) + correction + rationale
     → golden ingest → golden build → golden approve → compare --run <id> --golden <name>
 
-Iteration loop (details in packages/harness/skills/probe-iteration/SKILL.md):
+Iteration loop (see `aqven-loop` skill):
 1. `aqven conclude <run-id>` (plus `aqven run <id> --trace` / `aqven step <id>:<step>`).
 2. Classify failures by evidence (schema/prompt/wiring/coverage/routing/flake).
 3. Decide ONE variable; record `aqven note --run <id> "<learning + hypothesis + one variable>"`.
@@ -606,13 +606,12 @@ Runs on a deterministic mock model in a temp DB and verifies:
   for partition invariants, remeda for data transforms, `andAgent` for workflow LLM steps.
 
 =====================================================================
-8. QUICK START (scaffold from @aqven/boilerplate)
+8. QUICK START (`npm create @aqven@latest`)
 =====================================================================
 
-node packages/boilerplate/bin/create.mjs <project-dir>
-# rename probes/example -> probes/<your-probe>, edit schema.ts/prompt.ts/inferences.ts/workflow.ts/probe.ts
-PROBE_DIR=<project-dir>/probes npm run aqven -- probe validate <probe-id>
-PROBE_DIR=<project-dir>/probes npm run aqven -- probe test <probe-id> --dataset <project-dir>/datasets/example.json
-PROBE_DIR=<project-dir>/probes npm run aqven -- run <probe-id> --dataset <project-dir>/datasets/example.json --smoke 3
-PROBE_DIR=<project-dir>/probes npm run aqven -- run <run-id> --trace
-PROBE_DIR=<project-dir>/probes npm run aqven -- conclude <run-id>
+npm create @aqven@latest my-project -- --install
+cd my-project
+npm run validate
+npm run test:probe
+npm run smoke
+npm run studio
