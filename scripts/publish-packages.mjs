@@ -54,7 +54,17 @@ for (const relDir of PUBLISH_ORDER) {
 	);
 	const { name, version } = pkg;
 
-	if (!dryRun && isAlreadyPublished(name, version)) {
+	if (dryRun) {
+		console.log(`\n[publish:dry-run] ${name}@${version} (${relDir})`);
+		execFileSync("npm", ["pack", "--dry-run"], {
+			cwd: pkgDir,
+			stdio: "inherit",
+			shell: process.platform === "win32",
+		});
+		continue;
+	}
+
+	if (isAlreadyPublished(name, version)) {
 		console.log(`[skip] ${name}@${version} is already published on npm.`);
 		continue;
 	}
@@ -64,13 +74,8 @@ for (const relDir of PUBLISH_ORDER) {
 	if (useProvenance) {
 		pubArgs.push("--provenance");
 	}
-	if (dryRun) {
-		pubArgs.push("--dry-run");
-	}
 
-	console.log(
-		`\n[publish${dryRun ? ":dry-run" : ""}] ${name}@${version} (${relDir})`,
-	);
+	console.log(`\n[publish] ${name}@${version} (${relDir})`);
 	execFileSync("npm", pubArgs, {
 		cwd: pkgDir,
 		stdio: "inherit",
