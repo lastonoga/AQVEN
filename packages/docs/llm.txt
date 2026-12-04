@@ -627,19 +627,24 @@ Debugging trace flags:
 
 5.1 MCP stdio server (`npm run aqven -- mcp [--enable-finalize]`)
 
-Read-only tools (all return `{ schemaVersion: 1, data, page }`; summary cap 128KiB; ranged reads max 32KiB/chunk):
+Read & analytics tools (all return `{ schemaVersion: 1, data, page }`; summary cap 128KiB; ranged reads max 32KiB/chunk; content tools accept `encoding?: "base64" | "utf8"` and optional `jsonPath`):
 - `aqven_runs_list`: filter/paginate runs by probe/matrix/matrixOnly/statuses/kind/dataset/hash/since/limit/offset.
-- `aqven_run_get`: run summary + selectors (`steps`, `attempts`, `checks`, `metrics`, `notes`, `artifacts`, `events`) + `limit`/`offset`.
+- `aqven_run_conclude`: `{ runId, failedLimit?, goldenLimit? }` — 1-call diagnosis kit: run metadata, checks (failed-first), metrics, delta vs previous run, persisted Golden summary + bounded `missing`/`runOnly`/`partitionMoved`, attempt/runaway stats, per-step rollup, and notes.
+- `aqven_run_compare`: `{ runA, runB, limit?, offset? }` — side-by-side comparison with comparability guards, `metricsAB`, `checkFlips`, `stepDiffs`, and `goldenDiff` (`newlyMatched`, `newlyMissing`, `partitionDelta`).
+- `aqven_run_get`: run summary + selectors (`steps`, `attempts`, `checks`, `metrics`, `notes`, `artifacts`, `events`, `golden`) + `goldenSlice?: "summary" | "missing" | "runOnly" | "matched" | "fields" | "partition" | "confusion"` + `limit`/`offset`.
 - `aqven_run_trace`: `{ runId, includeAttempts?, limit?, offset? }` — hierarchical execution trace (step tree, `providerObserved`, `error.code`, `retryTrace`, `llm_fallback`).
 - `aqven_step_get`: `{ step, runId?, includeAttempts?, previewBytes? }` — inspect step by `stepRowId` or `<runId>:<stepId>[#<N>]` with hierarchy, attempts, and previews.
-- `aqven_step_content`: `{ step, runId?, part: "input" | "output" | "attempts", offset?, limit? }` — bounded base64 byte range of full step I/O or linked attempt payloads.
-- `aqven_attempt_get` / `aqven_attempt_content`: attempt metadata & bounded base64 byte ranges (`input|prompt|messages|raw|parsed|errorDetails|usage`).
-- `aqven_artifact_get`: artifact descriptor or bounded base64 byte range (`offset`, `limit`).
-- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & paginated stored stability reports (`limit`, `offset`).
-- `aqven_matrix_content`: `{ matrixId, part?: "full" | "report" | "goldenReport" | "items" | "betweenValues", byteOffset?, maxBytes? }` — bounded base64 byte-range reads of stored matrix stability reports.
+- `aqven_step_query`: `{ runId? | matrixId?, stepId?, part?: "output" | "input", jsonPath?, match?, fields?, limit?, offset? }` — search, slice, and project JSON payloads across all steps of a run or across a named step in every run of a matrix.
+- `aqven_step_content`: `{ step, runId?, part: "input" | "output" | "attempts", encoding?, jsonPath?, offset?, limit? }` — bounded byte range of full step I/O or linked attempt payloads.
+- `aqven_attempt_get` / `aqven_attempt_content`: attempt metadata & bounded byte ranges (`input|prompt|messages|raw|parsed|errorDetails|usage`, with optional `encoding` and `jsonPath`).
+- `aqven_artifact_get`: artifact descriptor or bounded byte range (`encoding?`, `jsonPath?`, `offset`, `limit`).
+- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & multi-dimensional stability slices (`selectors`: `runs`, `infra`, `report`, `items`, `summary`, `metrics`, `flaky`, `intraRunSplits`; filter `flaky` by `match`/`minPresent`/`maxPresent`; `limit`, `offset`).
+- `aqven_matrix_content`: `{ matrixId, part?: "full" | "report" | "goldenReport" | "items" | "betweenValues", encoding?, jsonPath?, byteOffset?, maxBytes? }` — bounded byte-range reads of stored matrix stability reports.
+- `aqven_history`: `{ probeId, limit?, offset? }` — probe iteration chain with metrics, check pass/fail counts, Golden totals, and notes.
 - `aqven_probe_validate`: `{ probeId, checkGoldenSet? }` — runs `validateProbeDefinition` with loaded `AqvenConfig`.
-Write tool (only when `--enable-finalize` is passed; uses form elicitation):
-- `aqven_run_finalize_orphaned`: `{ runId, orphaned: true, reason, apply? }` (dry-run by default).
+Append-only & write-gated tools:
+- `aqven_note_add`: `{ runId, text, kind?: "human" | "auto" }` — append an iteration note/hypothesis directly to a run in the journal (non-destructive).
+- `aqven_run_finalize_orphaned` (only when `--enable-finalize` is passed; uses form elicitation): `{ runId, orphaned: true, reason, apply? }` (dry-run by default).
 
 =====================================================================
 6. GOLDEN, ITERATION LOOP & SELFTEST

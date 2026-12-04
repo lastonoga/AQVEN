@@ -56,9 +56,9 @@ Import `{ check, metric }` from `@aqven/runtime` rather than hand-rolling `pass(
 
 ---
 
-## 2. Reading Run-vs-Golden Reports (`aqven run <id> --golden --json`)
+## 2. Reading Run-vs-Golden Reports (`aqven_run_get` / `aqven run <id> --golden --json`)
 
-Persisted in `stability_reports` (`scope: "run_golden"`). Read via CLI `aqven run <runId> --golden --json` (recompute if stale: `--golden --recompute`) or `aqven_run_get`:
+Persisted in `stability_reports` (`scope: "run_golden"`). Read via MCP `aqven_run_get({ runId, selectors: ["golden"], goldenSlice: "summary" | "missing" | "runOnly" | "matched" | "fields" | "partition" | "confusion", limit?, offset? })` or `aqven_run_conclude({ runId })`, or CLI `aqven run <runId> --golden --json` (recompute if stale: `--golden --recompute`):
 
 ### `comparison.totals` & `confusionMatrices` — Precision, Recall & Near-Miss Diagnosis
 - `golden`: reference item count; `runItems`: candidate items extracted by `probe.stability.items(result)`.
@@ -86,7 +86,7 @@ When `probe.stability.partition: { clusterBy, of?, discriminatorField? }` is dec
 
 ## 3. Reading Repeatability / Stability Matrices (`aqven_matrix_get` / `stabilize`)
 
-Launched via `aqven stabilize <probeId> --dataset <path> -n 10` (**only after owner approves smoke!**). Read via MCP `aqven_matrix_get({ matrixId, selectors: ["infra", "report", "items"], limit?, offset? })` (or stream large slices via `aqven_matrix_content`) or CLI.
+Launched via `aqven stabilize <probeId> --dataset <path> -n 10` (**only after owner approves smoke!**). Read via MCP `aqven_matrix_get({ matrixId, selectors: ["summary", "metrics", "flaky", "intraRunSplits"], match?, minPresent?, maxPresent?, limit?, offset? })` (compact multi-dimensional slices, plus legacy `infra`/`report`/`items` selectors, or stream raw slices via `aqven_matrix_content` with `encoding: "utf8"` + `jsonPath`) or CLI.
 
 Always read the **3 layers in order**:
 
@@ -125,7 +125,7 @@ Always read the **3 layers in order**:
 
 ## 4. How to Compare Run A vs Run B (Decision Rules)
 
-Before claiming Variant B beat Baseline A (`aqven conclude <runB>` + `--golden` / `--matrix`):
+Before claiming Variant B beat Baseline A (use MCP `aqven_run_compare({ runA, runB })` or CLI `aqven conclude <runB>` + `--golden` / `--matrix`):
 
 1. **Verify Baseline Compatibility:** Same `datasetRef`, `inputHash`, Golden version, and pinned provider. If any changed, establish a fresh baseline run first.
 2. **Check Precision–Recall Coupling (Never Optimize One Blindly):**

@@ -34,6 +34,7 @@ import {
 	validateProbeDefinition,
 } from "../probe-validate";
 import { discoverProbes } from "../registry";
+import { type ChunkEncoding, extractJsonPath } from "./query";
 
 const ATTEMPT_CONTENT_FIELDS = {
 	input: { column: "input_json", json: true },
@@ -53,6 +54,8 @@ export interface AttemptContentOptions {
 	field: AttemptContentField;
 	offset: number;
 	limit: number;
+	encoding?: ChunkEncoding;
+	jsonPath?: string;
 }
 
 export interface ArtifactContentOptions {
@@ -61,6 +64,8 @@ export interface ArtifactContentOptions {
 	name: string;
 	offset: number;
 	limit?: number;
+	encoding?: ChunkEncoding;
+	jsonPath?: string;
 }
 
 export interface StepGetOptions {
@@ -82,6 +87,8 @@ export interface StepContentOptions {
 	part: StepContentPart;
 	offset: number;
 	limit: number;
+	encoding?: ChunkEncoding;
+	jsonPath?: string;
 }
 
 export interface RunTraceOptions {
@@ -105,6 +112,8 @@ export interface MatrixContentOptions {
 	part?: MatrixContentPart;
 	byteOffset: number;
 	maxBytes: number;
+	encoding?: ChunkEncoding;
+	jsonPath?: string;
 }
 
 export interface ProbeValidateOptions {
@@ -126,13 +135,20 @@ export async function readAttemptContent(options: AttemptContentOptions) {
 				`Attempt ${attempt.attemptId} has no ${options.field} body`,
 			);
 		}
-		const bytes = bodyBytes(value);
-		const chunk = byteRange(bytes, options.offset, options.limit);
+		const targetValue = applyOptionalJsonPath(value, options.jsonPath);
+		const bytes = bodyBytes(targetValue);
+		const chunk = byteRange(
+			bytes,
+			options.offset,
+			options.limit,
+			options.encoding ?? "base64",
+		);
 		return envelope(
 			{
 				attemptId: attempt.attemptId,
 				field: options.field,
-				body: hashedDescriptor(value, selector.json),
+				...(options.jsonPath ? { jsonPath: options.jsonPath } : {}),
+				body: hashedDescriptor(targetValue, selector.json),
 				chunk: chunk.dto,
 			},
 			chunk.page,
@@ -148,15 +164,22 @@ export async function readArtifactContent(options: ArtifactContentOptions) {
 	}
 	return withReadDb(options.dbUrl, async (client) => {
 		const artifact = await getArtifact(client, options.runId, options.name);
-		const bytes = bodyBytes(artifact.raw);
+		const targetValue = applyOptionalJsonPath(artifact.raw, options.jsonPath);
+		const bytes = bodyBytes(targetValue);
 		const data: Record<string, unknown> = {
 			runId: artifact.runId,
 			name: artifact.name,
 			createdAt: artifact.createdAt,
-			body: hashedDescriptor(artifact.raw, true),
+			...(options.jsonPath ? { jsonPath: options.jsonPath } : {}),
+			body: hashedDescriptor(targetValue, true),
 		};
 		if (options.limit === undefined) return envelope(data);
-		const chunk = byteRange(bytes, options.offset, options.limit);
+		const chunk = byteRange(
+			bytes,
+			options.offset,
+			options.limit,
+			options.encoding ?? "base64",
+		);
 		data.chunk = chunk.dto;
 		return envelope(data, chunk.page);
 	});
@@ -204,17 +227,25 @@ export async function readStepContent(options: StepContentOptions) {
 		const record = await getStep(client, selector);
 		if (options.part === "attempts") {
 			const payloads = await getStepAttemptPayloads(client, record);
-			const serialized = JSON.stringify(payloads);
-			const bytes = Buffer.from(serialized, "utf8");
-			const chunk = byteRange(bytes, options.offset, options.limit);
+			const targetValue = options.jsonPath
+				? JSON.stringify(extractJsonPath(payloads, options.jsonPath) ?? null)
+				: JSON.stringify(payloads);
+			const bytes = Buffer.from(targetValue, "utf8");
+			const chunk = byteRange(
+				bytes,
+				options.offset,
+				options.limit,
+				options.encoding ?? "base64",
+			);
 			return envelope(
 				{
 					stepRowId: record.stepRowId,
 					runId: record.runId,
 					stepId: record.stepId,
 					part: options.part,
+					...(options.jsonPath ? { jsonPath: options.jsonPath } : {}),
 					attemptCount: payloads.length,
-					body: hashedDescriptor(serialized, true),
+					body: hashedDescriptor(targetValue, true),
 					chunk: chunk.dto,
 				},
 				chunk.page,
@@ -227,15 +258,22 @@ export async function readStepContent(options: StepContentOptions) {
 			record.runProbeId,
 			options.cwd,
 		);
-		const bytes = bodyBytes(fullBody);
-		const chunk = byteRange(bytes, options.offset, options.limit);
+		const targetValue = applyOptionalJsonPath(fullBody, options.jsonPath);
+		const bytes = bodyBytes(targetValue);
+		const chunk = byteRange(
+			bytes,
+			options.offset,
+			options.limit,
+			options.encoding ?? "base64",
+		);
 		return envelope(
 			{
 				stepRowId: record.stepRowId,
 				runId: record.runId,
 				stepId: record.stepId,
 				part: options.part,
-				body: hashedDescriptor(fullBody, true),
+				...(options.jsonPath ? { jsonPath: options.jsonPath } : {}),
+				body: hashedDescriptor(targetValue, true),
 				chunk: chunk.dto,
 			},
 			chunk.page,
@@ -281,15 +319,22 @@ export async function readMatrixContent(options: MatrixContentOptions) {
 			};
 			serialized = JSON.stringify(partMap[part]);
 		}
-		const bytes = bodyBytes(serialized);
-		const chunk = byteRange(bytes, options.byteOffset, options.maxBytes);
+		const targetValue = applyOptionalJsonPath(serialized, options.jsonPath);
+		const bytes = bodyBytes(targetValue);
+		const chunk = byteRange(
+			bytes,
+			options.byteOffset,
+			options.maxBytes,
+			options.encoding ?? "base64",
+		);
 		return envelope(
 			{
 				matrixId,
 				part,
+				...(options.jsonPath ? { jsonPath: options.jsonPath } : {}),
 				fingerprint: stored.fingerprint,
 				computedAt: stored.computedAt,
-				body: hashedDescriptor(serialized, true),
+				body: hashedDescriptor(targetValue, true),
 				chunk: chunk.dto,
 			},
 			chunk.page,
@@ -445,7 +490,22 @@ function hashedDescriptor(
 	};
 }
 
-function byteRange(bytes: Buffer, offset: number, limit: number) {
+function applyOptionalJsonPath(
+	value: unknown,
+	jsonPath: string | undefined,
+): unknown {
+	if (!jsonPath) return value;
+	const parsed = storedJson(value);
+	const extracted = extractJsonPath(parsed, jsonPath);
+	return JSON.stringify(extracted ?? null);
+}
+
+function byteRange(
+	bytes: Buffer,
+	offset: number,
+	limit: number,
+	encoding: ChunkEncoding = "base64",
+) {
 	if (offset > bytes.length) {
 		throw invalidArgument(
 			`offset ${offset} exceeds body byte length ${bytes.length}`,
@@ -454,12 +514,16 @@ function byteRange(bytes: Buffer, offset: number, limit: number) {
 	const body = bytes.subarray(offset, Math.min(offset + limit, bytes.length));
 	const nextOffset = offset + body.length;
 	const hasMore = nextOffset < bytes.length;
+	const data =
+		encoding === "utf8"
+			? new TextDecoder("utf-8", { fatal: false }).decode(body)
+			: body.toString("base64");
 	return {
 		dto: {
 			offset,
 			nextOffset: hasMore ? nextOffset : null,
-			encoding: "base64" as const,
-			data: body.toString("base64"),
+			encoding,
+			data,
 		},
 		page: { limit, returned: body.length, hasMore },
 	};

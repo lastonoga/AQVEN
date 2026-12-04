@@ -1,6 +1,6 @@
 ---
 name: aqven-debug
-description: Diagnoses AQVEN validation errors, failed mock tests, aborted or slow runs, schema rejections, and Golden regressions using CLI and MCP trace tools (aqven_probe_validate, aqven_run_trace, aqven_step_get, aqven_step_content). Use first whenever any check, validation, or run fails, stalls, or diverges.
+description: Diagnoses AQVEN validation errors, failed mock tests, aborted or slow runs, schema rejections, and Golden regressions using CLI and MCP trace tools (aqven_probe_validate, aqven_run_conclude, aqven_run_trace, aqven_step_get, aqven_step_query, aqven_step_content). Use first whenever any check, validation, or run fails, stalls, or diverges.
 ---
 
 # Validation Diagnostics & Trace Investigation (`aqven-debug`)
@@ -18,22 +18,25 @@ description: Diagnoses AQVEN validation errors, failed mock tests, aborted or sl
 
 Diagnose any run in **at most 3 calls**:
 
-### 1. Tree overview — find the first failing step & attempt
-- **MCP:** `aqven_run_trace({ runId, includeAttempts: true })`
-- **CLI:** `npm run aqven -- run <runId> --trace`
+### 1. One-call run conclusion & tree overview — find what failed first
+- **MCP (start here):** `aqven_run_conclude({ runId })` — returns checks (failed-first), metrics, delta vs previous run, persisted Golden summary + bounded `missing`/`runOnly`/`partitionMoved`, attempt/runaway stats, per-step rollup, and notes in **1 call**.
+- **MCP (execution tree):** `aqven_run_trace({ runId, includeAttempts: true })`
+- **CLI:** `npm run aqven -- conclude <runId>` / `npm run aqven -- run <runId> --trace`
 - *What to look for:* First red/repaired step in the hierarchy (`parentStepId`, loop `iteration`), `modelObserved` vs requested model, `providerObserved`, `error.code`, `retryTrace`, `llm_fallback`, and token/latency outliers.
 
-### 2. Inspect the failing step's metadata & I/O preview
-- **MCP:** `aqven_step_get({ runId, step: "<stepId>#<iter>", includeAttempts: true })`
+### 2. Inspect the failing step or query payloads across steps/runs
+- **MCP (single step):** `aqven_step_get({ runId, step: "<stepId>#<iter>", includeAttempts: true })`
+- **MCP (cross-step / cross-matrix JSON search):** `aqven_step_query({ runId | matrixId, stepId?, part: "output" | "input", jsonPath?, match?, fields?, limit?, offset? })` — traces where a specific entity or field value appeared, changed, or dropped across workflow stages or matrix repeats without writing ad-hoc scripts.
 - **CLI:** `npm run aqven -- step <runId>:<stepId>[#<N>] --input --output --attempts`
 - *Note:* Append `#1`, `#2`, … for cyclic `andCriticLoop` iterations so you inspect the full progression across writer/critic turns rather than only the last turn.
 
 ### 3. Read exact `prompt`, `raw`, or `errorDetails` slices on the failing attempt
-- **MCP:** `aqven_attempt_content({ attemptId, field: "prompt" | "raw" | "parsed" | "errorDetails", offset: 0, limit: 16384 })` (or `aqven_step_content` for full step input/output; paginate large list/trace/run/matrix reads via `offset` + `limit`).
-- **Run summary, Golden diff & stability matrix:**
-  - `npm run aqven -- conclude <runId>` — checks (including `check.attempts` failed/runaway/retry bounds), metrics, failed attempts, and metric delta vs previous run.
-  - `npm run aqven -- run <runId> --golden --json` — persisted Run-vs-Golden report (`totals.matched`, `missing`, `precision`, `f1`, `runOnlyClusters`, `runOnlyLinked`, `unlinkedRunOnly`, `confusionMatrices`, `failedFields`, `partition.moved`; add `--recompute` if `state === "stale"`). See **`aqven-evaluate`** for full metric interpretation rules.
-  - MCP `aqven_matrix_get({ matrixId, selectors: ["infra", "report", "items"], limit?, offset? })` — persisted 3-layer stability report (`infra`, `passAt1`, `passAtM`, `gap`, `flaky[]`, `intraRunSplits[]`, `fieldStability[]`; run `aqven stability recompute <matrixId>` if `reportState === "stale"`). For oversized matrix payloads, stream exact byte ranges via `aqven_matrix_content({ matrixId, part: "full" | "report" | "goldenReport" | "items" | "betweenValues", byteOffset, maxBytes })`.
+- **MCP:** `aqven_attempt_content({ attemptId, field: "prompt" | "raw" | "parsed" | "errorDetails", encoding: "utf8", jsonPath?, offset: 0, limit: 16384 })` (same `encoding: "utf8"` + optional `jsonPath` works on `aqven_step_content`, `aqven_artifact_get`, and `aqven_matrix_content`).
+- **Golden diff, run A/B comparison & stability matrix (all via MCP):**
+  - `aqven_run_get({ runId, selectors: ["golden"], goldenSlice: "summary" | "missing" | "runOnly" | "matched" | "fields" | "partition" | "confusion", limit?, offset? })` — multi-dimensional slices of the persisted Run-vs-Golden report (or CLI `aqven run <runId> --golden --json`; add `--recompute` if `state === "stale"`).
+  - `aqven_run_compare({ runA, runB })` — side-by-side comparability checks, `metricsAB`, `checkFlips`, `stepDiffs`, and `goldenDiff` (`newlyMatched`, `newlyMissing`, `partitionDelta`).
+  - `aqven_matrix_get({ matrixId, selectors: ["summary", "metrics", "flaky", "intraRunSplits"], match?, minPresent?, maxPresent?, limit?, offset? })` — compact multi-dimensional stability slices that stay safely under the 128 KiB cap (probe metric stats, check pass rates across repeats, filtered flaky items, intra-run splits; run `aqven stability recompute <matrixId>` if `reportState === "stale"`). For raw streaming, use `aqven_matrix_content({ matrixId, part, encoding?: "utf8" | "base64", jsonPath?, byteOffset, maxBytes })`.
+  - `aqven_history({ probeId })` & `aqven_note_add({ runId, text })` — inspect the probe iteration chain and record falsifiable hypotheses without spawning CLI shells.
 
 ---
 

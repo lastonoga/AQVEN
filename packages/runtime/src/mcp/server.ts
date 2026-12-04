@@ -14,6 +14,15 @@ import type { JournalCommand, JournalCommandArgs } from "../journal-read";
 import type { FinalizeDto, JsonEnvelope } from "../journal-read/dto";
 import { JournalCliError } from "../journal-read/errors";
 import {
+	readMatrixSlices,
+	readProbeHistory,
+	readRunCompare,
+	readRunConclude,
+	readRunGoldenSlice,
+	readStepQuery,
+	writeRunNote,
+} from "./analytics";
+import {
 	readArtifactContent,
 	readAttemptContent,
 	readMatrixContent,
@@ -78,15 +87,41 @@ const runSelectors = z
 			"notes",
 			"artifacts",
 			"events",
+			"golden",
 		]),
 	)
-	.max(7)
+	.max(8)
 	.default([]);
 
+const goldenSliceEnum = z
+	.enum([
+		"summary",
+		"missing",
+		"runOnly",
+		"matched",
+		"fields",
+		"partition",
+		"confusion",
+	])
+	.default("summary");
+
 const matrixSelectors = z
-	.array(z.enum(["runs", "infra", "report", "items"]))
-	.max(4)
+	.array(
+		z.enum([
+			"runs",
+			"infra",
+			"report",
+			"items",
+			"summary",
+			"metrics",
+			"flaky",
+			"intraRunSplits",
+		]),
+	)
+	.max(8)
 	.default([]);
+
+const chunkEncoding = z.enum(["base64", "utf8"]).default("base64");
 
 const attemptContentSchema = z
 	.object({
@@ -102,6 +137,8 @@ const attemptContentSchema = z
 		]),
 		offset: chunkOffset,
 		limit: chunkLimit,
+		encoding: chunkEncoding,
+		jsonPath: boundedText.optional(),
 	})
 	.strict();
 
@@ -113,6 +150,8 @@ const artifactSchema = z
 		name: boundedText,
 		offset: chunkOffset,
 		limit: z.number().int().min(1).max(CHUNK_LIMIT).optional(),
+		encoding: chunkEncoding,
+		jsonPath: boundedText.optional(),
 	})
 	.strict();
 
@@ -132,6 +171,8 @@ const stepContentSchema = z
 		part: z.enum(["input", "output", "attempts"]),
 		offset: chunkOffset,
 		limit: chunkLimit,
+		encoding: chunkEncoding,
+		jsonPath: boundedText.optional(),
 	})
 	.strict();
 
@@ -152,6 +193,55 @@ const matrixContentSchema = z
 			.default("full"),
 		byteOffset: chunkOffset,
 		maxBytes: chunkLimit,
+		encoding: chunkEncoding,
+		jsonPath: boundedText.optional(),
+	})
+	.strict();
+
+const runConcludeSchema = z
+	.object({
+		runId: boundedText,
+		failedLimit: z.number().int().min(1).max(50).default(10),
+		goldenLimit: z.number().int().min(1).max(100).default(25),
+	})
+	.strict();
+
+const runCompareSchema = z
+	.object({
+		runA: boundedText,
+		runB: boundedText,
+		limit: detailLimit,
+		offset: chunkOffset,
+	})
+	.strict();
+
+const stepQuerySchema = z
+	.object({
+		runId: boundedText.optional(),
+		matrixId: boundedText.optional(),
+		stepId: boundedText.optional(),
+		part: z.enum(["input", "output"]).default("output"),
+		jsonPath: boundedText.optional(),
+		match: boundedText.optional(),
+		fields: z.array(boundedText).max(30).optional(),
+		limit: detailLimit,
+		offset: chunkOffset,
+	})
+	.strict();
+
+const historySchema = z
+	.object({
+		probeId: boundedText,
+		limit: listLimit,
+		offset: chunkOffset,
+	})
+	.strict();
+
+const noteAddSchema = z
+	.object({
+		runId: boundedText,
+		text: z.string().min(1).max(4000),
+		kind: z.enum(["human", "auto"]).default("auto"),
 	})
 	.strict();
 
@@ -242,11 +332,12 @@ export function createPlatformMcpServer(
 		"aqven_run_get",
 		{
 			description:
-				"Get a run by id/prefix. Selectors add compact collections; bodies stay as descriptors. Use artifact/attempt content tools for bytes.",
+				"Get a run by id/prefix. Selectors add compact collections (including persisted 'golden' eval slices); bodies stay as descriptors.",
 			inputSchema: z
 				.object({
 					runId: boundedText,
 					selectors: runSelectors,
+					goldenSlice: goldenSliceEnum,
 					attemptStatuses: z
 						.array(z.enum(ATTEMPT_STATUSES))
 						.max(ATTEMPT_STATUSES.length)
@@ -263,6 +354,7 @@ export function createPlatformMcpServer(
 		async ({
 			runId,
 			selectors,
+			goldenSlice,
 			attemptStatuses,
 			item,
 			stage,
@@ -275,15 +367,73 @@ export function createPlatformMcpServer(
 					["--limit", String(limit)],
 					...(offset > 0 ? ([["--offset", String(offset)]] as const) : []),
 				]);
+				const wantsGolden = selectors.includes("golden");
 				for (const selector of selectors) {
-					flags.set(`--${selector}`, "true");
+					if (selector !== "golden") {
+						flags.set(`--${selector}`, "true");
+					}
 				}
 				setFlag(flags, "--attempt-status", attemptStatuses?.join(","));
 				setFlag(flags, "--item", item);
 				setFlag(flags, "--stage", stage);
 				setFlag(flags, "--event-type", eventTypes?.join(","));
-				return readJournal("run", [runId], flags, options.dbUrl);
+				const result = await readJournal<JsonEnvelope<Record<string, unknown>>>(
+					"run",
+					[runId],
+					flags,
+					options.dbUrl,
+				);
+				if (wantsGolden) {
+					const golden = await readRunGoldenSlice({
+						dbUrl: options.dbUrl,
+						runId,
+						slice: goldenSlice,
+						limit,
+						offset,
+					});
+					result.data = { ...result.data, golden };
+				}
+				return result;
 			}),
+	);
+
+	server.registerTool(
+		"aqven_run_conclude",
+		{
+			description:
+				"Consolidated 1-call run conclusion kit: metadata, checks, metrics, delta vs previous run, persisted Golden eval summary + missing/runOnly/moved slices, attempts/runaway stats, per-step rollup, and notes.",
+			inputSchema: runConcludeSchema,
+			annotations: READ_ONLY,
+		},
+		async ({ runId, failedLimit, goldenLimit }) =>
+			handleEnvelope(() =>
+				readRunConclude({
+					dbUrl: options.dbUrl,
+					runId,
+					failedLimit,
+					goldenLimit,
+				}),
+			),
+	);
+
+	server.registerTool(
+		"aqven_run_compare",
+		{
+			description:
+				"Side-by-side comparison of two runs across metrics deltas, check flips, per-step duration/cost diffs, and persisted Golden eval diffs (newlyMatched, newlyMissing, partition ARI/F1).",
+			inputSchema: runCompareSchema,
+			annotations: READ_ONLY,
+		},
+		async ({ runA, runB, limit, offset }) =>
+			handleEnvelope(() =>
+				readRunCompare({
+					dbUrl: options.dbUrl,
+					runA,
+					runB,
+					limit,
+					offset,
+				}),
+			),
 	);
 
 	server.registerTool(
@@ -304,11 +454,11 @@ export function createPlatformMcpServer(
 		"aqven_attempt_content",
 		{
 			description:
-				"Read one attempt body as a bounded base64 byte range with a sha256 descriptor.",
+				"Read one attempt body as a bounded byte range (base64 or utf8, with optional jsonPath extraction) and sha256 descriptor.",
 			inputSchema: attemptContentSchema,
 			annotations: READ_ONLY,
 		},
-		async ({ attemptId, field, offset, limit }) =>
+		async ({ attemptId, field, offset, limit, encoding, jsonPath }) =>
 			handleEnvelope(() =>
 				readAttemptContent({
 					dbUrl: options.dbUrl,
@@ -316,6 +466,8 @@ export function createPlatformMcpServer(
 					field,
 					offset,
 					limit,
+					encoding,
+					jsonPath,
 				}),
 			),
 	);
@@ -324,11 +476,11 @@ export function createPlatformMcpServer(
 		"aqven_artifact_get",
 		{
 			description:
-				"Get an artifact descriptor; supplying limit also returns a bounded base64 byte range.",
+				"Get an artifact descriptor; supplying limit also returns a bounded byte range (base64 or utf8, with optional jsonPath extraction).",
 			inputSchema: artifactSchema,
 			annotations: READ_ONLY,
 		},
-		async ({ runId, name, offset, limit }) =>
+		async ({ runId, name, offset, limit, encoding, jsonPath }) =>
 			handleEnvelope(() =>
 				readArtifactContent({
 					dbUrl: options.dbUrl,
@@ -336,6 +488,8 @@ export function createPlatformMcpServer(
 					name,
 					offset,
 					limit,
+					encoding,
+					jsonPath,
 				}),
 			),
 	);
@@ -368,27 +522,61 @@ export function createPlatformMcpServer(
 		"aqven_matrix_get",
 		{
 			description:
-				"Get a matrix by id/prefix. Report selectors read only the stored report; they never recompute it.",
+				"Get a matrix by id/prefix with multi-dimensional eval & metrics slices ('summary', 'metrics', 'flaky', 'intraRunSplits', plus 'runs', 'infra', 'report', 'items'). Reads persisted reports only.",
 			inputSchema: z
 				.object({
 					matrixId: boundedText,
 					selectors: matrixSelectors,
 					limit: detailLimit,
 					offset: chunkOffset,
+					match: boundedText.optional(),
+					minPresent: z.number().int().min(0).optional(),
+					maxPresent: z.number().int().min(0).optional(),
 				})
 				.strict(),
 			annotations: READ_ONLY,
 		},
-		async ({ matrixId, selectors, limit, offset }) =>
+		async ({
+			matrixId,
+			selectors,
+			limit,
+			offset,
+			match,
+			minPresent,
+			maxPresent,
+		}) =>
 			handleEnvelope(async () => {
+				const legacySet = new Set(["runs", "infra", "report", "items"]);
+				const legacySelectors = selectors.filter((s) => legacySet.has(s));
+				const analyticsSelectors = selectors.filter((s) => !legacySet.has(s));
+
 				const flags = new Map<string, string>([
 					["--limit", String(limit)],
 					...(offset > 0 ? ([["--offset", String(offset)]] as const) : []),
 				]);
-				for (const selector of selectors) {
+				for (const selector of legacySelectors) {
 					flags.set(`--${selector}`, "true");
 				}
-				return readJournal("matrix", [matrixId], flags, options.dbUrl);
+				const base = await readJournal<JsonEnvelope<Record<string, unknown>>>(
+					"matrix",
+					[matrixId],
+					flags,
+					options.dbUrl,
+				);
+				if (analyticsSelectors.length > 0) {
+					const extra = await readMatrixSlices({
+						dbUrl: options.dbUrl,
+						matrixId,
+						selectors: analyticsSelectors,
+						limit,
+						offset,
+						match,
+						minPresent,
+						maxPresent,
+					});
+					base.data = { ...base.data, ...extra };
+				}
+				return base;
 			}),
 	);
 
@@ -396,11 +584,11 @@ export function createPlatformMcpServer(
 		"aqven_matrix_content",
 		{
 			description:
-				"Read bounded base64 byte ranges of a stored matrix stability report (full JSON or report/goldenReport/items/betweenValues slice) with sha256 descriptor.",
+				"Read bounded byte ranges (base64 or utf8, with optional jsonPath extraction) of a stored matrix stability report or sub-part.",
 			inputSchema: matrixContentSchema,
 			annotations: READ_ONLY,
 		},
-		async ({ matrixId, part, byteOffset, maxBytes }) =>
+		async ({ matrixId, part, byteOffset, maxBytes, encoding, jsonPath }) =>
 			handleEnvelope(() =>
 				readMatrixContent({
 					dbUrl: options.dbUrl,
@@ -408,6 +596,8 @@ export function createPlatformMcpServer(
 					part,
 					byteOffset,
 					maxBytes,
+					encoding,
+					jsonPath,
 				}),
 			),
 	);
@@ -437,11 +627,11 @@ export function createPlatformMcpServer(
 		"aqven_step_content",
 		{
 			description:
-				"Read full or sliced step input, output, or linked attempt payloads (prompts, modelMessages, raw/parsed) as a bounded base64 byte range with sha256 descriptor.",
+				"Read full or sliced step input, output, or linked attempt payloads as a bounded byte range (base64 or utf8, with optional jsonPath extraction) and sha256 descriptor.",
 			inputSchema: stepContentSchema,
 			annotations: READ_ONLY,
 		},
-		async ({ runId, step, part, offset, limit }) =>
+		async ({ runId, step, part, offset, limit, encoding, jsonPath }) =>
 			handleEnvelope(() =>
 				readStepContent({
 					dbUrl: options.dbUrl,
@@ -451,6 +641,87 @@ export function createPlatformMcpServer(
 					part,
 					offset,
 					limit,
+					encoding,
+					jsonPath,
+				}),
+			),
+	);
+
+	server.registerTool(
+		"aqven_step_query",
+		{
+			description:
+				"Query, filter, and project structured JSON step inputs/outputs across all steps of a single run OR across a named step in every run of a matrix — replaces ad-hoc inspection scripts.",
+			inputSchema: stepQuerySchema,
+			annotations: READ_ONLY,
+		},
+		async ({
+			runId,
+			matrixId,
+			stepId,
+			part,
+			jsonPath,
+			match,
+			fields,
+			limit,
+			offset,
+		}) =>
+			handleEnvelope(() =>
+				readStepQuery({
+					dbUrl: options.dbUrl,
+					cwd: options.cwd,
+					runId,
+					matrixId,
+					stepId,
+					part,
+					jsonPath,
+					match,
+					fields,
+					limit,
+					offset,
+				}),
+			),
+	);
+
+	server.registerTool(
+		"aqven_history",
+		{
+			description:
+				"List a probe's iteration history with metrics, check counts, persisted Golden totals, cost/duration, and recorded notes.",
+			inputSchema: historySchema,
+			annotations: READ_ONLY,
+		},
+		async ({ probeId, limit, offset }) =>
+			handleEnvelope(() =>
+				readProbeHistory({
+					dbUrl: options.dbUrl,
+					probeId,
+					limit,
+					offset,
+				}),
+			),
+	);
+
+	server.registerTool(
+		"aqven_note_add",
+		{
+			description:
+				"Append an experiment note (learning, falsifiable hypothesis, and single next variable) to a run in the journal.",
+			inputSchema: noteAddSchema,
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: false,
+			},
+		},
+		async ({ runId, text, kind }) =>
+			handleEnvelope(() =>
+				writeRunNote({
+					dbUrl: options.dbUrl,
+					runId,
+					text,
+					kind,
 				}),
 			),
 	);
