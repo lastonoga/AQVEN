@@ -378,10 +378,21 @@ function nonblank(value: unknown): value is string {
 /** Reject values JSON artifacts would coerce, drop, or fail to serialize. */
 function assertJsonDurable(value: unknown, label: string): void {
 	const active = new WeakSet<object>();
-	const fail = (path: string, reason: string): never => {
-		throw new Error(`${label} is not JSON-durable: ${reason} at ${path}`);
+	const pathSegments: Array<string | number> = [];
+	const formatPath = (): string => {
+		let out = label;
+		for (let i = 0; i < pathSegments.length; i += 1) {
+			const seg = pathSegments[i] as string | number;
+			out += typeof seg === "number" ? `[${seg}]` : `.${seg}`;
+		}
+		return out;
 	};
-	const visit = (current: unknown, path: string): void => {
+	const fail = (reason: string): never => {
+		throw new Error(
+			`${label} is not JSON-durable: ${reason} at ${formatPath()}`,
+		);
+	};
+	const visit = (current: unknown): void => {
 		if (
 			current === null ||
 			typeof current === "string" ||
@@ -390,37 +401,44 @@ function assertJsonDurable(value: unknown, label: string): void {
 			return;
 		}
 		if (typeof current === "number") {
-			if (!Number.isFinite(current)) fail(path, "non-finite number");
+			if (!Number.isFinite(current)) fail("non-finite number");
 			return;
 		}
 		if (typeof current !== "object") {
-			fail(path, `unsupported ${typeof current}`);
+			fail(`unsupported ${typeof current}`);
 		}
 		const object = current as object;
-		if (active.has(object)) fail(path, "cycle");
-		if ("toJSON" in object) fail(path, "custom toJSON");
+		if (active.has(object)) fail("cycle");
+		if ("toJSON" in object) fail("custom toJSON");
 		if (!Array.isArray(object)) {
 			const prototype = Object.getPrototypeOf(object) as unknown;
 			if (prototype !== Object.prototype && prototype !== null) {
-				fail(path, "non-JSON object");
+				fail("non-JSON object");
 			}
 		}
 		active.add(object);
 		try {
 			if (Array.isArray(object)) {
-				for (const [index, item] of object.entries()) {
-					visit(item, `${path}[${index}]`);
+				for (let index = 0; index < object.length; index += 1) {
+					pathSegments.push(index);
+					visit(object[index]);
+					pathSegments.pop();
 				}
 				return;
 			}
-			for (const [key, item] of Object.entries(object)) {
-				visit(item, `${path}.${key}`);
+			const record = object as Record<string, unknown>;
+			const keys = Object.keys(record);
+			for (let i = 0; i < keys.length; i += 1) {
+				const key = keys[i] as string;
+				pathSegments.push(key);
+				visit(record[key]);
+				pathSegments.pop();
 			}
 		} finally {
 			active.delete(object);
 		}
 	};
-	visit(value, label);
+	visit(value);
 }
 
 function owns(value: object, key: string): boolean {
@@ -567,12 +585,108 @@ function resolvePreparedItem(
 	}
 }
 
+const REQUIRED_COMPARISON_FIELD_KEYS = [
+	"leftValue",
+	"rightValue",
+	"leftExtracted",
+	"rightExtracted",
+	"score",
+	"threshold",
+	"passed",
+] as const;
+
+interface FieldAggregateAccumulator {
+	count: number;
+	matches: number;
+	sum: number;
+	min: number;
+	max: number;
+}
+
+interface AssertPreparedResultOptions {
+	readonly includeComparisons?: boolean;
+	readonly hasCustomStrategy?: boolean;
+}
+
+function validatePreparedFieldsMap(
+	rawFieldsValue: unknown,
+	parentLabel: string,
+	fieldNames: readonly string[],
+	configuredFields: ReadonlySet<string>,
+	aggregates: Map<string, FieldAggregateAccumulator>,
+): {
+	applicableCount: number;
+	allApplicablePassed: boolean;
+	minApplicableScore: number;
+} {
+	const fields = preparedRecord(rawFieldsValue, `${parentLabel}.fields`);
+	const keys = Object.keys(fields);
+	if (
+		keys.length !== configuredFields.size ||
+		fieldNames.some((name) => !owns(fields, name))
+	) {
+		throw new Error(
+			`${parentLabel}.fields must contain exactly every configured field; missing or extra keys are invalid`,
+		);
+	}
+	let applicableCount = 0;
+	let allApplicablePassed = true;
+	let minApplicableScore = Number.POSITIVE_INFINITY;
+	for (let i = 0; i < keys.length; i += 1) {
+		const name = keys[i] as string;
+		const fieldLabel = `${parentLabel}.fields.${name}`;
+		if (!configuredFields.has(name)) {
+			throw new Error(`${fieldLabel} is not a configured/declared field`);
+		}
+		const field = preparedRecord(fields[name], fieldLabel);
+		for (const key of REQUIRED_COMPARISON_FIELD_KEYS) {
+			if (!owns(field, key)) {
+				throw new Error(`${fieldLabel}.${key} is required`);
+			}
+		}
+		const score = preparedNumber(field.score, `${fieldLabel}.score`);
+		const threshold = preparedNumber(
+			field.threshold,
+			`${fieldLabel}.threshold`,
+		);
+		if (
+			typeof field.passed !== "boolean" ||
+			field.passed !== score >= threshold
+		) {
+			throw new Error(`${fieldLabel}.passed is inconsistent`);
+		}
+		if (
+			field.notApplicable !== undefined &&
+			typeof field.notApplicable !== "boolean"
+		) {
+			throw new Error(`${fieldLabel}.notApplicable must be boolean`);
+		}
+		if (field.notApplicable !== true) {
+			applicableCount += 1;
+			if (!field.passed) allApplicablePassed = false;
+			if (score < minApplicableScore) minApplicableScore = score;
+			let agg = aggregates.get(name);
+			if (!agg) {
+				agg = { count: 0, matches: 0, sum: 0, min: 0, max: 0 };
+				aggregates.set(name, agg);
+			}
+			agg.count += 1;
+			if (field.passed) agg.matches += 1;
+			agg.sum += score;
+			agg.min = agg.count === 1 ? score : Math.min(agg.min, score);
+			agg.max = agg.count === 1 ? score : Math.max(agg.max, score);
+		}
+	}
+	return { applicableCount, allApplicablePassed, minApplicableScore };
+}
+
 /** Validate durable replay data structurally rather than casting JSON back to
  * MergeResult. Object identity is intentionally not required after a roundtrip. */
 function assertPreparedResult<Item>(
 	value: unknown,
 	label: string,
 	fieldNames: readonly string[],
+	options?: AssertPreparedResultOptions,
 ): asserts value is MergeResult<Item> {
 	assertJsonDurable(value, label);
 	const result = preparedRecord(value, label);
@@ -582,81 +696,50 @@ function assertPreparedResult<Item>(
 		return validated;
 	});
 	const comparisons = preparedArray(result, "comparisons", label);
+	const includeComparisons = options?.includeComparisons ?? true;
+	const hasCustomStrategy = options?.hasCustomStrategy ?? false;
+	const isOmittedComparisonsMode =
+		!includeComparisons && !hasCustomStrategy && comparisons.length === 0;
+
 	const validatedComparisons = new Map<string, Record<string, unknown>>();
 	const configuredFields = new Set(fieldNames);
-	const byField = new Map<string, Array<{ score: number; passed: boolean }>>();
-	for (const name of fieldNames) byField.set(name, []);
-	for (const [comparisonIndex, rawComparison] of comparisons.entries()) {
-		const comparisonLabel = `${label}.comparisons[${comparisonIndex}]`;
-		const comparison = preparedRecord(rawComparison, comparisonLabel);
-		const left = preparedItemRef(comparison.left, `${comparisonLabel}.left`);
-		const right = preparedItemRef(comparison.right, `${comparisonLabel}.right`);
-		for (const [side, ref] of [
-			["left", left],
-			["right", right],
-		] as const) {
-			resolvePreparedRef(items, ref, `${comparisonLabel}.${side}`);
-		}
-		const pair = `${left.index}:${right.index}`;
-		if (validatedComparisons.has(pair)) {
-			throw new Error(`${comparisonLabel} duplicates comparison ${pair}`);
-		}
-		if (typeof comparison.match !== "boolean") {
-			throw new Error(`${comparisonLabel}.match must be boolean`);
-		}
-		preparedNumber(comparison.score, `${comparisonLabel}.score`);
-		const fields = preparedRecord(
-			comparison.fields,
-			`${comparisonLabel}.fields`,
-		);
-		if (
-			Object.keys(fields).length !== configuredFields.size ||
-			fieldNames.some((name) => !owns(fields, name))
-		) {
-			throw new Error(
-				`${comparisonLabel}.fields must contain exactly every configured field; missing or extra keys are invalid`,
-			);
-		}
-		for (const [name, rawField] of Object.entries(fields)) {
-			const fieldLabel = `${comparisonLabel}.fields.${name}`;
-			if (!configuredFields.has(name)) {
-				throw new Error(`${fieldLabel} is not a configured/declared field`);
-			}
-			const field = preparedRecord(rawField, fieldLabel);
-			for (const key of [
-				"leftValue",
-				"rightValue",
-				"leftExtracted",
-				"rightExtracted",
-				"score",
-				"threshold",
-				"passed",
-			]) {
-				if (!owns(field, key))
-					throw new Error(`${fieldLabel}.${key} is required`);
-			}
-			const score = preparedNumber(field.score, `${fieldLabel}.score`);
-			preparedNumber(field.threshold, `${fieldLabel}.threshold`);
-			if (
-				typeof field.passed !== "boolean" ||
-				field.passed !== score >= (field.threshold as number)
-			) {
-				throw new Error(`${fieldLabel}.passed is inconsistent`);
-			}
-			if (
-				field.notApplicable !== undefined &&
-				typeof field.notApplicable !== "boolean"
-			) {
-				throw new Error(`${fieldLabel}.notApplicable must be boolean`);
-			}
-			if (field.notApplicable !== true) {
-				const entries = byField.get(name);
-				if (entries) entries.push({ score, passed: field.passed });
-				else byField.set(name, [{ score, passed: field.passed }]);
-			}
-		}
-		validatedComparisons.set(pair, comparison);
+	const byField = new Map<string, FieldAggregateAccumulator>();
+	const relationByField = new Map<string, FieldAggregateAccumulator>();
+	for (const name of fieldNames) {
+		byField.set(name, { count: 0, matches: 0, sum: 0, min: 0, max: 0 });
+		relationByField.set(name, { count: 0, matches: 0, sum: 0, min: 0, max: 0 });
 	}
+
+	if (!isOmittedComparisonsMode) {
+		for (const [comparisonIndex, rawComparison] of comparisons.entries()) {
+			const comparisonLabel = `${label}.comparisons[${comparisonIndex}]`;
+			const comparison = preparedRecord(rawComparison, comparisonLabel);
+			const left = preparedItemRef(comparison.left, `${comparisonLabel}.left`);
+			const right = preparedItemRef(
+				comparison.right,
+				`${comparisonLabel}.right`,
+			);
+			resolvePreparedRef(items, left, `${comparisonLabel}.left`);
+			resolvePreparedRef(items, right, `${comparisonLabel}.right`);
+			const pair = `${left.index}:${right.index}`;
+			if (validatedComparisons.has(pair)) {
+				throw new Error(`${comparisonLabel} duplicates comparison ${pair}`);
+			}
+			if (typeof comparison.match !== "boolean") {
+				throw new Error(`${comparisonLabel}.match must be boolean`);
+			}
+			preparedNumber(comparison.score, `${comparisonLabel}.score`);
+			validatePreparedFieldsMap(
+				comparison.fields,
+				comparisonLabel,
+				fieldNames,
+				configuredFields,
+				byField,
+			);
+			validatedComparisons.set(pair, comparison);
+		}
+	}
+
 	const unmatched = preparedArray(result, "unmatched", label).map(
 		(item, index) => preparedIndexed(item, `${label}.unmatched[${index}]`),
 	);
@@ -719,17 +802,42 @@ function assertPreparedResult<Item>(
 				throw new Error(`${relationLabel} is duplicated`);
 			}
 			relationPairs.add(pair);
-			const retainedComparison = validatedComparisons.get(pair);
-			if (!retainedComparison || !durableEqual(retainedComparison, relation)) {
-				throw new Error(
-					`${relationLabel} must reference a retained comparison`,
-				);
-			}
 			if (
 				!componentIndices.has(left.index) ||
 				!componentIndices.has(right.index)
 			) {
 				throw new Error(`${relationLabel} belongs to a different component`);
+			}
+			if (isOmittedComparisonsMode) {
+				const relScore = preparedNumber(
+					relation.score,
+					`${relationLabel}.score`,
+				);
+				const summary = validatePreparedFieldsMap(
+					relation.fields,
+					relationLabel,
+					fieldNames,
+					configuredFields,
+					relationByField,
+				);
+				if (summary.applicableCount === 0 || !summary.allApplicablePassed) {
+					throw new Error(
+						`${relationLabel} fields are inconsistent with match=true`,
+					);
+				}
+				if (relScore !== summary.minApplicableScore) {
+					throw new Error(`${relationLabel}.score is inconsistent with fields`);
+				}
+			} else {
+				const retainedComparison = validatedComparisons.get(pair);
+				if (
+					!retainedComparison ||
+					!durableEqual(retainedComparison, relation)
+				) {
+					throw new Error(
+						`${relationLabel} must reference a retained comparison`,
+					);
+				}
 			}
 		}
 	}
@@ -759,10 +867,12 @@ function assertPreparedResult<Item>(
 		`${label}.stats.matchedGroupCount`,
 		matched.length,
 	);
+	const expectedPairCount =
+		items.length < 2 ? 0 : (items.length * (items.length - 1)) / 2;
 	preparedCount(
 		stats.comparisonCount,
 		`${label}.stats.comparisonCount`,
-		comparisons.length,
+		isOmittedComparisonsMode ? expectedPairCount : comparisons.length,
 	);
 	const actualByField = preparedRecord(stats.byField, `${label}.stats.byField`);
 	if (
@@ -773,6 +883,82 @@ function assertPreparedResult<Item>(
 			`${label}.stats.byField must cover exactly configured fields`,
 		);
 	}
+
+	if (isOmittedComparisonsMode) {
+		const eps = 1e-12;
+		for (const name of fieldNames) {
+			const aggregate = preparedRecord(
+				actualByField[name],
+				`${label}.stats.byField.${name}`,
+			);
+			const relAgg = relationByField.get(name) ?? {
+				count: 0,
+				matches: 0,
+				sum: 0,
+				min: 0,
+				max: 0,
+			};
+			preparedCount(
+				aggregate.comparisonCount,
+				`${label}.stats.byField.${name}.comparisonCount`,
+			);
+			const compCount = aggregate.comparisonCount as number;
+			if (compCount < relAgg.count || compCount > expectedPairCount) {
+				throw new Error(
+					`${label}.stats.byField.${name}.comparisonCount is inconsistent with retained relations`,
+				);
+			}
+			preparedCount(
+				aggregate.matchCount,
+				`${label}.stats.byField.${name}.matchCount`,
+			);
+			const matchCount = aggregate.matchCount as number;
+			if (matchCount < relAgg.matches || matchCount > compCount) {
+				throw new Error(
+					`${label}.stats.byField.${name}.matchCount is inconsistent with retained relations`,
+				);
+			}
+			const meanScore = preparedNumber(
+				aggregate.meanScore,
+				`${label}.stats.byField.${name}.meanScore`,
+			);
+			const minScore = preparedNumber(
+				aggregate.minScore,
+				`${label}.stats.byField.${name}.minScore`,
+			);
+			const maxScore = preparedNumber(
+				aggregate.maxScore,
+				`${label}.stats.byField.${name}.maxScore`,
+			);
+			if (compCount === 0) {
+				if (meanScore !== 0 || minScore !== 0 || maxScore !== 0) {
+					throw new Error(
+						`${label}.stats.byField.${name} zero-comparison scores must be 0`,
+					);
+				}
+			} else {
+				if (
+					minScore > maxScore + eps ||
+					meanScore < minScore - eps ||
+					meanScore > maxScore + eps
+				) {
+					throw new Error(
+						`${label}.stats.byField.${name} score bounds are inconsistent`,
+					);
+				}
+				if (
+					relAgg.count > 0 &&
+					(minScore > relAgg.min + eps || maxScore < relAgg.max - eps)
+				) {
+					throw new Error(
+						`${label}.stats.byField.${name} score bounds conflict with retained relations`,
+					);
+				}
+			}
+		}
+		return;
+	}
+
 	for (const name of byField.keys()) {
 		if (!owns(actualByField, name)) {
 			throw new Error(
@@ -785,29 +971,27 @@ function assertPreparedResult<Item>(
 			actualByField[name],
 			`${label}.stats.byField.${name}`,
 		);
-		const entries = byField.get(name) ?? [];
+		const entries = byField.get(name) ?? {
+			count: 0,
+			matches: 0,
+			sum: 0,
+			min: 0,
+			max: 0,
+		};
 		preparedCount(
 			aggregate.comparisonCount,
 			`${label}.stats.byField.${name}.comparisonCount`,
-			entries.length,
+			entries.count,
 		);
 		preparedCount(
 			aggregate.matchCount,
 			`${label}.stats.byField.${name}.matchCount`,
-			entries.filter((entry) => entry.passed).length,
+			entries.matches,
 		);
-		let sum = 0;
-		let minScore = 0;
-		let maxScore = 0;
-		for (const [index, entry] of entries.entries()) {
-			sum += entry.score;
-			minScore = index === 0 ? entry.score : Math.min(minScore, entry.score);
-			maxScore = index === 0 ? entry.score : Math.max(maxScore, entry.score);
-		}
 		const expected = {
-			meanScore: entries.length === 0 ? 0 : sum / entries.length,
-			minScore,
-			maxScore,
+			meanScore: entries.count === 0 ? 0 : entries.sum / entries.count,
+			minScore: entries.count === 0 ? 0 : entries.min,
+			maxScore: entries.count === 0 ? 0 : entries.max,
 		};
 		for (const key of ["meanScore", "minScore", "maxScore"] as const) {
 			if (
@@ -995,6 +1179,7 @@ function logicOf<Item, OutputValue extends object>(
 	}
 	return {
 		fields: boundFields as MergeFields<Item>,
+		includeComparisons: Boolean(config.includeComparisons),
 		...(config.clustering === undefined
 			? {}
 			: { clustering: config.clustering }),
@@ -1040,6 +1225,10 @@ export function buildMerge<
 	validateConfig(config);
 	const logic = logicOf(config, resources);
 	const preparedFieldNames = logic.fields ? Object.keys(logic.fields) : [];
+	const preparedOptions: AssertPreparedResultOptions = {
+		includeComparisons: Boolean(config.includeComparisons),
+		hasCustomStrategy: config.strategy !== undefined,
+	};
 	const resolveItems = async (context: { data: unknown }): Promise<unknown> =>
 		config.items ? await config.items(context as never) : context.data;
 	const prepare = needsPreparation(logic)
@@ -1064,6 +1253,7 @@ export function buildMerge<
 						result,
 						`${config.id} prepared result`,
 						preparedFieldNames,
+						preparedOptions,
 					);
 					return result;
 				},
@@ -1082,6 +1272,7 @@ export function buildMerge<
 					context.data,
 					`${config.id} prepared result`,
 					preparedFieldNames,
+					preparedOptions,
 				);
 				result = context.data;
 			} else {

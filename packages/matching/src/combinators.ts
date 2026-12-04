@@ -603,6 +603,11 @@ function buildRecordComposite<Item>(
 	const fallbackNullishThreshold =
 		options.threshold ?? (options.useWeights ? 0.5 : 1);
 
+	const stringPairMemo = new WeakMap<
+		object,
+		Map<string, DetailedMatchResult>
+	>();
+
 	const compareDetailed = (
 		left: Item,
 		right: Item,
@@ -619,6 +624,25 @@ function buildRecordComposite<Item>(
 				nullish,
 			);
 			if (nullishResult) return nullishResult;
+		}
+		const preparedMap = context?.prepared;
+		let pairMap: Map<string, DetailedMatchResult> | undefined;
+		let pairKey: string | undefined;
+		if (
+			factoryName === "features" &&
+			typeof left === "string" &&
+			typeof right === "string" &&
+			preparedMap &&
+			typeof preparedMap === "object"
+		) {
+			pairMap = stringPairMemo.get(preparedMap);
+			if (!pairMap) {
+				pairMap = new Map<string, DetailedMatchResult>();
+				stringPairMemo.set(preparedMap, pairMap);
+			}
+			pairKey = `${left}\u0000${right}`;
+			const cached = pairMap.get(pairKey);
+			if (cached !== undefined) return cached;
 		}
 		if (factoryName === "object") {
 			const leftIsObj =
@@ -637,14 +661,22 @@ function buildRecordComposite<Item>(
 		const rightValues = entries.map((entry) =>
 			readFieldValue(right, entry.key),
 		);
-		return aggregateNormalizedEntries(
+		const computed = aggregateNormalizedEntries(
 			entries,
 			leftValues,
 			rightValues,
-			context?.prepared,
+			preparedMap,
 			options.threshold,
 			options.useWeights,
 		);
+		if (
+			pairMap !== undefined &&
+			pairKey !== undefined &&
+			pairMap.size < 500_000
+		) {
+			pairMap.set(pairKey, computed);
+		}
+		return computed;
 	};
 
 	const childDescriptors: Record<string, FactoryDescriptor> = {};

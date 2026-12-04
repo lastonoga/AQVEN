@@ -1156,3 +1156,64 @@ test("precision, F1, unlinkedRunOnly, optional partition.of, and confusionMatric
 		client.close();
 	}
 });
+
+test("deriveRunGoldenComparison pairs missing golden item to its identity-matched runOnly near-miss instead of a consumed item sharing empty optional arrays", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await seedRunGolden(client, {
+			result: {
+				items: [
+					{ name: "Item Alpha", group: "G1", tags: [] },
+					{ name: "Item Beta", group: "G1", tags: ["extra-tag"] },
+				],
+			},
+			goldenNames: [],
+		});
+		const goldenRows = [
+			{ name: "Item Alpha", group: "G1", tags: [] },
+			{ name: "Item Beta", group: "G1", tags: [] },
+		];
+		for (const [idx, row] of goldenRows.entries()) {
+			await client.execute({
+				sql: "INSERT INTO golden_items (golden_id, item_key, payload_json) VALUES ('golden-v1', ?, ?)",
+				args: [`g-${idx}`, JSON.stringify(row)],
+			});
+		}
+		const probe: ProbeDefinition = {
+			...persistProbe(),
+			stability: {
+				items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+				identity: (item) => String(item.name ?? ""),
+				fields: {
+					name: "normalized",
+					group: "exact",
+					tags: "exact",
+				},
+			},
+		};
+		const derived = await deriveRunGoldenComparison({
+			client,
+			runId: "run-g1",
+			probeId: "probe.golden",
+			probes: new Map([["probe.golden", { definition: probe }]]),
+		});
+		assert.equal(derived.status, "ok");
+		if (derived.status !== "ok") return;
+		const betaRow = derived.comparison.rows.find(
+			(r) => r.goldenText === "Item Beta",
+		);
+		assert.ok(betaRow);
+		assert.equal(betaRow.matched, false);
+		assert.equal(betaRow.candidateText, "Item Beta");
+		assert.equal(betaRow.candidateRunOnlyIndex, 0);
+		assert.equal(derived.comparison.totals.runOnlyLinked, 1);
+		assert.deepEqual(
+			derived.comparison.runOnly[0]?.nearestOf[0]?.failedFields.map(
+				(f) => f.field,
+			),
+			["tags"],
+		);
+	} finally {
+		client.close();
+	}
+});

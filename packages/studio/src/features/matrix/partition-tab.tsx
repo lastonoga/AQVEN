@@ -7,8 +7,9 @@ import {
 	Section,
 	StateBlock,
 	StatusBadge,
+	TONE_BADGE_SOFT,
+	formatFieldValueText,
 } from "@/components/core";
-import { TONE_BADGE_SOFT } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -314,7 +315,7 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 		)?.field ?? report.matchingRules.gates[0]?.field;
 	const entityLabel = (m: Membership): string => {
 		if (identityKey && m.fields?.[identityKey] != null) {
-			return String(m.fields[identityKey]);
+			return formatFieldValueText(m.fields[identityKey]) ?? m.entityId;
 		}
 		return m.entityId;
 	};
@@ -326,14 +327,16 @@ export function PartitionTab({ report }: { report: StabilityReport }) {
 			render: ({ m }) => {
 				const label = entityLabel(m);
 				const extraFields = Object.entries(m.fields ?? {}).filter(
-					([k, v]) => v != null && !(k === identityKey && String(v) === label),
+					([k, v]) =>
+						v != null &&
+						!(k === identityKey && formatFieldValueText(v) === label),
 				);
 				return (
 					<div>
 						<span className="text-xs font-medium text-accent">{label}</span>
 						{extraFields.map(([k, v]) => (
 							<div key={k} className="text-[10px] text-muted-foreground">
-								{k}: {typeof v === "object" ? JSON.stringify(v) : String(v)}
+								{k}: {formatFieldValueText(v) ?? "—"}
 							</div>
 						))}
 					</div>

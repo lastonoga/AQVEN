@@ -348,12 +348,15 @@ logical `parentStepId` / `iteration`):
   parallel independent inferences returning `{ input, variants: [{ writerId, output }], errors: [{ writerId, error }] }`
   in declaration order. Outer retries disabled (`retries: 0`); group-atomic on
   replay; outputs must be JSON-durable.
-- `chain.andMerge({ id, items?, fields | strategy, clustering?, output? })` —
+- `chain.andMerge({ id, items?, fields | strategy, clustering?, includeComparisons?, output? })` —
   optional `items?: ({ data, initialInput, steps }) => readonly Item[]` lets
   `andMerge` follow `andDivergent` directly without a glue `andThen` step.
   - `fields`: accepts bare `FieldMatcher`s OR `{ select?, extractor?, matcher }` rules.
   - `clustering`: `"connected"` (default Union-Find), `"complete"` (complete-linkage,
     prevents transitive `A~B, B~C => A~C`), or `{ mode: "bounded", maxSize }`.
+  - `includeComparisons`: defaults to `false` (streams pairwise evaluation without
+    retaining non-matching pairs in checkpoints; pass `true` when `merge.comparisons`
+    is inspected downstream).
   - `output` or `outputById({ by, schema })` returns any non-array object;
     engine attaches `merge: { stats, comparisons }` (`"merge"` key is reserved).
   - If any matcher/extractor has `.prepare` (e.g. `embeddingMatcher`), `andMerge`

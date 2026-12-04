@@ -11,7 +11,9 @@ import {
 	type MediaBlobRef,
 	createFsMediaBlobWriter,
 	extensionForMediaType,
+	hasOffloadableMedia,
 	isMediaBlobRef,
+	offloadMediaInValue,
 } from "./blobs";
 import { createJournalHooks } from "./hooks";
 import { Journal } from "./journal";
@@ -254,4 +256,104 @@ test("Journal offloads ImagePart, FilePart, >4KB data URIs, and Uint8Array on cl
 		client.close();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("hasOffloadableMedia and offloadMediaInValue fast-return pure JSON graphs with reference identity and 0 writer calls", async () => {
+	let writerCalls = 0;
+	const writer = (): MediaBlobRef => {
+		writerCalls += 1;
+		return {
+			__media: {
+				sha256: "0".repeat(64),
+				mediaType: "image/png",
+				sizeBytes: 1,
+				href: "/api/media/blob/0.png",
+			},
+		};
+	};
+
+	const sharedLeaf = { id: "shared", score: 0.95, tags: ["a", "b"] };
+	const smallInlineDataUri = `data:text/plain;base64,${Buffer.from("short").toString("base64")}`;
+	const existingRef: MediaBlobRef = {
+		__media: {
+			sha256: "f".repeat(64),
+			mediaType: "image/jpeg",
+			sizeBytes: 128,
+			href: "/api/media/blob/f.jpg",
+		},
+	};
+	const cyclic: Record<string, unknown> = { label: "cycle-node" };
+	cyclic.self = cyclic;
+
+	const largePureJson = {
+		items: Array.from({ length: 1000 }, (_, index) => ({
+			index,
+			text: `entry-${index}-${"x".repeat(80)}`,
+			sharedLeaf,
+		})),
+		smallInlineDataUri,
+		existingRef,
+		remoteImagePart: {
+			type: "image",
+			image: "https://example.com/photo.jpg",
+		},
+		createdAt: new Date("2026-12-04T00:00:00.000Z"),
+		endpoint: new URL("https://example.com/api"),
+		cyclic,
+	};
+
+	assert.equal(hasOffloadableMedia(largePureJson), false);
+	const result = await offloadMediaInValue(largePureJson, writer);
+	assert.equal(result, largePureJson);
+	assert.equal(writerCalls, 0);
+});
+
+test("offloadMediaInValue preserves sibling pure-JSON branch identity when offloading mixed payloads", async () => {
+	let writerCalls = 0;
+	const writer = (
+		bytes: Uint8Array,
+		mediaType: string,
+		filename?: string,
+	): MediaBlobRef => {
+		writerCalls += 1;
+		return {
+			__media: {
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+				mediaType,
+				sizeBytes: bytes.byteLength,
+				href: `/api/media/blob/${writerCalls}.bin`,
+				...(filename !== undefined ? { filename } : {}),
+			},
+		};
+	};
+
+	const untouchedSibling = Object.freeze({
+		list: Object.freeze([
+			Object.freeze({ id: 1, label: "one" }),
+			Object.freeze({ id: 2, label: "two" }),
+		]),
+	});
+	const binary = makePngBytes(512);
+	const mixed = Object.freeze({
+		untouched: untouchedSibling,
+		active: Object.freeze([
+			Object.freeze({ type: "text", text: "keep" }),
+			Object.freeze({
+				type: "image",
+				image: binary,
+				mediaType: "image/png",
+			}),
+		]),
+	});
+
+	assert.equal(hasOffloadableMedia(mixed), true);
+	const offloaded = await offloadMediaInValue(mixed, writer);
+	assert.notEqual(offloaded, mixed);
+	assert.equal(offloaded.untouched, untouchedSibling);
+	assert.equal(offloaded.active[0], mixed.active[0]);
+	assert.equal(
+		isMediaBlobRef((offloaded.active[1] as { image: unknown }).image),
+		true,
+	);
+	assert.equal(writerCalls, 1);
 });

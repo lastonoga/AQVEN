@@ -57,6 +57,7 @@ import {
 	fieldScoreEntryPasses,
 	itemText,
 	matchGoldenToRunBipartite,
+	normalizeText,
 	prepareCompareMatcher,
 	prepareKernel,
 	prepareMatch,
@@ -308,16 +309,23 @@ export function deriveRunGoldenPartition(input: {
 				item.fields?.[field] !== undefined && item.fields?.[field] !== null,
 		);
 	const compareRules = resolveCompareRules(spec);
+	const derivedFromRules = compareRules
+		? deriveFromCompare(compareRules)
+		: undefined;
 	const match =
 		input.match ??
 		spec.match ??
-		(compareRules
-			? deriveFromCompare(compareRules).match
-			: (a: StabilityItem, b: StabilityItem) => a.id === b.id);
+		derivedFromRules?.match ??
+		((a: StabilityItem, b: StabilityItem) => a.id === b.id);
+	const scoreFn =
+		input.itemScore ??
+		derivedFromRules?.kernel ??
+		((a: StabilityItem, b: StabilityItem) => (a.id === b.id ? 1 : 0));
 	const alignedClusters = buildAlignedItemClusters(
 		[input.runItems, input.goldenItems],
 		match,
 		2,
+		scoreFn,
 	);
 	const alignedEntities =
 		partitionSpec.of !== undefined
@@ -1115,6 +1123,30 @@ async function deriveRunGoldenLive(
 		matchedRunByGolden.filter((runIndex) => runIndex >= 0),
 	);
 
+	const resolveIdentityFieldName = (
+		goldenItem: StabilityItem,
+	): string | undefined => {
+		if (!derived || derived.fields.length === 0) return undefined;
+		if (
+			typeof spec.identity === "string" &&
+			derived.fields.some((entry) => entry.field === spec.identity)
+		) {
+			return spec.identity;
+		}
+		if (goldenItem.id.length > 0) {
+			const byNormalizedId = derived.fields.find((entry) => {
+				const raw = goldenItem.fields[entry.field];
+				return (
+					typeof raw === "string" &&
+					raw.length > 0 &&
+					normalizeText(raw) === goldenItem.id
+				);
+			});
+			if (byNormalizedId) return byNormalizedId.field;
+		}
+		return undefined;
+	};
+
 	const goldenRows = golden.items.map((goldenItem, goldenIndex) => {
 		const matchedRunIndex = matchedRunByGolden[goldenIndex] ?? -1;
 		const matched =
@@ -1122,9 +1154,49 @@ async function deriveRunGoldenLive(
 		let candidate = matched;
 		let bestScore = matched ? 1 : -1;
 		if (!candidate) {
-			for (const item of runItems) {
+			const identityFieldName = resolveIdentityFieldName(goldenItem);
+			let bestTier = -1;
+			let bestIdentityScore = -1;
+			for (const [runIndex, item] of runItems.entries()) {
 				const score = kernel(goldenItem, item);
-				if (score > bestScore) {
+				const isConsumed = matchedRunIndices.has(runIndex);
+				const fullMatch = match(goldenItem, item);
+				let identityScore = score;
+				let identityPassed =
+					goldenItem.id.length > 0 && goldenItem.id === item.id;
+				if (derived && identityFieldName !== undefined) {
+					const idEntry = derived
+						.fieldScores(goldenItem, item)
+						.find((entry) => entry.field === identityFieldName);
+					if (idEntry && !idEntry.notApplicable) {
+						identityScore = idEntry.score;
+						if (fieldScoreEntryPasses(idEntry)) {
+							identityPassed = true;
+						}
+					}
+				}
+				// Tier priority:
+				// 3 = unmatched (`runOnly`) item whose identity field matched (1-to-1 near-miss)
+				// 2 = `2 -> 1` collapse into an already-matched item whose identity/full match passed
+				// 1 = unmatched (`runOnly`) item (genuine missing entity)
+				// 0 = already-matched item (fallback when `runOnly` is empty)
+				const tier =
+					!isConsumed && identityPassed
+						? 3
+						: isConsumed && (fullMatch || identityPassed)
+							? 2
+							: !isConsumed
+								? 1
+								: 0;
+				const better =
+					tier > bestTier ||
+					(tier === bestTier &&
+						(identityScore > bestIdentityScore + 1e-12 ||
+							(Math.abs(identityScore - bestIdentityScore) <= 1e-12 &&
+								score > bestScore)));
+				if (better) {
+					bestTier = tier;
+					bestIdentityScore = identityScore;
 					bestScore = score;
 					candidate = item;
 				}

@@ -7,6 +7,7 @@
  *   `PartitionSpec` and per-cell `fields` maps, with structural inference
  *   fallbacks only for legacy snapshots lacking `cell.fields`.
  */
+import { formatFieldValueText } from "@/components/core";
 import type { PartitionSpec, StabilityReport } from "@aqven/shared";
 
 export type RawRow = StabilityReport["fieldsData"]["rawValues"][number];
@@ -106,10 +107,12 @@ function inferPartitionRoles(opts: {
 			clusterField = candidateKeys.find(
 				(k) =>
 					memberships.some((m) => {
-						const fv = m.fields?.[k];
-						return fv != null && clusterValues.has(String(fv));
+						const fv = formatFieldValueText(m.fields?.[k]);
+						return fv != null && clusterValues.has(fv);
 					}) &&
-					!memberships.every((m) => String(m.fields?.[k] ?? "") === m.entityId),
+					!memberships.every(
+						(m) => (formatFieldValueText(m.fields?.[k]) ?? "") === m.entityId,
+					),
 			);
 		}
 	}
@@ -127,12 +130,12 @@ function inferPartitionRoles(opts: {
 			if (k === clusterField) return false;
 			const distinct = new Set<string>();
 			for (const m of memberships) {
-				const fv = m.fields?.[k];
-				if (fv != null && String(fv) !== "") distinct.add(String(fv));
+				const fv = formatFieldValueText(m.fields?.[k]);
+				if (fv != null && fv !== "") distinct.add(fv);
 			}
 			if (distinct.size !== 1) return false;
 			const matchesEntityId = memberships.every(
-				(m) => String(m.fields?.[k] ?? "") === m.entityId,
+				(m) => (formatFieldValueText(m.fields?.[k]) ?? "") === m.entityId,
 			);
 			return !matchesEntityId;
 		});
@@ -142,7 +145,9 @@ function inferPartitionRoles(opts: {
 		}
 	} else if (partition?.of && !discriminatorField && memberships.length > 0) {
 		discriminatorField = fieldNames.find((k) =>
-			memberships.every((m) => String(m.fields?.[k] ?? "") === partition.of),
+			memberships.every(
+				(m) => (formatFieldValueText(m.fields?.[k]) ?? "") === partition.of,
+			),
 		);
 	}
 
@@ -167,11 +172,8 @@ function inferPartitionRoles(opts: {
 					k !== clusterField &&
 					k !== discriminatorField &&
 					memberships.some((m) => {
-						const fv = m.fields?.[k];
-						return (
-							fv != null &&
-							(String(fv) === m.entityId || sampleNames.has(String(fv)))
-						);
+						const fv = formatFieldValueText(m.fields?.[k]);
+						return fv != null && (fv === m.entityId || sampleNames.has(fv));
 					}),
 			);
 		}
@@ -202,7 +204,7 @@ function membershipDisplayLabel(
 	primaryField: string | undefined,
 ): string {
 	if (primaryField && m.fields?.[primaryField] != null) {
-		return String(m.fields[primaryField]);
+		return formatFieldValueText(m.fields[primaryField]) ?? m.entityId;
 	}
 	return m.entityId;
 }
@@ -234,7 +236,7 @@ function cellForCluster(opts: {
 							? c
 							: c == null
 								? null
-								: String(m.fields?.[f] ?? "—"),
+								: (formatFieldValueText(m.fields?.[f]) ?? "—"),
 			})),
 		};
 	}
@@ -252,7 +254,7 @@ function cellForCluster(opts: {
 				? null
 				: field === primaryField
 					? label
-					: String(m.fields?.[field] ?? "—"),
+					: (formatFieldValueText(m.fields?.[field]) ?? "—"),
 	};
 }
 
@@ -521,7 +523,8 @@ export function membershipForRaw(
 					(m) =>
 						m.entityId === row.name ||
 						(resolvedPrimary !== undefined &&
-							String(m.fields?.[resolvedPrimary] ?? "") === row.name),
+							(formatFieldValueText(m.fields?.[resolvedPrimary]) ?? "") ===
+								row.name),
 				);
 	if (candidates.length <= 1) return candidates[0];
 	const doneIndexByRunId = buildDoneIndexByRunId(runs, doneRunIds);
@@ -633,7 +636,7 @@ export function buildRawRows(opts: {
 				? c
 				: c == null
 					? null
-					: String(m.fields?.[field] ?? "—");
+					: (formatFieldValueText(m.fields?.[field]) ?? "—");
 		});
 		const majority = majorityOf(values);
 		const present = values.filter((v) => v != null && v === majority).length;

@@ -43,6 +43,7 @@ import {
 	type StabilityItem,
 	type StabilityReport,
 	type StabilitySpec,
+	buildAlignedItemClusters,
 	computeBetweenValueClusters,
 	computeGoldenStability,
 	computeStability,
@@ -1994,14 +1995,17 @@ export async function buildReportPayload(
 			: undefined;
 	const doneRuns = runs.filter((run) => String(run.status) === "done");
 	observer.stage?.("item-analysis-alignment");
-	const entityMatch: (a: StabilityItem, b: StabilityItem) => boolean = (() => {
+	const { entityMatch, entityScore } = ((): {
+		entityMatch: (a: StabilityItem, b: StabilityItem) => boolean;
+		entityScore: (a: StabilityItem, b: StabilityItem) => number;
+	} => {
 		if (
 			!spec?.partition ||
 			"extract" in spec.partition ||
 			!derived ||
 			!spec.identity
 		) {
-			return match;
+			return { entityMatch: match, entityScore: nearestKernel };
 		}
 		const clusterBySet = new Set(
 			Array.isArray(spec.partition.clusterBy)
@@ -2011,40 +2015,44 @@ export async function buildReportPayload(
 		const hasEntityFields = derived.fields.some(
 			(entry) => !clusterBySet.has(entry.field),
 		);
-		if (!hasEntityFields) return match;
-		return (a, b) => {
-			const entries = derived
-				.fieldScores(a, b)
-				.filter((entry) => !clusterBySet.has(entry.field));
-			let applicable = 0;
-			for (const entry of entries) {
-				if (entry.notApplicable) continue;
-				applicable += 1;
-				if (!fieldScoreEntryPasses(entry)) return false;
-			}
-			return applicable > 0;
+		if (!hasEntityFields) {
+			return { entityMatch: match, entityScore: nearestKernel };
+		}
+		return {
+			entityMatch: (a, b) => {
+				const entries = derived
+					.fieldScores(a, b)
+					.filter((entry) => !clusterBySet.has(entry.field));
+				let applicable = 0;
+				for (const entry of entries) {
+					if (entry.notApplicable) continue;
+					applicable += 1;
+					if (!fieldScoreEntryPasses(entry)) return false;
+				}
+				return applicable > 0;
+			},
+			entityScore: (a, b) => {
+				const entries = derived
+					.fieldScores(a, b)
+					.filter(
+						(entry) => !clusterBySet.has(entry.field) && !entry.notApplicable,
+					);
+				if (entries.length === 0) return nearestKernel(a, b);
+				let sum = 0;
+				for (const entry of entries) sum += entry.score;
+				return sum / entries.length;
+			},
 		};
 	})();
-	const clusters: Array<{
-		rep: StabilityItem;
-		runMask: boolean[];
-		itemsByRun: StabilityItem[][];
-	}> = [];
-	for (const [runIndex, run] of doneRuns.entries()) {
-		for (const item of itemsByRun[String(run.run_id)] ?? []) {
-			const found = clusters.find((cluster) => entityMatch(item, cluster.rep));
-			if (found) {
-				found.runMask[runIndex] = true;
-				found.itemsByRun[runIndex]?.push(item);
-			} else {
-				const runMask = doneRuns.map(() => false);
-				runMask[runIndex] = true;
-				const perRun = doneRuns.map(() => [] as StabilityItem[]);
-				perRun[runIndex] = [item];
-				clusters.push({ rep: item, runMask, itemsByRun: perRun });
-			}
-		}
-	}
+	const clusters = buildAlignedItemClusters(
+		doneRuns.map((run) => itemsByRun[String(run.run_id)] ?? []),
+		entityMatch,
+		doneRuns.length,
+		entityScore,
+	);
+	const doneRunIndexById = new Map<string, number>(
+		doneRuns.map((run, index) => [String(run.run_id), index]),
+	);
 	const disambiguateIds = (rawIds: readonly string[]): string[] => {
 		const counts = new Map<string, number>();
 		for (const id of rawIds) counts.set(id, (counts.get(id) ?? 0) + 1);
@@ -2105,6 +2113,7 @@ export async function buildReportPayload(
 	const targets: Array<{
 		entryId: string;
 		goldenIndex?: number;
+		clusterIndex?: number;
 		target: StabilityItem;
 		kind: IssueKind;
 		present: number;
@@ -2118,6 +2127,7 @@ export async function buildReportPayload(
 		})),
 		...clusters.map((cluster, clusterIndex) => ({
 			entryId: flakyEntryIds[clusterIndex] ?? cluster.rep.id,
+			clusterIndex,
 			target: cluster.rep,
 			kind: ISSUE_KINDS[1],
 			present: cluster.runMask.filter(Boolean).length,
@@ -2129,7 +2139,7 @@ export async function buildReportPayload(
 	);
 	observer.stage?.("item-analysis");
 	const itemAnalysis = targets.map(
-		({ entryId, goldenIndex, target, kind, present }) => {
+		({ entryId, goldenIndex, clusterIndex, target, kind, present }) => {
 			let nearest:
 				| { score: number; fieldScores: StoredFieldScore[] }
 				| undefined;
@@ -2161,7 +2171,14 @@ export async function buildReportPayload(
 									goldenMatchByRun.get(runId)?.[goldenIndex] ?? -1;
 								return matchedIdx >= 0 ? items[matchedIdx] : undefined;
 							})()
-						: items.find((item) => entityMatch(target, item));
+						: clusterIndex !== undefined
+							? (() => {
+									const doneIdx = doneRunIndexById.get(runId);
+									return doneIdx !== undefined
+										? clusters[clusterIndex]?.itemsByRun[doneIdx]?.[0]
+										: undefined;
+								})()
+							: items.find((item) => entityMatch(target, item));
 				if (presentItem) {
 					const fieldScores = derived
 						? Object.fromEntries(
@@ -2409,12 +2426,30 @@ async function goldenChanged(
 	// report of the probe reads stale from the next read/derive on.
 }
 
+/** Matrices currently executing an `aqven stabilize` batch: mid-batch
+ *  per-rep matrix recomputes are deferred until `matrixCompleted` runs once
+ *  at the end of the batch. */
+const activeBatchMatrices = new Set<string>();
+
+export function markMatrixBatchRunning(matrixId: string): void {
+	activeBatchMatrices.add(matrixId);
+}
+
+export function unmarkMatrixBatchRunning(matrixId: string): void {
+	activeBatchMatrices.delete(matrixId);
+}
+
 const builtinStabilityHook: LifecycleHook = Object.freeze({
 	id: BUILTIN_STABILITY_HOOK_ID,
 	runCompleted: async (run, ctx) => {
 		// Write-time invariant (owner @669/@676): the finished run's result
 		// hash is persisted now, so freshness reads never re-hash the blob.
 		await ensureResultHashes(ctx.client, [run.runId]);
+		// Persist this run's run_golden report BEFORE matrix recompute so
+		// loadRunGoldenGates includes the just-completed run's golden gates.
+		// Dynamic import avoids a static back-import cycle with run-golden.ts.
+		const { persistRunGoldenReport } = await import("./run-golden");
+		await persistRunGoldenReport(run, ctx);
 		let matrixId = run.matrixId;
 		if (matrixId === undefined || matrixId === null) {
 			const result = await ctx.client.execute({
@@ -2425,12 +2460,9 @@ const builtinStabilityHook: LifecycleHook = Object.freeze({
 				? String(result.rows[0].matrix_id)
 				: null;
 		}
-		if (matrixId) await recomputeMatrixForHook(matrixId, ctx);
-		// Run-vs-golden report of this run, same persistence model (owner
-		// 2026-11-24). Dynamic import: run-golden.ts already imports this
-		// module's persistence layer; a static back-import would cycle.
-		const { persistRunGoldenReport } = await import("./run-golden");
-		await persistRunGoldenReport(run, ctx);
+		if (matrixId && !activeBatchMatrices.has(matrixId)) {
+			await recomputeMatrixForHook(matrixId, ctx);
+		}
 	},
 	matrixCompleted: async (matrixId, ctx) => {
 		const rows = await ctx.client.execute({

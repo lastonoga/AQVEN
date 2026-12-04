@@ -61,55 +61,70 @@ function absoluteDbUrl(dbUrl: string): string {
 
 const WORKER_TIMEOUT_MS = 10 * 60 * 1000;
 
+/** Process-wide FIFO serialization (`maxConcurrency = 1`) for recompute
+ *  workers so parallel run completions (`--parallel-reps`) queue their
+ *  workers sequentially instead of spawning multiple V8 Isolates at once. */
+let workerQueueTail: Promise<void> = Promise.resolve();
+
+function enqueueWorkerTask<T>(task: () => Promise<T>): Promise<T> {
+	const result = workerQueueTail.then(task);
+	workerQueueTail = result.then(
+		() => {},
+		() => {},
+	);
+	return result;
+}
+
+function runWorkerOnce(job: RecomputeJob): Promise<RecomputeOutcome> {
+	return new Promise<RecomputeOutcome>((resolve, reject) => {
+		const compiledWorkerUrl = new URL("./recompute-worker.js", import.meta.url);
+		const workerUrl = existsSync(fileURLToPath(compiledWorkerUrl))
+			? compiledWorkerUrl
+			: new URL("./recompute-worker.ts", import.meta.url);
+		const worker = new Worker(workerUrl, {
+			workerData: { ...job, dbUrl: absoluteDbUrl(job.dbUrl) },
+		});
+		let settled = false;
+		const finish = (settle: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(watchdog);
+			void worker.terminate();
+			settle();
+		};
+		const watchdog = setTimeout(() => {
+			finish(() =>
+				reject(
+					new Error(
+						`recompute worker timed out after ${WORKER_TIMEOUT_MS} ms (${job.reportKind} ${job.id})`,
+					),
+				),
+			);
+		}, WORKER_TIMEOUT_MS);
+		worker.once("message", (outcome: RecomputeOutcome) =>
+			finish(() => resolve(outcome)),
+		);
+		worker.once("error", (error: Error) =>
+			finish(() =>
+				reject(new Error(`recompute worker failed: ${error.message}`)),
+			),
+		);
+		worker.once("exit", (code: number) =>
+			finish(() =>
+				reject(
+					new Error(
+						`recompute worker exited (code ${code}) before returning a result`,
+					),
+				),
+			),
+		);
+	});
+}
+
 export function createWorkerRecomputeExecutor(): RecomputeExecutor {
 	return {
 		run(job: RecomputeJob): Promise<RecomputeOutcome> {
-			return new Promise<RecomputeOutcome>((resolve, reject) => {
-				const compiledWorkerUrl = new URL(
-					"./recompute-worker.js",
-					import.meta.url,
-				);
-				const workerUrl = existsSync(fileURLToPath(compiledWorkerUrl))
-					? compiledWorkerUrl
-					: new URL("./recompute-worker.ts", import.meta.url);
-				const worker = new Worker(workerUrl, {
-					workerData: { ...job, dbUrl: absoluteDbUrl(job.dbUrl) },
-				});
-				let settled = false;
-				const finish = (settle: () => void) => {
-					if (settled) return;
-					settled = true;
-					clearTimeout(watchdog);
-					void worker.terminate();
-					settle();
-				};
-				const watchdog = setTimeout(() => {
-					finish(() =>
-						reject(
-							new Error(
-								`recompute worker timed out after ${WORKER_TIMEOUT_MS} ms (${job.reportKind} ${job.id})`,
-							),
-						),
-					);
-				}, WORKER_TIMEOUT_MS);
-				worker.once("message", (outcome: RecomputeOutcome) =>
-					finish(() => resolve(outcome)),
-				);
-				worker.once("error", (error: Error) =>
-					finish(() =>
-						reject(new Error(`recompute worker failed: ${error.message}`)),
-					),
-				);
-				worker.once("exit", (code: number) =>
-					finish(() =>
-						reject(
-							new Error(
-								`recompute worker exited (code ${code}) before returning a result`,
-							),
-						),
-					),
-				);
-			});
+			return enqueueWorkerTask(() => runWorkerOnce(job));
 		},
 	};
 }

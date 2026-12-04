@@ -15,7 +15,12 @@ import {
 import { type AqvenConfig, loadAqvenConfig, projectEmbedderOf } from "./config";
 import { executeJournalCommand } from "./journal-read";
 import { PROBE_DIR_CANDIDATES } from "./journal-read/commands";
-import { createLifecycleRegistry, readStabilityReport } from "./lifecycle";
+import {
+	createLifecycleRegistry,
+	markMatrixBatchRunning,
+	readStabilityReport,
+	unmarkMatrixBatchRunning,
+} from "./lifecycle";
 import { startPlatformMcp } from "./mcp/stdio";
 import { type ParsedArgs, parseArgs } from "./parse-args";
 import { discoverProbes } from "./registry";
@@ -404,6 +409,7 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 	process.on("SIGINT", onSigint);
 	process.on("SIGTERM", onSigterm);
 	const runIds: string[] = [];
+	markMatrixBatchRunning(matrixId);
 	try {
 		if (parallelReps === 1) {
 			// Sequential path — byte-identical to the pre-pool stabilize loop.
@@ -500,6 +506,7 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 			if (preRunErrors.length > 0) return 1;
 		}
 	} finally {
+		unmarkMatrixBatchRunning(matrixId);
 		process.off("SIGINT", onSigint);
 		process.off("SIGTERM", onSigterm);
 		await runtime.close();

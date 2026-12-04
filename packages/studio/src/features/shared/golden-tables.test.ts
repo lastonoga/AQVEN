@@ -396,3 +396,114 @@ test("GoldenItemsTable keeps >12 exact field values filterable via Select instea
 	assert.match(html, /Filter by category/);
 	assert.doesNotMatch(html, /zone on group-only/);
 });
+
+test("GoldenItemsTable renders structured arrays of objects as compact chips + {…} toggle without [object Object]", () => {
+	const standaloneItems: GoldenItem[] = [
+		{
+			id: "svc-1",
+			name: "Aquapark access",
+			fields: {
+				kind: "leisure_event",
+				zones: ["Pool Hall", "Spa Wing"],
+				terms: [
+					{
+						inclusionStatus: "paid",
+						price: { amount: 250, currency: "USD" },
+						unit: "day",
+						note: null,
+					},
+				],
+			},
+		},
+	];
+	const standaloneHtml = renderToStaticMarkup(
+		createElement(GoldenItemsTable, { items: standaloneItems }),
+	);
+	assert.doesNotMatch(standaloneHtml, /\[object Object\]/);
+	assert.match(standaloneHtml, /Pool Hall, Spa Wing/);
+	assert.match(standaloneHtml, /inclusionStatus: &quot;paid&quot;/);
+	assert.match(standaloneHtml, /aria-label="Toggle pretty JSON"/);
+
+	const comparisonReport: RunGoldenReport = {
+		reportState: "fresh",
+		totals: {
+			golden: 2,
+			matched: 1,
+			missing: 1,
+			runItems: 2,
+			runOnlyClusters: 1,
+			runOnlyLinked: 1,
+		},
+		fields: [
+			{
+				field: "kind",
+				type: "exact",
+				threshold: 1,
+				passed: 2,
+				total: 2,
+				missing: 0,
+				missingGoldenIds: [],
+			},
+			{
+				field: "terms",
+				type: "features",
+				threshold: 0.85,
+				passed: 1,
+				total: 2,
+				missing: 1,
+				missingGoldenIds: ["svc-2"],
+			},
+		],
+		rows: [
+			{
+				goldenId: "svc-1",
+				goldenText: "Aquapark access",
+				matched: true,
+				candidateText: "Aquapark access",
+				goldenFields: {
+					kind: "leisure_event",
+					terms: [{ inclusionStatus: "paid", unit: "day" }],
+				},
+				candidateFields: {
+					kind: "leisure_event",
+					terms: [{ inclusionStatus: "paid", unit: "day", note: null }],
+				},
+				fieldScores: [
+					{ field: "kind", score: 1, threshold: 1, passed: true },
+					{ field: "terms", score: 1, threshold: 0.85, passed: true },
+				],
+			},
+			{
+				goldenId: "svc-2",
+				goldenText: "Evening concert",
+				matched: false,
+				candidateText: "Evening concert",
+				goldenFields: {
+					kind: "leisure_event",
+					terms: [
+						{ inclusionStatus: "included", unit: "visit" },
+						{ inclusionStatus: "paid", unit: "guest" },
+					],
+				},
+				candidateFields: {
+					kind: "leisure_event",
+					terms: [{ inclusionStatus: "paid", unit: "visit", note: null }],
+				},
+				fieldScores: [
+					{ field: "kind", score: 1, threshold: 1, passed: true },
+					{ field: "terms", score: 0.5, threshold: 0.85, passed: false },
+				],
+			},
+		],
+		runOnly: [],
+		partition: null,
+	};
+
+	const reportHtml = renderToStaticMarkup(
+		createElement(GoldenItemsTable, { items: [], report: comparisonReport }),
+	);
+	assert.doesNotMatch(reportHtml, /\[object Object\]/);
+	assert.match(reportHtml, /2 items/);
+	assert.match(reportHtml, /1 item/);
+	assert.match(reportHtml, /aria-label="Toggle pretty JSON"/);
+});

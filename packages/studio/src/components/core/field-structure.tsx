@@ -34,14 +34,14 @@ export function FieldStructure({
 				{rows.map((row) => (
 					<div key={row.key} className="contents">
 						<span className="text-muted-foreground">{row.key}</span>
-						<span
+						<div
 							className={cn(
 								"min-w-0 break-words text-foreground",
 								row.mono && "font-mono text-[11px]",
 							)}
 						>
 							{row.value}
-						</span>
+						</div>
 					</div>
 				))}
 			</div>

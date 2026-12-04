@@ -66,6 +66,7 @@ export {
 	type MergeDiagnostics,
 	type MergeFieldEntry,
 	type MergeFields,
+	type MergeFieldsConfig,
 	type MergeLogic,
 	type MergeOutput,
 	type MergeResult,

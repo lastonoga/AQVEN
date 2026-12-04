@@ -1195,6 +1195,7 @@ test("600 prepared items retain all 179700 comparisons without spread overflow",
 	const input = Array.from({ length: 600 }, (_, index) => `item-${index}`);
 	const { prepare } = buildMerge<string>({
 		id: "merge-large",
+		includeComparisons: true,
 		fields: { value: { matcher } },
 	});
 	assert.ok(prepare);
@@ -1220,6 +1221,17 @@ test("600 prepared items retain all 179700 comparisons without spread overflow",
 			},
 		},
 	});
+
+	const compact = buildMerge<string>({
+		id: "merge-large-compact",
+		fields: { value: { matcher } },
+	});
+	assert.ok(compact.prepare);
+	const compactResult = (await compact.prepare.execute({
+		data: input,
+	})) as MergeResult<string>;
+	assert.equal(compactResult.comparisons.length, 0);
+	assert.deepEqual(compactResult.stats, result.stats);
 });
 
 test("embedding work is durable: replaying final merge makes no new embedder calls, replaying prepare may rerun it", async () => {
@@ -1416,14 +1428,14 @@ test("andMerge supports items selector on non-array input and clustering complet
 	assert.equal(boundedOut.unmatched.length, 1);
 });
 
-test("andMerge keeps comparisons on prepare step and supports includeComparisons opt-in", async () => {
+test("andMerge streams compact prepare output by default and supports includeComparisons opt-in", async () => {
 	const embedder = async (texts: string[]): Promise<number[][]> =>
 		texts.map((text) => (text === "Alpha" ? [1, 0] : [0.99, 0.14]));
 
 	const defaultWorkflow = createWorkflowChain(
 		{
-			id: "merge.prepare-keeps-comparisons",
-			name: "Prepare keeps comparisons",
+			id: "merge.prepare-omits-comparisons-by-default",
+			name: "Prepare omits comparisons by default",
 			input: z.array(z.object({ id: z.string(), name: z.string() })),
 			result: z.any(),
 		},
@@ -1449,6 +1461,8 @@ test("andMerge keeps comparisons on prepare step and supports includeComparisons
 					groups: data.groups,
 					downstreamHasComparisons: "comparisons" in data.merge,
 					preparedComparisonCount: prepared.comparisons.length,
+					preparedMatchedRelationCount:
+						prepared.matched[0]?.relations.length ?? 0,
 					statsComparisonCount: data.merge.stats.comparisonCount,
 				};
 			},
@@ -1463,35 +1477,43 @@ test("andMerge keeps comparisons on prepare step and supports includeComparisons
 	assert.deepEqual(defaultRes.result, {
 		groups: [["1", "2"]],
 		downstreamHasComparisons: false,
-		preparedComparisonCount: 1,
+		preparedComparisonCount: 0,
+		preparedMatchedRelationCount: 1,
 		statsComparisonCount: 1,
 	});
 
-	const optInWorkflow = createWorkflowChain({
-		id: "merge.opt-in-comparisons",
-		name: "Opt-in comparisons",
-		input: z.array(z.object({ id: z.string(), name: z.string() })),
-		result: z.any(),
-	})
+	const optInWorkflow = createWorkflowChain(
+		{
+			id: "merge.opt-in-comparisons",
+			name: "Opt-in comparisons",
+			input: z.array(z.object({ id: z.string(), name: z.string() })),
+			result: z.any(),
+		},
+		{ embedder },
+	)
 		.andMerge({
 			id: "converge",
 			includeComparisons: true,
 			fields: {
-				name: by("name", normalizedMatcher()),
+				name: by("name", embeddingMatcher({ threshold: 0.9 })),
 			},
-			output: (result) => ({ count: result.matched.length }),
+			output: (result) => ({
+				count: result.matched.length,
+				authorComparisons: result.comparisons.length,
+			}),
 		})
 		.toWorkflow();
 
 	const optInRes = await optInWorkflow.run([
 		{ id: "1", name: "Alpha" },
-		{ id: "2", name: "alpha" },
+		{ id: "2", name: "Alpha-2" },
 	]);
 	assert.equal(optInRes.status, "completed");
 	const optInOut = optInRes.result as MergeOutput<
-		{ count: number },
+		{ count: number; authorComparisons: number },
 		{ id: string; name: string }
 	>;
+	assert.equal(optInOut.authorComparisons, 1);
 	assert.equal(optInOut.merge.comparisons?.length, 1);
 
 	assert.throws(
@@ -1507,5 +1529,76 @@ test("andMerge keeps comparisons on prepare step and supports includeComparisons
 				fields: { value: { matcher: exactMatcher<string>() } },
 			}),
 		/includeComparisons must be a boolean/,
+	);
+});
+
+test("compact prepared results validate relation fields, pair counts, and stat bounds", async () => {
+	const matcher: FieldMatcher<string> = {
+		[fieldMatcherBrand]: true,
+		prepare: () => null,
+		compare: (left, right) => ({
+			score: left === right ? 1 : 0.2,
+			threshold: 0.8,
+			passed: left === right,
+		}),
+	};
+	const built = buildMerge<string>({
+		id: "compact-integrity",
+		fields: { value: { matcher } },
+	});
+	assert.ok(built.prepare);
+	const prepared = (await built.prepare.execute({
+		data: ["same", "same", "other"],
+	})) as MergeResult<string>;
+	assert.equal(prepared.comparisons.length, 0);
+	assert.equal(prepared.stats.comparisonCount, 3);
+
+	const validOut = (await built.merge.execute({
+		data: JSON.parse(JSON.stringify(prepared)),
+	})) as MergeOutput<MergeResult<string>, string>;
+	assert.equal(validOut.matched.length, 1);
+
+	// Tampered stats.comparisonCount
+	const badPairCount = JSON.parse(
+		JSON.stringify(prepared),
+	) as MergeResult<string>;
+	badPairCount.stats.comparisonCount = 2;
+	await assert.rejects(
+		built.merge.execute({ data: badPairCount }),
+		/stats\.comparisonCount/,
+	);
+
+	// Tampered stats.byField score bounds (minScore > meanScore)
+	const badBounds = JSON.parse(JSON.stringify(prepared)) as MergeResult<string>;
+	badBounds.stats.byField.value = {
+		comparisonCount: 3,
+		matchCount: 1,
+		meanScore: 0.1,
+		minScore: 0.5,
+		maxScore: 1,
+	};
+	await assert.rejects(
+		built.merge.execute({ data: badBounds }),
+		/score bounds/i,
+	);
+
+	// Tampered relation field passed/score consistency
+	const badRelation = JSON.parse(
+		JSON.stringify(prepared),
+	) as MergeResult<string>;
+	const relField = badRelation.matched[0]?.relations[0]?.fields.value;
+	assert.ok(relField);
+	relField.score = 0.1;
+	await assert.rejects(
+		built.merge.execute({ data: badRelation }),
+		/passed is inconsistent/i,
+	);
+
+	// Lazy path formatting in assertJsonDurable reports exact nested path
+	await assert.rejects(
+		built.prepare.execute({
+			data: ["ok", { bad: Number.POSITIVE_INFINITY }] as unknown as string[],
+		}),
+		/non-finite number at compact-integrity input\[1\]\.bad/,
 	);
 });

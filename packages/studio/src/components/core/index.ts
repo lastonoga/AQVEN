@@ -62,6 +62,15 @@ export {
 export { CopyButton, UuidCopy } from "./copy";
 export { JsonViewer } from "./json-viewer";
 export { FieldStructure, type FieldStructureData } from "./field-structure";
+export {
+	StructuredComparisonCell,
+	StructuredValueCell,
+	formatFieldValueText,
+	isStructuredFieldValue,
+	renderOptionalScoreBar,
+	stripNullishDeep,
+	summarizeStructuredItem,
+} from "./structured-value";
 export { NoteCard } from "./note-card";
 export {
 	MediaValue,

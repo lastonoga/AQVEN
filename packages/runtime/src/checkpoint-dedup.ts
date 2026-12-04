@@ -44,8 +44,8 @@ export const RESTART_CHECKPOINT_KEY = "__voltagent_restart_checkpoint";
 const FORMAT_KEY = "__aqven_checkpoint_format";
 /** Payloads at or below this serialized size stay inline in the row. */
 const INLINE_MAX = 4096;
-/** Bound the cross-read payload cache by approximated serialized bytes. */
-const RESOLVE_CACHE_BYTES = 256 * 1024 * 1024;
+/** Bound the cross-read payload cache by approximated heap bytes (32 MB). */
+const RESOLVE_CACHE_BYTES = 32 * 1024 * 1024;
 
 type RecordValue = Record<string, unknown>;
 
@@ -129,7 +129,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 	private readonly runs = new Map<string, RunIndex>();
 	private readonly hashCache = new WeakMap<
 		object,
-		{ json: string; hash: string }
+		{ hash: string; inlineJson?: string }
 	>();
 	private readonly resolveCache = new Map<
 		string,
@@ -225,6 +225,34 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 				isCompact(state) ? this.resolveState(state.id, state) : state,
 			),
 		);
+	}
+
+	/** Lightweight execution status lookup without hydrating compact step tokens. */
+	async getExecutionStatus(
+		executionId: string,
+		options?: { requireInput?: boolean },
+	): Promise<string | null> {
+		await this.initialize();
+		const workflowStatesTable = `${this.tablePrefix}_workflow_states`;
+		const result = await this.client.execute({
+			sql: `SELECT status, input IS NOT NULL AS has_input FROM ${workflowStatesTable} WHERE id = ?`,
+			args: [executionId],
+		});
+		const row = result.rows[0];
+		if (!row) return null;
+		if (options?.requireInput && !Number(row.has_input)) return null;
+		return row.status === null || row.status === undefined
+			? null
+			: String(row.status);
+	}
+
+	/** Release per-execution step/input hash caches once an execution settles. */
+	releaseExecution(executionId: string): void {
+		this.runs.delete(executionId);
+		if (this.runs.size === 0 && this.stringHashes.size > 0) {
+			this.stringHashes.clear();
+			this.stringHashBytes = 0;
+		}
 	}
 
 	// ---------- compaction ----------
@@ -345,37 +373,41 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		return index.runInputHash;
 	}
 
-	private cachedHash(value: object): { json: string; hash: string } {
-		let entry = this.hashCache.get(value);
-		if (!entry) {
-			const json = stableStringify(value);
-			entry = { json, hash: sha256(json) };
-			this.hashCache.set(value, entry);
-		}
-		return entry;
+	private cachedHash(value: object): {
+		hash: string;
+		inlineJson?: string;
+		serialized?: string;
+	} {
+		const cached = this.hashCache.get(value);
+		if (cached) return cached;
+		const json = stableStringify(value);
+		const hash = sha256(json);
+		const entry =
+			json.length <= INLINE_MAX ? { hash, inlineJson: json } : { hash };
+		this.hashCache.set(value, entry);
+		return { ...entry, serialized: json };
 	}
 
-	private readonly stringHashes = new Map<
-		string,
-		{ json: string; hash: string }
-	>();
+	private readonly stringHashes = new Map<string, string>();
 	private stringHashBytes = 0;
 
-	private cachedStringHash(value: string): { json: string; hash: string } {
-		let entry = this.stringHashes.get(value);
-		if (!entry) {
-			const json = stableStringify(value);
-			entry = { json, hash: sha256(json) };
-			this.stringHashes.set(value, entry);
-			this.stringHashBytes += value.length;
-			while (this.stringHashBytes > RESOLVE_CACHE_BYTES) {
-				const oldest = this.stringHashes.keys().next().value;
-				if (oldest === undefined) break;
-				this.stringHashes.delete(oldest);
-				this.stringHashBytes -= oldest.length;
-			}
+	private cachedStringHash(value: string): {
+		hash: string;
+		serialized?: string;
+	} {
+		const cached = this.stringHashes.get(value);
+		if (cached !== undefined) return { hash: cached };
+		const json = stableStringify(value);
+		const hash = sha256(json);
+		this.stringHashes.set(value, hash);
+		this.stringHashBytes += value.length;
+		while (this.stringHashBytes > RESOLVE_CACHE_BYTES) {
+			const oldest = this.stringHashes.keys().next().value;
+			if (oldest === undefined) break;
+			this.stringHashes.delete(oldest);
+			this.stringHashBytes -= oldest.length;
 		}
-		return entry;
+		return { hash, serialized: json };
 	}
 
 	private cacheResolved(hash: string, value: unknown, bytes: number): void {
@@ -409,10 +441,11 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 			if (isToken(value)) return value;
 			if (typeof value === "string") {
 				if (value.length <= INLINE_MAX) return value;
-				const { json, hash } = this.cachedStringHash(value);
+				const { hash, serialized } = this.cachedStringHash(value);
 				const result = await this.referenceFor(
 					executionId,
-					json,
+					serialized,
+					() => stableStringify(value),
 					hash,
 					hint,
 					pending,
@@ -424,19 +457,28 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 			}
 			const seen = pass.get(value);
 			if (seen !== undefined) return seen;
-			const { json, hash } = snapshot
-				? this.cachedHash(value)
-				: (() => {
-						const text = stableStringify(value);
-						return { json: text, hash: sha256(text) };
-					})();
+			let hash: string;
+			let isInline: boolean;
+			let serialized: string | undefined;
+			if (snapshot) {
+				const entry = this.cachedHash(value);
+				hash = entry.hash;
+				isInline = entry.inlineJson !== undefined;
+				serialized = entry.serialized;
+			} else {
+				const text = stableStringify(value);
+				hash = sha256(text);
+				isInline = text.length <= INLINE_MAX;
+				serialized = text;
+			}
 			let result: unknown;
-			if (json.length <= INLINE_MAX) {
+			if (isInline) {
 				result = value;
 			} else {
 				result = await this.referenceFor(
 					executionId,
-					json,
+					serialized,
+					() => stableStringify(value),
 					hash,
 					hint,
 					pending,
@@ -567,14 +609,14 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 
 	private async referenceFor(
 		runId: string,
-		json: string,
+		serialized: string | undefined,
+		serialize: () => string,
 		hash: string,
 		hint: SlotHint | undefined,
 		pending: Map<string, string>,
 	): Promise<Token> {
 		if (hint?.kind === "ri") {
 			if ((await this.runInputHash(runId)) === hash) {
-				this.cacheResolved(hash, JSON.parse(json), json.length);
 				return { $cp: 2, t: "j", k: "ri", r: runId, h: hash };
 			}
 		} else if (hint && hint.stepId !== undefined) {
@@ -584,12 +626,22 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 				ref = await this.stepRef(runId, hint.stepId, true);
 			}
 			if (ref && ref[hint.kind] === hash) {
-				this.cacheResolved(hash, JSON.parse(json), json.length);
 				return { $cp: 2, t: "j", k: hint.kind, r: ref.rowId, h: hash };
 			}
 		}
-		pending.set(hash, json);
-		this.cacheResolved(hash, JSON.parse(json), json.length);
+		if (!pending.has(hash)) {
+			if (serialized !== undefined) {
+				pending.set(hash, serialized);
+			} else {
+				const existing = await this.client.execute({
+					sql: `SELECT 1 AS present FROM ${CHECKPOINT_PAYLOADS_TABLE} WHERE hash = ? LIMIT 1`,
+					args: [hash],
+				});
+				if (existing.rows.length === 0) {
+					pending.set(hash, serialize());
+				}
+			}
+		}
 		return { $cp: 2, t: "s", h: hash };
 	}
 
@@ -650,7 +702,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 			);
 		}
 		const value = JSON.parse(text);
-		this.cacheResolved(token.h, value, text.length);
+		this.cacheResolved(token.h, value, Math.max(text.length * 3, 64));
 		return value;
 	}
 

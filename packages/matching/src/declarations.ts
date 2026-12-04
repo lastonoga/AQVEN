@@ -316,25 +316,29 @@ export type MergeStrategy<Item> = (
 	items: readonly IndexedItem<Item>[],
 ) => MaybePromise<MergeResult<Item>>;
 
+export interface MergeFieldsConfig<Item = unknown> {
+	fields: MergeFields<Item>;
+	clustering?: ClusteringPolicy;
+	groupIdPrefix?: string;
+	readonly includeComparisons?: boolean;
+	strategy?: never;
+}
+
 export type MergeLogic<Item> =
-	| {
-			fields: MergeFields<Item>;
-			clustering?: ClusteringPolicy;
-			groupIdPrefix?: string;
-			strategy?: never;
-	  }
+	| MergeFieldsConfig<Item>
 	| {
 			fields?: never;
 			clustering?: never;
 			groupIdPrefix?: never;
+			readonly includeComparisons?: never;
 			strategy: MergeStrategy<Item>;
 	  };
 
 export interface MergeDiagnostics<Item> {
 	stats: MergeStats;
 	/** Included only when `includeComparisons: true` is set on `andMerge`.
-	 * Full pairwise comparisons remain on `mergeItems()` and the
-	 * `*-prepare` step output. */
+	 * Standalone `mergeItems()` retains full `comparisons` unless
+	 * `includeComparisons: false` is passed. */
 	comparisons?: readonly MatchRelation<Item>[];
 }
 

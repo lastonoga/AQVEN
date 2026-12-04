@@ -2308,7 +2308,10 @@ function deriveFromCompareEntries(
 		}
 		return scorePrimitiveKind(type, av, bv, options?.embeddingFields?.[field]);
 	};
-	const fieldScores = (a: StabilityItem, b: StabilityItem): FieldScoreEntry[] =>
+	const computeFieldScoresUncached = (
+		a: StabilityItem,
+		b: StabilityItem,
+	): FieldScoreEntry[] =>
 		entries.map((entry) => {
 			const { field, type, threshold, features } = entry;
 			const runtime = runtimeRuleOf(entry);
@@ -2449,6 +2452,25 @@ function deriveFromCompareEntries(
 				score: scoreOf(field, entry, av, bv, a, b),
 			};
 		});
+	const fieldScoresMemo = new WeakMap<
+		StabilityItem,
+		WeakMap<StabilityItem, FieldScoreEntry[]>
+	>();
+	const fieldScores = (
+		a: StabilityItem,
+		b: StabilityItem,
+	): FieldScoreEntry[] => {
+		let inner = fieldScoresMemo.get(a);
+		if (!inner) {
+			inner = new WeakMap<StabilityItem, FieldScoreEntry[]>();
+			fieldScoresMemo.set(a, inner);
+		}
+		const cached = inner.get(b);
+		if (cached !== undefined) return cached;
+		const computed = computeFieldScoresUncached(a, b);
+		inner.set(b, computed);
+		return computed;
+	};
 	return {
 		fields: entries,
 		fieldScores,
@@ -2758,21 +2780,92 @@ export interface AlignedStabilityCluster {
 	itemsByRun: StabilityItem[][];
 }
 
-/** Build the shared cross-run entity clusters from the probe's matcher. */
+/** Build the shared cross-run entity clusters from the probe's matcher using
+ *  2-phase per-run alignment:
+ *  - Phase 1: 1-to-1 maximum-cardinality, maximum-weight bipartite matching
+ *    between existing clusters and the run's items (prevents sibling stealing).
+ *  - Phase 2: unmatched items attach to the highest-scoring matching cluster
+ *    (preserving intra-run split/duplicate detection) or open a new cluster. */
 export function buildAlignedItemClusters(
 	itemLists: readonly StabilityItem[][],
 	match: (a: StabilityItem, b: StabilityItem) => boolean,
 	runCount: number,
+	scoreFn: (a: StabilityItem, b: StabilityItem) => number = (a, b) =>
+		a.id === b.id ? 1 : 0,
 ): AlignedStabilityCluster[] {
 	const clusters: AlignedStabilityCluster[] = [];
+	const pairWeight = (item: StabilityItem, rep: StabilityItem): number =>
+		1000 + Math.max(0, scoreFn(item, rep)) + (item.id === rep.id ? 0.5 : 0);
+
 	for (const [runIndex, items] of itemLists.entries()) {
-		for (const item of items) {
-			const found = clusters.find((cluster) => match(item, cluster.rep));
-			if (found) {
-				found.runMask[runIndex] = true;
-				const runItems = found.itemsByRun[runIndex] ?? [];
+		if (items.length === 0) continue;
+		const matchedItemIndices = new Set<number>();
+
+		if (clusters.length > 0) {
+			const weights = clusters.map((cluster) =>
+				items.map((item) =>
+					match(item, cluster.rep) ? pairWeight(item, cluster.rep) : 0,
+				),
+			);
+			const matchedItemByCluster: number[] = [];
+			maxWeightBipartiteMatch(weights, matchedItemByCluster);
+			canonicalizeBipartiteTies(weights, matchedItemByCluster);
+			// Uncross any exact equal-sum 2x2 assignments in favor of order-preserving pairs.
+			let uncrossed = true;
+			while (uncrossed) {
+				uncrossed = false;
+				for (let c0 = 0; c0 < matchedItemByCluster.length; c0 += 1) {
+					const i1 = matchedItemByCluster[c0] ?? -1;
+					if (i1 < 0) continue;
+					for (let c1 = c0 + 1; c1 < matchedItemByCluster.length; c1 += 1) {
+						const i0 = matchedItemByCluster[c1] ?? -1;
+						if (i0 < 0 || i0 >= i1) continue;
+						const wDiag =
+							(weights[c0]?.[i0] ?? 0) > 0 && (weights[c1]?.[i1] ?? 0) > 0
+								? (weights[c0]?.[i0] ?? 0) + (weights[c1]?.[i1] ?? 0)
+								: 0;
+						const wCross = (weights[c0]?.[i1] ?? 0) + (weights[c1]?.[i0] ?? 0);
+						if (wDiag > 0 && wDiag === wCross) {
+							matchedItemByCluster[c0] = i0;
+							matchedItemByCluster[c1] = i1;
+							uncrossed = true;
+						}
+					}
+				}
+			}
+			for (let cIdx = 0; cIdx < matchedItemByCluster.length; cIdx += 1) {
+				const itemIdx = matchedItemByCluster[cIdx] ?? -1;
+				if (itemIdx < 0) continue;
+				const cluster = clusters[cIdx];
+				const item = items[itemIdx];
+				if (!cluster || !item) continue;
+				matchedItemIndices.add(itemIdx);
+				cluster.runMask[runIndex] = true;
+				const runItems = cluster.itemsByRun[runIndex] ?? [];
 				runItems.push(item);
-				found.itemsByRun[runIndex] = runItems;
+				cluster.itemsByRun[runIndex] = runItems;
+			}
+		}
+
+		for (let itemIdx = 0; itemIdx < items.length; itemIdx += 1) {
+			if (matchedItemIndices.has(itemIdx)) continue;
+			const item = items[itemIdx];
+			if (!item) continue;
+			let bestCluster: AlignedStabilityCluster | undefined;
+			let bestWeight = Number.NEGATIVE_INFINITY;
+			for (const cluster of clusters) {
+				if (!match(item, cluster.rep)) continue;
+				const weight = pairWeight(item, cluster.rep);
+				if (weight > bestWeight) {
+					bestWeight = weight;
+					bestCluster = cluster;
+				}
+			}
+			if (bestCluster) {
+				bestCluster.runMask[runIndex] = true;
+				const runItems = bestCluster.itemsByRun[runIndex] ?? [];
+				runItems.push(item);
+				bestCluster.itemsByRun[runIndex] = runItems;
 			} else {
 				const runMask = Array.from({ length: runCount }, () => false);
 				runMask[runIndex] = true;
@@ -2933,9 +3026,14 @@ export function computeStability(
 		spec.items(outcome.result).map((fields) => toStabilityItem(fields, spec)),
 	);
 
-	// Align items across completed runs greedily in run order using the probe's
-	// match function. Cluster representatives retain their full `fields` object.
-	const clusters = buildAlignedItemClusters(itemLists, match, done.length);
+	// Align items across completed runs using 2-phase 1-to-1 bipartite matching
+	// against existing clusters. Cluster representatives retain their full `fields`.
+	const clusters = buildAlignedItemClusters(
+		itemLists,
+		match,
+		done.length,
+		kernel,
+	);
 	const universe = new Map<
 		string,
 		{ repId: string; text: string; present: number }
@@ -2995,6 +3093,17 @@ export function computeStability(
 			(entry) => !clusterBySet.has(entry.field),
 		);
 		if (!hasEntityFields) return clusters;
+		const entityScore = (a: StabilityItem, b: StabilityItem): number => {
+			const entries = derived
+				.fieldScores(a, b)
+				.filter(
+					(entry) => !clusterBySet.has(entry.field) && !entry.notApplicable,
+				);
+			if (entries.length === 0) return kernel(a, b);
+			let sum = 0;
+			for (const entry of entries) sum += entry.score;
+			return sum / entries.length;
+		};
 		return buildAlignedItemClusters(
 			itemLists,
 			(a, b) => {
@@ -3010,6 +3119,7 @@ export function computeStability(
 				return applicable > 0;
 			},
 			done.length,
+			entityScore,
 		);
 	})();
 	const partitionReport = spec.partition

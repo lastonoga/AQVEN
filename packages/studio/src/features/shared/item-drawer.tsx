@@ -219,6 +219,7 @@ export function EntityDrawer({
 								const renderMedia =
 									(desc != null && value != null && value !== "") ||
 									isMediaBlobRef(value);
+								const isObject = typeof value === "object" && value !== null;
 								return {
 									key,
 									value: renderMedia ? (
@@ -230,12 +231,14 @@ export function EntityDrawer({
 										/>
 									) : value == null ? (
 										"—"
-									) : typeof value === "object" ? (
-										JSON.stringify(value)
+									) : isObject ? (
+										<pre className="max-h-64 overflow-auto rounded border border-border/70 bg-muted/40 p-2 font-mono text-[11px] leading-relaxed">
+											{JSON.stringify(value, null, 2)}
+										</pre>
 									) : (
 										String(value)
 									),
-									mono: !renderMedia,
+									mono: !renderMedia && !isObject,
 								};
 							})}
 						/>

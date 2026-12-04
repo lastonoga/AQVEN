@@ -773,4 +773,53 @@ describe("embedding matcher", () => {
 			"aisdk:unknown:local-embed",
 		);
 	});
+
+	test("packed Float64Array cosine matrix matches cosineSimilarity and handles zero-norm / heterogeneous fallback", async () => {
+		const vectorsByText = new Map<string, number[]>([
+			["v0", [3, 4, 0, -1]],
+			["v1", [3, 4.1, 0.2, -0.9]],
+			["v2", [-3, -4, 0, 1]],
+			["v3", [0, 1, -2, 0.5]],
+		]);
+		const matcher = embeddingMatcher<string>({
+			embedder: async (texts: string[]) =>
+				texts.map((text: string) => vectorsByText.get(text) ?? [1, 0, 0, 0]),
+			threshold: 0.9,
+		});
+		const keys = [...vectorsByText.keys()];
+		const prepared = await matcher.prepare?.(keys);
+		assert.ok(prepared);
+		const context = { prepared, values: keys };
+
+		for (const left of keys) {
+			for (const right of keys) {
+				const actual = matcher.compare(left, right, context);
+				const rawCosine = cosineSimilarity(
+					vectorsByText.get(left) as number[],
+					vectorsByText.get(right) as number[],
+				);
+				const expected = Math.max(-1, Math.min(1, rawCosine));
+				assert.ok(
+					Math.abs(actual.score - expected) <= 1e-15,
+					`expected ${expected}, got ${actual.score} for (${left}, ${right})`,
+				);
+			}
+		}
+
+		// Manual zero-norm row in prepared vectors returns 0 without NaN
+		const manualZero = {
+			texts: ["zero", "unit"],
+			vectors: new Map<string, number[]>([
+				["zero", [0, 0, 0]],
+				["unit", [1, 0, 0]],
+			]),
+		};
+		assert.equal(
+			matcher.compare("zero", "unit", {
+				prepared: manualZero,
+				values: ["zero", "unit"],
+			}).score,
+			0,
+		);
+	});
 });

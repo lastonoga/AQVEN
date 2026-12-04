@@ -137,60 +137,21 @@ describe("andMerge runtime contract", () => {
 			[{ index: 2, item: unmatched }],
 		);
 
-		const pair = (index: number) => {
-			const item = candidates[index];
-			assert.ok(item);
-			return item;
-		};
-		const expectedPairs = [
-			{ leftIndex: 0, rightIndex: 1, match: true, score: 1, passed: true },
-			{ leftIndex: 0, rightIndex: 2, match: false, score: 0, passed: false },
-			{ leftIndex: 1, rightIndex: 2, match: false, score: 0, passed: false },
-		];
-		const authorItems = authorResult.items;
-		assert.deepEqual(
-			authorResult.comparisons.map((comparison) => {
-				assert.deepEqual(Object.keys(comparison.fields), ["canonicalName"]);
-				const field = comparison.fields.canonicalName;
-				assert.ok(field);
-				assert.equal("item" in comparison.left, false);
-				assert.equal("item" in comparison.right, false);
-				return {
-					leftIndex: comparison.left.index,
-					rightIndex: comparison.right.index,
-					leftItem: authorItems[comparison.left.index]?.item,
-					rightItem: authorItems[comparison.right.index]?.item,
-					match: comparison.match,
-					score: comparison.score,
-					field: {
-						leftValue: field.leftValue,
-						rightValue: field.rightValue,
-						leftExtracted: field.leftExtracted,
-						rightExtracted: field.rightExtracted,
-						score: field.score,
-						threshold: field.threshold,
-						passed: field.passed,
-					},
-				};
-			}),
-			expectedPairs.map(({ leftIndex, rightIndex, match, score, passed }) => ({
-				leftIndex,
-				rightIndex,
-				leftItem: pair(leftIndex),
-				rightItem: pair(rightIndex),
-				match,
-				score,
-				field: {
-					leftValue: pair(leftIndex).canonicalName,
-					rightValue: pair(rightIndex).canonicalName,
-					leftExtracted: pair(leftIndex).canonicalName,
-					rightExtracted: pair(rightIndex).canonicalName,
-					score,
-					threshold: 1,
-					passed,
-				},
-			})),
-		);
+		assert.deepEqual(authorResult.comparisons, []);
+		const matchedRelation = authorResult.matched[0]?.relations[0];
+		assert.ok(matchedRelation);
+		assert.deepEqual(Object.keys(matchedRelation.fields), ["canonicalName"]);
+		assert.equal("item" in matchedRelation.left, false);
+		assert.equal("item" in matchedRelation.right, false);
+		assert.deepEqual(matchedRelation.fields.canonicalName, {
+			leftValue: left.canonicalName,
+			rightValue: right.canonicalName,
+			leftExtracted: left.canonicalName,
+			rightExtracted: right.canonicalName,
+			score: 1,
+			threshold: 1,
+			passed: true,
+		});
 
 		assert.deepEqual(authorResult.stats, {
 			inputCount: 3,
@@ -463,15 +424,18 @@ describe("andMerge runtime contract", () => {
 			output.unmatched.map(({ index, item }) => ({ index, item })),
 			[{ index: 2, item: { label: "Beta" } }],
 		);
-		assert.equal(output.comparisons.length, 3);
+		assert.equal(output.comparisons.length, 0);
+		assert.equal(output.stats.comparisonCount, 3);
+		assert.equal(output.matched[0]?.relations.length, 1);
 		assert.deepEqual(output.merge.stats, output.stats);
 		assert.equal(output.merge.comparisons, undefined);
 	});
 
-	test("includeComparisons: true attaches full comparisons to output.merge", async () => {
+	test("includeComparisons: true attaches full comparisons to result and output.merge", async () => {
 		const candidates: Candidate[] = [
 			{ modelId: "generated-left", canonicalName: "Shared Name" },
 			{ modelId: "generated-right", canonicalName: "shared name" },
+			{ modelId: "generated-other", canonicalName: "Other Name" },
 		];
 		let authorResult: MergeResult<Candidate> | undefined;
 		const workflow = candidateChain("contract.matching.include-comparisons")
@@ -498,6 +462,6 @@ describe("andMerge runtime contract", () => {
 		const output: MergeOutput<{ count: number }, Candidate> = execution.result;
 		assert.deepEqual(output.merge.stats, authorResult.stats);
 		assert.deepEqual(output.merge.comparisons, authorResult.comparisons);
-		assert.equal(output.merge.comparisons?.length, 1);
+		assert.equal(output.merge.comparisons?.length, 3);
 	});
 });

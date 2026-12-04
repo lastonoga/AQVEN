@@ -10,12 +10,15 @@ import {
 	Segmented,
 	StateBlock,
 	StructuredContentView,
+	StructuredValueCell,
 	Tabs,
 	Tip,
 	ToneAlert,
 	containsMediaBlobRef,
 	extractTabularMediaPreview,
+	formatFieldValueText,
 	hasSchemaMedia,
+	isStructuredFieldValue,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
@@ -520,23 +523,13 @@ export function MetricStructure({ metrics }: { metrics: MetricValue[] }) {
 							<div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 md:grid-cols-4">
 								{orderedEntries.map(([key, value]) => {
 									const isHeadline = m.headlineKey === key;
+									const structured = isStructuredFieldValue(value);
 									const displayVal =
 										typeof value === "number"
 											? fmtNumber(value)
 											: value == null
 												? "n/a"
-												: Array.isArray(value)
-													? value.length === 0
-														? "—"
-														: value.every(
-																	(item) =>
-																		item == null || typeof item !== "object",
-																)
-															? value.map((item) => String(item)).join(", ")
-															: JSON.stringify(value)
-													: typeof value === "object"
-														? JSON.stringify(value)
-														: String(value);
+												: (formatFieldValueText(value) ?? "—");
 									return (
 										<div
 											key={key}
@@ -563,9 +556,15 @@ export function MetricStructure({ metrics }: { metrics: MetricValue[] }) {
 													</span>
 												)}
 											</div>
-											<div className="mt-0.5 font-mono text-sm font-semibold break-words tabular-nums">
-												{displayVal}
-											</div>
+											{structured ? (
+												<div className="mt-1">
+													<StructuredValueCell value={value} />
+												</div>
+											) : (
+												<div className="mt-0.5 font-mono text-sm font-semibold break-words tabular-nums">
+													{displayVal}
+												</div>
+											)}
 										</div>
 									);
 								})}
@@ -577,9 +576,13 @@ export function MetricStructure({ metrics }: { metrics: MetricValue[] }) {
 				return (
 					<Card key={m.name} className="gap-1.5 px-3.5 py-2.5">
 						<MetricHeader m={m} label={label} />
-						<span className="font-mono text-xs tabular-nums">
-							{String(m.value)}
-						</span>
+						{isStructuredFieldValue(m.value) ? (
+							<StructuredValueCell value={m.value} />
+						) : (
+							<span className="font-mono text-xs tabular-nums">
+								{formatFieldValueText(m.value) ?? "—"}
+							</span>
+						)}
 					</Card>
 				);
 			})}

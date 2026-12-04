@@ -440,6 +440,121 @@ function embeddingResult(score: number, threshold: number): MatchResult {
 	return { score, threshold, passed: score >= threshold };
 }
 
+interface PreparedCosineMemo {
+	readonly size: number;
+	readonly dim: number;
+	readonly uniform: boolean;
+	readonly indexByText: ReadonlyMap<string, number>;
+	readonly matrix: Float64Array;
+	readonly norms: Float64Array;
+	readonly zeroNorm: Uint8Array;
+}
+
+const cosineMemoByPrepared = new WeakMap<
+	PreparedEmbeddingVectors,
+	PreparedCosineMemo
+>();
+
+function assertFiniteVector(
+	vector: unknown,
+): asserts vector is EmbeddingVector {
+	if (!Array.isArray(vector) || vector.length === 0) {
+		throw new Error("embedding vector must be a non-empty array");
+	}
+	for (let i = 0; i < vector.length; i += 1) {
+		const entry = vector[i];
+		if (typeof entry !== "number" || !Number.isFinite(entry)) {
+			throw new Error(
+				"embedding vector must contain only finite numeric entries",
+			);
+		}
+	}
+}
+
+function getPreparedCosineMemo(
+	prepared: PreparedEmbeddingVectors,
+): PreparedCosineMemo {
+	const existing = cosineMemoByPrepared.get(prepared);
+	if (existing && existing.size === prepared.vectors.size) return existing;
+
+	const size = prepared.vectors.size;
+	const indexByText = new Map<string, number>();
+	if (size === 0) {
+		const emptyMemo: PreparedCosineMemo = {
+			size: 0,
+			dim: 0,
+			uniform: true,
+			indexByText,
+			matrix: new Float64Array(0),
+			norms: new Float64Array(0),
+			zeroNorm: new Uint8Array(0),
+		};
+		cosineMemoByPrepared.set(prepared, emptyMemo);
+		return emptyMemo;
+	}
+
+	let expectedDim: number | undefined;
+	let uniform = true;
+	let idx = 0;
+	for (const [key, vector] of prepared.vectors.entries()) {
+		assertFiniteVector(vector);
+		if (expectedDim === undefined) {
+			expectedDim = vector.length;
+		} else if (vector.length !== expectedDim) {
+			uniform = false;
+		}
+		indexByText.set(key, idx);
+		idx += 1;
+	}
+
+	const dim = uniform && expectedDim !== undefined ? expectedDim : 0;
+	if (!uniform || dim <= 0) {
+		const fallbackMemo: PreparedCosineMemo = {
+			size,
+			dim: 0,
+			uniform: false,
+			indexByText,
+			matrix: new Float64Array(0),
+			norms: new Float64Array(0),
+			zeroNorm: new Uint8Array(0),
+		};
+		cosineMemoByPrepared.set(prepared, fallbackMemo);
+		return fallbackMemo;
+	}
+
+	const matrix = new Float64Array(size * dim);
+	const norms = new Float64Array(size);
+	const zeroNorm = new Uint8Array(size);
+	let row = 0;
+	for (const vector of prepared.vectors.values()) {
+		let normSq = 0;
+		const offset = row * dim;
+		for (let k = 0; k < dim; k += 1) {
+			const entry = vector[k] as number;
+			matrix[offset + k] = entry;
+			normSq += entry * entry;
+		}
+		if (!Number.isFinite(normSq) || normSq === 0) {
+			zeroNorm[row] = 1;
+		} else {
+			norms[row] = Math.sqrt(normSq);
+		}
+		row += 1;
+	}
+
+	const created: PreparedCosineMemo = {
+		size,
+		dim,
+		uniform: true,
+		indexByText,
+		matrix,
+		norms,
+		zeroNorm,
+	};
+	cosineMemoByPrepared.set(prepared, created);
+	return created;
+}
+
 /** Batch-prepares embeddings once per field. Missing/nullish or empty/whitespace
  * values short-circuit deterministically before calling the embedder. */
 function preparedEmbeddingMatcher<Extracted>(
@@ -487,13 +602,39 @@ function preparedEmbeddingMatcher<Extracted>(
 				if (!prepared || !(prepared.vectors instanceof Map)) {
 					throw new Error("embeddingMatcher.compare requires prepared vectors");
 				}
-				const leftVector = prepared.vectors.get(leftText);
-				const rightVector = prepared.vectors.get(rightText);
-				if (!leftVector || !rightVector) return embeddingResult(0, threshold);
-				return embeddingResult(
-					cosineSimilarity(leftVector, rightVector),
-					threshold,
-				);
+				const memo = getPreparedCosineMemo(prepared);
+				const leftIdx = memo.indexByText.get(leftText);
+				const rightIdx = memo.indexByText.get(rightText);
+				if (leftIdx === undefined || rightIdx === undefined) {
+					return embeddingResult(0, threshold);
+				}
+				if (!memo.uniform) {
+					const leftVector = prepared.vectors.get(leftText);
+					const rightVector = prepared.vectors.get(rightText);
+					if (!leftVector || !rightVector) return embeddingResult(0, threshold);
+					return embeddingResult(
+						cosineSimilarity(leftVector, rightVector),
+						threshold,
+					);
+				}
+				if (memo.zeroNorm[leftIdx] === 1 || memo.zeroNorm[rightIdx] === 1) {
+					return embeddingResult(0, threshold);
+				}
+				if (leftIdx === rightIdx) {
+					return embeddingResult(1, threshold);
+				}
+				const dim = memo.dim;
+				const matrix = memo.matrix;
+				const offA = leftIdx * dim;
+				const offB = rightIdx * dim;
+				let dot = 0;
+				for (let k = 0; k < dim; k += 1) {
+					dot += (matrix[offA + k] as number) * (matrix[offB + k] as number);
+				}
+				const rawScore =
+					dot / ((memo.norms[leftIdx] as number) * (memo.norms[rightIdx] as number));
+				const clamped = rawScore > 1 ? 1 : rawScore < -1 ? -1 : rawScore;
+				return embeddingResult(clamped, threshold);
 			},
 		},
 		createFactoryDescriptor(

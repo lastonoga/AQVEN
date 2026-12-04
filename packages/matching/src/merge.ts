@@ -14,6 +14,7 @@ import {
 	type MatcherResources,
 	type MaybePromise,
 	type MergeFieldEntry,
+	type MergeFieldsConfig,
 	type MergeLogic,
 	type MergeResult,
 	fieldMatcherBrand,
@@ -450,6 +451,154 @@ function compareItems<Item>(
 	return comparisons;
 }
 
+function streamMergeItems<Item>(
+	items: readonly IndexedItem<Item>[],
+	fields: readonly PreparedField<Item>[],
+	clustering: ClusteringPolicy,
+	groupIdPrefix: string,
+): MergeResult<Item> {
+	const fieldCount = fields.length;
+	const counts = new Array<number>(fieldCount).fill(0);
+	const matches = new Array<number>(fieldCount).fill(0);
+	const sums = new Float64Array(fieldCount);
+	const mins = new Float64Array(fieldCount);
+	const maxs = new Float64Array(fieldCount);
+
+	const scratchScores = new Float64Array(fieldCount);
+	const scratchThresholds = new Float64Array(fieldCount);
+	const scratchPassed = new Uint8Array(fieldCount);
+	const scratchNotApplicable = new Uint8Array(fieldCount);
+
+	const matchingRelations: MatchRelation<Item>[] = [];
+	const itemCount = items.length;
+
+	for (let leftIndex = 0; leftIndex < itemCount; leftIndex += 1) {
+		const left = items[leftIndex] as IndexedItem<Item>;
+		for (
+			let rightIndex = leftIndex + 1;
+			rightIndex < itemCount;
+			rightIndex += 1
+		) {
+			const right = items[rightIndex] as IndexedItem<Item>;
+			let applicableCount = 0;
+			let allApplicablePassed = true;
+			let minApplicableScore = Number.POSITIVE_INFINITY;
+
+			for (let f = 0; f < fieldCount; f += 1) {
+				const field = fields[f] as PreparedField<Item>;
+				const leftExtracted = field.extracted[leftIndex];
+				const rightExtracted = field.extracted[rightIndex];
+				const result = validateMatchResult(
+					field.name,
+					field.matcher.compare(leftExtracted, rightExtracted, field.context),
+				);
+				const na = Boolean(result.notApplicable);
+				scratchScores[f] = result.score;
+				scratchThresholds[f] = result.threshold;
+				scratchPassed[f] = result.passed ? 1 : 0;
+				scratchNotApplicable[f] = na ? 1 : 0;
+
+				if (!na) {
+					applicableCount += 1;
+					if (!result.passed) allApplicablePassed = false;
+					if (result.score < minApplicableScore) {
+						minApplicableScore = result.score;
+					}
+					const nextCount = (counts[f] as number) + 1;
+					counts[f] = nextCount;
+					if (result.passed) {
+						matches[f] = (matches[f] as number) + 1;
+					}
+					sums[f] = (sums[f] as number) + result.score;
+					mins[f] =
+						nextCount === 1
+							? result.score
+							: Math.min(mins[f] as number, result.score);
+					maxs[f] =
+						nextCount === 1
+							? result.score
+							: Math.max(maxs[f] as number, result.score);
+				}
+			}
+
+			if (applicableCount > 0 && allApplicablePassed) {
+				const fieldsRecord: Record<string, FieldComparisonValues> = {};
+				for (let f = 0; f < fieldCount; f += 1) {
+					const field = fields[f] as PreparedField<Item>;
+					fieldsRecord[field.name] = {
+						leftValue: field.raw[leftIndex],
+						rightValue: field.raw[rightIndex],
+						leftExtracted: field.extracted[leftIndex],
+						rightExtracted: field.extracted[rightIndex],
+						score: scratchScores[f] as number,
+						threshold: scratchThresholds[f] as number,
+						passed: scratchPassed[f] === 1,
+						...(scratchNotApplicable[f] === 1 ? { notApplicable: true } : {}),
+					};
+				}
+				matchingRelations.push({
+					left: { index: left.index, writerId: left.writerId },
+					right: { index: right.index, writerId: right.writerId },
+					match: true,
+					score: minApplicableScore,
+					fields: fieldsRecord,
+				});
+			}
+		}
+	}
+
+	const components = clusterByPolicy(items, matchingRelations, clustering);
+	const matchedComponents = components.filter(
+		(component) => component.length > 1,
+	);
+	const matched = matchedComponents.map((component) => {
+		const first = component[0] as number;
+		const members = new Set(component);
+		return {
+			groupId: `${groupIdPrefix}-${first}`,
+			items: component.map((index) => (items[index] as IndexedItem<Item>).item),
+			relations: matchingRelations.filter(
+				(relation) =>
+					members.has(relation.left.index) && members.has(relation.right.index),
+			),
+		};
+	});
+	const matchedIndices = new Set(matchedComponents.flat());
+	const unmatched = items.filter((item) => !matchedIndices.has(item.index));
+	const matchedItemCount = matched.reduce(
+		(count, group) => count + group.items.length,
+		0,
+	);
+
+	const byField: Record<string, FieldMergeStats> = {};
+	for (let f = 0; f < fieldCount; f += 1) {
+		const field = fields[f] as PreparedField<Item>;
+		const count = counts[f] as number;
+		byField[field.name] = {
+			comparisonCount: count,
+			matchCount: matches[f] as number,
+			meanScore: count === 0 ? 0 : (sums[f] as number) / count,
+			minScore: count === 0 ? 0 : (mins[f] as number),
+			maxScore: count === 0 ? 0 : (maxs[f] as number),
+		};
+	}
+
+	return {
+		items,
+		comparisons: [],
+		matched,
+		unmatched,
+		stats: {
+			inputCount: itemCount,
+			matchedItemCount,
+			unmatchedItemCount: unmatched.length,
+			matchedGroupCount: matched.length,
+			comparisonCount: itemCount < 2 ? 0 : (itemCount * (itemCount - 1)) / 2,
+			byField,
+		},
+	};
+}
+
 function normalizeCustomComponents(
 	size: number,
 	rawGroups: readonly (readonly number[])[],
@@ -534,12 +683,13 @@ export function buildMergeResult<Item>(
 		(count, group) => count + group.items.length,
 		0,
 	);
-	const allFieldNames = [
-		...new Set([
-			...fieldNames,
-			...comparisons.flatMap((c) => Object.keys(c.fields)),
-		]),
-	];
+	const allFieldNamesSet = new Set<string>(fieldNames);
+	for (const comparison of comparisons) {
+		for (const key of Object.keys(comparison.fields)) {
+			allFieldNamesSet.add(key);
+		}
+	}
+	const allFieldNames = [...allFieldNamesSet];
 	return {
 		items,
 		comparisons,
@@ -864,7 +1014,7 @@ export async function mergeItems<Item>(
 		writerId: String(index),
 		item,
 	}));
-	if (hasStrategy) {
+	if (logic.strategy !== undefined) {
 		if (typeof logic.strategy !== "function") {
 			throw new Error("mergeItems strategy must be a function");
 		}
@@ -872,15 +1022,25 @@ export async function mergeItems<Item>(
 		assertCompleteCustomResult(result, indexed);
 		return result;
 	}
-	if (!isRecord(logic.fields))
+	const fieldsLogic = logic as MergeFieldsConfig<Item>;
+	if (!isRecord(fieldsLogic.fields))
 		throw new Error("mergeItems fields must be an object");
-	const entries = Object.entries(logic.fields);
+	const entries = Object.entries(fieldsLogic.fields);
 	if (entries.length === 0) {
 		throw new Error("mergeItems fields must declare at least one field");
 	}
-	const clustering = validateClusteringPolicy(logic.clustering);
-	const groupIdPrefix = validateGroupIdPrefix(logic.groupIdPrefix);
-	const rawFields = entries.map(([name, entry]) => eraseField(name, entry));
+	if (
+		fieldsLogic.includeComparisons !== undefined &&
+		typeof fieldsLogic.includeComparisons !== "boolean"
+	) {
+		throw new Error("mergeItems includeComparisons must be a boolean");
+	}
+	const includeComparisons = fieldsLogic.includeComparisons ?? true;
+	const clustering = validateClusteringPolicy(fieldsLogic.clustering);
+	const groupIdPrefix = validateGroupIdPrefix(fieldsLogic.groupIdPrefix);
+	const rawFields = entries.map(([name, entry]) =>
+		eraseField(name, entry as MergeFieldEntry<Item>),
+	);
 	const fields = rawFields.map((field) => {
 		if (resources !== undefined || hasDeferredMatcher(field.matcher)) {
 			const bound = bindMatcher(
@@ -893,6 +1053,9 @@ export async function mergeItems<Item>(
 	});
 	const prepared: PreparedField<Item>[] = [];
 	for (const field of fields) prepared.push(await prepareField(field, indexed));
+	if (!includeComparisons && typeof fieldsLogic.clustering !== "function") {
+		return streamMergeItems(indexed, prepared, clustering, groupIdPrefix);
+	}
 	const comparisons = compareItems(indexed, prepared);
 	return buildMergeResult(
 		indexed,

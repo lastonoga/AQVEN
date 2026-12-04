@@ -175,6 +175,17 @@ export class PlatformWorkflowMemory extends Memory {
 		return this.replayRecovery.run(context, fn);
 	}
 
+	getExecutionStatus(
+		executionId: string,
+		options?: { requireInput?: boolean },
+	): Promise<string | null> {
+		return this.adapter.getExecutionStatus(executionId, options);
+	}
+
+	releaseExecution(executionId: string): void {
+		this.adapter.releaseExecution(executionId);
+	}
+
 	override async setWorkflowState(
 		executionId: string,
 		state: WorkflowStateEntry,

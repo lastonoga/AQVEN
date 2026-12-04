@@ -879,4 +879,62 @@ describe("mergeItems strategy boundary and embedding isolation", () => {
 			`expected compact serialized MergeResult (<2MB), got ${serializedBytes} bytes`,
 		);
 	});
+
+	test("includeComparisons: false streams pairs with identical matched, unmatched, and stats while omitting comparisons", async () => {
+		const embedder = async (texts: string[]): Promise<number[][]> =>
+			texts.map((text, index) => {
+				const group = Number(text.split("-")[1] ?? index) % 7;
+				return [Math.cos(group), Math.sin(group), ((index % 5) + 1) * 0.02];
+			});
+
+		const items = Array.from({ length: 40 }, (_, index) => ({
+			id: `item-${index}`,
+			name: `entity-${index % 7}`,
+			tag: index % 6 === 0 ? null : `tag-${index % 3}`,
+		}));
+
+		for (const clustering of [
+			"connected",
+			"complete",
+			{ mode: "bounded", maxSize: 3 },
+		] as const) {
+			const baseLogic = {
+				clustering,
+				groupIdPrefix: "grp",
+				fields: {
+					name: {
+						select: (item: (typeof items)[number]) => item.name,
+						matcher: embeddingMatcher<string>({ embedder, threshold: 0.95 }),
+					},
+					tag: {
+						select: (item: (typeof items)[number]) => item.tag,
+						matcher: withNullish("skip", exactMatcher()),
+					},
+				},
+			};
+
+			const full = await mergeItems(items, {
+				...baseLogic,
+				includeComparisons: true,
+			});
+			const streamed = await mergeItems(items, {
+				...baseLogic,
+				includeComparisons: false,
+			});
+
+			assert.equal(full.comparisons.length, (40 * 39) / 2);
+			assert.deepEqual(streamed.comparisons, []);
+			assert.deepEqual(streamed.items, full.items);
+			assert.deepEqual(streamed.matched, full.matched);
+			assert.deepEqual(streamed.unmatched, full.unmatched);
+			assert.deepEqual(streamed.stats, full.stats);
+		}
+
+		const emptyStreamed = await mergeItems([] as string[], {
+			fields: { value: exactMatcher() },
+			includeComparisons: false,
+		});
+		assert.equal(Object.is(emptyStreamed.stats.comparisonCount, 0), true);
+		assert.deepEqual(emptyStreamed.comparisons, []);
+	});
 });

@@ -596,3 +596,60 @@ test("small payloads stay inline; per-step rewrite stays small as steps grow", a
 	await assertFidelity(restored, makeState(runId, input, steps));
 	client.close();
 });
+
+test("RC3 & RC6: write path avoids eager resolveCache/inlineJson bloat, getExecutionStatus skips hydration, and releaseExecution drops per-run caches", async () => {
+	const dbUrl = tempDbUrl();
+	const client = await createPlatformDb(dbUrl);
+	const input = big("rc3-input", 12);
+	const { journal, runId } = await seedRun(client, input);
+	const stepOut = big("rc3-step-out", 16);
+	const stepIn = big("rc3-step-in", 16);
+	await seedStep(journal, runId, "s1", stepIn, stepOut);
+	const running = makeState(
+		runId,
+		input,
+		[{ id: "s1", input: stepIn, output: stepOut }],
+		"running",
+	);
+	const adapter = new PlatformMemoryAdapter({
+		url: dbUrl,
+		journalClient: client,
+	});
+	await adapter.setWorkflowState(runId, running);
+
+	const internals = adapter as unknown as {
+		runs: Map<string, unknown>;
+		hashCache: WeakMap<object, { hash: string; inlineJson?: string }>;
+		resolveCache: Map<string, unknown>;
+	};
+	assert.equal(
+		internals.resolveCache.size,
+		0,
+		"forward checkpoint writes must not populate resolveCache",
+	);
+	assert.equal(
+		internals.hashCache.get(stepOut)?.inlineJson,
+		undefined,
+		"large snapshot objects must not pin serialized JSON in hashCache",
+	);
+	assert.equal(await adapter.getExecutionStatus(runId), "running");
+	assert.equal(await adapter.getExecutionStatus("missing-exec-id"), null);
+
+	// Corrupt underlying payload rows to prove getExecutionStatus never hydrates tokens.
+	await client.execute({
+		sql: "UPDATE steps SET output_json = ? WHERE run_id = ?",
+		args: ['{"corrupted":true}', runId],
+	});
+	await adapter.updateWorkflowState(runId, { status: "completed" });
+	assert.equal(
+		await adapter.getExecutionStatus(runId, { requireInput: true }),
+		"completed",
+		"getExecutionStatus reads raw status + input presence without hydrating corrupted step tokens",
+	);
+	assert.equal(internals.resolveCache.size, 0);
+
+	assert.equal(internals.runs.has(runId), true);
+	adapter.releaseExecution(runId);
+	assert.equal(internals.runs.has(runId), false);
+	client.close();
+});

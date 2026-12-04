@@ -12,8 +12,10 @@ import {
 	Segmented,
 	StateBlock,
 	StatusBadge,
+	StructuredValueCell,
 	TONE_BADGE_SOFT,
 	Tip,
+	isStructuredFieldValue,
 } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -468,6 +470,9 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 				/>
 			);
 		}
+		if (isStructuredFieldValue(val)) {
+			return <StructuredValueCell value={val} />;
+		}
 		return formatGoldenFieldValue(val);
 	};
 
@@ -495,7 +500,9 @@ export function FieldsTab({ report }: { report: StabilityReport }) {
 		if (clusterBy && f === clusterBy) {
 			return m.clusters[clusterIdx] ?? null;
 		}
-		return m.clusters[clusterIdx] == null ? null : String(m.fields?.[f] ?? "—");
+		return m.clusters[clusterIdx] == null
+			? null
+			: (formatGoldenFieldValue(m.fields?.[f]) ?? "—");
 	};
 
 	const byItemColumns: Column<FieldRow>[] = [

@@ -7,8 +7,15 @@ import {
 	NaBadge,
 	ScoreBar,
 	Section,
+	StructuredComparisonCell,
+	StructuredValueCell,
 	TONE_BADGE_SOFT,
 	Tip,
+	formatFieldValueText,
+	isStructuredFieldValue,
+	renderOptionalScoreBar,
+	stripNullishDeep,
+	summarizeStructuredItem,
 } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -304,6 +311,15 @@ export function deriveConfusionMatrices(
 
 	for (const f of report.fields) {
 		if (f.type !== "exact") continue;
+		if (
+			allRows.some(
+				(r) =>
+					isStructuredFieldValue(r.goldenFields?.[f.field]) ||
+					isStructuredFieldValue(r.candidateFields?.[f.field]),
+			)
+		) {
+			continue;
+		}
 		if (report.fields.length > 1) {
 			const duplicatesAnchor = allRows.every((r) => {
 				const gv = formatGoldenFieldValue(r.goldenFields?.[f.field]);
@@ -442,14 +458,10 @@ export function ConfusionMatricesSection({
 
 /* ---------- Data-first field helpers & GoldenItemsTable ---------- */
 
+export { isStructuredFieldValue, stripNullishDeep, summarizeStructuredItem };
+
 export function formatGoldenFieldValue(value: unknown): string | null {
-	if (value == null || value === "") return null;
-	if (Array.isArray(value)) {
-		if (value.length === 0) return null;
-		return value.map((v) => String(v)).join(", ");
-	}
-	if (typeof value === "object") return JSON.stringify(value);
-	return String(value);
+	return formatFieldValueText(value);
 }
 
 export function fieldMethodLabel(
@@ -477,6 +489,9 @@ export function renderGoldenFieldComparisonCell(
 	const rawC = r.candidateFields?.[f.field];
 	const gtxt = formatGoldenFieldValue(rawG);
 	const ctxt = formatGoldenFieldValue(rawC);
+	const structured =
+		!f.content &&
+		(isStructuredFieldValue(rawG) || isStructuredFieldValue(rawC));
 
 	const renderVal = (raw: unknown, txt: string | null) =>
 		f.content && raw != null && raw !== "" ? (
@@ -491,11 +506,29 @@ export function renderGoldenFieldComparisonCell(
 		);
 
 	if (!fs || fs.notApplicable) {
+		if (structured && isStructuredFieldValue(rawG)) {
+			return <StructuredValueCell value={rawG} notApplicable />;
+		}
 		return (
 			<span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
 				{renderVal(rawG, gtxt)}
 				<NaBadge reason="skipped as not applicable" />
 			</span>
+		);
+	}
+	if (structured) {
+		return (
+			<StructuredComparisonCell
+				goldenValue={rawG}
+				runValue={rawC}
+				same={gtxt === ctxt}
+				passed={fs.passed}
+				scoreBar={renderOptionalScoreBar(
+					f.type !== "exact",
+					fs.score,
+					fs.threshold,
+				)}
+			/>
 		);
 	}
 	if (f.type === "exact") {
@@ -630,6 +663,9 @@ function itemColumns(
 							/>
 						);
 					}
+					if (isStructuredFieldValue(raw)) {
+						return <StructuredValueCell value={raw} />;
+					}
 					return (
 						<span className="text-xs text-secondary-foreground">
 							{getGoldenItemFieldText(i, fieldKey)}
@@ -719,6 +755,11 @@ export function GoldenItemsTable({
 		const filterableFieldNames: string[] = [];
 		for (const f of visibleFields) {
 			if (f.type !== "exact") continue;
+			if (
+				allRows.some((r) => isStructuredFieldValue(r.goldenFields?.[f.field]))
+			) {
+				continue;
+			}
 			const counts = new Map<string, number>();
 			for (const r of allRows) {
 				const val = formatGoldenFieldValue(r.goldenFields?.[f.field]);

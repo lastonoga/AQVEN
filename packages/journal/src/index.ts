@@ -19,6 +19,7 @@ export {
 	INLINE_BASE64_CHAR_THRESHOLD,
 	createFsMediaBlobWriter,
 	extensionForMediaType,
+	hasOffloadableMedia,
 	isMediaBlobRef,
 	normalizeMediaType,
 	offloadMediaInValue,

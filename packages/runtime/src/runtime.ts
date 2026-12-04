@@ -32,7 +32,7 @@ import type { Client } from "@libsql/client";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
 	Agent,
-	InMemoryObservabilityAdapter,
+	type ObservabilityStorageAdapter,
 	VoltAgent,
 	createVoltAgentObservability,
 } from "@voltagent/core";
@@ -57,6 +57,29 @@ const SYSTEM_APPEND_KEY = Symbol.for("aqven.agent.systemAppend");
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+const noopObservabilityStorage: ObservabilityStorageAdapter & {
+	destroy(): void;
+} = {
+	addSpan: async () => {},
+	updateSpan: async () => {},
+	getSpan: async () => null,
+	getTrace: async () => [],
+	listTraces: async () => [],
+	saveLogRecord: async () => {},
+	getLogsByTraceId: async () => [],
+	getLogsBySpanId: async () => [],
+	queryLogs: async () => [],
+	deleteOldSpans: async () => 0,
+	deleteOldLogs: async () => 0,
+	clear: async () => {},
+	destroy: () => {},
+	getInfo: () => ({
+		adapter: "noop",
+		displayName: "No-op Observability Adapter",
+		persistent: false,
+	}),
+};
 import { PlatformWorkflowMemory } from "./workflow-memory";
 
 export type { PlatformAgentConfig } from "@aqven/patterns";
@@ -464,7 +487,11 @@ export async function createProbeRuntime(
 	// ref'd intervals. Install our no-remote instance through VoltAgent itself;
 	// workflowMemory makes every subsequent toWorkflow() durable by default.
 	const observability = createVoltAgentObservability({
-		storage: new InMemoryObservabilityAdapter({ cleanupIntervalMs: 0 }),
+		storage: noopObservabilityStorage,
+		spanFilters: {
+			enabled: true,
+			instrumentationScopeNames: ["__aqven_noop__"],
+		},
 		voltOpsSync: { sampling: { strategy: "never" } },
 	} as never);
 	const dbUrl = options.dbUrl ?? DEFAULT_DB_URL;
@@ -847,7 +874,12 @@ export async function createProbeRuntime(
 		return agent;
 	}
 
-	async function prepareProbeWorkflow(
+	const preparedWorkflowCache = new WeakMap<
+		ProbeDefinition,
+		Map<string, Promise<{ workflow: DurableWorkflow; probeHash: string }>>
+	>();
+
+	async function prepareProbeWorkflowUncached(
 		probe: ProbeDefinition,
 		options: {
 			policy: ResolvedPolicy;
@@ -976,6 +1008,42 @@ export async function createProbeRuntime(
 		return { workflow, probeHash };
 	}
 
+	async function prepareProbeWorkflow(
+		probe: ProbeDefinition,
+		options: {
+			policy: ResolvedPolicy;
+			modelOverride?: string;
+		},
+	): Promise<{ workflow: DurableWorkflow; probeHash: string }> {
+		const sourceKey = probe.sourceHash
+			? `src:${probe.sourceHash}`
+			: probe.content
+				? `cnt:${contentHash(probe.content() as Record<string, unknown>)}`
+				: "graph";
+		const cacheKey = JSON.stringify({
+			id: probe.id,
+			version: String(probe.version),
+			sourceKey,
+			policy: options.policy,
+			modelOverride: options.modelOverride ?? null,
+		});
+		let byKey = preparedWorkflowCache.get(probe);
+		if (!byKey) {
+			byKey = new Map();
+			preparedWorkflowCache.set(probe, byKey);
+		}
+		const hit = byKey.get(cacheKey);
+		if (hit) return hit;
+		const pending = prepareProbeWorkflowUncached(probe, options).catch(
+			(err) => {
+				byKey?.delete(cacheKey);
+				throw err;
+			},
+		);
+		byKey.set(cacheKey, pending);
+		return pending;
+	}
+
 	async function markUiProcessLaunch(runId: string): Promise<void> {
 		const launchId = process.env.AQVEN_UI_LAUNCH_ID;
 		if (launchId) {
@@ -1051,8 +1119,10 @@ export async function createProbeRuntime(
 			};
 		};
 
+		let settledExecutionId: string | undefined;
 		try {
 			const result = await withScope({ runId, policy, journal }, args.execute);
+			settledExecutionId = result?.executionId;
 			const outputPayload =
 				result && typeof result === "object" && "result" in result
 					? (result as { result: unknown }).result
@@ -1073,14 +1143,11 @@ export async function createProbeRuntime(
 			// Core logs checkpoint/final-state persistence errors without rejecting
 			// the execution. Never report a successful run as replayable without
 			// an actual durable terminal state and its original input.
-			const persistedState = await workflowMemory.getWorkflowState(
+			const persistedStatus = await workflowMemory.getExecutionStatus(
 				result.executionId,
+				{ requireInput: true },
 			);
-			if (
-				result.status !== "completed" ||
-				!persistedState ||
-				persistedState.input === undefined
-			) {
+			if (result.status !== "completed" || persistedStatus !== "completed") {
 				return await finalize(
 					"error",
 					`workflow ${result.executionId} is not resumeCapable: durable terminal state was not persisted`,
@@ -1104,7 +1171,9 @@ export async function createProbeRuntime(
 			await journal.setRunStatus(runId, "evaluating");
 
 			const evaluateInput =
-				args.input !== undefined ? args.input : persistedState.input;
+				args.input !== undefined
+					? args.input
+					: (await workflowMemory.getWorkflowState(result.executionId))?.input;
 			if (probe.evaluate) {
 				await probe.evaluate({
 					journal,
@@ -1124,6 +1193,11 @@ export async function createProbeRuntime(
 			return await finalize("done");
 		} catch (error) {
 			return await finalize("error", errorMessage(error));
+		} finally {
+			workflowMemory.releaseExecution(runId);
+			if (settledExecutionId && settledExecutionId !== runId) {
+				workflowMemory.releaseExecution(settledExecutionId);
+			}
 		}
 	}
 
@@ -1169,12 +1243,13 @@ export async function createProbeRuntime(
 						: {}),
 				});
 
+		const persistedInput = await journal.offloadMedia(input);
 		const runId = await journal.startRun({
 			probeHash,
 			probeId: probe.id,
 			kind: runOptions.kind,
 			datasetRef: runOptions.datasetRef,
-			input,
+			input: persistedInput,
 			resolvedPolicy: policy,
 			modelRequested:
 				runOptions.modelOverride ?? agentModels.values().next().value,
@@ -1188,12 +1263,7 @@ export async function createProbeRuntime(
 		await markUiProcessLaunch(runId);
 		// Run input is persisted as a source-of-truth file alongside the result;
 		// written immediately so it survives a mid-run crash.
-		await writeRunFile(
-			probe.id,
-			runId,
-			"input",
-			await journal.offloadMedia(input),
-		);
+		await writeRunFile(probe.id, runId, "input", persistedInput);
 
 		return executeAndFinalize({
 			probe,
@@ -1437,6 +1507,7 @@ export async function createProbeRuntime(
 					runId,
 					probeHash,
 					policy,
+					input: state.input,
 					reuseResultArtifact: true,
 					execute: async () => ({
 						executionId,
@@ -1464,6 +1535,7 @@ export async function createProbeRuntime(
 				runId,
 				probeHash,
 				policy,
+				input: state.input,
 				execute: () => workflow.restart(executionId),
 			});
 		} finally {

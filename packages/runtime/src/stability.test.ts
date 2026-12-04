@@ -26,6 +26,7 @@ import {
 	type MatchRule,
 	type RunOutcome,
 	type StabilityItem,
+	buildAlignedItemClusters,
 	computeBetweenValueClusters,
 	computeGoldenStability,
 	computeStability,
@@ -1557,4 +1558,125 @@ test("H3 & H4: readComparedFieldValue supports select + stableStringify, and fie
 	assert.equal(projected.matcher.factory, "withNullish");
 	const resolved = resolveFieldRule(wrappedRule);
 	assert.equal(resolved.threshold, 0.9);
+});
+
+test("2-phase bipartite alignment prevents sibling stealing across runs regardless of item order", () => {
+	const pairScores = new Map<string, number>([
+		["r1-dance|r1-cinema", 0.4],
+		["r2-dance|r1-dance", 0.95],
+		["r2-dance|r1-cinema", 0.4],
+		// Sibling stealing trap: r2-cinema ("Cinema Screening" in Run 2) passes >= 0.85
+		// against BOTH Cluster 0 (0.86) and Cluster 1 (1.00)!
+		["r2-cinema|r1-dance", 0.86],
+		["r2-cinema|r1-cinema", 1.0],
+	]);
+	const lookupScore = (a: StabilityItem, b: StabilityItem): number => {
+		const left = String(a.fields.tag);
+		const right = String(b.fields.tag);
+		if (left === right) return 1.0;
+		return (
+			pairScores.get(`${left}|${right}`) ??
+			pairScores.get(`${right}|${left}`) ??
+			0
+		);
+	};
+
+	const r2Items = [
+		{ name: "Dance Evening & Cinema", tag: "r2-dance" },
+		{ name: "Cinema Screening", tag: "r2-cinema" },
+	];
+	for (const run2Order of [r2Items, [...r2Items].reverse()]) {
+		const outcomes: RunOutcome[] = [
+			{
+				runId: "r1",
+				status: "done",
+				result: {
+					items: [
+						{ name: "Dance Evening", tag: "r1-dance" },
+						{ name: "Cinema Screening", tag: "r1-cinema" },
+					],
+				},
+			},
+			{
+				runId: "r2",
+				status: "done",
+				result: { items: run2Order },
+			},
+		];
+		const report = computeStability(outcomes, {
+			items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+			identity: "name",
+			match: (a, b) => lookupScore(a, b) >= 0.85,
+			kernel: lookupScore,
+		});
+		assert.equal(report.itemsTotal, 2);
+		assert.equal(report.stableCount, 2);
+		assert.equal(report.flakyCount, 0);
+		assert.equal(report.passAtM, 1);
+	}
+});
+
+test("2-phase bipartite alignment maximizes cardinality and is order-independent", () => {
+	const itemOf = (name: string): StabilityItem =>
+		toStabilityItem({ name }, { identity: "name" });
+	// Cluster 0 ("C0") matches both A (0.86) and B (0.95), and also test when C0 prefers A (0.95) over B (0.86)
+	// while Cluster 1 ("C1") ONLY matches A (0.88). Max-cardinality bipartite matching must pair B -> C0 and A -> C1!
+	for (const c0Scores of [
+		{ A: 0.86, B: 0.95 },
+		{ A: 0.95, B: 0.86 },
+	]) {
+		const scoreFn = (a: StabilityItem, b: StabilityItem): number => {
+			const x = String(a.fields.name);
+			const y = String(b.fields.name);
+			if (x === y) return 1;
+			const key = `${x}|${y}`;
+			if (key === "A|C0" || key === "C0|A") return c0Scores.A;
+			if (key === "B|C0" || key === "C0|B") return c0Scores.B;
+			if (key === "A|C1" || key === "C1|A") return 0.88;
+			return 0;
+		};
+		const match = (a: StabilityItem, b: StabilityItem) => scoreFn(a, b) >= 0.85;
+		for (const run2 of [
+			[itemOf("A"), itemOf("B")],
+			[itemOf("B"), itemOf("A")],
+		]) {
+			const clusters = buildAlignedItemClusters(
+				[[itemOf("C0"), itemOf("C1")], run2],
+				match,
+				2,
+				scoreFn,
+			);
+			assert.equal(clusters.length, 2);
+			assert.deepEqual(
+				clusters[0]?.itemsByRun[1]?.map((i) => i.fields.name),
+				["B"],
+			);
+			assert.deepEqual(
+				clusters[1]?.itemsByRun[1]?.map((i) => i.fields.name),
+				["A"],
+			);
+		}
+	}
+});
+
+test("2-phase bipartite alignment preserves intra-run duplicate attachment and crisp partition collapse", () => {
+	const itemOf = (name: string, category = "indoor"): StabilityItem =>
+		toStabilityItem({ kind: "entity", name, category }, { identity: "name" });
+	const clustersForward = buildAlignedItemClusters(
+		[[itemOf("Pool"), itemOf(" pool ")], [itemOf("Pool")]],
+		(a, b) => a.id === b.id,
+		2,
+	);
+	assert.equal(clustersForward.length, 1);
+	assert.equal(clustersForward[0]?.itemsByRun[0]?.length, 2);
+	assert.equal(clustersForward[0]?.itemsByRun[1]?.length, 1);
+
+	const clustersReverse = buildAlignedItemClusters(
+		[[itemOf("Pool")], [itemOf("Pool"), itemOf(" pool ")]],
+		(a, b) => a.id === b.id,
+		2,
+	);
+	assert.equal(clustersReverse.length, 1);
+	assert.equal(clustersReverse[0]?.itemsByRun[0]?.length, 1);
+	assert.equal(clustersReverse[0]?.itemsByRun[1]?.length, 2);
 });

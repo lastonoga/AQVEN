@@ -255,6 +255,16 @@ export function createFsMediaBlobWriter(blobsDir: string): MediaBlobWriter {
 	};
 }
 
+function isBase64DataUri(value: string): boolean {
+	if (!value.startsWith("data:")) return false;
+	const commaIdx = value.indexOf(",");
+	if (commaIdx < 0) return false;
+	const header = value.slice(5, commaIdx);
+	return header
+		.split(";")
+		.some((part) => part.trim().toLowerCase() === "base64");
+}
+
 function parseDataUriBase64(
 	value: string,
 ): { mediaType: string; bytes: Uint8Array } | undefined {
@@ -293,6 +303,14 @@ function isLikelyRawBase64(value: string): boolean {
 	return /^[A-Za-z0-9+/=\r\n_-]+$/.test(value);
 }
 
+function isBinaryValue(value: unknown): boolean {
+	return (
+		value instanceof Uint8Array ||
+		value instanceof ArrayBuffer ||
+		ArrayBuffer.isView(value)
+	);
+}
+
 function toBytes(value: unknown): Uint8Array | undefined {
 	if (value instanceof Uint8Array) {
 		return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -304,6 +322,94 @@ function toBytes(value: unknown): Uint8Array | undefined {
 		return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 	}
 	return undefined;
+}
+
+function canOffloadPartPayload(payload: unknown): boolean {
+	if (payload === null || payload === undefined) return false;
+	if (isMediaBlobRef(payload)) return false;
+	if (isBinaryValue(payload)) return true;
+	if (typeof payload === "string") {
+		return isBase64DataUri(payload) || isLikelyRawBase64(payload);
+	}
+	return false;
+}
+
+/**
+ * Synchronous, cycle- and DAG-safe preflight check returning `true` iff any
+ * descendant in `rootValue` could trigger media blob offloading.
+ */
+export function hasOffloadableMedia(rootValue: unknown): boolean {
+	if (rootValue === null || rootValue === undefined) return false;
+	if (typeof rootValue === "string") {
+		return (
+			rootValue.length > INLINE_BASE64_CHAR_THRESHOLD &&
+			isBase64DataUri(rootValue)
+		);
+	}
+	if (typeof rootValue !== "object") return false;
+	if (isMediaBlobRef(rootValue)) return false;
+	if (
+		rootValue instanceof URL ||
+		rootValue instanceof Date ||
+		rootValue instanceof RegExp
+	) {
+		return false;
+	}
+	if (isBinaryValue(rootValue)) return true;
+
+	const seen = new Set<object>();
+	const stack: unknown[] = [rootValue];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (current === null || current === undefined) continue;
+		if (typeof current === "string") {
+			if (
+				current.length > INLINE_BASE64_CHAR_THRESHOLD &&
+				isBase64DataUri(current)
+			) {
+				return true;
+			}
+			continue;
+		}
+		if (typeof current !== "object") continue;
+		if (isMediaBlobRef(current)) continue;
+		if (
+			current instanceof URL ||
+			current instanceof Date ||
+			current instanceof RegExp
+		) {
+			continue;
+		}
+		if (isBinaryValue(current)) return true;
+
+		if (seen.has(current)) continue;
+		seen.add(current);
+
+		if (Array.isArray(current)) {
+			for (let i = 0; i < current.length; i += 1) {
+				stack.push(current[i]);
+			}
+			continue;
+		}
+
+		const record = current as Record<string, unknown>;
+		const partType = record.type;
+		if (
+			(partType === "image" &&
+				"image" in record &&
+				canOffloadPartPayload(record.image)) ||
+			(partType === "file" &&
+				"data" in record &&
+				canOffloadPartPayload(record.data))
+		) {
+			return true;
+		}
+		const keys = Object.keys(record);
+		for (let i = 0; i < keys.length; i += 1) {
+			stack.push(record[keys[i] as string]);
+		}
+	}
+	return false;
 }
 
 function declaredPartMediaType(
@@ -381,6 +487,8 @@ export async function offloadMediaInValue<T>(
 	rootValue: T,
 	writer: MediaBlobWriter,
 ): Promise<T> {
+	if (!hasOffloadableMedia(rootValue)) return rootValue;
+
 	const activeAncestors = new WeakSet<object>();
 	const memo = new WeakMap<object, unknown>();
 
@@ -424,14 +532,21 @@ export async function offloadMediaInValue<T>(
 
 		try {
 			if (Array.isArray(value)) {
-				let mutated = false;
-				const nextArr = new Array<unknown>(value.length);
-				for (let i = 0; i < value.length; i++) {
-					const nextItem = await visit(value[i]);
-					nextArr[i] = nextItem;
-					if (nextItem !== value[i]) mutated = true;
+				let nextArr: unknown[] | undefined;
+				for (let i = 0; i < value.length; i += 1) {
+					const currentItem = value[i];
+					const nextItem = await visit(currentItem);
+					if (nextItem !== currentItem) {
+						if (nextArr === undefined) {
+							nextArr = value.slice(0, i);
+							nextArr.length = value.length;
+						}
+						nextArr[i] = nextItem;
+					} else if (nextArr !== undefined) {
+						nextArr[i] = currentItem;
+					}
 				}
-				const resolved = mutated ? nextArr : value;
+				const resolved = nextArr ?? value;
 				memo.set(value, resolved);
 				return resolved;
 			}
@@ -448,18 +563,31 @@ export async function offloadMediaInValue<T>(
 					undefined,
 					writer,
 				);
-				let mutated = ref !== undefined;
-				const nextObj: Record<string, unknown> = {};
-				for (const [k, v] of Object.entries(record)) {
+				let nextObj: Record<string, unknown> | undefined =
+					ref !== undefined ? {} : undefined;
+				const keys = Object.keys(record);
+				for (let i = 0; i < keys.length; i += 1) {
+					const k = keys[i] as string;
+					const v = record[k];
 					if (k === "image" && ref !== undefined) {
-						setOwnProperty(nextObj, k, ref);
-					} else {
-						const nextV = await visit(v);
+						setOwnProperty(nextObj as Record<string, unknown>, k, ref);
+						continue;
+					}
+					const nextV = await visit(v);
+					if (nextV !== v) {
+						if (nextObj === undefined) {
+							nextObj = {};
+							for (let j = 0; j < i; j += 1) {
+								const prevKey = keys[j] as string;
+								setOwnProperty(nextObj, prevKey, record[prevKey]);
+							}
+						}
 						setOwnProperty(nextObj, k, nextV);
-						if (nextV !== v) mutated = true;
+					} else if (nextObj !== undefined) {
+						setOwnProperty(nextObj, k, v);
 					}
 				}
-				const resolved = mutated ? nextObj : value;
+				const resolved = nextObj ?? value;
 				memo.set(value, resolved);
 				return resolved;
 			}
@@ -475,30 +603,55 @@ export async function offloadMediaInValue<T>(
 					filename,
 					writer,
 				);
-				let mutated = ref !== undefined;
-				const nextObj: Record<string, unknown> = {};
-				for (const [k, v] of Object.entries(record)) {
+				let nextObj: Record<string, unknown> | undefined =
+					ref !== undefined ? {} : undefined;
+				const keys = Object.keys(record);
+				for (let i = 0; i < keys.length; i += 1) {
+					const k = keys[i] as string;
+					const v = record[k];
 					if (k === "data" && ref !== undefined) {
-						setOwnProperty(nextObj, k, ref);
-					} else {
-						const nextV = await visit(v);
+						setOwnProperty(nextObj as Record<string, unknown>, k, ref);
+						continue;
+					}
+					const nextV = await visit(v);
+					if (nextV !== v) {
+						if (nextObj === undefined) {
+							nextObj = {};
+							for (let j = 0; j < i; j += 1) {
+								const prevKey = keys[j] as string;
+								setOwnProperty(nextObj, prevKey, record[prevKey]);
+							}
+						}
 						setOwnProperty(nextObj, k, nextV);
-						if (nextV !== v) mutated = true;
+					} else if (nextObj !== undefined) {
+						setOwnProperty(nextObj, k, v);
 					}
 				}
-				const resolved = mutated ? nextObj : value;
+				const resolved = nextObj ?? value;
 				memo.set(value, resolved);
 				return resolved;
 			}
 
-			let mutated = false;
-			const nextObj: Record<string, unknown> = {};
-			for (const [k, v] of Object.entries(record)) {
+			let nextObj: Record<string, unknown> | undefined;
+			const keys = Object.keys(record);
+			for (let i = 0; i < keys.length; i += 1) {
+				const k = keys[i] as string;
+				const v = record[k];
 				const nextV = await visit(v);
-				setOwnProperty(nextObj, k, nextV);
-				if (nextV !== v) mutated = true;
+				if (nextV !== v) {
+					if (nextObj === undefined) {
+						nextObj = {};
+						for (let j = 0; j < i; j += 1) {
+							const prevKey = keys[j] as string;
+							setOwnProperty(nextObj, prevKey, record[prevKey]);
+						}
+					}
+					setOwnProperty(nextObj, k, nextV);
+				} else if (nextObj !== undefined) {
+					setOwnProperty(nextObj, k, v);
+				}
 			}
-			const resolved = mutated ? nextObj : value;
+			const resolved = nextObj ?? value;
 			memo.set(value, resolved);
 			return resolved;
 		} finally {

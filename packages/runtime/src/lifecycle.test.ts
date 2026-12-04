@@ -25,10 +25,12 @@ import {
 	deriveMatrixEntityStates,
 	diffFingerprintInputs,
 	fieldGoldenAxes,
+	markMatrixBatchRunning,
 	readStabilityReport,
 	readStoredReportRow,
 	recomputeStabilityReport,
 	stabilityFingerprintBase,
+	unmarkMatrixBatchRunning,
 	withCanonicalFlakyCounts,
 } from "./lifecycle";
 import type { ProbeDefinition } from "./runtime";
@@ -1129,6 +1131,119 @@ test("C4, C5, C6 & H3: buildReportPayload 1-to-1 golden parity, duplicate-id dis
 		);
 		assert.equal(directPresence["same#1"]?.group?.fraction, 1);
 		assert.equal(directPresence["same#2"]?.group?.fraction, 0.5);
+	} finally {
+		client.close();
+	}
+});
+
+test("RC5: runCompleted persists run_golden BEFORE matrix recompute and defers mid-batch matrix recompute when marked active", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		const probe: ProbeDefinition = {
+			id: "rc5-probe",
+			version: 1,
+			golden: { set: "rc5-gold" },
+			stability: {
+				items: (r) => (r as { items: Array<Record<string, unknown>> }).items,
+				identity: "name",
+				fields: { name: "normalized", group: "exact" },
+			},
+		};
+		await client.execute({
+			sql: "INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('rc5-h', 'probe', 'rc5-probe', '1', '{}')",
+			args: [],
+		});
+		await client.execute({
+			sql: "INSERT INTO golden_sets (golden_id, name, version, status) VALUES ('g-rc5', 'rc5-gold', 1, 'approved')",
+			args: [],
+		});
+		await client.execute({
+			sql: "INSERT INTO golden_items (golden_id, item_key, payload_json) VALUES ('g-rc5', 'k1', ?)",
+			args: [JSON.stringify({ name: "Alpha", group: "G1" })],
+		});
+		await client.execute({
+			sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, matrix_id, resolved_policy_json)
+			      VALUES ('r-rc5-1', 'rc5-h', 'rc5-probe', 'full', 'done', 'ds', 'ih', 'm-rc5', '{}')`,
+			args: [],
+		});
+		await client.execute({
+			sql: "INSERT INTO artifacts (run_id, name, json) VALUES ('r-rc5-1', 'result', ?)",
+			args: [JSON.stringify({ items: [{ name: "Alpha", group: "G1" }] })],
+		});
+
+		const ctx: LifecycleContext = {
+			client,
+			probes: new Map([["rc5-probe", { definition: probe }]]),
+			config: {},
+		};
+		const registry = createLifecycleRegistry();
+
+		// Batch active -> run_golden is persisted, matrix is NOT yet computed mid-batch.
+		markMatrixBatchRunning("m-rc5");
+		try {
+			await registry.runCompleted(
+				{ runId: "r-rc5-1", probeId: "rc5-probe", matrixId: "m-rc5" },
+				ctx,
+			);
+			const midMatrix = await readStoredReportRow(client, {
+				kind: "matrix",
+				id: "m-rc5",
+			});
+			assert.equal(
+				midMatrix,
+				undefined,
+				"mid-batch runCompleted must skip throwaway matrix recompute",
+			);
+			const runGolden = await readStoredReportRow(client, {
+				kind: "run_golden",
+				id: "r-rc5-1",
+			});
+			assert.ok(runGolden, "runCompleted still persists run_golden mid-batch");
+		} finally {
+			unmarkMatrixBatchRunning("m-rc5");
+		}
+
+		// Non-batch incremental runCompleted -> run_golden persists BEFORE matrix, so cell golden gates and goldenPassRate are populated immediately!
+		for (const runId of ["r-rc5-single-1", "r-rc5-single-2"]) {
+			await client.execute({
+				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, matrix_id, resolved_policy_json)
+				      VALUES (?, 'rc5-h', 'rc5-probe', 'full', 'done', 'ds', 'ih', 'm-rc5-single', '{}')`,
+				args: [runId],
+			});
+			await client.execute({
+				sql: "INSERT INTO artifacts (run_id, name, json) VALUES (?, 'result', ?)",
+				args: [
+					runId,
+					JSON.stringify({ items: [{ name: "Alpha", group: "G1" }] }),
+				],
+			});
+			await registry.runCompleted(
+				{
+					runId,
+					probeId: "rc5-probe",
+					matrixId: "m-rc5-single",
+				},
+				ctx,
+			);
+		}
+		const singleMatrix = await readStabilityReport("m-rc5-single", ctx);
+		assert.equal(singleMatrix.state, "fresh");
+		if (singleMatrix.state === "fresh") {
+			assert.equal(
+				singleMatrix.stored.payload.itemAnalysis[0]?.cells[1]?.golden?.name
+					?.passed,
+				true,
+				"second run cell must carry run_golden gate on immediate runCompleted recompute",
+			);
+			const nameAxis = singleMatrix.stored.payload.report.fieldStability?.find(
+				(f) => f.field === "name",
+			);
+			assert.equal(
+				nameAxis?.goldenPassRate,
+				1,
+				"matrix recompute must see the just-finished run's persisted run_golden gates",
+			);
+		}
 	} finally {
 		client.close();
 	}
