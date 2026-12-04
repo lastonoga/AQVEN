@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/create",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Scaffold a new AQVEN AI workflow & probe project with pre-wired MCP configs, AGENTS.md, and coding-agent skills (npm create @aqven@latest).",
@@ -13,7 +13,13 @@
 	"bin": {
 		"create": "bin/create.mjs"
 	},
-	"files": ["bin", "template", "skills", "LICENSE", "README.md"],
+	"files": [
+		"bin",
+		"template",
+		"skills",
+		"LICENSE",
+		"README.md"
+	],
 	"scripts": {
 		"build": "node ./scripts/bundle-skills.mjs",
 		"prepack": "npm run build"

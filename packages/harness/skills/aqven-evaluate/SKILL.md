@@ -28,7 +28,7 @@ Assume zero prior context: this skill explains **what every AQVEN metric means, 
 | Coverage Type | Formula / Source | Target & How to Interpret |
 |---|---|---|
 | **1. Execution Coverage** (`check.coverage()`) | `succeeded / total` batch items (`status === "ok"`). Fails loudly if `total === 0` (`"no items collected"`). | **Target: `100%`** (`errorRate = 0`). If `< 100%`, inspect `details.failedItems` (`{ itemKey, error }`) — this is an infra, schema-exhaustion, or wiring failure. |
-| **2. ID Conservation / Set Cover** (`check.setCover`, `withCompleteness`) | Set relation between `expected` IDs and `observed` IDs (`mode: "bijection"` asserts `missing = 0`, `unknown = 0`, `duplicates = 0`). | **Target: `100%` (`0` violations).** Mandatory whenever every input record/candidate must be classified, kept/dropped, or merged into output clusters (`originalIdCoverage = 100%`, `lostOriginalIdRate = 0`, `duplicateMergedIdRate = 0`). |
+| **2. ID Conservation / Set Cover** (`check.setCover`, `withCompleteness`) | Set relation between `expected` IDs and `observed` IDs (`mode: "bijection"` asserts `missing = 0`, `unknown = 0`, `duplicates = 0`). | **Target: `100%` (`0` violations).** Mandatory whenever every input record/candidate must be classified, kept/dropped, or merged into output clusters (`0` lost IDs, `0` invented IDs, `0` duplicate assignments). |
 | **3. Keyed Subset Coverage** (`check.coverage({ expect, cover })` or `check.setCover` `superset`) | Every key in `expect(ctx)` appears at least once in `cover(item)` (`details.uncovered = []`). | **Target: `100%` of expected keys**, when duplicates are allowed (unlike `mode: "bijection"`). |
 | **4. Source Citation Rate** (`cited / input`) | Unique input item/record IDs referenced in output / total inputs. | **NOT a 100% target!** Many real inputs contain zero target entities. Forcing `cited/input -> 100%` causes hallucinations. Only verify uncited inputs were *processed* (`attempt.prompt`), not silently dropped. |
 
@@ -73,7 +73,7 @@ Persisted in `stability_reports` (`scope: "run_golden"`). Read via CLI `aqven ru
 **How to interpret `missing` + `runOnlyLinked` + `unlinkedRunOnly` together:**
 1. **`missing > 0` AND `runOnlyLinked` is high:** Open `runOnly[].nearestOf[].failedFields` and `rows[].fieldScores`! The model **found the entity**, it was *not* missed — either one field failed (e.g. wrong category/number, over-specific rename) or `stability.fields` matcher is too strict (`exactMatcher` where `identifierSafeEmbeddingMatcher` is needed).
 2. **`missing > 0` AND `nearestScore` is low/`null`:** True **recall miss** (or `wrongDrop` in a clean/dedup stage).
-3. **`unlinkedRunOnly > 0` (especially when `missing === 0`):** Pure **false-positive / hallucination / duplicate split** (`duplicateEntityRate` or `nonConcreteRate`). Audit whether any `runOnly` item is actually right in the source text -> if so, propose `golden fork` to the owner!
+3. **`unlinkedRunOnly > 0` (especially when `missing === 0`):** Pure **false-positive / hallucination / duplicate split**. Audit whether any `runOnly` item is actually right in the source text -> if so, propose `golden fork` to the owner!
 
 ### `comparison.partition` (When Grouping / Clustering Entities)
 When `probe.stability.partition: { clusterBy, of?, discriminatorField? }` is declared (omit `of` for homogeneous item sets; set `of` + optional `discriminatorField` when filtering mixed item kinds):
@@ -112,11 +112,14 @@ Always read the **3 layers in order**:
 - **`fieldStability[]` (`{ field, type, mean, majorityAgreement?, goldenPassRate? }`):** isolates *which field* flips!
   - Example: `category.mean = 0.99`, `label.mean = 0.54` -> classification is rock-solid; only wording varies!
 - **Preventing Embedding Numeric Blindness & Alias Misses (`@aqven/matching`):**
-  - Raw embeddings score `"Building 1"` vs `"Building 2"` at `0.97` cosine! Use `identifierSafeEmbeddingMatcher({ threshold: 0.85 })` (composite `identifierStemExtractor -> embeddingMatcher` + `identifiersExtractor -> exactSetMatcher` AND-veto) and `aliasField({ primary, aliases, matcher?, nullish? })` for `[primary, ...aliases]` best-pair matching:
+  - Raw embeddings score `"Item 1"` vs `"Item 2"` (or `"Plan A"` vs `"Plan B"`) at `0.97` cosine! Use `identifierSafeEmbeddingMatcher({ threshold: 0.85 })` (composite `identifierStemExtractor -> embeddingMatcher` + `identifiersExtractor -> exactSetMatcher` AND-veto) and `aliasField({ primary, aliases, matcher?, nullish? })` for `[primary, ...aliases]` best-pair matching:
     ```ts
     label: identifierSafeEmbeddingMatcher({ threshold: 0.85 }),
     entityName: aliasField({ primary: (x) => x.name, aliases: (x) => x.aliases, nullish: "skip" }),
     ```
+- **Progressive Field Scoping & Stage-by-Stage Attribution:**
+  - On multi-field outputs, lock and optimize **primary entity identity** (plus equivalent surface forms via `aliasField`) first; re-enable secondary attributes (categories, links, numeric fields) only after identity recall/precision are solid so attribute noise does not mask identity progress.
+  - On multi-stage matrices (`extract -> merge -> critic` or `divergent -> converge -> critic`), measure recall/precision **before and after each stage** to pinpoint whether losses come from upstream recall, bucket/shard sizing, or critic self-preference bias — and run deterministic EDA on structural input features (length, evidence count, cluster size) vs `present/m` before inventing new rules.
 
 ---
 

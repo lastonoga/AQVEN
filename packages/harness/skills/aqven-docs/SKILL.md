@@ -17,10 +17,9 @@ description: Looks up authoritative documentation and TypeScript contracts acros
 ## Layer 1: AQVEN Platform Documentation (`@aqven/*`)
 
 Lookup order:
-1. **Local single-file reference:** `packages/docs/llm.txt` or `node_modules/@aqven/docs/llm.txt`
-2. **Local Markdown docs tree (monorepo):** `packages/site/public/llms.txt` -> `packages/site/public/llms/<section>/<slug>.md`
-3. **Published AI-ready docs (standalone projects):** `https://aqvenstudio.com/llms.txt` -> `https://aqvenstudio.com/llms/<path>.md` (full bundle: `/llms-full.txt`)
-4. **Exact TS types:** `node_modules/@aqven/{patterns,matching,runtime,core}`
+1. **Installed single-file reference:** `node_modules/@aqven/docs/llm.txt` (or `packages/docs/llm.txt` inside the AQVEN monorepo)
+2. **Published AI-ready docs:** `https://aqvenstudio.com/llms.txt` -> `https://aqvenstudio.com/llms/<path>.md` (full bundle: `/llms-full.txt`)
+3. **Exact TS types:** `node_modules/@aqven/{patterns,matching,runtime,core}`
 
 | Task | AQVEN doc page (`/llms/<path>.md`) | Companion skill |
 |---|---|---|
@@ -31,7 +30,7 @@ Lookup order:
 | Matchers (`identifierSafeEmbeddingMatcher`, `aliasField`) & L3 merge/shard/schedule helpers (`validateMergeGraph`, `resolveMergeGraph`, `packMergeShards`, `validateScheduleSlots`) | `core/extensibility.md`, `workflows/matching-and-merge.md` | `aqven-build` |
 | Escalation ladder (`andAgent`, `andForEach`, `andMerge`, `andCriticLoop`, `andDivergent`) | `workflows/index.md`, `workflows/batching.md`, `workflows/critic-loop.md`, `workflows/divergent.md` | `aqven-build` |
 | Production pipeline assembly | `workflows/assembling-pipelines.md` | `aqven-build` |
-| Relational `check.*` & `metric.*` algebras, Golden benchmarks, `pass^m` stability, `--matrix` | `evaluate/golden-datasets.md`, `evaluate/stability.md`, `evaluate/experiments-and-gates.md` | `aqven-evaluate` |
+| Relational `check.*` & `metric.*` algebras, Golden benchmarks, `pass^m` stability, `--matrix` | `evaluate/checks-and-metrics.md`, `evaluate/golden-datasets.md`, `evaluate/stability.md`, `evaluate/experiments-and-gates.md` | `aqven-evaluate` |
 | `aqven.config.ts`, concurrency/rate-limit lanes, CLI & MCP (`aqven_matrix_content`, `offset`) | `tooling/config-and-queues.md`, `reference/cli.md`, `reference/mcp.md`, `reference/diagnostics.md` | `aqven-models`, `aqven-debug` |
 
 ### First-Stop `@aqven/*` Native Exports (Check Before Hand-Rolling!)

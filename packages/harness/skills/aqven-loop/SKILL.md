@@ -13,7 +13,7 @@ description: Drives the AQVEN hypothesis-driven engineering loop from task decom
 4. **Semantic quality over exact string matching:** Naming variants are acceptable unless downstream code keys on an enum/ID. Optimize for semantic coverage, zero invented/hallucinated entities, and stable keep/drop/merge decisions across runs — never overfit prompts just to mimic exact Golden wording.
 5. **Library & reusable helpers stay 100% domain/language agnostic:** Domain rules live only inside the specific probe (`probes/<name>/`), never in shared utilities.
 6. **Free checks before paid tokens; smoke gate before scale:** Always run `$0` `probe validate` + `$0` `probe test` (mock) -> small paid `--smoke` (3–10 items). **Never launch `stabilize` or a full dataset run without explicit owner review and approval of the latest smoke** on that exact probe + dataset.
-7. **Resume, do not restart:** When a multi-step run aborts on a transient provider/network failure, resume from the failed step checkpoint (`--resume`) rather than re-paying completed upstream steps.
+7. **Resume, do not restart:** When a multi-step run aborts on a transient provider/network failure, resume from the failed step checkpoint (`aqven resume <runId> [--step <id> | --restart]`) rather than re-paying completed upstream steps.
 8. **Respect scope limits:** When the owner says *"discuss options first"*, *"keep it simple"*, or *"do not edit yet"*, write zero probe changes and launch zero paid runs — present options with trade-offs and wait.
 
 ---
@@ -48,29 +48,48 @@ Ask five questions for each candidate LLM step (**Work Contract & Context Hygien
 
 | Stage | Action | Exit Criterion |
 |---|---|---|
-| **0. Wire ($0)** | Write minimal probe (`schema.ts`, `prompt.ts`, `inferences.ts`, `workflow.ts`, `probe.ts`). Run `aqven probe validate <id>` and `aqven probe test <id> --dataset <path>`. | `0` errors, warnings reviewed, mock selftest green (`$0.00` spent). |
-| **1. Cold-Start Look** | Run `aqven run <id> --dataset <path> --smoke 5`. Inspect real rendered prompts + raw model replies via `aqven_run_trace` / `aqven_step_get` (`aqven-debug`). | Real input noise, length, format, and initial failure modes observed in traces (never guessed before running). |
-| **2. Golden v1** | Generate review queue (`aqven golden queue --run <runId>`), propose keep/drop/fix + rationale per item, **get human confirmation**, then `ingest -> build -> approve`. | Frozen Golden v1 benchmark approved by the owner (`aqven-evaluate`). |
-| **3. Hypothesis Loop** | Run `aqven conclude <runId>` + read `aqven history <probeId>`. Classify failures from traces -> rank by risk -> record `aqven note` -> change **1 variable** -> run `--smoke`. | Every run has a recorded note (`evidence + falsifiable hypothesis + 1 changed variable`) before the next run starts. |
-| **4. Smoke Gate** | Run `aqven compare --run <runId> --golden <set>`. Present metric delta, cost, latency, and concrete item diffs to the owner. Adjudicate disagreements (fix probe vs `golden fork` vs fix check). | Owner explicitly accepts the smoke result and authorizes full/stability run. |
-| **5. Prove & Ship** | Run full dataset + repeated-run stability (`aqven stabilize <id> ...`, e.g. 5–10 repeats). Verify `pass^m`, `infra_error_rate`, cost, and latency. Import `probe.workflow` into production pipeline. | Consecutive clean runs, `pass^m` & Golden match within target, owner signs off -> unlock Step `N+1`. |
+| **0. Dataset & Wire ($0)** | If no dataset exists yet, ask the owner for real source records or assemble a small starter slice (5–20 real cases with edge cases). Write a minimal Level-1 probe (`schema.ts`, `prompt.ts`, `inferences.ts`, `workflow.ts`, `probe.ts`). Run `aqven probe validate <id>` and `aqven probe test <id> --dataset <path>`. | Representative starter dataset ready, `0` validation errors, mock selftest green (`$0.00` spent). |
+| **1. Cold-Start Look** | Run `aqven run <id> --dataset <path> --smoke 5`. Inspect real rendered prompts + raw model replies via `aqven_run_trace` / `aqven_step_get` (`aqven-debug`). | Real input noise, context length, format, and initial failure modes observed in traces (never guessed before running). |
+| **2. Golden v1 & Metrics** | Define checks (`exactCover` / conservation) + quality metrics (`aqven-evaluate`). Generate review queue (`aqven golden queue --run <runId>`), propose keep/drop/fix + rationale per item, **get human confirmation**, then `ingest -> build -> approve`. | Frozen Golden v1 benchmark approved by the owner (`aqven-evaluate`). |
+| **3. Iterative Calibration Loop** | Run `aqven conclude <runId>` + `aqven history <probeId>`. Triage every disagreement into 4 buckets (*pipeline/context bug* vs *Golden gap* vs *over-strict matcher / valid alias* vs *generic prompt rule gap*). Record `aqven note` -> change **1 variable** -> verify on `--smoke` (or frozen micro-A/B). Expect 2–4 joint iterations of generic prompt + Golden forks + matcher tuning. | Every run has a recorded note (`evidence + falsifiable hypothesis + 1 changed variable`); Golden, matcher, and generic prompt converge without overfitting specific examples. |
+| **4. Smoke Gate & Full Run** | Run `aqven compare --run <runId> --golden <set>`. Present metric delta, cost, latency, and concrete item diffs to the owner. Once the owner approves `--smoke`, run `--full` to inspect tail/corpus-wide errors. | Owner explicitly accepts `--smoke`, and `--full` passes all checks with clean single-run Golden metrics. |
+| **5. Stability, Research & Ship** | After `--full` is clean and owner approves, run `aqven stabilize <id> ... -n 10`. Audit `infra`, `pass^m`, `gap`, `ARI`, and per-stage losses. If metrics plateau, run **External Research** (below) and iterate until the owner is satisfied -> import `probe.workflow` into production and unlock Step `N+1`. | Consecutive clean runs, `pass^m` & Golden match within target, owner signs off -> unlock Step `N+1`. |
 
 ---
 
-## How to Formulate & Order Hypotheses
+## Run-Tier Decision Logic: When to Run `--smoke`, `--full`, Micro-A/B, or Matrix
+
+Choose the **cheapest run tier** that can falsify your current hypothesis — never jump straight to `--full` or `-n 10` when a cheaper check answers the question:
+
+| Run Tier | Cost / Scope | Run When… | Gate / Next Step |
+|---|---|---|---|
+| **`$0` Validate + Mock** (`probe validate` + `probe test`) | `$0`, seconds | After **every** edit to `schema.ts`, `prompt.ts`, `inferences.ts`, `workflow.ts`, or `probe.ts`. | Must pass with `0` errors before any live LLM call. |
+| **Frozen Micro-A/B** (`1` targeted call on a saved failing step) | `~$0.01–0.02` | Testing a surgical prompt/critic/model hypothesis on a specific known failing case from a prior matrix. | If 1-to-1 diff improves the target case without regressions -> verify on `--smoke`. |
+| **Smoke Run** (`--smoke 2..10`) | Pennies, `< 1 min` | 1) First cold-start run of a new probe; 2) After **every** single-variable change (`prompt`, `schema`, `model`, `workflow`); 3) Before **any** `--full` or `stabilize` run on a new `probe_hash` or dataset. | Present metrics, cost, and concrete trace diffs -> wait for **explicit owner approval**. |
+| **Full Dataset Run** (`--full`, `n = 1`) | `1×` corpus cost | Owner approved `--smoke` on this exact `probe_hash`, and you need to: 1) build or calibrate Golden across real tail cases, 2) verify corpus-wide `Recall / Precision / F1`, or 3) confirm a major change before paying `10×` for a matrix. | Inspect `missing` / `runOnly` / `moved` and per-stage traces. Do **not** launch `stabilize` if `--full` already shows obvious deterministic/prompt bugs. |
+| **Variant Matrix** (`--matrix`, `m = 1..3`) | `2–5×` variants | Comparing 2–5 candidate models, reasoning levels, or workflow/prompt variants head-to-head on the exact same dataset slice. | Pick winner on quality × cost × latency -> run `--smoke` / `stabilize` on the winner. |
+| **Stability Matrix** (`stabilize -n 10`, `m = 8..12`) | `10×` corpus cost | `--full` is already clean (checks green, Golden & matcher calibrated, no obvious single-run defects) **and** owner approved — to measure true `pass@1`, `pass^m`, `gap`, `ARI`, and hidden flakiness/splits before shipping. | If `pass^m` / `gap` / Golden meet owner's bar -> ship & unlock Step `N+1`. If plateaued -> run Stage Attribution, EDA, or External Research. |
+
+---
+
+## How to Formulate Hypotheses, Diagnose Plateaus & Research Solutions
 
 Never "tweak the prompt and hope." After reading `conclude` + failing attempt traces:
 
-1. **Separate bug classes first (`aqven-debug`):**
-   - *Wiring / Bug in code* (missing item in rendered prompt, bad selector) -> fix code immediately; no experiment needed.
-   - *Specification gap* (prompt/schema never stated how to handle edge case `X`, or lacked `cannot_tell` / `other`) -> tighten schema/enum description once.
-   - *Provider / Model bottleneck* (`finish_reason: length`, `429`, slow upstream, `int4` schema drift) -> fix in `aqven-models`.
-   - *Generalization ceiling* (clear spec + clean input, yet single call still confuses or drops items) -> form an explicit hypothesis.
-2. **Rank hypotheses by Risk × Impact:**
-   - Test the assumption that could invalidate the architecture first, then order by failure count × downstream harm.
-3. **Write a falsifiable thesis before editing (`aqven note --run <prevRunId>`):**
+1. **Separate 4 root-cause classes first (`aqven-debug`):**
+   - *Wiring / Context bug* (missing item, truncated input, duplicated raw payloads causing context rot) -> fix code immediately; no prompt experiment needed.
+   - *Golden or Matcher mismatch* (model found a valid record missing from Golden, or emitted an acceptable synonym/equivalent form) -> propose `golden fork` or relax matcher (`aliasField` / semantic matcher) instead of overfitting the prompt.
+   - *Provider / Model bottleneck* (`finish_reason: length`, `429`, `3×+` slow upstream, `int4` drift) -> fix in `aqven-models` (or run a 3–4 upstream mini-benchmark).
+   - *Generic specification or architecture gap* (clean input + right matcher, yet model still confuses classes, drops items, or oscillates) -> form an explicit single-variable hypothesis.
+2. **Stage-by-Stage Attribution & Deterministic EDA (before adding complexity):**
+   - In multi-stage workflows, measure recall/precision **before and after each stage** to see which boundary actually loses quality (e.g., upstream extraction vs merge/bucketing vs critic self-preference bias).
+   - Before adding new heuristics or workflow steps, run a **deterministic EDA script** over past run artifacts to test whether structural features (input length, evidence/source count, cluster/bucket size) correlate with `present/m` or `missing`. If confirmed by data, pass the clean deterministic statistic as input context to the LLM — never hardcode semantic drop/rename rules in code.
+3. **Plateau -> External Research -> Next Experiment:**
+   - When 2–3 targeted generic prompt edits stop moving `F1`, `pass^m`, `gap`, or `ARI`, **stop guessing** and search external literature and engineering case studies for the exact failure class (e.g., *long-list attention dilution / blocking & ordering*, *pairwise vs listwise comparison*, *critic oscillation / scope-lock*, *cross-family judge bias*, *embedding pre-clustering*, *bucket-size bounds*).
+   - Translate the strongest candidate approaches into 2–3 ranked, AQVEN-compliant experiment proposals, each naming: **target metric**, **expected mechanism**, **cost/risk trade-off**, and **cheapest validation tier** (micro-A/B -> `--smoke` -> `--full` -> `stabilize`).
+4. **Write a falsifiable thesis before editing (`aqven note --run <prevRunId>`):**
    > *"In run `<runId>`, 4/12 items (`item-7`, `item-12`, …) merged distinct categories because `categoryEnum` lacked boundary rules between X and Y. Hypothesis: clarifying `categoryEnum` descriptions will eliminate these 4 merges without increasing false splits on the remaining 8 items."*
-4. **Prompt-edit preservation rule:** Before modifying `prompt.ts`, diff against the previous version and list every verified constraint carried forward so earlier fixes never silently vanish during rewording.
+5. **Prompt-edit preservation rule:** Before modifying `prompt.ts`, diff against the previous version and list every verified constraint carried forward so earlier fixes never silently vanish during rewording.
 
 ## Reporting Format to the Owner
 

@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/harness",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "AQVEN coding-agent harness: canonical 6-skill suite (docs, loop, models, build, evaluate, debug) and skill sync CLI.",
@@ -16,7 +16,11 @@
 	"exports": {
 		".": "./bin/sync-skills.mjs"
 	},
-	"files": ["bin", "skills", "LICENSE"],
+	"files": [
+		"bin",
+		"skills",
+		"LICENSE"
+	],
 	"engines": {
 		"node": ">=20.19.0"
 	},

@@ -77,6 +77,7 @@ AQVEN runs on VoltAgent + AI SDK providers, supporting any backend architecture 
 - **Reasoning / Thinking Controls:**
   - Set reasoning explicitly in `providerOptions` using the target provider's native key (`thinking` on Anthropic, `reasoningEffort` on OpenAI/xAI, `thinkingConfig` on Google, `reasoning` on aggregators).
   - Default to `"none"` / disabled for fast extraction & routing; measure `"low"` / `"medium"` as an isolated `--matrix` variant when hard reasoning is needed, and size `maxOutputTokens` for `reasoning + JSON`.
-- **Uptime, Throughput (tok/s), Latency (TTFT) & Concurrency Lanes:**
+- **Uptime, Throughput (tok/s), Latency (TTFT), Mini-Benchmarks & Concurrency Lanes:**
   - Check recent uptime (`>= 99%`), TTFT (critical for multi-turn `andCriticLoop`), and output tok/s (flag `3x` slower outliers to the owner immediately).
+  - When an aggregator shows `3x+` latency outliers or `finish_reason: "length"` runaways on a model, run a **1-call provider mini-benchmark** across 3–4 candidate upstreams on one real heavy prompt (comparing `TTFT`, `tok/s`, and `finish_reason`) before swapping models or pinning an upstream.
   - Configure rate-limit and concurrency lanes in `aqven.config.ts` (`providers[id] = { capacity, ratePerMinute, models }`). Never mask `429`s by silently cutting dataset items or stability repeats.
