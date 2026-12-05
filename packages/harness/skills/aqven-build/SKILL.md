@@ -7,7 +7,7 @@ description: Builds AQVEN schemas, prompts, inferences, workflows, and custom ma
 
 ## MUST
 
-1. **Start at Level 1 (Keep It Simple):** Every probe starts as **one constrained `andAgent` call**. Never build multi-agent loops, splitters, or divergent ensembles until trace evidence proves a single call hit a real ceiling.
+1. **Start at Level 1 (1 LLM Call -> Inspect -> Instrument -> Improve):** Every probe starts as **one constrained `andAgent` call**. Run a small `--smoke` first, inspect the raw emitted items for duplicates, child bloat, field echo, verbosity, and unstable boundaries, and **lock in `probe.evaluate` metrics (`$0` `aqven evaluate recompute`) BEFORE tuning prompts or adding workflow steps**. Never build multi-agent loops, splitters, or divergent ensembles until instrumented trace evidence proves a single call hit a real ceiling.
 2. **Derive deterministic facts in TypeScript (`remeda`), never in the LLM:** Never ask the model to compute character offsets, array lengths, sums, occurrence ordinals, or copy input text verbatim. Ask the model only for semantic choices + source IDs; compute everything else with `R.indexBy`, `R.groupBy`, `R.unique`, `R.countBy`, `R.sumBy`.
 3. **Workflows never perform file or network I/O:** Dataset loading/slicing belongs exclusively in `probe.prepareInput`. `defineWorkflow` takes pure JSON-serializable input and returns pure data so proven steps compose directly in production.
 4. **Declare enums once with `promptedEnum`:** Never hand-copy enum lists or descriptions into prompt templates — AQVEN injects `promptedEnum` values + descriptions automatically.

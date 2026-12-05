@@ -1114,6 +1114,440 @@ export function attemptInvariant<TResult = unknown, TInput = unknown>(
 	);
 }
 
+/* ---------- 8. implication ---------- */
+
+export interface ImplicationCheckOptions<
+	TResult = unknown,
+	TItem = unknown,
+	TInput = unknown,
+> extends CheckContractMeta {
+	items: (
+		ctx: CheckContext<TResult, TInput>,
+	) => Promise<readonly TItem[]> | readonly TItem[];
+	key?: (item: TItem, index: number) => string | number;
+	when: (
+		item: TItem,
+		ctx: CheckContext<TResult, TInput>,
+	) => Promise<boolean> | boolean;
+	then: (
+		item: TItem,
+		ctx: CheckContext<TResult, TInput>,
+	) => Promise<ItemPredicateResult> | ItemPredicateResult;
+	onEmpty?: EmptyCollectionPolicy;
+}
+
+/** Conditional tuple implication invariant: for every item x in R, when(x) => then(x). */
+export function implication<
+	TResult = unknown,
+	TItem = unknown,
+	TInput = unknown,
+>(
+	options: ImplicationCheckOptions<TResult, TItem, TInput>,
+): BoundCheck<TResult, TInput> {
+	const onEmpty = options.onEmpty ?? "pass";
+	const itemsExpr = expr(options.items);
+	const whenExpr = expr(options.when);
+	const thenExpr = expr(options.then);
+
+	const run: CheckFn<TResult, TInput> = async (ctx): Promise<CheckOutcome> => {
+		const list = await options.items(ctx);
+		const total = list.length;
+		if (total === 0) {
+			if (onEmpty === "fail") {
+				return {
+					status: "failed",
+					details: {
+						total: 0,
+						applicable: 0,
+						passed: 0,
+						failed: 0,
+						reason: "empty item collection",
+						violations: [],
+					},
+				};
+			}
+			if (onEmpty === "skip") {
+				return {
+					status: "skipped",
+					details: {
+						total: 0,
+						applicable: 0,
+						reason: "empty item collection",
+					},
+				};
+			}
+			return {
+				status: "passed",
+				details: {
+					total: 0,
+					applicable: 0,
+					passed: 0,
+					failed: 0,
+					violations: [],
+				},
+			};
+		}
+
+		let applicable = 0;
+		const violations: Array<{
+			key: string;
+			reason?: string;
+			details?: unknown;
+		}> = [];
+
+		for (let index = 0; index < total; index += 1) {
+			const item = list[index] as TItem;
+			if (!(await options.when(item, ctx))) {
+				continue;
+			}
+			applicable += 1;
+			const verdict = evaluatePredicateResult(await options.then(item, ctx));
+			if (!verdict.ok) {
+				const itemKey = options.key
+					? String(options.key(item, index))
+					: defaultItemId(item, index);
+				violations.push({
+					key: itemKey,
+					...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+					...(verdict.details !== undefined
+						? { details: verdict.details }
+						: {}),
+				});
+			}
+		}
+
+		return {
+			status: violations.length === 0 ? "passed" : "failed",
+			details: {
+				total,
+				applicable,
+				passed: applicable - violations.length,
+				failed: violations.length,
+				violations,
+			},
+		};
+	};
+
+	const fn: CheckFn<TResult, TInput> = (ctx) => run(ctx);
+	Object.defineProperty(fn, "name", {
+		value: options.name,
+		configurable: true,
+	});
+	return markAutoDerived(
+		Object.assign(fn, {
+			desc:
+				options.desc ??
+				"Conditional field/tuple implication holds whenever antecedent is true",
+			rule:
+				options.rule ?? `for all in ${itemsExpr}: ${whenExpr} => ${thenExpr}`,
+			threshold: options.threshold ?? "0 violations",
+			run,
+		}) as BoundCheck<TResult, TInput>,
+		autoCheckKeys(options),
+	);
+}
+
+/* ---------- 9. groundedQuote ---------- */
+
+export interface QuoteGroundingResult {
+	exactSubstring: boolean;
+	tokenContainment: number;
+	score: number;
+}
+
+const DOUBLE_QUOTE_FOLD_RE =
+	/[\u00AB\u00BB\u201E\u201C\u201D\u201F\u300C\u300D\u300E\u300F]/gu;
+const SINGLE_QUOTE_FOLD_RE = /[\u2018\u2019\u201A\u201B\u2039\u203A]/gu;
+const DASH_FOLD_RE = /[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/gu;
+const ALNUM_TOKEN_RE = /[\p{L}\p{N}]+/gu;
+
+function normalizeQuoteSurface(text: string): string {
+	return text
+		.normalize("NFKC")
+		.replace(DOUBLE_QUOTE_FOLD_RE, '"')
+		.replace(SINGLE_QUOTE_FOLD_RE, "'")
+		.replace(DASH_FOLD_RE, "-")
+		.toLowerCase()
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/**
+ * Pure domain- and language-agnostic quote grounding scorer shared between
+ * `check.groundedQuote` and `metric.quoteGrounding`.
+ */
+export function computeQuoteGrounding(
+	rawQuote: string,
+	rawSource: string | null | undefined,
+): QuoteGroundingResult {
+	if (
+		!rawSource ||
+		typeof rawSource !== "string" ||
+		!rawQuote ||
+		typeof rawQuote !== "string" ||
+		rawQuote.trim().length === 0
+	) {
+		return { exactSubstring: false, tokenContainment: 0, score: 0 };
+	}
+
+	const normQuote = normalizeQuoteSurface(rawQuote)
+		.replace(/^["']+|["']+$/g, "")
+		.trim();
+	if (normQuote.length === 0) {
+		return { exactSubstring: false, tokenContainment: 0, score: 0 };
+	}
+
+	const normSource = normalizeQuoteSurface(rawSource);
+	if (normSource.includes(normQuote)) {
+		return { exactSubstring: true, tokenContainment: 1, score: 1 };
+	}
+
+	const qTokens = normQuote.match(ALNUM_TOKEN_RE) ?? [];
+	const sTokensList = normSource.match(ALNUM_TOKEN_RE) ?? [];
+	if (qTokens.length === 0 || sTokensList.length === 0) {
+		return { exactSubstring: false, tokenContainment: 0, score: 0 };
+	}
+
+	const alnumFoldedQuote = qTokens.join(" ");
+	const alnumFoldedSource = sTokensList.join(" ");
+	if (
+		alnumFoldedQuote.length > 0 &&
+		alnumFoldedSource.includes(alnumFoldedQuote)
+	) {
+		return { exactSubstring: true, tokenContainment: 1, score: 1 };
+	}
+
+	const sTokens = new Set(sTokensList);
+	const qTokensSet = new Set<string>();
+	for (const qt of qTokens) {
+		if (sTokens.has(qt)) {
+			qTokensSet.add(qt);
+		}
+	}
+	if (qTokensSet.size === 0) {
+		return { exactSubstring: false, tokenContainment: 0, score: 0 };
+	}
+
+	const hits: Array<{ pos: number; tok: string }> = [];
+	for (let pos = 0; pos < sTokensList.length; pos += 1) {
+		const tok = sTokensList[pos] as string;
+		if (qTokensSet.has(tok)) {
+			hits.push({ pos, tok });
+		}
+	}
+
+	const qLen = qTokens.length;
+	const maxWindowSpan = Math.max(qLen + 6, Math.ceil(qLen * 1.5));
+	const dp = new Uint32Array(qLen + 1);
+	let bestMatched = 0;
+
+	for (let hIdx = 0; hIdx < hits.length; hIdx += 1) {
+		if (hits.length - hIdx <= bestMatched) break;
+		const startPos = (hits[hIdx] as { pos: number; tok: string }).pos;
+		let endIdx = hIdx;
+		while (
+			endIdx < hits.length &&
+			(hits[endIdx] as { pos: number; tok: string }).pos - startPos <
+				maxWindowSpan
+		) {
+			endIdx += 1;
+		}
+		if (endIdx - hIdx <= bestMatched) continue;
+
+		dp.fill(0);
+		for (let wIdx = hIdx; wIdx < endIdx; wIdx += 1) {
+			const wt = (hits[wIdx] as { pos: number; tok: string }).tok;
+			let prevDiag = 0;
+			for (let j = 0; j < qLen; j += 1) {
+				const temp = dp[j + 1] as number;
+				if (wt === qTokens[j]) {
+					dp[j + 1] = prevDiag + 1;
+				} else {
+					const left = dp[j] as number;
+					if (left > temp) dp[j + 1] = left;
+				}
+				prevDiag = temp;
+			}
+		}
+		const matched = dp[qLen] as number;
+		if (matched > bestMatched) {
+			bestMatched = matched;
+			if (bestMatched === qLen) break;
+		}
+	}
+
+	const tokenContainment = bestMatched / qLen;
+	// Non-contiguous subsequence matches (exactSubstring === false) stay strictly < 1
+	// so default minContainment = 1 enforces contiguous substring/token grounding.
+	const score = bestMatched === qLen ? qLen / (qLen + 1) : tokenContainment;
+	return {
+		exactSubstring: false,
+		tokenContainment,
+		score,
+	};
+}
+
+export interface GroundedQuoteCheckOptions<
+	TResult = unknown,
+	TItem = unknown,
+	TInput = unknown,
+> extends CheckContractMeta {
+	items: (
+		ctx: CheckContext<TResult, TInput>,
+	) => Promise<readonly TItem[]> | readonly TItem[];
+	key?: (item: TItem, index: number) => string | number;
+	quote: (item: TItem) => string | null | undefined;
+	sourceText: (
+		item: TItem,
+		ctx: CheckContext<TResult, TInput>,
+	) => string | null | undefined;
+	minContainment?: number;
+	onEmpty?: EmptyCollectionPolicy;
+}
+
+/** Verifies extracted quotes against their referenced source text. */
+export function groundedQuote<
+	TResult = unknown,
+	TItem = unknown,
+	TInput = unknown,
+>(
+	options: GroundedQuoteCheckOptions<TResult, TItem, TInput>,
+): BoundCheck<TResult, TInput> {
+	const minContainment = options.minContainment ?? 1;
+	if (
+		!Number.isFinite(minContainment) ||
+		minContainment < 0 ||
+		minContainment > 1
+	) {
+		throw new Error(
+			`check.groundedQuote minContainment must be between 0 and 1; received ${minContainment}`,
+		);
+	}
+	const onEmpty = options.onEmpty ?? "pass";
+	const itemsExpr = expr(options.items);
+	const quoteExpr = expr(options.quote);
+	const sourceExpr = expr(options.sourceText);
+
+	const run: CheckFn<TResult, TInput> = async (ctx): Promise<CheckOutcome> => {
+		const list = await options.items(ctx);
+		const total = list.length;
+		if (total === 0) {
+			if (onEmpty === "fail") {
+				return {
+					status: "failed",
+					details: {
+						total: 0,
+						checked: 0,
+						passed: 0,
+						failed: 0,
+						reason: "empty item collection",
+						violations: [],
+					},
+				};
+			}
+			if (onEmpty === "skip") {
+				return {
+					status: "skipped",
+					details: {
+						total: 0,
+						checked: 0,
+						reason: "empty item collection",
+					},
+				};
+			}
+			return {
+				status: "passed",
+				details: {
+					total: 0,
+					checked: 0,
+					passed: 0,
+					failed: 0,
+					violations: [],
+				},
+			};
+		}
+
+		let checked = 0;
+		const violations: Array<{
+			key: string;
+			score: number;
+			reason: string;
+		}> = [];
+
+		for (let index = 0; index < total; index += 1) {
+			const item = list[index] as TItem;
+			const rawQuote = options.quote(item);
+			if (rawQuote === null || rawQuote === undefined) {
+				continue;
+			}
+			checked += 1;
+			const itemKey = options.key
+				? String(options.key(item, index))
+				: defaultItemId(item, index);
+			if (typeof rawQuote !== "string" || rawQuote.trim().length === 0) {
+				violations.push({
+					key: itemKey,
+					score: 0,
+					reason: "empty_quote",
+				});
+				continue;
+			}
+			const rawSource = options.sourceText(item, ctx);
+			if (
+				rawSource === null ||
+				rawSource === undefined ||
+				typeof rawSource !== "string" ||
+				rawSource.trim().length === 0
+			) {
+				violations.push({
+					key: itemKey,
+					score: 0,
+					reason: "missing_source",
+				});
+				continue;
+			}
+			const grounding = computeQuoteGrounding(rawQuote, rawSource);
+			if (grounding.score < minContainment) {
+				violations.push({
+					key: itemKey,
+					score: grounding.score,
+					reason: "ungrounded_quote",
+				});
+			}
+		}
+
+		return {
+			status: violations.length === 0 ? "passed" : "failed",
+			details: {
+				total,
+				checked,
+				passed: checked - violations.length,
+				failed: violations.length,
+				violations,
+			},
+		};
+	};
+
+	const fn: CheckFn<TResult, TInput> = (ctx) => run(ctx);
+	Object.defineProperty(fn, "name", {
+		value: options.name,
+		configurable: true,
+	});
+	return markAutoDerived(
+		Object.assign(fn, {
+			desc:
+				options.desc ??
+				"Extracted quotes are grounded in their referenced source text",
+			rule:
+				options.rule ??
+				`for all in ${itemsExpr}: quote(${quoteExpr}) grounded in ${sourceExpr} (>= ${minContainment})`,
+			threshold: options.threshold ?? "0 violations",
+			run,
+		}) as BoundCheck<TResult, TInput>,
+		autoCheckKeys(options),
+	);
+}
+
 export const check = Object.freeze({
 	coverage,
 	everyItem,
@@ -1123,6 +1557,8 @@ export const check = Object.freeze({
 	functionalDependency,
 	setCover,
 	attempts: attemptInvariant,
+	implication,
+	groundedQuote,
 } as const);
 
 /** Check factory namespace pre-bound to a probe's `<TResult, TInput>` types. */
@@ -1157,6 +1593,12 @@ export interface BoundCheckNamespace<TResult = unknown, TInput = unknown> {
 	attempts(
 		options?: AttemptInvariantOptions,
 	): NamedComponent<CheckFn<TResult, TInput>>;
+	implication<TItem = unknown>(
+		options: ImplicationCheckOptions<TResult, TItem, TInput>,
+	): BoundCheck<TResult, TInput>;
+	groundedQuote<TItem = unknown>(
+		options: GroundedQuoteCheckOptions<TResult, TItem, TInput>,
+	): BoundCheck<TResult, TInput>;
 }
 
 /** Return the `check` factory namespace pre-bound to `<TResult, TInput>`. */

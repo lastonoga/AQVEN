@@ -14,7 +14,7 @@ import {
 import type { StepRetryTraceEntry } from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import { loadAqvenConfig, projectEmbedderOf } from "../config";
-import { readStabilityReport } from "../lifecycle";
+import { readStabilityReport, recomputeRunEvaluation } from "../lifecycle";
 import type { PartitionReport } from "../partition";
 import { discoverProbes } from "../registry";
 import {
@@ -279,11 +279,101 @@ async function runReadCommand(
 ): Promise<number> {
 	const id = parsed.positionals[0];
 	if (!id) throw invalidArgument("run <id> requires a run id or unique prefix");
-	if (parsed.flags.has("--recompute") && !parsed.flags.has("--golden")) {
-		throw invalidArgument("--recompute requires --golden");
-	}
+	const recompute = parsed.flags.has("--recompute");
+	const includeGolden = parsed.flags.has("--golden");
 	const limit = readLimit(parsed, DEFAULT_DETAIL_LIMIT);
 	const offset = readOffset(parsed);
+
+	let recomputedGolden: RunDetailDto["golden"] | undefined;
+	if (recompute) {
+		const runRecomputeWrite = async () => {
+			const probesDir = resolveProbesDir(undefined, cwd);
+			const [discovered, config] = await Promise.all([
+				discoverProbes(probesDir),
+				loadAqvenConfig(probesDir),
+			]);
+			const writer = await createPlatformJournalWriteDb(dbUrl);
+			try {
+				const initialRun = await getRun(writer, id);
+				const runId = initialRun.runId;
+				const probeDef = discovered.probes.get(initialRun.probeId)?.definition;
+				const hasResultRow = (
+					await writer.execute({
+						sql: "SELECT 1 AS ok FROM artifacts WHERE run_id = ? AND name = 'result' LIMIT 1",
+						args: [runId],
+					})
+				).rows[0];
+				const blobDir = cwd ? path.join(cwd, ".aqven", "blobs") : undefined;
+
+				if (!includeGolden) {
+					await recomputeRunEvaluation(runId, {
+						client: writer,
+						probes: discovered.probes,
+						config,
+						...(blobDir ? { blobDir } : {}),
+					});
+					if (probeDef?.golden) {
+						await deriveRunGoldenComparison({
+							client: writer,
+							runId,
+							probeId: initialRun.probeId,
+							probes: discovered.probes,
+							config,
+							embedder: projectEmbedderOf(config, probeDef.stability?.embedder),
+							recompute: true,
+						});
+					}
+				} else {
+					if (hasResultRow && probeDef?.evaluate) {
+						await recomputeRunEvaluation(runId, {
+							client: writer,
+							probes: discovered.probes,
+							config,
+							...(blobDir ? { blobDir } : {}),
+						});
+					}
+					const recomputeCommand = `aqven run ${runId} --golden --recompute`;
+					const derived = await deriveRunGoldenComparison({
+						client: writer,
+						runId,
+						probeId: initialRun.probeId,
+						probes: discovered.probes,
+						config,
+						embedder: projectEmbedderOf(config, probeDef?.stability?.embedder),
+						recompute: true,
+					});
+					recomputedGolden =
+						derived.status === "ok"
+							? {
+									state: derived.reportState,
+									comparison: derived.comparison,
+									computedAt: derived.computedAt,
+									recomputeCommand,
+								}
+							: { status: derived.status, message: derived.message };
+				}
+			} finally {
+				writer.close();
+			}
+		};
+
+		if (includeGolden) {
+			try {
+				await runRecomputeWrite();
+			} catch (error) {
+				if (error instanceof JournalCliError && error.code !== "not_found") {
+					throw error;
+				}
+				recomputedGolden = {
+					status: "no_probe",
+					message: `Could not load probe definitions for golden comparison: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+		} else {
+			await runRecomputeWrite();
+		}
+	}
+
 	await withReadDb(dbUrl, async (client) => {
 		const run = await getRun(client, id);
 		const runId = run.runId;
@@ -310,10 +400,10 @@ async function runReadCommand(
 				offset,
 			);
 		}
-		if (parsed.flags.has("--checks")) {
+		if (parsed.flags.has("--checks") || (recompute && !includeGolden)) {
 			run.checks = await listChecks(client, runId, limit, offset);
 		}
-		if (parsed.flags.has("--metrics")) {
+		if (parsed.flags.has("--metrics") || (recompute && !includeGolden)) {
 			run.metrics = await listMetrics(client, runId, limit, offset);
 		}
 		if (parsed.flags.has("--notes")) {
@@ -331,47 +421,25 @@ async function runReadCommand(
 				offset,
 			);
 		}
-		if (parsed.flags.has("--golden")) {
-			// Same persisted report as the run page Golden tab (run-golden.ts).
-			// Reads are read-only and show the state; --recompute is the explicit
-			// write path, mirroring `aqven stability recompute <matrix>`.
-			const recompute = parsed.flags.has("--recompute");
-			try {
-				const probesDir = resolveProbesDir(undefined, cwd);
-				const [discovered, config] = await Promise.all([
-					discoverProbes(probesDir),
-					loadAqvenConfig(probesDir),
-				]);
-				const probeDef = discovered.probes.get(run.probeId)?.definition;
-				const embedder = projectEmbedderOf(
-					config,
-					probeDef?.stability?.embedder,
-				);
-				const recomputeCommand = `aqven run ${runId} --golden --recompute`;
-				if (recompute) {
-					const writer = await createPlatformJournalWriteDb(dbUrl);
-					try {
-						const derived = await deriveRunGoldenComparison({
-							client: writer,
-							runId,
-							probeId: run.probeId,
-							probes: discovered.probes,
-							embedder,
-							recompute: true,
-						});
-						run.golden =
-							derived.status === "ok"
-								? {
-										state: derived.reportState,
-										comparison: derived.comparison,
-										computedAt: derived.computedAt,
-										recomputeCommand,
-									}
-								: { status: derived.status, message: derived.message };
-					} finally {
-						writer.close();
-					}
-				} else {
+		if (includeGolden) {
+			if (recomputedGolden !== undefined) {
+				run.golden = recomputedGolden;
+			} else {
+				// Same persisted report as the run page Golden tab (run-golden.ts).
+				// Reads are read-only and show the state; --recompute is the explicit
+				// write path, mirroring `aqven stability recompute <matrix>`.
+				try {
+					const probesDir = resolveProbesDir(undefined, cwd);
+					const [discovered, config] = await Promise.all([
+						discoverProbes(probesDir),
+						loadAqvenConfig(probesDir),
+					]);
+					const probeDef = discovered.probes.get(run.probeId)?.definition;
+					const embedder = projectEmbedderOf(
+						config,
+						probeDef?.stability?.embedder,
+					);
+					const recomputeCommand = `aqven run ${runId} --golden --recompute`;
 					const report = await readRunGoldenReport({
 						client,
 						runId,
@@ -390,12 +458,12 @@ async function runReadCommand(
 										computedAt: report.computedAt,
 										recomputeCommand,
 									};
+				} catch (error) {
+					run.golden = {
+						status: "no_probe",
+						message: `Could not load probe definitions for golden comparison: ${error instanceof Error ? error.message : String(error)}`,
+					};
 				}
-			} catch (error) {
-				run.golden = {
-					status: "no_probe",
-					message: `Could not load probe definitions for golden comparison: ${error instanceof Error ? error.message : String(error)}`,
-				};
 			}
 		}
 

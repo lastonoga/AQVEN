@@ -16,9 +16,11 @@ import { type AqvenConfig, loadAqvenConfig, projectEmbedderOf } from "./config";
 import { executeJournalCommand } from "./journal-read";
 import { PROBE_DIR_CANDIDATES } from "./journal-read/commands";
 import {
+	type RecomputeEvaluationResult,
 	createLifecycleRegistry,
 	markMatrixBatchRunning,
 	readStabilityReport,
+	recomputeRunEvaluation,
 	unmarkMatrixBatchRunning,
 } from "./lifecycle";
 import { startPlatformMcp } from "./mcp/stdio";
@@ -68,12 +70,13 @@ function resolveProbesDir(): string {
 
 const USAGE = `Usage:
   aqven run <probe-id> --dataset <path> [options]
-  aqven run <run-id> [--trace] [--steps] [--attempts] [--golden [--recompute]] [--json]   read a run; --trace = step hierarchy tree; --golden = persisted run-vs-golden report
+  aqven run <run-id> [--trace] [--steps] [--attempts] [--recompute] [--golden [--recompute]] [--json]   read a run; --recompute refreshes probe.evaluate checks/metrics; --golden = persisted run-vs-golden report
   aqven step <step-row-id|run-id:step-id[#N]> [--input] [--output] [--attempts] [--out <path>] [--json]
   aqven list [--probe <probe-id>]
   aqven probes
   aqven probe test <id> --dataset <path> [--limit N] [--chaos N] [--keep-db]
   aqven probe validate <id>
+  aqven evaluate recompute [<run-id>] [--probe <probe-id>] [--all] [--json]
   aqven note --run <run-id> <conclusion text>
   aqven history <probe-id> [--limit N]
   aqven compare --run <run-id> --golden <name> [--version N] [--artifact result]
@@ -605,6 +608,131 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 	}
 }
 
+/** Recompute `probe.evaluate` (`checks` + `metrics`) at $0 from persisted `result` artifacts. */
+async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
+	const subcommand = parsed.positionals[0];
+	if (subcommand !== "recompute") {
+		console.error(
+			"evaluate recompute [<run-id>] [--probe <probe-id>] [--all] [--json]",
+		);
+		return 1;
+	}
+	const runIdArg = parsed.positionals[1];
+	const probeFlag = parsed.flags.get("--probe");
+	if (probeFlag === "true") {
+		console.error("--probe requires a <probe-id> value");
+		return 1;
+	}
+	const allFlag = parsed.flags.has("--all");
+	const jsonFlag = parsed.flags.has("--json");
+	const modeCount =
+		(runIdArg ? 1 : 0) + (probeFlag ? 1 : 0) + (allFlag ? 1 : 0);
+	if (modeCount !== 1) {
+		console.error(
+			"evaluate recompute requires exactly one of <run-id>, --probe <probe-id>, or --all",
+		);
+		return 1;
+	}
+
+	const probesDir = resolveProbesDir();
+	const [discovered, config] = await Promise.all([
+		discoverProbes(probesDir),
+		loadAqvenConfig(probesDir),
+	]);
+	if (probeFlag && !discovered.probes.has(probeFlag)) {
+		console.error(`Unknown probe "${probeFlag}".`);
+		return 1;
+	}
+
+	const client = await createPlatformDb();
+	try {
+		if (runIdArg) {
+			const res = await recomputeRunEvaluation(runIdArg, {
+				client,
+				probes: discovered.probes,
+				config,
+			});
+			if (jsonFlag) {
+				console.log(
+					JSON.stringify({ recomputed: 1, skipped: 0, runs: [res] }, null, 2),
+				);
+			} else {
+				console.log(
+					`  [1] ${res.runId.slice(0, 8)} (${res.probeId}): checks=${res.checksCount} metrics=${res.metricsCount}`,
+				);
+				console.log("recomputed 1 runs (0 skipped without result artifact)");
+			}
+			return 0;
+		}
+
+		const targetProbes = probeFlag
+			? [probeFlag]
+			: [...discovered.probes.keys()];
+		if (targetProbes.length === 0) {
+			if (jsonFlag) {
+				console.log(
+					JSON.stringify({ recomputed: 0, skipped: 0, runs: [] }, null, 2),
+				);
+			} else {
+				console.log("recomputed 0 runs (0 skipped without result artifact)");
+			}
+			return 0;
+		}
+
+		const placeholders = targetProbes.map(() => "?").join(",");
+		const rows = (
+			await client.execute({
+				sql: `SELECT r.run_id, r.probe_id,
+				             EXISTS (
+				               SELECT 1 FROM artifacts a
+				               WHERE a.run_id = r.run_id AND a.name = 'result'
+				             ) AS has_result
+				      FROM runs r
+				      WHERE r.status = 'done' AND r.probe_id IN (${placeholders})
+				      ORDER BY r.started_at ASC, r.run_id ASC`,
+				args: targetProbes,
+			})
+		).rows;
+
+		const recomputed: RecomputeEvaluationResult[] = [];
+		let skipped = 0;
+		for (const row of rows) {
+			if (!Number(row.has_result)) {
+				skipped += 1;
+				continue;
+			}
+			const res = await recomputeRunEvaluation(String(row.run_id), {
+				client,
+				probes: discovered.probes,
+				config,
+			});
+			recomputed.push(res);
+			if (!jsonFlag) {
+				console.log(
+					`  [${recomputed.length}] ${res.runId.slice(0, 8)} (${res.probeId}): checks=${res.checksCount} metrics=${res.metricsCount}`,
+				);
+			}
+		}
+
+		if (jsonFlag) {
+			console.log(
+				JSON.stringify(
+					{ recomputed: recomputed.length, skipped, runs: recomputed },
+					null,
+					2,
+				),
+			);
+		} else {
+			console.log(
+				`recomputed ${recomputed.length} runs (${skipped} skipped without result artifact)`,
+			);
+		}
+		return 0;
+	} finally {
+		client.close();
+	}
+}
+
 /** Manual, explicit backfill/recompute for missing or stale matrix reports. */
 async function stabilityCommand(parsed: ParsedArgs): Promise<number> {
 	const subcommand = parsed.positionals[0];
@@ -725,6 +853,8 @@ async function main(): Promise<number> {
 			return stabilizeCommand(parsed);
 		case "stability":
 			return stabilityCommand(parsed);
+		case "evaluate":
+			return evaluateCommand(parsed);
 		case "db":
 			if (parsed.positionals[0] === "info") {
 				return executeJournalCommand("db-info", {
@@ -773,6 +903,11 @@ async function main(): Promise<number> {
 			return apiCommand(parsed);
 		case "mcp":
 			return startPlatformMcp(parsed);
+		case "--help":
+		case "-h":
+		case "help":
+			console.log(USAGE);
+			return 0;
 		default:
 			console.error(USAGE);
 			return 1;

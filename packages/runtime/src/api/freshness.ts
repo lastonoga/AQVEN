@@ -191,6 +191,17 @@ export function recomputeAvailability(
 	return { available: true };
 }
 
+/** Single-run recompute availability: only requires the stability embedder
+ *  when a golden reference is bound; non-golden runs recompute `probe.evaluate`
+ *  from the persisted result artifact without needing `stability` embeddings. */
+export function runRecomputeAvailability(
+	ctx: ApiContext,
+	definition: { golden?: unknown; stability?: StabilitySpec } | undefined,
+): { available: boolean; disabledReason?: string } {
+	if (!definition?.golden) return { available: true };
+	return recomputeAvailability(ctx, definition.stability);
+}
+
 export function freshnessOf(
 	state: Freshness["state"],
 	computedAt: string | undefined,

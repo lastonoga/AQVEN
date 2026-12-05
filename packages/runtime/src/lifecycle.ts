@@ -21,14 +21,25 @@ import {
 	type StabilityReportState,
 	isOneOf,
 } from "@aqven/db/enums";
+import {
+	ArtifactExistsError,
+	Journal,
+	extensionForMediaType,
+	isMediaBlobRef,
+} from "@aqven/journal";
 import { matchingImplementationHash } from "@aqven/matching";
 import type { Client } from "@libsql/client";
 import { type AqvenConfig, type Embedder, projectEmbedderOf } from "./config";
+import { probeContractSnapshot } from "./contract-snapshot";
 import {
+	type EmbeddingVectorCache,
 	createDbEmbeddingCache,
 	embedderIdentityKey,
 	isEmbeddingAdapterLike,
+	resolveEmbedder,
 } from "./embedding-cache";
+import { decodeStoredBody, storedJson } from "./journal-read/dto";
+import { resolveJournalId } from "./journal-read/prefix";
 import { createWorkerRecomputeExecutor } from "./recompute-executor";
 import type { RunGoldenComparisonDto } from "./run-golden";
 import type { ProbeDefinition } from "./runtime";
@@ -2336,12 +2347,369 @@ export async function buildReportPayload(
 	};
 }
 
+export interface DiscoveredProbe {
+	definition: ProbeDefinition;
+	dir?: string;
+}
+
+export interface RecomputeEvaluationResult {
+	runId: string;
+	probeId: string;
+	checksCount: number;
+	metricsCount: number;
+	computedAt: string;
+}
+
+/** Wrap an embedder with SQLite write-through `embedding_cache` preserving
+ *  `.model` and `.identity` so `embedderIdentityKey(cached)` matches the base
+ *  embedder's cache key byte-for-byte ($0 warm hits across workflow, golden,
+ *  matrix, and evaluate-time matchers). */
+export function createCachedEmbedder(
+	client: Client,
+	rawEmbedder: EmbedderInput,
+	explicitCache?: EmbeddingVectorCache,
+): Embedder {
+	const base = resolveEmbedder(rawEmbedder);
+	const cache = explicitCache ?? createDbEmbeddingCache(client, base);
+	const identity =
+		typeof base.identity === "string" && base.identity.length > 0
+			? base.identity
+			: base.toString();
+	const model = "model" in base ? base.model : undefined;
+	return Object.assign(
+		async (texts: string[]): Promise<number[][]> => {
+			if (texts.length === 0) return [];
+			const unique = [...new Set(texts)];
+			const cached = await cache.load(unique);
+			const missing = unique.filter((text) => !cached.has(text));
+			if (missing.length > 0) {
+				const fresh = await base(missing);
+				if (!Array.isArray(fresh) || fresh.length !== missing.length) {
+					throw new Error(
+						`embedder returned ${Array.isArray(fresh) ? fresh.length : "non-array"} vectors for ${missing.length} texts`,
+					);
+				}
+				const fetched = missing.map((text, idx) => ({
+					text,
+					vector: fresh[idx] as number[],
+				}));
+				for (const entry of fetched) {
+					cached.set(entry.text, entry.vector);
+				}
+				await cache.store(fetched);
+			}
+			return texts.map((text) => cached.get(text) ?? []);
+		},
+		{
+			...(model !== undefined ? { model } : {}),
+			identity,
+		},
+	);
+}
+
+function hasMediaBlobMarker(rootValue: unknown): boolean {
+	if (rootValue === null || typeof rootValue !== "object") return false;
+	if (isMediaBlobRef(rootValue)) return true;
+	const seen = new Set<object>();
+	const stack: unknown[] = [rootValue];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (current === null || typeof current !== "object") continue;
+		if (isMediaBlobRef(current)) return true;
+		if (seen.has(current)) continue;
+		seen.add(current);
+		if (Array.isArray(current)) {
+			for (const entry of current) stack.push(entry);
+		} else {
+			for (const entry of Object.values(current as Record<string, unknown>)) {
+				stack.push(entry);
+			}
+		}
+	}
+	return false;
+}
+
+async function resolveMediaBlobsInValue(
+	rootValue: unknown,
+	blobsDir: string,
+): Promise<unknown> {
+	if (!hasMediaBlobMarker(rootValue)) return rootValue;
+	const root = path.resolve(blobsDir);
+	const memo = new WeakMap<object, unknown>();
+	const active = new WeakSet<object>();
+	const visit = async (value: unknown): Promise<unknown> => {
+		if (value === null || typeof value !== "object") return value;
+		if (isMediaBlobRef(value)) {
+			const { sha256, mediaType, href, filename } = value.__media;
+			const fileName =
+				href.split("/").pop() ||
+				`${sha256}.${extensionForMediaType(mediaType, filename)}`;
+			const target = path.join(root, sha256.slice(0, 2), fileName);
+			try {
+				const bytes = await readFile(target);
+				return `data:${mediaType};base64,${bytes.toString("base64")}`;
+			} catch {
+				return value;
+			}
+		}
+		if (memo.has(value)) return memo.get(value);
+		if (active.has(value)) return value;
+		active.add(value);
+		try {
+			if (Array.isArray(value)) {
+				const next = await Promise.all(value.map((item) => visit(item)));
+				memo.set(value, next);
+				return next;
+			}
+			const record = value as Record<string, unknown>;
+			const entries = await Promise.all(
+				Object.entries(record).map(
+					async ([k, v]) => [k, await visit(v)] as const,
+				),
+			);
+			const next = Object.fromEntries(entries);
+			memo.set(value, next);
+			return next;
+		} finally {
+			active.delete(value);
+		}
+	};
+	return visit(rootValue);
+}
+
+async function resolveEvaluateInput(args: {
+	client: Client;
+	runId: string;
+	executionId?: string;
+	datasetRef?: string;
+	definition: ProbeDefinition;
+	blobsDir: string;
+}): Promise<unknown> {
+	const { client, runId, executionId, datasetRef, definition, blobsDir } = args;
+	const inputRow = (
+		await client.execute({
+			sql: `SELECT CAST(input_json AS BLOB) AS input_json,
+			             typeof(input_json) AS input_json_storage
+			      FROM run_inputs WHERE run_id = ?`,
+			args: [runId],
+		})
+	).rows[0] as Record<string, unknown> | undefined;
+	if (
+		inputRow &&
+		inputRow.input_json !== null &&
+		inputRow.input_json !== undefined
+	) {
+		const decoded = decodeStoredBody(
+			inputRow.input_json,
+			inputRow.input_json_storage,
+		);
+		const parsed = storedJson(decoded);
+		return resolveMediaBlobsInValue(parsed, blobsDir);
+	}
+
+	const candidateExecIds = [
+		...(executionId ? [executionId] : []),
+		...(executionId !== runId ? [runId] : []),
+	];
+	for (const execId of candidateExecIds) {
+		try {
+			const stateRow = (
+				await client.execute({
+					sql: "SELECT input FROM voltagent_memory_workflow_states WHERE id = ? LIMIT 1",
+					args: [execId],
+				})
+			).rows[0];
+			if (stateRow && stateRow.input !== null && stateRow.input !== undefined) {
+				const parsed =
+					typeof stateRow.input === "string"
+						? JSON.parse(stateRow.input)
+						: stateRow.input;
+				return resolveMediaBlobsInValue(parsed, blobsDir);
+			}
+		} catch {
+			// Table absent in bare unit-test DBs; continue to prepareInput fallback.
+		}
+	}
+
+	if (datasetRef && definition.prepareInput) {
+		try {
+			return await definition.prepareInput({ datasetPath: datasetRef });
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+/** Recompute `probe.evaluate` (`checks` + `metrics`) at $0 from the persisted
+ *  `result` artifact without re-executing workflow steps or altering `runs.status`. */
+export async function recomputeRunEvaluation(
+	runId: string,
+	options: {
+		client: Client;
+		probes: ReadonlyMap<string, DiscoveredProbe>;
+		config?: AqvenConfig;
+		blobDir?: string;
+	},
+): Promise<RecomputeEvaluationResult> {
+	const resolvedRunId = await resolveJournalId(options.client, "run", runId);
+	const runRow = (
+		await options.client.execute({
+			sql: `SELECT run_id, probe_id, status, dataset_ref, workflow_execution_id
+			      FROM runs WHERE run_id = ?`,
+			args: [resolvedRunId],
+		})
+	).rows[0];
+	if (!runRow) {
+		throw new Error(`Run "${runId}" not found`);
+	}
+	const probeId = String(runRow.probe_id);
+	const blobsDir = options.blobDir ?? path.resolve(".aqven", "blobs");
+	const journal = new Journal(options.client, { blobsDir });
+	const baseAddArtifact = journal.addArtifact.bind(journal);
+	journal.addArtifact = async (
+		targetRunId: string,
+		name: string,
+		value: unknown,
+	): Promise<void> => {
+		try {
+			await baseAddArtifact(targetRunId, name, value);
+		} catch (error) {
+			if (
+				error instanceof ArtifactExistsError &&
+				name !== "result" &&
+				name !== "replay"
+			) {
+				await options.client.execute({
+					sql: "DELETE FROM artifacts WHERE run_id = ? AND name = ?",
+					args: [targetRunId, name],
+				});
+				await baseAddArtifact(targetRunId, name, value);
+				return;
+			}
+			throw error;
+		}
+	};
+
+	const result = await journal.getArtifact(resolvedRunId, "result");
+	if (result === undefined) {
+		throw new Error(
+			`Run "${resolvedRunId}" has no persisted result artifact to evaluate`,
+		);
+	}
+
+	const discovered = options.probes.get(probeId);
+	const definition = discovered?.definition;
+	if (!definition) {
+		throw new Error(`Probe "${probeId}" not found in registry`);
+	}
+
+	const datasetRef =
+		runRow.dataset_ref === null || runRow.dataset_ref === undefined
+			? undefined
+			: String(runRow.dataset_ref);
+	const executionId =
+		runRow.workflow_execution_id === null ||
+		runRow.workflow_execution_id === undefined
+			? undefined
+			: String(runRow.workflow_execution_id);
+	const input = await resolveEvaluateInput({
+		client: options.client,
+		runId: resolvedRunId,
+		executionId,
+		datasetRef,
+		definition,
+		blobsDir,
+	});
+
+	const rawEmbedder =
+		definition.stability?.embedder ?? options.config?.resources?.embedder;
+	const embedder = rawEmbedder
+		? createCachedEmbedder(options.client, rawEmbedder)
+		: undefined;
+
+	if (definition.evaluate) {
+		const contract = probeContractSnapshot(definition);
+		if (contract) {
+			const liveHash = definition.sourceHash
+				? contentHash({
+						id: definition.id,
+						version: String(definition.version),
+						source: definition.sourceHash,
+					})
+				: contentHash({
+						id: definition.id,
+						version: String(definition.version),
+						contract,
+					});
+			await journal.registerDefinition({
+				hash: liveHash,
+				kind: "probe",
+				id: definition.id,
+				version: String(definition.version),
+				content: {
+					id: definition.id,
+					version: definition.version,
+					...(definition.description
+						? { description: definition.description }
+						: {}),
+					contract,
+				},
+			});
+		}
+		await options.client.batch(
+			[
+				{ sql: "DELETE FROM checks WHERE run_id = ?", args: [resolvedRunId] },
+				{ sql: "DELETE FROM metrics WHERE run_id = ?", args: [resolvedRunId] },
+			],
+			"write",
+		);
+		await definition.evaluate({
+			journal,
+			runId: resolvedRunId,
+			result,
+			...(input !== undefined ? { input } : {}),
+			...(embedder ? { embedder } : {}),
+		});
+	}
+
+	const [checksRow, metricsRow] = await Promise.all([
+		options.client.execute({
+			sql: "SELECT COUNT(*) AS count FROM checks WHERE run_id = ?",
+			args: [resolvedRunId],
+		}),
+		options.client.execute({
+			sql: "SELECT COUNT(*) AS count FROM metrics WHERE run_id = ?",
+			args: [resolvedRunId],
+		}),
+	]);
+
+	return {
+		runId: resolvedRunId,
+		probeId,
+		checksCount: Number(checksRow.rows[0]?.count ?? 0),
+		metricsCount: Number(metricsRow.rows[0]?.count ?? 0),
+		computedAt: new Date().toISOString(),
+	};
+}
+
 /** Recompute and atomically replace the one current report for a matrix. */
 export async function recomputeStabilityReport(
 	matrixId: string,
 	ctx: LifecycleContext,
 ): Promise<StoredStabilityReport> {
 	const input = await loadMatrixInput(matrixId, ctx);
+	if (ctx.probes?.has(input.probeId) && input.definition.evaluate) {
+		for (const outcome of input.outcomes) {
+			if (outcome.status === "done" && outcome.result !== undefined) {
+				await recomputeRunEvaluation(outcome.runId, {
+					client: ctx.client,
+					probes: ctx.probes,
+					config: ctx.config,
+				});
+			}
+		}
+	}
 	const payload = await buildReportPayload(input, ctx);
 	// Superseded runs are not reps (owner @245): the honest fallback plan
 	// count is the ACTIVE run count; launch events still win when present.

@@ -1,6 +1,6 @@
 import { Changelog1, type Changelog1Entry } from "@/components/changelog1";
-import { RoadmapCompareVisual } from "@/components/landing/visuals";
 import { REPO } from "@/components/landing/site-nav";
+import { RoadmapCompareVisual } from "@/components/landing/visuals";
 import { cn } from "cn";
 import { CircleAlert } from "lucide-react";
 import type { ReactNode } from "react";

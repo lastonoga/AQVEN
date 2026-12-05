@@ -1031,12 +1031,12 @@ export async function runDetailOf(
 	// checks desc/rule/threshold for THIS historical hash, enriched by live
 	// contractMeta / auto-derived metadata when historical snapshots omit them.
 	const parsedChecks = mergeContractChecks(
-		record.contractChecks ?? parseContractChecks(content),
+		snapshotRow ? parseContractChecks(content) : record.contractChecks,
 		liveProbe,
 		liveSnapshot,
 	);
 	const contractMetrics = mergeContractMetrics(
-		record.contractMetrics ?? parseContractMetrics(content),
+		snapshotRow ? parseContractMetrics(content) : record.contractMetrics,
 		liveProbe,
 		liveSnapshot,
 	);
@@ -1308,13 +1308,10 @@ export async function runDetailOf(
 	const freshness: Freshness | null =
 		view.kind === "ok"
 			? view.freshness
-			: record.status === "done"
+			: record.status === "done" && golden.bound
 				? {
 						state: "not_computed",
-						recompute: recomputeAvailability(
-							ctx,
-							probeOf(ctx, record.probeId)?.stability,
-						),
+						recompute: recomputeAvailability(ctx, liveProbe?.stability),
 					}
 				: null;
 

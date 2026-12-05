@@ -28,6 +28,7 @@ import {
 	markMatrixBatchRunning,
 	readStabilityReport,
 	readStoredReportRow,
+	recomputeRunEvaluation,
 	recomputeStabilityReport,
 	stabilityFingerprintBase,
 	unmarkMatrixBatchRunning,
@@ -1247,4 +1248,277 @@ test("RC5: runCompleted persists run_golden BEFORE matrix recompute and defers m
 	} finally {
 		client.close();
 	}
+});
+
+test("recomputeRunEvaluation refreshes checks and metrics from persisted result, clears stale rows, keeps status done, and hits embedding_cache at $0", async () => {
+	const client = await createPlatformDb(":memory:");
+	const embedCalls: string[][] = [];
+	const config: AqvenConfig = {
+		resources: { embedder: embedderWithModel("embed-eval-v1", embedCalls) },
+	};
+	try {
+		await client.execute(
+			"INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('h-eval-1', 'probe', 'probe.eval', '1', '{}')",
+		);
+		await client.execute(`
+			INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, resolved_policy_json)
+			VALUES ('eval-run-abc123', 'h-eval-1', 'probe.eval', 'full', 'done', 'missing-dataset.json', 'ih', '{}')
+		`);
+		await client.execute({
+			sql: "INSERT INTO run_inputs (run_id, input_json) VALUES ('eval-run-abc123', ?)",
+			args: [JSON.stringify({ expectedItems: ["alpha", "beta"] })],
+		});
+		await client.execute({
+			sql: "INSERT INTO artifacts (run_id, name, json) VALUES ('eval-run-abc123', 'result', ?)",
+			args: [JSON.stringify({ items: ["alpha", "beta", "gamma"] })],
+		});
+		// Old obsolete check & metric that should be removed on recompute
+		await client.execute(
+			"INSERT INTO checks (check_id, run_id, name, status, details_json) VALUES ('old-c', 'eval-run-abc123', 'obsolete-check', 'passed', NULL)",
+		);
+		await client.execute(
+			"INSERT INTO metrics (run_id, name, value_json) VALUES ('eval-run-abc123', 'obsoleteMetric', '1')",
+		);
+
+		let workflowInvoked = false;
+		const probe: ProbeDefinition = {
+			id: "probe.eval",
+			version: 2,
+			build: () => {
+				workflowInvoked = true;
+				throw new Error("workflow must never run during evaluate recompute");
+			},
+			evaluate: async ({ journal, runId, result, input, embedder }) => {
+				const out = (result as { items: string[] }).items;
+				const inp = (input as { expectedItems: string[] }).expectedItems;
+				assert.ok(embedder, "embedder must be passed to ProbeEvaluateContext");
+				const vectors = await embedder(["alpha", "beta"]);
+				assert.equal(vectors.length, 2);
+				// Intentionally record a failed check to verify historical done run status is NOT flipped to error
+				await journal.addCheck(runId, "strict-cap", "failed", {
+					count: out.length,
+				});
+				await journal.addCheck(runId, "covers-input", "passed", {
+					expected: inp.length,
+				});
+				await journal.setMetric(runId, "itemCount", out.length);
+				await journal.setMetric(runId, "inputRatio", out.length / inp.length);
+			},
+		};
+		const probes = new Map([["probe.eval", { definition: probe }]]);
+
+		// Prefix resolution works ("eval-run-abc")
+		const first = await recomputeRunEvaluation("eval-run-abc", {
+			client,
+			probes,
+			config,
+		});
+		assert.equal(workflowInvoked, false);
+		assert.equal(first.runId, "eval-run-abc123");
+		assert.equal(first.probeId, "probe.eval");
+		assert.equal(first.checksCount, 2);
+		assert.equal(first.metricsCount, 2);
+		assert.equal(embedCalls.length, 1, "first recompute embeds uncached texts");
+
+		// Second recompute hits SQLite embedding_cache at $0 (zero new embedder calls!)
+		const second = await recomputeRunEvaluation("eval-run-abc123", {
+			client,
+			probes,
+			config,
+		});
+		assert.equal(second.checksCount, 2);
+		assert.equal(second.metricsCount, 2);
+		assert.equal(
+			embedCalls.length,
+			1,
+			"warm recompute must hit embedding_cache with 0 new embedder calls",
+		);
+
+		const runRow = (
+			await client.execute(
+				"SELECT status FROM runs WHERE run_id = 'eval-run-abc123'",
+			)
+		).rows[0];
+		assert.equal(
+			runRow?.status,
+			"done",
+			"historical run status stays done after evaluate recompute",
+		);
+
+		const checksRows = (
+			await client.execute(
+				"SELECT name, status FROM checks WHERE run_id = 'eval-run-abc123' ORDER BY name",
+			)
+		).rows;
+		assert.deepEqual(
+			checksRows.map((r) => ({
+				name: String(r.name),
+				status: String(r.status),
+			})),
+			[
+				{ name: "covers-input", status: "passed" },
+				{ name: "strict-cap", status: "failed" },
+			],
+		);
+
+		const metricsRows = (
+			await client.execute(
+				"SELECT name, value_json FROM metrics WHERE run_id = 'eval-run-abc123' ORDER BY name",
+			)
+		).rows;
+		assert.deepEqual(
+			metricsRows.map((r) => ({
+				name: String(r.name),
+				value: JSON.parse(String(r.value_json)),
+			})),
+			[
+				{ name: "inputRatio", value: 1.5 },
+				{ name: "itemCount", value: 3 },
+			],
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("recomputeStabilityReport refreshes evaluate metrics/checks on done runs with result artifacts and skips synthetic result-less runs", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await seedMatrix(client, { result: { ids: ["alpha", "beta"] } });
+		// Add a third synthetic run in the same matrix without a result artifact
+		await client.execute(`
+			INSERT INTO runs (
+				run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash,
+				matrix_id, model_requested, resolved_policy_json
+			) VALUES ('run-no-artifact', 'probe-hash-v1', 'probe', 'full', 'done', 'dataset', 'input', 'matrix-1', 'model-v1', '{}')
+		`);
+
+		const probe = definition({
+			stability: {
+				items: (result) =>
+					((result as { ids?: string[] } | undefined)?.ids ?? []).map(
+						(name) => ({ name }),
+					),
+			},
+			evaluate: async ({ journal, runId, result }) => {
+				const ids = (result as { ids: string[] }).ids;
+				await journal.addCheck(runId, "non-empty", "passed");
+				await journal.setMetric(runId, "emittedCount", ids.length);
+			},
+		});
+
+		await recomputeStabilityReport("matrix-1", context(client, probe));
+
+		const metricRows = (
+			await client.execute(
+				"SELECT run_id, name, value_json FROM metrics ORDER BY run_id",
+			)
+		).rows;
+		assert.deepEqual(
+			metricRows.map((r) => ({
+				runId: String(r.run_id),
+				name: String(r.name),
+				value: JSON.parse(String(r.value_json)),
+			})),
+			[
+				{ runId: "run-1", name: "emittedCount", value: 2 },
+				{ runId: "run-2", name: "emittedCount", value: 2 },
+			],
+		);
+	} finally {
+		client.close();
+	}
+});
+
+test("CLI aqven evaluate recompute (<run-id>, --probe, --all) and aqven run <id> --recompute refresh checks and metrics at $0", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "eval-cli-"));
+	const dbUrl = `file:${path.join(dir, ".aqven", "platform.db")}`;
+	const client = await createPlatformDb(dbUrl);
+	try {
+		await client.execute(
+			"INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('h-cli', 'probe', 'probe.cli-eval', '1', '{}')",
+		);
+		await client.execute(`
+			INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, resolved_policy_json, started_at)
+			VALUES
+				('cli-eval-run-1', 'h-cli', 'probe.cli-eval', 'smoke', 'done', 'ds.json', 'ih', '{}', '2026-12-05T08:00:00.000Z'),
+				('cli-eval-run-2', 'h-cli', 'probe.cli-eval', 'smoke', 'done', 'ds.json', 'ih', '{}', '2026-12-05T08:01:00.000Z')
+		`);
+		// Only cli-eval-run-1 has a persisted result artifact; cli-eval-run-2 has none (skipped in batch mode)
+		await client.execute({
+			sql: "INSERT INTO artifacts (run_id, name, json) VALUES ('cli-eval-run-1', 'result', ?)",
+			args: [JSON.stringify({ values: [10, 20, 30] })],
+		});
+	} finally {
+		client.close();
+	}
+
+	const probesDir = path.join(dir, "probes");
+	const { mkdir, writeFile } = await import("node:fs/promises");
+	await mkdir(path.join(probesDir, "cli-eval"), { recursive: true });
+	await writeFile(
+		path.join(probesDir, "cli-eval", "probe.ts"),
+		`export const probe = {
+			id: "probe.cli-eval",
+			version: 1,
+			build: () => { throw new Error("not run"); },
+			evaluate: async ({ journal, runId, result }: { journal: { addCheck: (r: string, n: string, s: "passed") => Promise<void>; setMetric: (r: string, n: string, v: unknown) => Promise<void> }; runId: string; result: { values: number[] } }) => {
+				await journal.addCheck(runId, "has-values", "passed");
+				await journal.setMetric(runId, "totalSum", result.values.reduce((a, b) => a + b, 0));
+			},
+		};`,
+	);
+
+	const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
+	const cli = path.resolve("packages/runtime/src/cli.ts");
+	const env = {
+		...process.env,
+		PROBE_DIR: probesDir,
+		PLATFORM_DB_URL: dbUrl,
+	};
+
+	// 1. aqven evaluate recompute --probe probe.cli-eval
+	const batchOut = await execFileAsync(
+		process.execPath,
+		[
+			tsx,
+			"--conditions=@aqven/source",
+			cli,
+			"evaluate",
+			"recompute",
+			"--probe",
+			"probe.cli-eval",
+		],
+		{ cwd: dir, env },
+	);
+	assert.match(
+		batchOut.stdout,
+		/recomputed 1 runs \(1 skipped without result artifact\)/,
+	);
+
+	// 2. aqven run cli-eval-run-1 --recompute --json (WITHOUT --golden!)
+	const runRecomputeOut = await execFileAsync(
+		process.execPath,
+		[
+			tsx,
+			"--conditions=@aqven/source",
+			cli,
+			"run",
+			"cli-eval-run-1",
+			"--recompute",
+			"--json",
+		],
+		{ cwd: dir, env },
+	);
+	const parsedRun = JSON.parse(runRecomputeOut.stdout) as {
+		data: {
+			metrics?: { items: Array<{ name: string; value: unknown }> };
+			checks?: { items: Array<{ name: string; status: string }> };
+		};
+	};
+	assert.deepEqual(parsedRun.data.metrics?.items, [
+		{ name: "totalSum", value: 60 },
+	]);
+	assert.equal(parsedRun.data.checks?.items[0]?.name, "has-values");
+	assert.equal(parsedRun.data.checks?.items[0]?.status, "passed");
 });

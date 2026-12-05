@@ -13,6 +13,7 @@
 
 ## Probe experimentation rules
 
+- Start every new probe as a single Level-1 `andAgent` call, run a small `--smoke`, inspect the raw emitted items for repetition, child-array bloat, field echo, verbosity, and unstable boundaries, and attach targeted `metric.*` / `check.*` primitives (`aqven evaluate recompute`) before editing prompts, schemas, or workflows.
 - Never launch `aqven stabilize` (stability matrix) or a full dataset run without explicit review and acceptance of the latest `--smoke` run for that probe and dataset.
 - Never deterministically rewrite semantic strings or deduplicate LLM output by naive string equality in AI workflows. Deterministic code owns validation, coverage, ID conservation, counts, and math; semantic naming and merge decisions belong to prompts, matchers, and models.
 - Evaluate semantic coverage, absence of unsupported extra entities, and stable keep/drop/merge decisions across runs rather than overfitting prompts to match exact Golden wording verbatim.

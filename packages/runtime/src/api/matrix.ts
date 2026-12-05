@@ -508,31 +508,53 @@ export function buildMatrixProbeChecks(
 		for (const c of run.checks) addName(c.name);
 	}
 
-	return orderedNames.map((name): MatrixCheckSummary => {
-		const declared = contractByName.get(name);
-		const byRun: MatrixCheckSummary["byRun"] = [];
-		for (const { rep, run } of doneRuns) {
-			const found = run.checks.find((c) => c.name === name);
-			if (found) {
-				byRun.push({
-					rep,
-					runId: run.id,
-					status: found.status as CheckStatus,
-				});
+	return orderedNames
+		.map((name): MatrixCheckSummary => {
+			const declared = contractByName.get(name);
+			const byRun: MatrixCheckSummary["byRun"] = [];
+			for (const { rep, run } of doneRuns) {
+				const found = run.checks.find((c) => c.name === name);
+				if (found) {
+					byRun.push({
+						rep,
+						runId: run.id,
+						status: found.status as CheckStatus,
+					});
+				}
 			}
+			return {
+				name,
+				desc: declared?.desc ?? "",
+				rule: declared?.rule ?? "",
+				threshold: declared?.threshold ?? "",
+				evaluatedRuns: byRun.length,
+				passedRuns: byRun.filter((r) => r.status === "passed").length,
+				failedRuns: byRun.filter((r) => r.status === "failed").length,
+				skippedRuns: byRun.filter((r) => r.status === "skipped").length,
+				byRun,
+			};
+		})
+		.filter((summary) => summary.evaluatedRuns > 0);
+}
+
+function collectPersistedRunContracts(runs: readonly RunRecord[]): {
+	metrics: MetricContract[];
+	checks: PersistedCheckContract[];
+} {
+	const metricsByName = new Map<string, MetricContract>();
+	const checksByName = new Map<string, PersistedCheckContract>();
+	for (const run of runs) {
+		for (const m of run.contractMetrics ?? []) {
+			if (!metricsByName.has(m.name)) metricsByName.set(m.name, m);
 		}
-		return {
-			name,
-			desc: declared?.desc ?? "",
-			rule: declared?.rule ?? "",
-			threshold: declared?.threshold ?? "",
-			evaluatedRuns: byRun.length,
-			passedRuns: byRun.filter((r) => r.status === "passed").length,
-			failedRuns: byRun.filter((r) => r.status === "failed").length,
-			skippedRuns: byRun.filter((r) => r.status === "skipped").length,
-			byRun,
-		};
-	});
+		for (const c of run.contractChecks ?? []) {
+			if (!checksByName.has(c.name)) checksByName.set(c.name, c);
+		}
+	}
+	return {
+		metrics: [...metricsByName.values()],
+		checks: [...checksByName.values()],
+	};
 }
 
 /** Supersession map of a matrix (owner @245): the SAME rule as the derive
@@ -1130,19 +1152,14 @@ export async function stabilityReportOf(
 	const liveSnapshot = definition
 		? probeContractSnapshot(definition)
 		: undefined;
-	const persistedContractMetrics = activeMatrixRuns.find(
-		(r) => r.contractMetrics && r.contractMetrics.length > 0,
-	)?.contractMetrics;
-	const persistedContractChecks = activeMatrixRuns.find(
-		(r) => r.contractChecks && r.contractChecks.length > 0,
-	)?.contractChecks;
+	const persistedContracts = collectPersistedRunContracts(activeMatrixRuns);
 	const mergedContractMetrics = mergeContractMetrics(
-		persistedContractMetrics,
+		persistedContracts.metrics,
 		definition,
 		liveSnapshot,
 	);
 	const mergedContractChecks = mergeContractChecks(
-		persistedContractChecks,
+		persistedContracts.checks,
 		definition,
 		liveSnapshot,
 	);
@@ -1494,17 +1511,14 @@ async function notComputedReport(
 		: undefined;
 	const superseded = await supersessionOf(ctx.client, matrixId, matrixRuns);
 	const activeMatrixRuns = matrixRuns.filter((run) => !superseded.has(run.id));
+	const persistedContracts = collectPersistedRunContracts(activeMatrixRuns);
 	const mergedContractMetrics = mergeContractMetrics(
-		activeMatrixRuns.find(
-			(r) => r.contractMetrics && r.contractMetrics.length > 0,
-		)?.contractMetrics,
+		persistedContracts.metrics,
 		definition,
 		liveSnapshot,
 	);
 	const mergedContractChecks = mergeContractChecks(
-		activeMatrixRuns.find(
-			(r) => r.contractChecks && r.contractChecks.length > 0,
-		)?.contractChecks,
+		persistedContracts.checks,
 		definition,
 		liveSnapshot,
 	);

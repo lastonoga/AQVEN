@@ -470,15 +470,29 @@ plain `{ checks, metrics, artifacts? }` object to `defineProbe`. Optional
   - `check.uniqueBy({ name, items, key? | keys?, itemId?, nullish? })` (scalar/composite `UNIQUE` or fan-out `keys` disjointness).
   - `check.foreignKey({ name, from, fromId?, ref? | refs?, to, toKey, consistent?, nullish? })` (referential integrity + optional equi-join predicate).
   - `check.functionalDependency({ name, items, determinant, dependent, itemId?, nullish? })` (Codd `X -> Y` consistency).
+  - `check.implication({ name, items, key?, when, then, onEmpty? })` (`when(x) => then(x)` conditional field coupling / co-nullability).
+  - `check.groundedQuote({ name, items, key?, quote, sourceText, minContainment?, onEmpty? })` (Unicode-normalized verbatim quote grounding against source text; shared `computeQuoteGrounding`).
   - `check.attempts({ name?, maxFailed?, maxRunaway?, maxRetries? })` (also `attemptInvariant` and `noFailedAttempts()`).
   - Custom check escape hatch: `{ name, run: (ctx) => pass(...) | fail(msgOrDetails?, details?) | skip(reason?, details?) }` (plus `resultsCarryInputId`).
-- Built-in `metric.*` factories (accept `{ name, primary?, headlineKey?, polarity?: "higher" | "lower" | "neutral", unit?: "count" | "ratio" | "ms" | "s" | "usd" | "tokens" | "bytes" | string, target?: number | { min?, max? } }`):
-  - `metric.errorRate()` — `{ value, total, failed }` (`kind: "ratio"`, `polarity: "lower"`, `target: { max: 0 }`).
-  - `metric.scalar({ name, value } | { name, items, of?, reduce: "count" | "sum" | "mean" | "min" | "max" })`.
-  - `metric.ratio({ name, numerator, denominator } | { name, over, where })` — `{ value, numerator, denominator }`.
-  - `metric.distribution({ name, items, by, domain? })` — `{ total, counts }` (`domain: myEnum.values` preserves `0`-count categories).
-  - `metric.funnel({ name, stages: [{ stage, value }] })` — `{ stages }`.
-  - `metric.stats({ name, values, bins? })` (`summaryStats`) — `{ count, sum, mean, min, p50, p95, max, bins? }`.
+- Built-in `metric.*` factories (accept `{ name, desc?, formula?, primary?, headlineKey?, polarity?: "higher" | "lower" | "neutral", unit?: "count" | "ratio" | "ms" | "s" | "usd" | "tokens" | "bytes" | string, target?: number | { min?, max? } }`):
+  - Core shapes:
+    - `metric.errorRate()` — `{ value, total, failed }` (`kind: "ratio"`, `polarity: "lower"`, `target: { max: 0 }`).
+    - `metric.scalar({ name, value } | { name, items, of?, reduce: "count" | "sum" | "mean" | "min" | "max" })`.
+    - `metric.ratio({ name, numerator, denominator } | { name, over, where })` — `{ value, numerator, denominator }`.
+    - `metric.distribution({ name, items, by, domain? })` — `{ total, counts }` (`domain: myEnum.values` preserves `0`-count categories).
+    - `metric.funnel({ name, stages: [{ stage, value }] })` — `{ stages }`.
+    - `metric.stats({ name, values | items, of?, bins? })` (`summaryStats`) — `{ count, sum, mean, min, p50, p95, max, bins? }`.
+  - Reference-free `$0` LLM generation noise & quality metrics:
+    - `metric.violationRate(check | { name?, check, ...meta })` — wraps any `check.*` into a soft `failed / applicable` `ratio` (`polarity: "lower"`, `target: { max: 0 }`).
+    - `metric.redundancy({ name, items, groupBy?, key?, matcher?, nullSubsumes?, ...meta })` — intra-run / per-parent duplicate, `@aqven/matching` near-duplicate, or `nullSubsumes` partial-record redundancy rate.
+    - `metric.fieldEcho({ name, items, target, sources, minOverlap?, includeNumbers?, metricTarget?, ...meta })` — share of non-empty `target` strings echoing numbers or morphological stems from sibling `sources`.
+    - `metric.fillRate({ name, items, of, ...meta })` — non-empty fill rate on optional/nullable fields.
+    - `metric.verbosity({ name, items, text, measure?: "words" | "chars" | "bytes", bins?, ...meta })` — text length `stats` quantiles.
+    - `metric.degeneration({ name, items, text, n?, maxRepN?, maxCompressionRatio?, minCompressionBytes?, ...meta })` — repetition loop (`rep-n`) & `node:zlib` compressibility detector.
+    - `metric.categoryEntropy({ name, items, by, domain?, ...meta })` — normalized Shannon entropy `H / ln(K)` in `[0, 1]` (`0` = mode collapse, `1` = uniform).
+    - `metric.quoteGrounding({ name, items, quote, sourceText, minContainment?, ...meta })` — share of quotes verified against `sourceText`.
+    - `metric.retryRate(options?)` — `retriedAttempts / totalAttempts` from the run journal.
+- `$0` evaluation recompute on settled runs: `aqven run <id> --recompute`, `aqven evaluate recompute [--probe <id> | --all]`, `aqven stability recompute <matrix-id>`, or Studio's **Recompute** button.
 
 4.8 Step I/O > 256KB & Error Registry
 
@@ -572,7 +586,7 @@ aqven list …                        # alias of runs
 aqven run <run-id> [--trace] [--steps] [--attempts] [--checks] [--metrics]
               [--notes] [--artifacts] [--result] [--input] [--events]
               [--event-type a,b] [--attempt-status a,b] [--item <key>]
-              [--stage <id>] [--limit N] [--golden [--recompute]] [--json]
+              [--stage <id>] [--limit N] [--recompute] [--golden [--recompute]] [--json]
 aqven step <step-row-id|run-id:step-id[#N]> [--input] [--output] [--attempts]
               [--out <path>] [--json]
 aqven attempt <id> [--input] [--prompt] [--messages] [--raw] [--parsed]
@@ -593,6 +607,7 @@ aqven conclude <run-id>
 aqven note --run <id> "<learning + hypothesis + ONE next variable>"
 aqven golden list|show|verdicts|queue|ingest|build|approve|fork
 aqven compare --run <run-id> --golden <name> [--version N]
+aqven evaluate recompute [<run-id>] [--probe <id>] [--all] [--json]
 aqven stability recompute <matrix-id>
 aqven studio [--port 4174]
 aqven ui [--port 4173]
@@ -632,8 +647,8 @@ Debugging trace flags:
 
 Read & analytics tools (all return `{ schemaVersion: 1, data, page }`; summary cap 128KiB; ranged reads max 32KiB/chunk; content tools accept `encoding?: "base64" | "utf8"` and optional `jsonPath`):
 - `aqven_runs_list`: filter/paginate runs by probe/matrix/matrixOnly/statuses/kind/dataset/hash/since/limit/offset.
-- `aqven_run_conclude`: `{ runId, failedLimit?, goldenLimit? }` — 1-call diagnosis kit: run metadata, checks (failed-first), metrics, delta vs previous run, persisted Golden summary + bounded `missing`/`runOnly`/`partitionMoved`, attempt/runaway stats, per-step rollup, and notes.
-- `aqven_run_compare`: `{ runA, runB, limit?, offset? }` — side-by-side comparison with comparability guards, `metricsAB`, `checkFlips`, `stepDiffs`, and `goldenDiff` (`newlyMatched`, `newlyMissing`, `partitionDelta`).
+- `aqven_run_conclude`: `{ runId, failedLimit?, goldenLimit? }` — 1-call diagnosis kit: run metadata, checks (failed-first), metrics (with `polarity`, `target`, `unit`, `desc`, `targetMet`), polarity-aware `deltaVsPrevious` (`improved`), persisted Golden summary + bounded `missing`/`runOnly`/`partitionMoved`, attempt/runaway stats, per-step rollup, and notes.
+- `aqven_run_compare`: `{ runA, runB, limit?, offset? }` — side-by-side comparison with comparability guards, polarity-aware `metricsAB` (`improved` across all 5 metric shapes), `checkFlips`, `stepDiffs`, and `goldenDiff` (`newlyMatched`, `newlyMissing`, `partitionDelta`).
 - `aqven_run_get`: run summary + selectors (`steps`, `attempts`, `checks`, `metrics`, `notes`, `artifacts`, `events`, `golden`) + `goldenSlice?: "summary" | "missing" | "runOnly" | "matched" | "fields" | "partition" | "confusion"` + `limit`/`offset`.
 - `aqven_run_trace`: `{ runId, includeAttempts?, limit?, offset? }` — hierarchical execution trace (step tree, `providerObserved`, `error.code`, `retryTrace`, `llm_fallback`).
 - `aqven_step_get`: `{ step, runId?, includeAttempts?, previewBytes? }` — inspect step by `stepRowId` or `<runId>:<stepId>[#<N>]` with hierarchy, attempts, and previews.
@@ -641,7 +656,8 @@ Read & analytics tools (all return `{ schemaVersion: 1, data, page }`; summary c
 - `aqven_step_content`: `{ step, runId?, part: "input" | "output" | "attempts", encoding?, jsonPath?, offset?, limit? }` — bounded byte range of full step I/O or linked attempt payloads.
 - `aqven_attempt_get` / `aqven_attempt_content`: attempt metadata & bounded byte ranges (`input|prompt|messages|raw|parsed|errorDetails|usage`, with optional `encoding` and `jsonPath`).
 - `aqven_artifact_get`: artifact descriptor or bounded byte range (`encoding?`, `jsonPath?`, `offset`, `limit`).
-- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & multi-dimensional stability slices (`selectors`: `runs`, `infra`, `report`, `items`, `summary`, `metrics`, `flaky`, `intraRunSplits`; filter `flaky` by `match`/`minPresent`/`maxPresent`; `limit`, `offset`).
+- `aqven_matrices_list` / `aqven_matrix_get`: matrix summaries & multi-dimensional stability slices (`selectors`: `runs`, `infra`, `report`, `items`, `summary`, `metrics`, `flaky`, `intraRunSplits`; `probeMetrics` includes `pooledValue`, `targetMetRuns`, `polarity`, `stats`, and `byRun`; filter `flaky` by `match`/`minPresent`/`maxPresent`; `limit`, `offset`).
+- `aqven_matrix_compare`: `{ matrixA, matrixB }` — side-by-side comparison of two stability/variant matrices across `repeatabilityAB`, `goldenAB`, `partitionAB`, `infraAB`, `checksAB`, and `probeMetricsAB` (pooled ratios & cross-rep means with polarity-aware `improved` flags).
 - `aqven_matrix_content`: `{ matrixId, part?: "full" | "report" | "goldenReport" | "items" | "betweenValues", encoding?, jsonPath?, byteOffset?, maxBytes? }` — bounded byte-range reads of stored matrix stability reports.
 - `aqven_history`: `{ probeId, limit?, offset? }` — probe iteration chain with metrics, check pass/fail counts, Golden totals, and notes.
 - `aqven_probe_validate`: `{ probeId, checkGoldenSet? }` — runs `validateProbeDefinition` with loaded `AqvenConfig`.
@@ -657,11 +673,18 @@ Golden flow:
 run → golden queue (JSONL) → verdict (keep|drop|fix) + correction + rationale
     → golden ingest → golden build → golden approve → compare --run <id> --golden <name>
 
-Iteration loop (see `aqven-loop` skill):
-1. `aqven conclude <run-id>` (plus `aqven run <id> --trace` / `aqven step <id>:<step>`).
-2. Classify failures by evidence (schema/prompt/wiring/coverage/routing/flake).
-3. Decide ONE variable; record `aqven note --run <id> "<learning + hypothesis + one variable>"`.
-4. Edit → `aqven probe validate <id>` → `aqven probe test <id> --dataset <p>` → smoke → compare/delta.
+Iteration loop (see `aqven-loop` skill — Observe → Instrument → Improve):
+1. Start with ONE minimal Level-1 `andAgent` call and run `--smoke`.
+2. Inspect raw emitted items (`aqven conclude <run-id>`, `aqven step <id>:<step>`,
+   `aqven_step_query`) for duplicates, child-array repetition, field echo,
+   optional-field bloat, verbosity/loops, ungrounded quotes, and boundary churn.
+3. Attach targeted `metric.*` / `check.*` detectors in `probe.ts` (`polarity`,
+   `target`, `desc`) and run `$0` `aqven evaluate recompute <run-id>` BEFORE
+   editing prompts/schemas/workflows so the baseline defect rate is quantified.
+4. Classify failures by evidence, decide ONE variable, and record
+   `aqven note --run <id> "<learning + hypothesis + one variable>"`.
+5. Edit → `aqven probe validate <id>` → `aqven probe test <id> --dataset <p>` →
+   `--smoke` → `aqven_run_compare` / `--full` → `stabilize` (`aqven_matrix_compare`).
 
 Selftest (`aqven probe test <id> --dataset <p> [--chaos 1] [--keep-db]`):
 Runs on a deterministic mock model in a temp DB and verifies:

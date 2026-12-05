@@ -6,7 +6,13 @@ import { test } from "node:test";
 import { resolvePolicy } from "@aqven/core";
 import { createPlatformDb } from "@aqven/db";
 import { Journal } from "@aqven/journal";
-import { type CheckContext, type CheckOutcome, check } from "./components";
+import {
+	type CheckContext,
+	type CheckOutcome,
+	check,
+	computeQuoteGrounding,
+	createBoundCheck,
+} from "./components";
 
 function makeCtx<TResult = unknown, TInput = unknown>(
 	result: TResult,
@@ -597,4 +603,269 @@ test("check.* auto-derives readable field expressions in rule and desc across al
 	});
 	assert.equal(multiBranch.rule?.includes("…"), false);
 	assert.ok(multiBranch.rule?.endsWith("decision.groupId === null }"));
+});
+
+test("check.implication evaluates when(x) => then(x), tracks applicable count, and honors onEmpty", async () => {
+	type EventRow = {
+		id: string;
+		kind: "paid" | "free";
+		price: number | null;
+		currency: string | null;
+	};
+
+	const boundCheck = createBoundCheck<EventRow[]>();
+	const paidHasPrice = boundCheck.implication({
+		name: "paid-requires-price",
+		items: ({ result }) => result,
+		key: (row) => row.id,
+		when: (row) => row.kind === "paid",
+		// biome-ignore lint/suspicious/noThenProperty: implication consequent predicate
+		then: (row) =>
+			row.price !== null && row.price > 0 && row.currency !== null
+				? true
+				: { ok: false, reason: "missing_price_or_currency" },
+	});
+
+	assert.equal(
+		paidHasPrice.desc,
+		"Conditional field/tuple implication holds whenever antecedent is true",
+	);
+	assert.ok(
+		paidHasPrice.rule?.startsWith('for all in result: row.kind === "paid" =>'),
+	);
+	assert.equal(paidHasPrice.threshold, "0 violations");
+
+	const validRows: EventRow[] = [
+		{ id: "e1", kind: "free", price: null, currency: null },
+		{ id: "e2", kind: "paid", price: 25, currency: "EUR" },
+		{ id: "e3", kind: "free", price: null, currency: null },
+	];
+	const passOut = (await paidHasPrice(makeCtx(validRows))) as CheckOutcome;
+	assert.equal(passOut.status, "passed");
+	assert.deepEqual(passOut.details, {
+		total: 3,
+		applicable: 1,
+		passed: 1,
+		failed: 0,
+		violations: [],
+	});
+
+	const brokenRows: EventRow[] = [
+		...validRows,
+		{ id: "e4", kind: "paid", price: null, currency: "EUR" },
+		{ id: "e5", kind: "paid", price: 0, currency: null },
+	];
+	const failOut = (await paidHasPrice.run(makeCtx(brokenRows))) as CheckOutcome;
+	assert.equal(failOut.status, "failed");
+	assert.deepEqual(failOut.details, {
+		total: 5,
+		applicable: 3,
+		passed: 1,
+		failed: 2,
+		violations: [
+			{ key: "e4", reason: "missing_price_or_currency" },
+			{ key: "e5", reason: "missing_price_or_currency" },
+		],
+	});
+
+	// Vacuous pass when no items match antecedent
+	const vacuousOut = (await paidHasPrice.run(
+		makeCtx([{ id: "e1", kind: "free", price: null, currency: null }]),
+	)) as CheckOutcome;
+	assert.equal(vacuousOut.status, "passed");
+	assert.deepEqual(vacuousOut.details, {
+		total: 1,
+		applicable: 0,
+		passed: 0,
+		failed: 0,
+		violations: [],
+	});
+
+	// Empty collection policies
+	assert.equal(
+		((await paidHasPrice.run(makeCtx([]))) as CheckOutcome).status,
+		"passed",
+	);
+	const failEmpty = check.implication({
+		name: "imp-fail-empty",
+		items: () => [] as EventRow[],
+		when: () => true,
+		// biome-ignore lint/suspicious/noThenProperty: implication consequent predicate
+		then: () => true,
+		onEmpty: "fail",
+	});
+	assert.equal(
+		((await failEmpty.run(makeCtx(null))) as CheckOutcome).status,
+		"failed",
+	);
+	const skipEmpty = check.implication({
+		name: "imp-skip-empty",
+		items: () => [] as EventRow[],
+		when: () => true,
+		// biome-ignore lint/suspicious/noThenProperty: implication consequent predicate
+		then: () => true,
+		onEmpty: "skip",
+	});
+	assert.equal(
+		((await skipEmpty.run(makeCtx(null))) as CheckOutcome).status,
+		"skipped",
+	);
+});
+
+test("computeQuoteGrounding and check.groundedQuote handle multilingual normalization, punctuation folding, and partial containment", async () => {
+	// Cyrillic guillemets + em-dash + case/newline folding
+	const cyr = computeQuoteGrounding(
+		"«Бассейн с тёплой водой — просто супер!»",
+		"Отзыв гостя:\nБассейн с тёплой водой – просто супер, вернёмся снова.",
+	);
+	assert.deepEqual(cyr, {
+		exactSubstring: true,
+		tokenContainment: 1,
+		score: 1,
+	});
+
+	// CJK corner brackets + fullwidth NFKC normalization
+	const cjk = computeQuoteGrounding(
+		"「露天風呂が２４時間利用可能」",
+		"館内の案内：露天風呂が24時間利用可能でとても快適でした。",
+	);
+	assert.deepEqual(cjk, {
+		exactSubstring: true,
+		tokenContainment: 1,
+		score: 1,
+	});
+
+	// Arabic + Latin diacritics
+	const arabic = computeQuoteGrounding(
+		"“خدمة الاستقبال سريعة وممتازة”",
+		"كانت خدمة الاستقبال سريعة وممتازة طوال الإقامة.",
+	);
+	assert.equal(arabic.exactSubstring, true);
+	assert.equal(arabic.score, 1);
+
+	const accented = computeQuoteGrounding(
+		"‘café crème très agréable’",
+		"Un petit café crème — très agréable le matin!",
+	);
+	assert.equal(accented.exactSubstring, true);
+	assert.equal(accented.score, 1);
+
+	// Ellipsis / partial containment: < 1 score, fails strict 1.0, passes 0.85
+	const ellipsis = computeQuoteGrounding(
+		"The thermal pool water ... was clean and warm",
+		"The thermal pool water in wing B was clean and warm all winter.",
+	);
+	assert.equal(ellipsis.exactSubstring, false);
+	assert.equal(ellipsis.tokenContainment, 1);
+	assert.ok(ellipsis.score >= 0.85 && ellipsis.score < 1);
+
+	// Reversed word order must NOT pass as contiguous quote
+	const reversed = computeQuoteGrounding("world hello", "hello world");
+	assert.equal(reversed.exactSubstring, false);
+	assert.equal(reversed.score, 0.5);
+
+	// Empty / nullish inputs
+	assert.deepEqual(computeQuoteGrounding("   ", "some text"), {
+		exactSubstring: false,
+		tokenContainment: 0,
+		score: 0,
+	});
+	assert.deepEqual(computeQuoteGrounding('""', "some text"), {
+		exactSubstring: false,
+		tokenContainment: 0,
+		score: 0,
+	});
+	assert.deepEqual(computeQuoteGrounding("quote", null), {
+		exactSubstring: false,
+		tokenContainment: 0,
+		score: 0,
+	});
+
+	type Claim = { id: string; docId: string; quote: string | null };
+	type DocsInput = Record<string, string>;
+
+	const strictQuotes = check.groundedQuote<Claim[], Claim, DocsInput>({
+		name: "strict-quotes",
+		items: ({ result }) => result,
+		key: (c) => c.id,
+		quote: (c) => c.quote,
+		sourceText: (c, { input }) => input[c.docId],
+	});
+	assert.equal(
+		strictQuotes.desc,
+		"Extracted quotes are grounded in their referenced source text",
+	);
+
+	const docs: DocsInput = {
+		d1: "Le petit-déjeuner était délicieux, varié et servi dès 7h00.",
+		d2: "The rooftop terrace offers panoramic mountain views at sunset.",
+	};
+	const claims: Claim[] = [
+		{ id: "c1", docId: "d1", quote: "«petit–déjeuner était délicieux, varié»" },
+		{ id: "c2", docId: "d1", quote: null }, // skipped
+		{ id: "c3", docId: "d2", quote: "   " }, // empty_quote
+		{ id: "c4", docId: "d999", quote: "missing doc" }, // missing_source
+		{
+			id: "c5",
+			docId: "d2",
+			quote: "The rooftop terrace offers ... mountain views at sunset",
+		}, // non-contiguous fails minContainment=1
+		{ id: "c6", docId: "d2", quote: "free helicopter transfer included" }, // hallucinated
+	];
+
+	const strictRes = (await strictQuotes.run(
+		makeCtx(claims, docs),
+	)) as CheckOutcome;
+	assert.equal(strictRes.status, "failed");
+	const details = strictRes.details as {
+		total: number;
+		checked: number;
+		passed: number;
+		failed: number;
+		violations: Array<{ key: string; score: number; reason: string }>;
+	};
+	assert.equal(details.total, 6);
+	assert.equal(details.checked, 5);
+	assert.equal(details.passed, 1);
+	assert.equal(details.failed, 4);
+	assert.deepEqual(
+		details.violations.map((v) => [v.key, v.reason]),
+		[
+			["c3", "empty_quote"],
+			["c4", "missing_source"],
+			["c5", "ungrounded_quote"],
+			["c6", "ungrounded_quote"],
+		],
+	);
+
+	// Relaxed minContainment = 0.85 accepts c5 (ellipsis quote) while still rejecting c6
+	const relaxedQuotes = check.groundedQuote<Claim[], Claim, DocsInput>({
+		name: "relaxed-quotes",
+		items: ({ result }) => result,
+		key: (c) => c.id,
+		quote: (c) => c.quote,
+		sourceText: (c, { input }) => input[c.docId],
+		minContainment: 0.85,
+	});
+	const relaxedRes = (await relaxedQuotes(
+		makeCtx([claims[0] as Claim, claims[1] as Claim, claims[4] as Claim], docs),
+	)) as CheckOutcome;
+	assert.equal(relaxedRes.status, "passed");
+	assert.deepEqual(relaxedRes.details, {
+		total: 3,
+		checked: 2,
+		passed: 2,
+		failed: 0,
+		violations: [],
+	});
+
+	assert.throws(() =>
+		check.groundedQuote({
+			name: "bad-threshold",
+			items: () => [],
+			quote: () => "",
+			sourceText: () => "",
+			minContainment: 1.5,
+		}),
+	);
 });

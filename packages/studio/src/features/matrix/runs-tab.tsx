@@ -50,7 +50,86 @@ import type {
  * Rep 1…repeatsPlanned (fallback runs.length for old reports); repeats with
  * no run yet render grey disabled «queued» squares, never hidden.
  */
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+
+function MatrixMetricByRunRow({
+	m,
+	byRun,
+	formatValue,
+}: {
+	m: MatrixMetricSummary;
+	byRun: { rep: number; runId: string; value: number | null }[];
+	formatValue: (v: number) => string;
+}) {
+	if (byRun.length <= 1) return null;
+	const ordered = [...byRun].sort((a, b) => a.rep - b.rep);
+	const finite = ordered.filter(
+		(r): r is { rep: number; runId: string; value: number } =>
+			typeof r.value === "number" && Number.isFinite(r.value),
+	);
+	let minEntry: { rep: number; runId: string; value: number } | null = null;
+	let maxEntry: { rep: number; runId: string; value: number } | null = null;
+	for (const r of finite) {
+		if (!minEntry || r.value < minEntry.value) minEntry = r;
+		if (!maxEntry || r.value > maxEntry.value) maxEntry = r;
+	}
+	const canCompareExtremes =
+		minEntry !== null &&
+		maxEntry !== null &&
+		minEntry.runId !== maxEntry.runId &&
+		minEntry.value !== maxEntry.value;
+
+	return (
+		<div className="pt-0.5 text-[11px]">
+			<details className="group">
+				<summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 text-muted-foreground select-none hover:text-foreground">
+					<span className="inline-flex items-center gap-1 font-mono text-[10px]">
+						<span className="transition-transform group-open:rotate-90">▸</span>
+						<span>By repeat ({ordered.length})</span>
+					</span>
+					{canCompareExtremes && minEntry && maxEntry && (
+						<Link
+							to={`/compare?a=${encodeURIComponent(minEntry.runId)}&b=${encodeURIComponent(maxEntry.runId)}`}
+							onClick={(e) => e.stopPropagation()}
+							className="font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+							title={`Compare min (Rep ${minEntry.rep}) vs max (Rep ${maxEntry.rep})`}
+						>
+							Compare R{minEntry.rep} vs R{maxEntry.rep} →
+						</Link>
+					)}
+				</summary>
+				<div className="mt-1.5 flex flex-wrap gap-1.5">
+					{ordered.map((entry) => {
+						const tone =
+							entry.value != null
+								? evaluateTargetTone(entry.value, m.target, m.polarity)
+								: "neutral";
+						return (
+							<Link
+								key={`${entry.rep}-${entry.runId}`}
+								to={`/runs/${encodeURIComponent(entry.runId)}`}
+								title={`Open Rep ${entry.rep} (${entry.runId})`}
+								className={cn(
+									"inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums transition-colors hover:border-foreground/40",
+									tone === "error"
+										? TONE_BADGE_SOFT.error
+										: tone === "success" && m.target !== undefined
+											? TONE_BADGE_SOFT.success
+											: "border-border/60 bg-background/60 text-secondary-foreground",
+								)}
+							>
+								<span className="text-muted-foreground">R{entry.rep}</span>
+								<span className="font-semibold">
+									{entry.value == null ? "—" : formatValue(entry.value)}
+								</span>
+							</Link>
+						);
+					})}
+				</div>
+			</details>
+		</div>
+	);
+}
 
 function renderMatrixMetricBody(m: MatrixMetricSummary, label: string) {
 	if (m.scalar) {
@@ -61,29 +140,36 @@ function renderMatrixMetricBody(m: MatrixMetricSummary, label: string) {
 		}
 		const tone = evaluateTargetTone(s.mean, m.target, m.polarity);
 		return (
-			<div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
-				<span className="inline-flex items-baseline gap-1.5">
-					<span className="font-mono text-[10px] text-muted-foreground">
-						mean
+			<div className="space-y-1">
+				<div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
+					<span className="inline-flex items-baseline gap-1.5">
+						<span className="font-mono text-[10px] text-muted-foreground">
+							mean
+						</span>
+						<span
+							className={cn(
+								"text-base font-semibold tabular-nums",
+								tone === "error" && "text-error",
+								tone === "success" && m.target !== undefined && "text-success",
+							)}
+						>
+							{formatMetricScalar(s.mean, m.unit)}
+						</span>
 					</span>
-					<span
-						className={cn(
-							"text-base font-semibold tabular-nums",
-							tone === "error" && "text-error",
-							tone === "success" && m.target !== undefined && "text-success",
-						)}
-					>
-						{formatMetricScalar(s.mean, m.unit)}
+					<span className="font-mono text-[11px] text-secondary-foreground tabular-nums">
+						min {formatMetricScalar(s.min, m.unit)} · p50{" "}
+						{formatMetricScalar(s.p50, m.unit)} · max{" "}
+						{formatMetricScalar(s.max, m.unit)}
 					</span>
-				</span>
-				<span className="font-mono text-[11px] text-secondary-foreground tabular-nums">
-					min {formatMetricScalar(s.min, m.unit)} · p50{" "}
-					{formatMetricScalar(s.p50, m.unit)} · max{" "}
-					{formatMetricScalar(s.max, m.unit)}
-				</span>
-				<span className="text-[11px] text-muted-foreground tabular-nums">
-					({evalRuns} {evalRuns === 1 ? "run" : "runs"})
-				</span>
+					<span className="text-[11px] text-muted-foreground tabular-nums">
+						({evalRuns} {evalRuns === 1 ? "run" : "runs"})
+					</span>
+				</div>
+				<MatrixMetricByRunRow
+					m={m}
+					byRun={s.byRun}
+					formatValue={(v) => formatMetricScalar(v, m.unit)}
+				/>
 			</div>
 		);
 	}
@@ -126,6 +212,11 @@ function renderMatrixMetricBody(m: MatrixMetricSummary, label: string) {
 					threshold={thresholdOfTarget(m.target)}
 					tone={tone}
 					label={`${label} pooled: ${fmtPct(rt.pooledValue, 1)}`}
+				/>
+				<MatrixMetricByRunRow
+					m={m}
+					byRun={rt.byRun}
+					formatValue={(v) => fmtPct(v, 1)}
 				/>
 			</div>
 		);

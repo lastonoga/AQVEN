@@ -14,6 +14,7 @@ import type { JournalCommand, JournalCommandArgs } from "../journal-read";
 import type { FinalizeDto, JsonEnvelope } from "../journal-read/dto";
 import { JournalCliError } from "../journal-read/errors";
 import {
+	readMatrixCompare,
 	readMatrixSlices,
 	readProbeHistory,
 	readRunCompare,
@@ -215,6 +216,13 @@ const runCompareSchema = z
 	})
 	.strict();
 
+const matrixCompareSchema = z
+	.object({
+		matrixA: boundedText,
+		matrixB: boundedText,
+	})
+	.strict();
+
 const stepQuerySchema = z
 	.object({
 		runId: boundedText.optional(),
@@ -409,6 +417,7 @@ export function createPlatformMcpServer(
 			handleEnvelope(() =>
 				readRunConclude({
 					dbUrl: options.dbUrl,
+					probesDir: options.probesDir,
 					runId,
 					failedLimit,
 					goldenLimit,
@@ -428,6 +437,7 @@ export function createPlatformMcpServer(
 			handleEnvelope(() =>
 				readRunCompare({
 					dbUrl: options.dbUrl,
+					probesDir: options.probesDir,
 					runA,
 					runB,
 					limit,
@@ -566,6 +576,7 @@ export function createPlatformMcpServer(
 				if (analyticsSelectors.length > 0) {
 					const extra = await readMatrixSlices({
 						dbUrl: options.dbUrl,
+						probesDir: options.probesDir,
 						matrixId,
 						selectors: analyticsSelectors,
 						limit,
@@ -578,6 +589,25 @@ export function createPlatformMcpServer(
 				}
 				return base;
 			}),
+	);
+
+	server.registerTool(
+		"aqven_matrix_compare",
+		{
+			description:
+				"Side-by-side comparison of two stability/variant matrices across repeatability (pass@1, pass^m, gap, intraRunSplits), Golden coverage, partition ARI/F1, infra cost/latency/retries, check pass rates, and all probe metrics (pooled ratios & cross-rep means with polarity and improved indicators).",
+			inputSchema: matrixCompareSchema,
+			annotations: READ_ONLY,
+		},
+		async ({ matrixA, matrixB }) =>
+			handleEnvelope(() =>
+				readMatrixCompare({
+					dbUrl: options.dbUrl,
+					probesDir: options.probesDir,
+					matrixA,
+					matrixB,
+				}),
+			),
 	);
 
 	server.registerTool(
@@ -695,6 +725,7 @@ export function createPlatformMcpServer(
 			handleEnvelope(() =>
 				readProbeHistory({
 					dbUrl: options.dbUrl,
+					probesDir: options.probesDir,
 					probeId,
 					limit,
 					offset,

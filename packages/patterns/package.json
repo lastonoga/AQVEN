@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/patterns",
-	"version": "0.1.4",
+	"version": "0.1.5",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Typed AI workflow combinators, schema-first contracts (promptedEnum, allowedField, withCompleteness), and VoltAgent builders for AQVEN.",
@@ -26,8 +26,8 @@
 		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},
 	"dependencies": {
-		"@aqven/core": "^0.1.4",
-		"@aqven/matching": "^0.1.4",
+		"@aqven/core": "^0.1.5",
+		"@aqven/matching": "^0.1.5",
 		"@voltagent/core": "^2.11.1",
 		"ai": "^6.0.0",
 		"zod": "^4.6.7"

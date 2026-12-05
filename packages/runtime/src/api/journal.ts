@@ -200,9 +200,22 @@ export function enforceSinglePrimaryMetric<
 	});
 }
 
+function pickNonEmptyString(
+	...candidates: Array<string | undefined>
+): string | undefined {
+	for (const c of candidates) {
+		if (typeof c === "string" && c.length > 0) return c;
+	}
+	for (const c of candidates) {
+		if (c !== undefined) return c;
+	}
+	return undefined;
+}
+
 /** Merge persisted snapshot metrics with live probe contract + hash-safe
- *  `checks.json` (`contractMeta`), so sidecar edits and auto-derived `desc` /
- *  `formula` apply immediately on existing historical runs without re-running. */
+ *  `checks.json` (`contractMeta`), so sidecar edits, newly added evaluate
+ *  metrics, and auto-derived `desc` / `formula` / `polarity` / `target` / `unit`
+ *  apply on historical runs without losing legacy snapshot declarations. */
 export function mergeContractMetrics(
 	persisted: readonly MetricContract[] | undefined,
 	liveProbe?: RuntimeProbeDefinition,
@@ -229,21 +242,34 @@ export function mergeContractMetrics(
 
 	return names.map((name) => {
 		const p = persistedByName.get(name);
-		const live = liveByName.get(name) ?? sidecarByName.get(name);
-		const src = live ?? p;
-		const kind = live?.kind ?? p?.kind;
+		const live = liveByName.get(name);
+		const sidecar = sidecarByName.get(name);
+		const desc = pickNonEmptyString(live?.desc, sidecar?.desc, p?.desc);
+		const formula = pickNonEmptyString(
+			live?.formula,
+			sidecar?.formula,
+			p?.formula,
+		);
+		const kind = live?.kind ?? sidecar?.kind ?? p?.kind;
+		const unit = pickNonEmptyString(live?.unit, sidecar?.unit, p?.unit);
+		const polarity = live?.polarity ?? sidecar?.polarity ?? p?.polarity;
+		const target = live?.target ?? sidecar?.target ?? p?.target;
+		const primary = sidecar?.primary ?? (live ? live.primary : p?.primary);
+		const headlineKey = pickNonEmptyString(
+			live?.headlineKey,
+			sidecar?.headlineKey,
+			p?.headlineKey,
+		);
 		return {
 			name,
-			...(src?.desc !== undefined ? { desc: src.desc } : {}),
-			...(src?.formula !== undefined ? { formula: src.formula } : {}),
+			...(desc !== undefined ? { desc } : {}),
+			...(formula !== undefined ? { formula } : {}),
 			...(kind !== undefined ? { kind } : {}),
-			...(src?.unit !== undefined ? { unit: src.unit } : {}),
-			...(src?.polarity !== undefined ? { polarity: src.polarity } : {}),
-			...(src?.target !== undefined ? { target: src.target } : {}),
-			...(src?.primary === true ? { primary: true } : {}),
-			...(src?.headlineKey !== undefined
-				? { headlineKey: src.headlineKey }
-				: {}),
+			...(unit !== undefined ? { unit } : {}),
+			...(polarity !== undefined ? { polarity } : {}),
+			...(target !== undefined ? { target } : {}),
+			...(primary === true ? { primary: true } : {}),
+			...(headlineKey !== undefined ? { headlineKey } : {}),
 		};
 	});
 }
@@ -274,13 +300,20 @@ export function mergeContractChecks(
 
 	return names.map((name) => {
 		const p = persistedByName.get(name);
-		const live = liveByName.get(name) ?? sidecarByName.get(name);
-		const src = live ?? p;
+		const live = liveByName.get(name);
+		const sidecar = sidecarByName.get(name);
+		const desc = pickNonEmptyString(live?.desc, sidecar?.desc, p?.desc);
+		const rule = pickNonEmptyString(live?.rule, sidecar?.rule, p?.rule);
+		const threshold = pickNonEmptyString(
+			live?.threshold,
+			sidecar?.threshold,
+			p?.threshold,
+		);
 		return {
 			name,
-			...(src?.desc !== undefined ? { desc: src.desc } : {}),
-			...(src?.rule !== undefined ? { rule: src.rule } : {}),
-			...(src?.threshold !== undefined ? { threshold: src.threshold } : {}),
+			...(desc !== undefined ? { desc } : {}),
+			...(rule !== undefined ? { rule } : {}),
+			...(threshold !== undefined ? { threshold } : {}),
 		};
 	});
 }

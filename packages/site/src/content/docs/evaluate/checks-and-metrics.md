@@ -293,7 +293,43 @@ check.functionalDependency({
 })
 ```
 
-### 2.8 `check.attempts(options?)` — Layer-1 LLM attempt & truncation gate
+### 2.8 `check.implication(options)` — Conditional field-coupling & co-nullability ($P(x) \implies Q(x)$)
+
+Enforces conditional tuple invariants across constrained-decoding outputs where provider JSON schemas rely on `.nullable()` instead of `if/then/else` ($\forall x \in R: \text{when}(x) \implies \text{then}(x)$):
+
+- Items where `when(item, ctx)` returns `false` are skipped; `applicable` counts items where `when` is `true`.
+- `then(item, ctx)` returns any `ItemPredicateResult` (`boolean` or `{ ok | passed, reason?, details? }`).
+- Structured `details`: `{ total, applicable, passed, failed, violations: [{ key, reason?, details? }] }`.
+
+```ts
+check.implication({
+  name: "unpriced-terms-clear-units",
+  items: ({ result }) => result.services.flatMap((s) => s.terms),
+  when: (term) => term.price === null,
+  then: (term) => term.unit === null && term.unitNote === null,
+})
+```
+
+### 2.9 `check.groundedQuote(options)` — Extractive quote faithfulness
+
+Verifies that verbatim `quote(item)` snippets genuinely appear inside their cited `sourceText(item, ctx)` after Unicode (`NFKC`), smart-quote/dash, and whitespace normalization (with bounded-window ordered token containment when `minContainment < 1`):
+
+- `quote: (item) => string | null | undefined` (`null`/`undefined` skipped; empty string fails with `"empty_quote"`).
+- `sourceText: (item, ctx) => string | null | undefined`.
+- `minContainment?: number` — defaults to `1` (exact normalized substring / contiguous token match).
+- Structured `details`: `{ total, checked, passed, failed, violations: [{ key, score, reason }] }`.
+
+```ts
+check.groundedQuote({
+  name: "verbatim-evidence-quotes",
+  items: ({ result }) => result.claims,
+  key: (c) => c.claimId,
+  quote: (c) => c.quote,
+  sourceText: (c, { input }) => input.sourcesById[c.sourceId]?.content,
+})
+```
+
+### 2.10 `check.attempts(options?)` — Layer-1 LLM attempt & truncation gate
 
 Inspects journaled LLM attempts for the current `runId` (`journal.runStats(runId)`) to gate unrecovered provider/schema errors, `finish_reason === "length"` output truncations, or excessive retry volume:
 
@@ -312,7 +348,7 @@ check.attempts({
 })
 ```
 
-### 2.9 Custom check escape hatch (`pass`, `fail`, `skip`)
+### 2.11 Custom check escape hatch (`pass`, `fail`, `skip`)
 
 When a domain invariant goes beyond relational algebra, write an inline `{ name, desc?, rule?, threshold?, run }` check using `pass`, `fail`, and `skip` from `@aqven/runtime` (or return a `boolean` / `{ passed, details?, message? }`):
 
@@ -355,7 +391,7 @@ Every `metric.*` factory accepts optional contract metadata persisted into the p
 | `unit` | `"count" \| "ratio" \| "ms" \| "s" \| "usd" \| "tokens" \| "bytes" \| (string & {})` | Formats values consistently (`"ratio"` in `[0, 1]` renders as `0.0%–100.0%`; `"usd"` as currency; custom strings as `<value> <unit>`). |
 | `target` | `number \| { min?: number; max?: number }` | Renders `target >= ...` / `target <= ...` / `target a..b` badges, places threshold ticks on proportion meters, and colors metric cards (`success` vs. `error`). |
 
-### The 6 built-in `metric.*` factories
+### Core quantitative `metric.*` shapes
 
 #### 1. `metric.errorRate()` — Batch item error rate
 Computes `{ value: total === 0 ? 0 : failed / total, total, failed }` over `ctx.items`, pre-configured with `kind: "ratio"`, `unit: "ratio"`, `polarity: "lower"`, and `target: { max: 0 }`.
@@ -456,6 +492,120 @@ metric.stats({
   bins: [50, 150, 300, 600],
 })
 ```
+
+---
+
+## 4. Reference-free LLM generation noise & quality metrics (`@aqven/runtime`)
+
+Between exact relational equality (`check.uniqueBy`) and 10-run stability matrices (`aqven stabilize`), LLM structured outputs exhibit characteristic **single-run (`n = 1`) pathologies**: near-duplicate array items, partial `null`-subsumed duplicates, sibling field echoing, repetition loops, optional-field bloat, enum collapse, and ungrounded quotes.
+
+AQVEN ships **9 reference-free (`$0`) built-in `metric.*` primitives** that emit Studio-native `ratio`, `scalar`, and `stats` payloads—complete with auto-derived `desc`, `formula`, `polarity`, and `target` badges in **AQVEN Studio** and automatic run-over-run deltas in `aqven conclude`:
+
+| Metric | Payload / Polarity | LLM Pathology Detected |
+|---|---|---|
+| `metric.violationRate(check \| options)` | `ratio` (`lower`, `target <= 0`) | Turns any `check.*` (`implication`, `everyItem`, `groundedQuote`, `foreignKey`, `uniqueBy`) into a soft violation rate (`failed / applicable`) before promoting it to a hard gate. |
+| `metric.redundancy(options)` | `ratio` (`lower`, `target <= 0`) | Intra-run or per-parent (`groupBy`) duplicate, `@aqven/matching` near-duplicate (`matcher`), or `nullSubsumes` partial-record redundancy. |
+| `metric.fieldEcho(options)` | `ratio` (`lower`, `target <= 0`) | Sibling / source echoing where free-text notes (`target`) repeat numbers or morphological stems already present in structured `sources` fields. |
+| `metric.fillRate(options)` | `ratio` | Optional/nullable field bloat (e.g., over-populating `.nullable()` `conditions` or `notes`). |
+| `metric.verbosity(options)` | `stats` (`words` \| `chars` \| `bytes`) | Text length quantiles (`min`, `p50`, `mean`, `p95`, `max`) across `rationale`, summaries, or descriptions. |
+| `metric.degeneration(options)` | `ratio` (`lower`, `target <= 0`) | Autoregressive stuttering & repetition loops via Unicode word $n$-gram `rep-n` ($\ge 0.35$) and `node:zlib` `deflateRaw` compression ratio ($\ge 3.5$). |
+| `metric.categoryEntropy(options)` | `scalar` (`higher`, `[0, 1]`) | Enum / mode collapse under constrained decoding via normalized Shannon entropy $H / \ln K$ (`0` = collapsed onto one label, `1` = uniform across `domain`). |
+| `metric.quoteGrounding(options)` | `ratio` (`higher`, `target >= 1`) | Extractive citation drift: share of `quote` strings verified against their cited `sourceText`. |
+| `metric.retryRate(options?)` | `ratio` (`lower`, `target <= 0`) | Hidden repair/provider retry tax (`retriedAttempts / totalAttempts` from the run journal). |
+
+```ts
+import { exactMatcher, objectMatcher } from "@aqven/matching";
+
+const validTermCoupling = check.implication({
+  name: "valid-term-coupling",
+  items: ({ result }) => result.services.flatMap((s) => s.terms),
+  when: (t) => t.price === null || t.inclusionStatus !== "limited",
+  then: (t) =>
+    (t.price !== null || (t.unit === null && t.unitNote === null)) &&
+    (t.inclusionStatus === "limited" || t.quantityLimit === null),
+});
+
+// Inside evaluate: ({ check, metric }) => ({ ... })
+metrics: [
+  metric.errorRate(),
+  metric.retryRate(),
+  metric.violationRate(validTermCoupling),
+  metric.redundancy({
+    name: "redundant-service-terms",
+    items: ({ result }) =>
+      result.services.flatMap((s) =>
+        s.terms.map((t) => ({ serviceId: s.serviceId, ...t })),
+      ),
+    groupBy: (t) => t.serviceId,
+    key: (t) => [t.inclusionStatus, t.price?.amount ?? null, t.appliesTo ?? null],
+    nullSubsumes: ["inclusionStatus", "price", "appliesTo"],
+  }),
+  metric.fieldEcho({
+    name: "term-conditions-echo-rate",
+    items: ({ result }) =>
+      result.services.flatMap((s) =>
+        s.terms.map((t) => ({ serviceName: s.name, term: t })),
+      ),
+    target: (x) => x.term.conditions,
+    sources: (x) => [x.serviceName, x.term.price?.amount],
+  }),
+  metric.fillRate({
+    name: "term-conditions-fill-rate",
+    polarity: "lower",
+    items: ({ result }) => result.services.flatMap((s) => s.terms),
+    of: (t) => t.conditions,
+  }),
+  metric.degeneration({
+    name: "rationale-degeneration-rate",
+    items: ({ result }) => result.services,
+    text: (s) => s.rationale,
+  }),
+  metric.verbosity({
+    name: "rationale-words",
+    items: ({ result }) => result.services,
+    text: (s) => s.rationale,
+    measure: "words",
+  }),
+  metric.categoryEntropy({
+    name: "kind-entropy",
+    items: ({ result }) => result.services,
+    by: (s) => s.kind,
+    domain: serviceKindEnum.values,
+  }),
+  metric.quoteGrounding({
+    name: "evidence-quote-grounding",
+    items: ({ result }) => result.services.flatMap((s) => s.evidence),
+    quote: (ev) => ev.quote,
+    sourceText: (ev, { result }) =>
+      result.sources.find((src) => src.sourceId === ev.sourceId)?.content,
+  }),
+]
+```
+
+---
+
+## 5. `$0` Recomputing `evaluate` on existing runs & matrices
+
+When you add or refine `checks` or `metrics` in `probe.ts`, you **never** need to re-run paid LLM calls to populate historical runs or stability matrices:
+
+- **In AQVEN Studio:** Click **Recompute** in the header of any **Run** (`/runs/:id`), **Probe** (`/probes/:id`), or **Stability Matrix** (`/matrices/:id`). Studio re-runs `probe.evaluate` against the persisted `"result"` artifact (using SQLite `embedding_cache` at `$0`), refreshes Golden/Matrix reports when bound, and displays live metric descriptions, formulas, polarities, and targets immediately.
+- **Via CLI:**
+  ```bash
+  # Recompute checks + metrics (and Golden if bound) for one run
+  npx aqven run <run-id> --recompute
+
+  # Batch-recompute probe.evaluate ($0) for one probe or all probes
+  npx aqven evaluate recompute --probe <probe-id>
+  npx aqven evaluate recompute --all
+
+  # Recompute all member runs' metrics/checks + the stability matrix report
+  npx aqven stability recompute <matrix-id>
+  ```
+
+### Matrix cross-repeat comparison & MCP support
+
+- **Across matrix repeats (`/matrices/:id` → `Runs`):** Every declared metric is aggregated automatically across completed repeats (`pooled` $\sum\text{num} / \sum\text{den}$ + `min..max` range for ratios; `mean`, `min`, `p50`, `max` for scalars; `meanOfMeans` + range for stats; bucket/stage means for distributions and funnels), alongside **`targetMetRuns / evaluatedRuns`** pass badges, expandable **`By repeat`** per-run links, and a 1-click **`Compare Rmin vs Rmax →`** link to `/compare`.
+- **In MCP for AI agents:** `aqven_run_conclude`, `aqven_run_compare`, `aqven_matrix_get` (`selectors: ["metrics"]`), `aqven_matrix_compare` (`{ matrixA, matrixB }`), and `aqven_history` automatically return all 5 metric shapes enriched with `polarity`, `unit`, `target`, `desc`, `targetMet`, and polarity-aware `improved: boolean` delta flags.
 
 ## See also
 

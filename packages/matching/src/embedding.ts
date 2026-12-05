@@ -632,7 +632,8 @@ function preparedEmbeddingMatcher<Extracted>(
 					dot += (matrix[offA + k] as number) * (matrix[offB + k] as number);
 				}
 				const rawScore =
-					dot / ((memo.norms[leftIdx] as number) * (memo.norms[rightIdx] as number));
+					dot /
+					((memo.norms[leftIdx] as number) * (memo.norms[rightIdx] as number));
 				const clamped = rawScore > 1 ? 1 : rawScore < -1 ? -1 : rawScore;
 				return embeddingResult(clamped, threshold);
 			},

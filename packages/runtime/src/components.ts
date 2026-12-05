@@ -1,5 +1,6 @@
 import type { MetricKind, MetricPolarity, MetricUnit } from "@aqven/db/enums";
 import type { Journal } from "@aqven/journal";
+import type { Embedder } from "@aqven/matching";
 import type { MetricTarget } from "@aqven/shared";
 import { attemptInvariant, setCover } from "./checks";
 import { formatCallbackExpr, markAutoDerived } from "./expr-format";
@@ -69,7 +70,7 @@ export function skip(reason?: string, details?: unknown): CheckOutcome {
 	return { status: "skipped" };
 }
 
-function normalizeCheckOutcome(raw: CheckResult): CheckOutcome {
+export function normalizeCheckOutcome(raw: CheckResult): CheckOutcome {
 	if (typeof raw === "boolean") {
 		return raw ? { status: "passed" } : { status: "failed" };
 	}
@@ -102,6 +103,7 @@ export interface CheckContext<TResult = unknown, TInput = unknown> {
 	result: TResult;
 	input: TInput;
 	items: CollectedItem[];
+	embedder?: Embedder;
 }
 
 export type CheckFn<TResult = unknown, TInput = unknown> = (
@@ -413,11 +415,13 @@ export function evaluateProbe<TResult = unknown, TInput = unknown>(
 ) {
 	const evaluate = async (ctx: ProbeEvaluateContext): Promise<void> => {
 		const items = collectItems(ctx.result);
+		const maybeEmbedder = (ctx as { embedder?: Embedder }).embedder;
 		const checkCtx: CheckContext<TResult, TInput> = {
 			...ctx,
 			result: ctx.result as TResult,
 			input: ctx.input as TInput,
 			items,
+			...(maybeEmbedder ? { embedder: maybeEmbedder } : {}),
 		};
 		for (const [index, entry] of (config.checks ?? []).entries()) {
 			const check = typeof entry === "function" ? entry : entry.run;
@@ -517,10 +521,13 @@ export {
 	attemptInvariant,
 	cardinality,
 	check,
+	computeQuoteGrounding,
 	createBoundCheck,
 	everyItem,
 	foreignKey,
 	functionalDependency,
+	groundedQuote,
+	implication,
 	setCover,
 	uniqueBy,
 	type AttemptInvariantOptions,
@@ -532,26 +539,45 @@ export {
 	type EveryItemCheckOptions,
 	type ForeignKeyCheckOptions,
 	type FunctionalDependencyCheckOptions,
+	type GroundedQuoteCheckOptions,
+	type ImplicationCheckOptions,
 	type ItemPredicateResult,
+	type QuoteGroundingResult,
 	type SetCoverCheckOptions,
 	type UniqueByCheckOptions,
 } from "./checks";
 export {
+	categoryEntropy,
 	createBoundMetric,
+	degeneration,
 	distribution,
+	fieldEcho,
+	fillRate,
 	funnel,
 	metric,
+	quoteGrounding,
 	ratio,
+	redundancy,
+	retryRate,
 	scalar,
 	summaryStats,
+	verbosity,
+	violationRate,
 	type BoundMetricNamespace,
+	type CategoryEntropyMetricOptions,
+	type DegenerationMetricOptions,
 	type DistributionMetricOptions,
+	type FieldEchoMetricOptions,
+	type FillRateMetricOptions,
 	type FunnelMetricOptions,
 	type FunnelStageSpec,
 	type MetricContractMeta,
+	type QuoteGroundingMetricOptions,
 	type RatioDirectMetricOptions,
 	type RatioMetricOptions,
 	type RatioOverMetricOptions,
+	type RedundancyMetricOptions,
+	type RetryRateMetricOptions,
 	type ScalarItemsMetricOptions,
 	type ScalarMetricOptions,
 	type ScalarReduceMode,
@@ -559,4 +585,8 @@ export {
 	type SummaryStatsItemsMetricOptions,
 	type SummaryStatsMetricOptions,
 	type SummaryStatsValuesMetricOptions,
+	type VerbosityMeasure,
+	type VerbosityMetricOptions,
+	type ViolationRateCheckInput,
+	type ViolationRateMetricOptions,
 } from "./metrics";

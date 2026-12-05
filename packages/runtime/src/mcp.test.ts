@@ -131,6 +131,7 @@ test("tools/list is read-only by default and runs_list preserves the journal DTO
 		"aqven_attempt_get",
 		"aqven_history",
 		"aqven_matrices_list",
+		"aqven_matrix_compare",
 		"aqven_matrix_content",
 		"aqven_matrix_get",
 		"aqven_note_add",

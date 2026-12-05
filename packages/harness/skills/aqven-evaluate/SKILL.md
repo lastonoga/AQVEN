@@ -20,6 +20,7 @@ Assume zero prior context: this skill explains **what every AQVEN metric means, 
 3. **Golden benchmarks are immutable once approved:** Never edit an approved Golden set in place; always use `aqven golden fork` with human sign-off.
 4. **Never hardcode caps (`slice(0, 25)`) or domain enum literals in evaluation code:** 100–200+ items must evaluate without truncation.
 5. **Check report `state` (`"fresh"` vs `"stale"` vs `"not_computed"`) before reading numbers:** If a Golden or Stability report is `"stale"` (probe matcher, embedder, or Golden changed), run its `recomputeCommand` first.
+6. **Instrument observed failure modes BEFORE editing prompts or workflows:** After the first single-call `--smoke` run, inspect raw output items for repetition, child bloat, field echo, optional-field over-filling, verbosity, loops, ungrounded quotes, and category skew. Wire the matching `metric.*` / `check.*` primitives in `probe.ts` with explicit `polarity`, `target`, and `desc`, then run `$0` `aqven evaluate recompute <runId>` so the baseline defect rate is measured *before* your first fix.
 
 ---
 
@@ -43,16 +44,38 @@ Import `{ check, metric }` from `@aqven/runtime` rather than hand-rolling `pass(
   - `check.uniqueBy({ name, items, key | keys, itemId?, nullish? })` — scalar, composite, or fan-out (`keys`) cross-item disjointness.
   - `check.foreignKey({ name, from, fromId?, ref | refs, to, toKey, consistent?, nullish? })` — referential integrity (`from -> to`) plus optional equi-join `consistent(child, parent, ctx)` predicate.
   - `check.functionalDependency({ name, items, determinant, dependent, itemId?, nullish? })` — Codd FD (`determinant(a) = determinant(b) => dependent(a) = dependent(b)`).
+  - `check.implication({ name, items, key?, when, then, onEmpty? })` — conditional field coupling / co-nullability (`when(x) => then(x)`).
+  - `check.groundedQuote({ name, items, key?, quote, sourceText, minContainment?, onEmpty? })` — verifies verbatim `quote` grounding against `sourceText`.
   - `check.setCover({ name, mode, observed, expected, onEmptyExpected? })` — universal set relation (`"bijection" | "setEqual" | "subset" | "superset" | "disjoint"`).
   - `check.attempts({ name?, maxFailed?, maxRunaway?, maxRetries? })` — journaled attempt invariant (defaults to `maxFailed: 0`; add `maxRunaway: 0` to fail on `finish_reason === "length"`).
-- **Typed `metric.*` algebra:**
-  - `metric.errorRate()` — `{ value: failed / total, total, failed }`.
+- **Typed `metric.*` algebra (core shapes + `$0` reference-free LLM noise/quality detectors):**
+  - `metric.errorRate()` — `{ value: failed / total, total, failed }`; `metric.retryRate()` — `{ value: retries / total, numerator, denominator }`.
   - `metric.scalar({ name, primary?, unit?, polarity?, target?, value | (items, of?, reduce) })` — direct numeric value or collection reduction (`"count" | "sum" | "mean" | "min" | "max"`).
   - `metric.ratio({ name, primary?, (numerator, denominator) | (over, where) })` — `{ value: denominator === 0 ? null : numerator / denominator, numerator, denominator }`.
   - `metric.distribution({ name, primary?, items, by, domain? })` — `{ total, counts }`, preserving `0`-count categories when `domain` (e.g. `myEnum.values`) is supplied.
   - `metric.funnel({ name, primary?, stages: [{ stage, value }] })` — ordered stage counts `{ stages }`.
-  - `metric.stats({ name, primary?, values, bins? })` — `{ count, sum, mean, min, p50, p95, max, bins? }`.
+  - `metric.stats({ name, primary?, values | items, of?, bins? })` — `{ count, sum, mean, min, p50, p95, max, bins? }`.
+  - `metric.violationRate(check | { name?, check, ...meta })` — soft violation rate (`failed / applicable`) of any `check.*` before promoting it to a hard gate.
+  - `metric.redundancy({ name, items, groupBy?, key?, matcher?, nullSubsumes? })` — intra-run / per-parent duplicate, `@aqven/matching` near-duplicate, or `nullSubsumes` partial-record redundancy.
+  - `metric.fieldEcho({ name, items, target, sources, minOverlap?, includeNumbers? })` — flags text fields echoing numbers or stems from sibling structured `sources`.
+  - `metric.fillRate({ name, items, of })` & `metric.verbosity({ name, items, text, measure? })` — optional-field bloat rate and text length quantiles (`words` | `chars` | `bytes`).
+  - `metric.degeneration({ name, items, text, n?, maxRepN?, maxCompressionRatio? })` — repetition loop (`rep-n`) and `node:zlib` compressibility detector.
+  - `metric.categoryEntropy({ name, items, by, domain? })` — normalized Shannon entropy $H / \ln K \in [0, 1]$ (`0` = enum/mode collapse, `1` = uniform).
+  - `metric.quoteGrounding({ name, items, quote, sourceText, minContainment? })` — share of citations verified against `sourceText`.
+- **`$0` Evaluate Recompute:** After adding or editing `probe.evaluate`, refresh persisted runs/matrices without new LLM calls via `aqven evaluate recompute --probe <id>` (`--all`), `aqven run <id> --recompute`, `aqven stability recompute <matrixId>`, or Studio's **Recompute** button.
 - Always mark **one** headline business metric with `primary: true`, and verify every new check **can fail** on a broken fixture before trusting green.
+
+### Mapping First-Smoke Noise & Defects to Built-In Primitives
+
+| What you observe in raw smoke items | Built-in `probe.evaluate` primitive to attach first | Typical `polarity` / `target` |
+|---|---|---|
+| Duplicate items, split child records, or `null`-stub siblings alongside populated entries | `metric.redundancy({ groupBy?, key \| matcher, nullSubsumes? })` + `check.uniqueBy` | `polarity: "lower"`, `target: { max: 0 }` |
+| Free-text notes repeating numbers/words from sibling structured fields (`price`, `name`, `unit`) | `metric.fieldEcho({ target, sources, includeNumbers: true })` | `polarity: "lower"`, `target: { max: 0 }` |
+| Nullable/optional commentary fields over-populated with filler text | `metric.fillRate({ items, of })` + `metric.verbosity({ items, text, measure: "words" })` | `polarity: "lower"` |
+| Co-nullability / conditional field coupling violated (`price === null` yet `unit !== null`) | `check.implication({ when, then })` (or soft `metric.violationRate(check.implication(...))`) | `passed` / `target: { max: 0 }` |
+| Looping phrases or repetitive boilerplate in rationales/descriptions | `metric.degeneration({ items, text })` | `polarity: "lower"`, `target: { max: 0 }` |
+| Paraphrased or fabricated `quote` citations | `metric.quoteGrounding({ quote, sourceText })` / `check.groundedQuote` | `polarity: "higher"`, `target: { min: 0.98 }` |
+| Model collapsing most items into 1 default enum bucket or burning repair retries | `metric.distribution` + `metric.categoryEntropy` + `metric.retryRate()` | `entropy` monitored; `retryRate` `max: 0` |
 
 ---
 
@@ -123,9 +146,9 @@ Always read the **3 layers in order**:
 
 ---
 
-## 4. How to Compare Run A vs Run B (Decision Rules)
+## 4. How to Compare Run A vs Run B or Matrix A vs Matrix B (Decision Rules)
 
-Before claiming Variant B beat Baseline A (use MCP `aqven_run_compare({ runA, runB })` or CLI `aqven conclude <runB>` + `--golden` / `--matrix`):
+Before claiming Variant B beat Baseline A (use MCP `aqven_run_compare({ runA, runB })` for single runs, `aqven_matrix_compare({ matrixA, matrixB })` for stability/variant matrices, or CLI `aqven conclude <runB>`):
 
 1. **Verify Baseline Compatibility:** Same `datasetRef`, `inputHash`, Golden version, and pinned provider. If any changed, establish a fresh baseline run first.
 2. **Check Precision–Recall Coupling (Never Optimize One Blindly):**

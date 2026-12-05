@@ -25,17 +25,22 @@
  * Without an executor (tests, hand-built apps) the original in-process path
  * runs unchanged.
  */
+import path from "node:path";
 import {
 	REPORT_KINDS,
 	type ReportKind,
 	createPlatformDb,
 	isOneOf,
 } from "@aqven/db";
-import { recomputeStabilityReport } from "../lifecycle";
+import {
+	type RecomputeEvaluationResult,
+	recomputeRunEvaluation,
+	recomputeStabilityReport,
+} from "../lifecycle";
 import type { RecomputeExecutor } from "../recompute-executor";
 import { deriveRunGoldenComparison } from "../run-golden";
 import { type ApiContext, embedderOf, probeOf } from "./context";
-import { recomputeAvailability } from "./freshness";
+import { recomputeAvailability, runRecomputeAvailability } from "./freshness";
 import { loadRunIndex } from "./journal";
 import { ApiError } from "./routes";
 
@@ -134,25 +139,41 @@ export async function recomputeReportViaApi(
 						args: [id],
 					})
 				).rows[0];
-				if (!matrixRow) {
+				if (matrixRow) {
+					return recomputeReportViaApi(
+						ctx,
+						"matrix",
+						String(matrixRow.matrix_id),
+						executor,
+					);
+				}
+				const latestDoneRun = (
+					await ctx.client.execute({
+						sql: `SELECT run_id FROM runs
+						      WHERE probe_id = ? AND status = 'done'
+						      ORDER BY started_at DESC, run_id DESC LIMIT 1`,
+						args: [id],
+					})
+				).rows[0];
+				if (!latestDoneRun) {
 					throw new ApiError(
 						400,
 						`Probe "${id}" has no persisted report to recompute`,
 					);
 				}
-				return recomputeReportViaApi(
-					ctx,
-					"matrix",
-					String(matrixRow.matrix_id),
-				);
+				resolvedId = String(latestDoneRun.run_id);
+				probeId = id;
 			}
 		}
 	}
 
-	// Embedder gate: a spec that needs embeddings cannot recompute without a
-	// configured embedder — refuse BEFORE opening a write connection.
+	// Embedder gate: a matrix or golden-bound spec that needs embeddings cannot
+	// recompute without a configured embedder — refuse BEFORE opening a write connection.
 	const definition = probeOf(ctx, probeId);
-	const availability = recomputeAvailability(ctx, definition?.stability);
+	const availability =
+		reportKind === "matrix"
+			? recomputeAvailability(ctx, definition?.stability)
+			: runRecomputeAvailability(ctx, definition);
 	if (!availability.available) {
 		throw new ApiError(
 			400,
@@ -214,23 +235,60 @@ export async function recomputeReportViaApi(
 					state: "fresh",
 				};
 			}
+			const hasResultRow = (
+				await client.execute({
+					sql: "SELECT 1 AS ok FROM artifacts WHERE run_id = ? AND name = 'result' LIMIT 1",
+					args: [resolvedId],
+				})
+			).rows[0];
+			let evalResult: RecomputeEvaluationResult | undefined;
+			if (hasResultRow && definition?.evaluate) {
+				evalResult = await recomputeRunEvaluation(resolvedId, {
+					client,
+					probes: ctx.probes,
+					config: ctx.config,
+					...(ctx.cwd
+						? { blobDir: path.join(ctx.cwd, ".aqven", "blobs") }
+						: {}),
+				});
+			}
 			const derived = await deriveRunGoldenComparison({
 				client,
 				runId: resolvedId,
 				probeId,
 				probes: ctx.probes,
+				config: ctx.config,
 				embedder: embedderOf(ctx, definition),
 				recompute: true,
 			});
-			if (derived.status !== "ok") {
-				throw new ApiError(400, derived.message, { status: derived.status });
+			if (derived.status === "ok") {
+				return {
+					reportKind,
+					id: resolvedId,
+					computedAt: derived.computedAt,
+					state: "fresh",
+				};
 			}
-			return {
-				reportKind,
-				id: resolvedId,
-				computedAt: derived.computedAt,
-				state: "fresh",
-			};
+			if (
+				(derived.status === "no_golden_binding" ||
+					derived.status === "no_stability_spec") &&
+				evalResult
+			) {
+				return {
+					reportKind,
+					id: resolvedId,
+					computedAt: evalResult.computedAt,
+					state: "fresh",
+				};
+			}
+			if (derived.status === "no_golden_binding" && !hasResultRow) {
+				throw new ApiError(
+					400,
+					`Run "${resolvedId}" has no persisted result artifact to evaluate`,
+					{ status: "no_result" },
+				);
+			}
+			throw new ApiError(400, derived.message, { status: derived.status });
 		} finally {
 			client.close();
 		}

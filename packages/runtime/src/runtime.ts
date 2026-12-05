@@ -48,7 +48,7 @@ import {
 import { probeContractSnapshot } from "./contract-snapshot";
 import { createDbEmbeddingCache } from "./embedding-cache";
 import { serializeWorkflowGraph } from "./graph";
-import { createLifecycleRegistry } from "./lifecycle";
+import { createCachedEmbedder, createLifecycleRegistry } from "./lifecycle";
 import { LlmQueue, type LlmQueueOptions, routeKeyOf } from "./llm-queue";
 import { acquireRestartLease } from "./restart-lease";
 
@@ -132,6 +132,7 @@ export interface ProbeEvaluateContext {
 	runId: string;
 	result: unknown;
 	input?: unknown;
+	embedder?: Embedder;
 }
 
 export type { DefinedWorkflow as WorkflowDefinition } from "@aqven/patterns";
@@ -1175,11 +1176,24 @@ export async function createProbeRuntime(
 					? args.input
 					: (await workflowMemory.getWorkflowState(result.executionId))?.input;
 			if (probe.evaluate) {
+				const rawEvaluateEmbedder =
+					probe.stability?.embedder ??
+					resourceOverrides?.embedder ??
+					stabilityOverrides?.embedder ??
+					projectConfig?.resources?.embedder;
+				const evaluateEmbedder = rawEvaluateEmbedder
+					? createCachedEmbedder(
+							client,
+							rawEvaluateEmbedder,
+							resourceOverrides?.cache ?? stabilityOverrides?.cache,
+						)
+					: undefined;
 				await probe.evaluate({
 					journal,
 					runId,
 					result: outputPayload,
 					input: evaluateInput,
+					...(evaluateEmbedder ? { embedder: evaluateEmbedder } : {}),
 				});
 			}
 			const checks = await journal.listChecks(runId);

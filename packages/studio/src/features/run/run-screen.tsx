@@ -62,7 +62,14 @@ import {
 	type SummaryStatsMetricPayload,
 	isLazyBodyRef,
 } from "@aqven/shared";
-import { ArrowRight, FileText, GitCompareArrows, RotateCw } from "lucide-react";
+import {
+	ArrowRight,
+	FileText,
+	GitCompareArrows,
+	LoaderCircle,
+	RefreshCw,
+	RotateCw,
+} from "lucide-react";
 /**
  * Run (/runs/:id) — unified EntityHeader with golden KPIs lifted into the
  * header (R4); tabs Steps / Result / Golden / Input & files / Events &
@@ -789,9 +796,26 @@ export default function RunScreen() {
 		<StateBlock
 			kind="no-reference"
 			actions={
-				<Button size="xs" variant="outline" asChild>
-					<Link to={`/golden/${r.probeId}`}>Bind golden</Link>
-				</Button>
+				<>
+					{r.status === "done" && (
+						<Button
+							size="xs"
+							variant="outline"
+							disabled={recomputePending}
+							onClick={doRecompute}
+						>
+							{recomputePending ? (
+								<LoaderCircle aria-hidden className="size-3 animate-spin" />
+							) : (
+								<RefreshCw aria-hidden className="size-3" />
+							)}
+							{recomputePending ? "Recomputing…" : "Recompute"}
+						</Button>
+					)}
+					<Button size="xs" variant="outline" asChild>
+						<Link to={`/golden/${r.probeId}`}>Bind golden</Link>
+					</Button>
+				</>
 			}
 		/>
 	) : null;
@@ -868,6 +892,21 @@ export default function RunScreen() {
 				live={run}
 				primaryAction={
 					<>
+						{r.status === "done" && !r.freshness && (
+							<Button
+								size="sm"
+								variant="outline"
+								disabled={recomputePending}
+								onClick={doRecompute}
+							>
+								{recomputePending ? (
+									<LoaderCircle aria-hidden className="size-3 animate-spin" />
+								) : (
+									<RefreshCw aria-hidden className="size-3" />
+								)}
+								{recomputePending ? "Recomputing…" : "Recompute"}
+							</Button>
+						)}
 						<Button
 							size="sm"
 							onClick={() =>

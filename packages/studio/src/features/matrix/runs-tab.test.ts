@@ -135,7 +135,11 @@ test("Matrix RunsTab renders probeMetrics, probeChecks, and PerFieldStabilitySec
 					numeratorSum: 57,
 					denominatorSum: 60,
 					pooledValue: 0.95,
-					byRun: [],
+					byRun: [
+						{ rep: 1, runId: "r-1", value: 0.9 },
+						{ rep: 2, runId: "r-2", value: 0.95 },
+						{ rep: 3, runId: "r-3", value: 1 },
+					],
 				},
 			},
 			{
@@ -241,6 +245,10 @@ test("Matrix RunsTab renders probeMetrics, probeChecks, and PerFieldStabilitySec
 	assert.match(html, /aria-label="formula: result\.kept\.length"/);
 	assert.match(html, /95\.0%/);
 	assert.match(html, /\(57\/60\)/);
+	assert.match(html, /By repeat \(3\)/);
+	assert.match(html, /Compare R1 vs R3/);
+	assert.match(html, /href="\/compare\?a=r-1&amp;b=r-3"/);
+	assert.match(html, /href="\/runs\/r-1"/);
 	assert.ok(
 		html.indexOf(">kept<") < html.indexOf(">dropped<"),
 		"headlineKey sub-field renders first",

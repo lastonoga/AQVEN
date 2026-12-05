@@ -24,6 +24,7 @@ aqven run <id> --dataset <path> [--smoke N | --full] [--model <m>] \
   [--matrix <id>] [--variant k=v,...] [--force]
 aqven resume <run-id> [--step <id> | --restart]
 aqven stabilize <id> --dataset <path> [-n 10]
+aqven evaluate recompute [<run-id>] [--probe <id>] [--all] [--json]
 aqven stability recompute <matrix-id>
 aqven run finalize <id> --orphaned --reason "..." [--yes] [--json]
 ```
@@ -34,7 +35,7 @@ aqven run finalize <id> --orphaned --reason "..." [--yes] [--json]
 aqven runs [--probe <id>] [--matrix [id]] [--status a,b] [--kind smoke|full] \
   [--dataset <ref>] [--hash <prefix>] [--since <iso>] [--limit N] [--json]
 aqven run <run-id> [--trace] [--steps] [--attempts] [--checks] [--metrics] \
-  [--notes] [--artifacts] [--result] [--input] [--events] [--golden [--recompute]] [--json]
+  [--notes] [--artifacts] [--result] [--input] [--events] [--recompute] [--golden [--recompute]] [--json]
 aqven step <step-row-id | run-id:step-id[#N]> [--input] [--output] [--attempts] [--out <path>] [--json]
 aqven attempt <id> [--input] [--prompt] [--messages] [--raw] [--parsed] [--error-details] [--usage] [--out <path>] [--json]
 aqven artifact <run-id> <name> [--out <path>] [--json]

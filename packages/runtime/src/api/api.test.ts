@@ -3037,3 +3037,222 @@ test("probe revisions: definition excludes historical ghost metrics, matrix omit
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("POST /api/recompute refreshes probe.evaluate on non-Golden runs, Golden runs, and matrices with live contract metadata fallback on historical probe_hash", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "api-eval-recompute-"));
+	const dbUrl = `file:${path.join(dir, "platform.db")}`;
+	const writer = await createPlatformDb(dbUrl);
+	const probeId = "probe.non-golden-eval";
+	const oldHash = "hash-old-snapshot-v1";
+	const matrixId = "stab-non-golden-1";
+
+	type EvalRes = { records: Array<{ id: string; score: number; ok: boolean }> };
+	const liveNoGoldenProbe: ProbeDefinition = {
+		id: probeId,
+		version: 2,
+		sourceHash: "src-v2",
+		// Even though stability declares an embedding field, non-golden single-run
+		// evaluate recompute must NOT be blocked when no embedder is configured!
+		stability: {
+			items: (raw) =>
+				((raw as EvalRes).records ?? []).map((r) => ({
+					id: r.id,
+					label: r.id,
+				})),
+			identity: "id",
+			fields: {
+				id: "exact",
+				label: "embedding",
+			},
+		},
+		evaluate: evaluateProbe<EvalRes>({
+			checks: [
+				check.everyItem({
+					name: "all-records-valid",
+					desc: "Every emitted record passes the ok invariant",
+					items: ({ result }) => result.records,
+					key: (r) => r.id,
+					where: (r) => r.ok,
+				}),
+			],
+			metrics: [
+				metric.scalar({
+					name: "meanRecordScore",
+					desc: "Average score across emitted records",
+					unit: "ratio",
+					polarity: "higher",
+					target: { min: 0.8 },
+					primary: true,
+					items: ({ result }) => result.records,
+					of: (r) => r.score,
+					reduce: "mean",
+				}),
+			],
+		}),
+	};
+
+	try {
+		// Persisted v1 historical snapshot had EMPTY contract (predates all-records-valid & meanRecordScore!)
+		await writer.execute({
+			sql: "INSERT INTO definitions (hash, kind, id, version, content_json, created_at) VALUES (?, 'probe', ?, '1', ?, '2026-12-01T10:00:00.000Z')",
+			args: [
+				oldHash,
+				probeId,
+				JSON.stringify({
+					id: probeId,
+					version: "1",
+					contract: { checks: [], metrics: [] },
+				}),
+			],
+		});
+
+		for (const [idx, runId, scores] of [
+			[1, "ng-run-1", [0.85, 0.95]],
+			[2, "ng-run-2", [0.75, 0.85]],
+		] as const) {
+			await writer.execute({
+				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, matrix_id, variant_json, input_hash, resolved_policy_json, started_at, finished_at)
+				      VALUES (?, ?, ?, 'full', 'done', 'ds.json', ?, ?, 'in', '{}', ?, ?)`,
+				args: [
+					runId,
+					oldHash,
+					probeId,
+					matrixId,
+					JSON.stringify({ rep: idx }),
+					`2026-12-01T10:0${idx}:00.000Z`,
+					`2026-12-01T10:0${idx}:30.000Z`,
+				],
+			});
+			await writer.execute({
+				sql: "INSERT INTO artifacts (run_id, name, json) VALUES (?, 'result', ?)",
+				args: [
+					runId,
+					JSON.stringify({
+						records: scores.map((score, i) => ({
+							id: `rec-${i + 1}`,
+							score,
+							ok: true,
+						})),
+					}),
+				],
+			});
+			// Seed an old obsolete metric before recompute
+			await writer.execute({
+				sql: "INSERT INTO metrics (run_id, name, value_json) VALUES (?, 'staleOldMetric', '1')",
+				args: [runId],
+			});
+		}
+	} finally {
+		writer.close();
+	}
+
+	const client = await createPlatformReadDb(dbUrl);
+	const ctx: ApiContext = {
+		client,
+		dbUrl,
+		cwd: dir,
+		probes: new Map([
+			[probeId, { definition: liveNoGoldenProbe, dir: "non-golden" }],
+		]),
+		probeErrors: [],
+		config: undefined,
+		probeDir: dir,
+	};
+	const app = createApiApp(ctx);
+
+	try {
+		// 1. Non-golden run detail has freshness === null (no misleading not_computed banner)
+		const beforeDetail = await (await app.request("/api/runs/ng-run-1")).json();
+		assert.equal(beforeDetail.golden.bound, false);
+		assert.equal(beforeDetail.freshness, null);
+
+		// 2. Probe-level POST /api/recompute on a non-Golden probe resolves latest done run (ng-run-2) and succeeds (200) without embedder!
+		const probeRecomp = await postRecompute(app, {
+			reportKind: "run_golden",
+			id: probeId,
+		});
+		assert.equal(probeRecomp.status, 200);
+		const probeRecompBody = await probeRecomp.json();
+		assert.equal(probeRecompBody.id, "ng-run-2");
+		assert.equal(probeRecompBody.state, "fresh");
+
+		// 3. Explicit runId POST /api/recompute on non-Golden run ng-run-1 refreshes checks & metrics!
+		const runRecomp = await postRecompute(app, {
+			reportKind: "run_golden",
+			id: "ng-run-1",
+		});
+		assert.equal(runRecomp.status, 200);
+
+		// 4. Historical run ng-run-1 (under oldHash!) displays full live contract metadata (desc, formula, polarity, target, unit, check desc/rule/threshold)
+		const afterDetail = await (await app.request("/api/runs/ng-run-1")).json();
+		assert.equal(afterDetail.metrics.length, 1);
+		const m = afterDetail.metrics[0];
+		assert.equal(m.name, "meanRecordScore");
+		assert.ok(Math.abs(m.value - 0.9) < 1e-9);
+		assert.equal(m.desc, "Average score across emitted records");
+		assert.equal(typeof m.formula, "string");
+		assert.ok(m.formula.length > 0);
+		assert.equal(m.polarity, "higher");
+		assert.deepEqual(m.target, { min: 0.8 });
+		assert.equal(m.unit, "ratio");
+		assert.equal(m.primary, true);
+
+		assert.equal(afterDetail.checkResults.length, 1);
+		assert.equal(afterDetail.checkResults[0].name, "all-records-valid");
+		assert.equal(afterDetail.checkResults[0].status, "passed");
+		assert.equal(
+			afterDetail.checkResults[0].info.desc,
+			"Every emitted record passes the ok invariant",
+		);
+		assert.doesNotMatch(
+			afterDetail.checkResults[0].info.desc,
+			/not persisted/i,
+		);
+
+		// 5. Matrix recompute (with embedder configured for stability) refreshes all member runs and populates probeMetrics & probeChecks metadata
+		ctx.config = {
+			resources: {
+				embedder: Object.assign(
+					async (texts: string[]) => texts.map((t) => [t.length, 1]),
+					{ model: "stub-embed-v1" },
+				),
+			},
+		};
+		// Modify ng-run-2's metric to stale value first so matrix recompute proves it re-evaluates member runs
+		const tmpWriter = await createPlatformDb(dbUrl);
+		await tmpWriter.execute(
+			"UPDATE metrics SET value_json = '0.1' WHERE run_id = 'ng-run-2' AND name = 'meanRecordScore'",
+		);
+		tmpWriter.close();
+
+		const matRecomp = await postRecompute(app, {
+			reportKind: "matrix",
+			id: matrixId,
+		});
+		assert.equal(matRecomp.status, 200);
+
+		const matBody = await (await app.request(`/api/matrix/${matrixId}`)).json();
+		assert.equal(matBody.probeMetrics?.length, 1);
+		assert.equal(matBody.probeMetrics[0].name, "meanRecordScore");
+		assert.equal(
+			matBody.probeMetrics[0].desc,
+			"Average score across emitted records",
+		);
+		assert.equal(matBody.probeMetrics[0].polarity, "higher");
+		assert.deepEqual(matBody.probeMetrics[0].target, { min: 0.8 });
+		assert.equal(matBody.probeMetrics[0].unit, "ratio");
+		assert.ok(Math.abs(matBody.probeMetrics[0].scalar.mean - 0.85) < 1e-9);
+		assert.equal(matBody.probeMetrics[0].scalar.targetMetRuns, 2);
+
+		assert.equal(matBody.probeChecks?.length, 1);
+		assert.equal(matBody.probeChecks[0].name, "all-records-valid");
+		assert.equal(
+			matBody.probeChecks[0].desc,
+			"Every emitted record passes the ok invariant",
+		);
+		assert.equal(matBody.probeChecks[0].passedRuns, 2);
+	} finally {
+		client.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
