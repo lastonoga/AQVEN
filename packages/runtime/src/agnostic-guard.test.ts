@@ -67,9 +67,32 @@ function collectGuardedNonTestFiles(): string[] {
 	return files.filter((file) => !file.startsWith(studioMocksPrefix));
 }
 
+function collectGuardedSkillAndTemplateFiles(): string[] {
+	const files: string[] = [];
+	const skillsRoot = path.join(REPO_ROOT, "packages", "harness", "skills");
+	if (existsSync(skillsRoot)) {
+		for (const entry of readdirSync(skillsRoot, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const skillMd = path.join(skillsRoot, entry.name, "SKILL.md");
+			if (existsSync(skillMd)) files.push(skillMd);
+		}
+	}
+	for (const rel of [
+		"packages/boilerplate/template/AGENTS.md",
+		"packages/boilerplate/template/CLAUDE.md",
+	]) {
+		const full = path.join(REPO_ROOT, rel);
+		if (existsSync(full)) files.push(full);
+	}
+	return files;
+}
+
 test("platform agnostic guard: zero Cyrillic characters in non-test package sources", () => {
 	const violations: string[] = [];
-	for (const file of collectGuardedNonTestFiles()) {
+	for (const file of [
+		...collectGuardedNonTestFiles(),
+		...collectGuardedSkillAndTemplateFiles(),
+	]) {
 		const rel = path.relative(REPO_ROOT, file);
 		const lines = readFileSync(file, "utf8").split("\n");
 		for (let idx = 0; idx < lines.length; idx += 1) {
@@ -88,7 +111,10 @@ test("platform agnostic guard: zero Cyrillic characters in non-test package sour
 
 test("platform agnostic guard: zero niche/tourism/legacy identifiers in non-test package sources", () => {
 	const violations: string[] = [];
-	for (const file of collectGuardedNonTestFiles()) {
+	for (const file of [
+		...collectGuardedNonTestFiles(),
+		...collectGuardedSkillAndTemplateFiles(),
+	]) {
 		const rel = path.relative(REPO_ROOT, file);
 		const lines = readFileSync(file, "utf8").split("\n");
 		for (let idx = 0; idx < lines.length; idx += 1) {

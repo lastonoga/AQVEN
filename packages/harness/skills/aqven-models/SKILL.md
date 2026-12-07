@@ -1,6 +1,6 @@
 ---
 name: aqven-models
-description: Evaluates and configures LLM models and providers generically across any backend (direct APIs, cloud platforms, inference hosts, aggregators, and local engines): full input/output modality contracts (image formats/resolutions, video duration/fps/audio, PDF/audio limits, context windows, structured output schemas), quantization (bf16/fp8/int4), temperature, reasoning budget, uptime, speed, and provider pinning. Use before choosing or changing any model, editing agents/ or aqven.config.ts, or debugging modality rejections, truncation, 429s, or slow/flaky runs.
+description: Evaluates and configures LLM and embedding models/providers generically across any backend (direct APIs, cloud platforms, inference hosts, aggregators, and local engines): representation separability (ROC-AUC micro-benchmarks before threshold tuning), full input/output modality contracts (image formats/resolutions, video duration/fps/audio, PDF/audio limits, context windows, structured output schemas), quantization (bf16/fp8/int4), temperature, reasoning budget, uptime, speed, and provider pinning. Use before choosing or changing any LLM or embedder, editing agents/ or aqven.config.ts, tuning similarity thresholds, or debugging modality rejections, overlapping embeddings, truncation, 429s, or slow/flaky runs.
 ---
 
 # Provider-Agnostic Model Selection & I/O Contracts (`aqven-models`)
@@ -81,3 +81,25 @@ AQVEN runs on VoltAgent + AI SDK providers, supporting any backend architecture 
   - Check recent uptime (`>= 99%`), TTFT (critical for multi-turn `andCriticLoop`), and output tok/s (flag `3x` slower outliers to the owner immediately).
   - When an aggregator shows `3x+` latency outliers or `finish_reason: "length"` runaways on a model, run a **1-call provider mini-benchmark** across 3–4 candidate upstreams on one real heavy prompt (comparing `TTFT`, `tok/s`, and `finish_reason`) before swapping models or pinning an upstream.
   - Configure rate-limit and concurrency lanes in `aqven.config.ts` (`providers[id] = { capacity, ratePerMinute, models }`). Never mask `429`s by silently cutting dataset items or stability repeats.
+
+---
+
+## Step 4: Embedding Models & Representation Separability (`resources.embedder`)
+
+**Fundamental Law — Separability Precedes Threshold Tuning:** A similarity threshold $\tau$ cannot create separability; it only slices an existing score distribution. If an embedder maps unrelated concepts above real equivalents (`ROC-AUC < 0.85` or `meanPos <= meanNeg`), **no threshold edit (`0.75 -> 0.80 -> 0.85`), clustering mode swap (`connected` / `bounded` / `complete`), or compensatory punctuation-stripping hack will work** — you will only get a Precision–Recall seesaw.
+
+### 1. Run a `< $0.001` 12-Pair Separability Micro-Benchmark Before Tuning Cutoffs
+Whenever choosing `resources.embedder` in `aqven.config.ts` or diagnosing false merges / missed equivalents in `andMerge`, `probe.stability.fields`, or `metric.redundancy`:
+
+1. **Sample 12 real boundary pairs from traces (24 unique strings):**
+   - **6 Positive pairs (`P1..P6`):** true equivalents of varying surface length (e.g. a concise 2-word head label vs its 6-word parenthetically qualified variant, abbreviations, or cross-source paraphrases).
+   - **6 Hard-Negative pairs (`N1..N6`):** distinct entities sharing grammatical shape, part-of-speech pattern, or adjacent vocabulary ("false friends" that must *not* merge).
+2. **Query the live embedding catalogue & endpoints** (never guess model IDs from memory — e.g. `GET https://openrouter.ai/api/v1/embeddings/models` and `/api/v1/models/<author>/<slug>/endpoints` for `uptime_last_30m`, `context_length`, dimensions, and pricing, or inspect first-party SDK catalogues).
+3. **Measure threshold-free separability across 3–5 candidate embedders:**
+   - **`ROC-AUC`:** fraction of all $6 \times 6 = 36$ `(pos, neg)` pairs where $\text{cos}(P_i) > \text{cos}(N_j)$ (`1.0` = perfect separation; `0.5` = random; `< 0.5` = inverted!).
+   - **`meanGap`:** $\text{mean}(P) - \text{mean}(N)$ and **`strictMargin`:** $\min(P) - \max(N)$.
+4. **Gate:** Require **`ROC-AUC >= 0.85`** and a clear positive `meanGap` before selecting $\tau$ near $(\max(N), \min(P)]$. If the active embedder fails this gate, present the benchmark table to the owner and upgrade `resources.embedder` instead of patching downstream probe code.
+
+### 2. Known Embedder Failure Modes to Audit
+- **Asymmetric instruction-tuned decoder trap on bare entity labels:** Many LLM-backbone embedders are trained for asymmetric `Instruct: ... / Query: ... -> Document` retrieval. Fed bare `2–5` word entity labels without task instructions, their final-token representations frequently cluster by **syntactic template and token length** (scoring two unrelated `Adjective + Plural Noun` phrases higher than a short label vs its own longer qualified form, yielding `ROC-AUC < 50%`). Always verify symmetric bare-phrase `ROC-AUC` on your actual string shape.
+- **Response index alignment & batching:** Multi-backend gateways do not always return `data[]` sorted by `index`. Validate `data.length === input.length`, verify unique integer indices `0..N-1`, and sort by `index` before aligning vectors to input strings.

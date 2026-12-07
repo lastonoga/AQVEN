@@ -5,6 +5,7 @@ import {
 	type FieldMatcher,
 	type InputFieldMatcher,
 	bindMatcher,
+	by,
 	canonicalEquals,
 	hasDeferredMatcher,
 } from "@aqven/matching";
@@ -781,24 +782,22 @@ export function redundancy<
 		async (ctx): Promise<RatioMetricPayload> => {
 			let activeMatcher: FieldMatcher<TItem, unknown> | undefined;
 			if (options.matcher) {
-				if (hasDeferredMatcher(options.matcher)) {
-					if (!ctx.embedder) {
-						throw new Error(
-							`metric.redundancy (${options.name}) requires an embedder on CheckContext for deferred embedding matchers`,
-						);
-					}
-					activeMatcher = bindMatcher(
-						options.matcher as unknown as FieldMatcher<TItem, unknown>,
-						{
-							embedder: ctx.embedder,
-						},
+				const rawRule = options.matcher as unknown as Record<string, unknown>;
+				const fieldMatcher: FieldMatcher<TItem, unknown> =
+					typeof rawRule.select === "function" && rawRule.matcher
+						? (by(
+								rawRule.select as (item: TItem) => unknown,
+								rawRule.matcher as FieldMatcher<unknown, unknown>,
+							) as unknown as FieldMatcher<TItem, unknown>)
+						: (options.matcher as unknown as FieldMatcher<TItem, unknown>);
+				if (hasDeferredMatcher(fieldMatcher) && !ctx.embedder) {
+					throw new Error(
+						`metric.redundancy (${options.name}) requires an embedder on CheckContext for deferred embedding matchers`,
 					);
-				} else {
-					activeMatcher = options.matcher as unknown as FieldMatcher<
-						TItem,
-						unknown
-					>;
 				}
+				activeMatcher = hasDeferredMatcher(fieldMatcher)
+					? bindMatcher(fieldMatcher, { embedder: ctx.embedder })
+					: fieldMatcher;
 			}
 
 			const allItems = await options.items(ctx);

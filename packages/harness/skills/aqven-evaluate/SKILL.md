@@ -151,9 +151,10 @@ Always read the **3 layers in order**:
 Before claiming Variant B beat Baseline A (use MCP `aqven_run_compare({ runA, runB })` for single runs, `aqven_matrix_compare({ matrixA, matrixB })` for stability/variant matrices, or CLI `aqven conclude <runB>`):
 
 1. **Verify Baseline Compatibility:** Same `datasetRef`, `inputHash`, Golden version, and pinned provider. If any changed, establish a fresh baseline run first.
-2. **Check Precision–Recall Coupling (Never Optimize One Blindly):**
-   - `matched ↑` while `runOnlyClusters ↑↑` -> **Rejected / Needs refinement:** prompt became too loose and flooded output with false positives.
-   - `runOnlyClusters ↓` while `matched ↓` -> **Rejected (`wrongDrop`):** cleanup rule deleted valid entities; inspect newly `missing` Golden rows.
+2. **Check Precision–Recall Coupling & Seesaw Stop Rule (Never Optimize One Blindly):**
+   - `matched ↑` while `runOnlyClusters ↑↑` -> **Rejected / Needs refinement:** prompt or matcher became too loose and flooded output with false positives.
+   - `runOnlyClusters ↓` while `matched ↓` -> **Rejected (`wrongDrop` / over-strict split):** rule deleted valid entities or split true equivalents; inspect newly `missing` Golden rows.
+   - **2-Strike Seesaw Stop Rule:** If 2 consecutive threshold, clustering, or local heuristic tweaks flip between `matched ↑ / runOnlyClusters ↑` and `matched ↓ / runOnlyClusters ↓` without lifting `F1` or reducing `metric.redundancy`, **stop tuning that parameter** — overlapping vector/model separability is the root cause; run a 12-pair `ROC-AUC` embedder/model micro-benchmark (`aqven-models`).
    - `matched ↑` AND `runOnlyClusters <=` AND `checks` green AND `cost/latency` within budget -> **Valid improvement.**
 3. **Check Critic / Loop Repeatness (on `andCriticLoop` probes):**
    - Inspect loop iterations (`#1`, `#2`, `#3`): track `meanRepairIterations` and `exit.outcome` (`"approved"` vs `"stalled"` / `"exhausted"`). If the critic repeats the same complaint across turns (`repeatness` / overloop) or oscillates `keep <-> drop`, more iterations will not help — align critic instructions with schema invariants or add repeat-critique stopping in `shouldStop`.

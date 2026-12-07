@@ -46,6 +46,11 @@ const templatePkgPath = path.join(
 	"package.json",
 );
 
+const templateMarkerFiles = [
+	path.join(repoRoot, "packages", "boilerplate", "template", "AGENTS.md"),
+	path.join(repoRoot, "packages", "boilerplate", "template", "CLAUDE.md"),
+];
+
 const allPkgFiles = [rootPkgPath, ...packageDirs];
 const mismatches = [];
 
@@ -122,10 +127,33 @@ if (existsSync(templatePkgPath)) {
 	}
 }
 
+const AQVEN_BEGIN_RE = /<!--\s*aqven:begin\s+([^\s>]+)\s*-->/;
+for (const markerFile of templateMarkerFiles) {
+	if (!existsSync(markerFile)) continue;
+	const rel = path.relative(repoRoot, markerFile);
+	const raw = readFileSync(markerFile, "utf8");
+	const match = AQVEN_BEGIN_RE.exec(raw);
+	if (!match) continue;
+	const currentMarkerVersion = match[1];
+	if (currentMarkerVersion !== expectedVersion) {
+		if (checkMode) {
+			mismatches.push(
+				`${rel}: aqven:begin marker is "${currentMarkerVersion}", expected "${expectedVersion}"`,
+			);
+		} else {
+			const updated = raw.replace(
+				AQVEN_BEGIN_RE,
+				`<!-- aqven:begin ${expectedVersion} -->`,
+			);
+			writeFileSync(markerFile, updated, "utf8");
+		}
+	}
+}
+
 if (checkMode) {
 	if (mismatches.length > 0) {
 		console.error(
-			"Version check failed:\n" + mismatches.map((m) => `  - ${m}`).join("\n"),
+			`Version check failed:\n${mismatches.map((m) => `  - ${m}`).join("\n")}`,
 		);
 		process.exit(1);
 	}

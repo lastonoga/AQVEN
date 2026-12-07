@@ -83,6 +83,7 @@ Offer complex shapes as **options backed by an experiment** (and compare multi-c
   - **Deterministic aggregation:** `uniqueByKey(lists, keyOf)` (collision-free `stableStringify` dedup) and `pickMostFrequent(candidates)` (frequency/weight winner with deterministic tie-breaking).
 - **Matchers & Alias Rules (`@aqven/matching`):**
   - Use `identifierSafeEmbeddingMatcher({ threshold: 0.85, numbersOnly?, nullish? })` whenever labels may carry numbers, codes, or Roman numerals, and `aliasField({ primary, aliases, matcher?, nullish? })` to compare `[primary, ...aliases]` via best-pair (`mode: "any"`).
+  - **Keep blocking aliases clean & verify embedder separability first:** Pass only genuine surface names/aliases into `aliasField` — never append raw multi-entity evidence quotes (causes transitive laundry-list chaining across unrelated items) and never stack punctuation-stripping hacks or threshold/clustering thrashing to compensate for an overlapping embedder. Audit 12-pair `ROC-AUC >= 0.85` in `aqven-models` before tuning `threshold` or `clustering`.
   - Any custom domain/modality comparison (CLIP image embeddings, perceptual hashes, unit normalizers) plugs into both `andMerge` and `probe.stability.fields` via `by(extractor, matcher)` / `features({ ... })`. Deferred `embeddingMatcher()` binds `resources.embedder` from `aqven.config.ts`.
 
 ## Chaining Proven Steps into Production

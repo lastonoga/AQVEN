@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/matching",
-	"version": "0.1.5",
+	"version": "0.1.6",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Domain-agnostic field extractors, similarity matchers, composite feature gates, and clustering for AQVEN.",
@@ -26,7 +26,7 @@
 		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},
 	"dependencies": {
-		"@aqven/core": "^0.1.5",
+		"@aqven/core": "^0.1.6",
 		"zod": "^4.6.7"
 	},
 	"engines": {

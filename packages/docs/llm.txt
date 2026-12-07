@@ -681,7 +681,11 @@ Iteration loop (see `aqven-loop` skill — Observe → Instrument → Improve):
 3. Attach targeted `metric.*` / `check.*` detectors in `probe.ts` (`polarity`,
    `target`, `desc`) and run `$0` `aqven evaluate recompute <run-id>` BEFORE
    editing prompts/schemas/workflows so the baseline defect rate is quantified.
-4. Classify failures by evidence, decide ONE variable, and record
+4. Classify failures bottom-up (data/context hygiene -> model/embedder separability
+   `ROC-AUC >= 0.85` -> workflow shape -> thresholds/fine prompt rules LAST). If
+   2 consecutive threshold/clustering/heuristic tweaks seesaw Precision vs Recall
+   without lifting F1, stop tuning that knob and benchmark candidate models/embedders.
+   Decide ONE variable, and record
    `aqven note --run <id> "<learning + hypothesis + one variable>"`.
 5. Edit → `aqven probe validate <id>` → `aqven probe test <id> --dataset <p>` →
    `--smoke` → `aqven_run_compare` / `--full` → `stabilize` (`aqven_matrix_compare`).

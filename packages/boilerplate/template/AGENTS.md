@@ -1,4 +1,4 @@
-<!-- aqven:begin 0.1.1 -->
+<!-- aqven:begin 0.1.6 -->
 # Rules for Coding Agents (AQVEN)
 
 This project runs on **AQVEN** (TypeScript + Zod v4 + VoltAgent).
@@ -12,7 +12,7 @@ Never guess `@aqven/*` APIs, OpenRouter quantizations, or diagnostic codes from 
 |---|---|
 | Look up an `@aqven/*`, `@voltagent/core`, `ai`, `zod`, or `remeda` contract / doc page | `aqven-docs` |
 | Start/resume a task, decompose a workflow, form a hypothesis, or cross a gate | `aqven-loop` |
-| Choose or edit models/providers, audit input/output modality limits (image/video/PDF/context), quantization, temperature, or reasoning | `aqven-models` |
+| Choose or edit LLM or embedding models/providers, audit separability (`ROC-AUC`) before tuning thresholds, or check input/output modality limits (image/video/PDF/context), quantization, temperature, or reasoning | `aqven-models` |
 | Write or edit `schemas/`, `probes/<name>/*.ts`, workflow steps, or custom matchers | `aqven-build` |
 | Build datasets, manage Golden benchmarks, configure `stability`, or run `--matrix` A/B tests | `aqven-evaluate` |
 | Fix `probe validate` errors, failed/slow runs, or inspect traces via CLI / MCP | `aqven-debug` |
@@ -24,6 +24,7 @@ Never guess `@aqven/*` APIs, OpenRouter quantizations, or diagnostic codes from 
 - **Sequential decomposition:** Slice processes into small `Input -> Output` probes. Finish Step `N` to production quality before starting Step `N+1`.
 - **Start at Level 1, then Observe -> Instrument -> Improve:** Every probe starts as one constrained `andAgent` call. Run a small `--smoke` first, inspect the raw emitted items for duplicates, child-array bloat, field echo, verbosity, and unstable boundaries, and attach targeted `metric.*` / `check.*` primitives (`$0` `aqven evaluate recompute`) **before** editing prompts, schemas, or escalating to `andForEach`, `andMerge`, `andCriticLoop` (2-step `writer` + `critic` only — never add a 3rd revision agent), or `andDivergent`.
 - **One variable per iteration:** Change at most one axis (`schema` | `prompt` | `model/provider` | `workflow` | `dataset`) per run, and record `aqven note --run <id>` before launching the next run.
+- **Root cause over symptom patching (Separability before thresholds & 2-Strike Seesaw Rule):** Diagnose failures bottom-up (**data/context hygiene -> model/embedder capacity -> workflow shape -> thresholds & fine prompt rules**). A threshold cannot manufacture separability: before nudging matcher cutoffs, flipping clustering modes, or adding string/punctuation normalizers, measure threshold-free separability (`ROC-AUC` on 6 positive + 6 hard-negative trace pairs, `< $0.001`). If 2 consecutive local tweaks trade Precision for Recall without lifting `F1` (a seesaw), **stop tuning that knob**, revert compensatory band-aids, and benchmark candidate models/embedders (`aqven-models`).
 - **Zero deterministic semantic rewriting in AI workflows:** Never write code that renames canonical entities, inserts/strips domain words, or deduplicates LLM outputs by naive string equality. Code (`remeda`) owns validation, ID conservation, counts, and math; semantic naming and merge decisions belong to prompts, matchers, and models.
 - **Semantic coverage > exact wording:** Naming variants are acceptable unless downstream code keys on an enum/ID. Never overfit prompts merely to match Golden strings verbatim.
 - **Derive once, validate strictly:** Declare closed enums once via `promptedEnum` (auto-injected into prompts), constrain IDs via `allowedField` + `allowedSets` + `withCompleteness`, express invariants/metrics via `@aqven/runtime` `check.*` and `metric.*`, and make every output `z.object(...)` `.strict()`.

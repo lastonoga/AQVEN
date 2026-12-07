@@ -38,6 +38,14 @@ export const entityAliasRule = aliasField<{ title: string; aliases?: string[] }>
 const forms = surfaceFormsOf("Main Warehouse", ["main warehouse", "Warehouse A"]);
 ```
 
+### Verify embedder separability (`ROC-AUC`) before tuning thresholds
+
+A similarity threshold $\tau$ cannot create separability—it only slices an existing score distribution. If lowering `threshold` merges unrelated concepts while raising it splits real equivalents (a Precision–Recall seesaw), **stop tuning `threshold` or `clustering` modes** and audit the embedding model itself (`resources.embedder` in `aqven.config.ts`):
+
+1. Sample **6 real positive pairs** (true equivalents of varying length) and **6 hard-negative pairs** (distinct records sharing syntactic structure or adjacent terms) from probe traces.
+2. Benchmark 3–5 candidate embedding models on those 24 strings (`< $0.001`) and compute threshold-free **`ROC-AUC`** (fraction of `(pos, neg)` pairs with $\text{cos}(P_i) > \text{cos}(N_j)$) plus `meanPos - meanNeg`.
+3. Require **`ROC-AUC >= 0.85`** before picking $\tau$; note that asymmetric `Instruct: ... / Query: ...` decoder embedders often cluster bare 2–4 word entity labels by syntactic part-of-speech rather than semantic identity. Keep `aliasField` surface forms clean (never append raw multi-entity evidence quotes).
+
 ## 2. `chain.andMerge` clustering & materialization
 
 `andMerge` automatically creates a durable `<id>-prepare` checkpoint step whenever any matcher uses `.prepare` (such as `embeddingMatcher` or a custom image matcher), then clusters items according to your `clustering` policy:

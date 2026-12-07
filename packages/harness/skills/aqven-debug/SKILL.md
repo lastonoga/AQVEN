@@ -11,6 +11,7 @@ description: Diagnoses AQVEN validation errors, failed mock tests, aborted or sl
 2. **Use bounded MCP / CLI trace tools — never read `.aqven/` SQLite files directly** and never spawn subagents to run 100 individual `run_get` calls.
 3. **Separate dataset/test bugs from probe bugs:** When a check fails on every model or contradicts clear raw text, audit the dataset item, `prepareInput`, and Golden label before blaming the LLM.
 4. **Never kill shared Studio/API processes with `pkill`:** Use the project's managed dev scripts or MCP read tools.
+5. **Fix root causes bottom-up — never mask symptoms with local band-aids:** Do not play heuristic whack-a-mole (thrashing similarity thresholds, stripping punctuation to hide weak embeddings, piling prompt exception bullets, or swallowing errors) when the defect originates upstream in noisy input context or an under-powered model/embedder.
 
 ---
 
@@ -54,6 +55,7 @@ Diagnose any run in **at most 3 calls**:
 | Run aborted mid-pipeline on `429`, `502`, or provider timeout | **Transient infra abort** | Tune rate-limit lane in `aqven.config.ts` if needed, then **resume from the failed step** (`--resume`) instead of restarting from step 1. |
 | `andCriticLoop` hits `stalled` or `exhausted` repeating same critique | **Critic overloop** | Inspect `#1`, `#2`, `#3` steps: either critic asks for something the schema/input forbids (fix spec) or `shouldStop` needs repeat-critique detection. |
 | Output is valid and reasonable on real text, but `golden_match` failed | **Matcher or Stale Golden** | Check whether wording is an acceptable synonym (relax `stability.fields` matcher) or Golden label is wrong (`golden fork` with owner sign-off). |
+| Lowering a matcher `threshold` merges unrelated items while raising it splits real equivalents (Precision–Recall seesaw) | **Overlapping embedding space (`ROC-AUC < 0.85`), NOT a threshold bug** | Stop tuning `threshold` or `clustering` modes. Run a 12-pair (`6 pos + 6 hard neg`) `ROC-AUC` micro-benchmark across 3–5 candidate embedders (`aqven-models`) and upgrade `resources.embedder`. |
 | Valid schema & clean prompt, but 3–4 items flip answers across 10 runs | **Boundary ambiguity or `int4` drift** | Add 1 crisp boundary rule with 1–2 examples to `promptedEnum` / `prompt.ts`, or test `fp8`/`bf16` vs `int4` (`aqven-models`). |
 
 ---
