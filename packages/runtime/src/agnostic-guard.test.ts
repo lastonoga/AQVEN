@@ -180,3 +180,72 @@ test("platform agnostic guard: studio mock references stay isolated and gated by
 		`Found disallowed studio mock references:\n${violations.join("\n")}`,
 	);
 });
+
+const PRIVATE_EXAMPLE_REF_RE =
+	/(?:["'`]\.\.\/(?:\.\.\/)*example\/|path\.(?:join|resolve)\([^)]*["'`]example["'`])/;
+const TEST_PRIVATE_DOMAIN_RE =
+	/\b(sanatorium|sanatoriy|sanatoriums|kislovodsk|essentuki|putevka|tourism-voltagent)\b/i;
+
+function walkAllSourceAndTestFiles(dir: string, out: string[] = []): string[] {
+	if (!existsSync(dir)) return out;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		if (
+			entry.name === "node_modules" ||
+			entry.name === "dist" ||
+			entry.name === "studio-dist" ||
+			entry.name === ".astro"
+		) {
+			continue;
+		}
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			walkAllSourceAndTestFiles(full, out);
+		} else if (/\.(?:[cm]?[jt]sx?|md)$/i.test(entry.name)) {
+			out.push(full);
+		}
+	}
+	return out;
+}
+
+test("platform agnostic guard: zero imports/paths into private example/ workspace or private domain literals across ALL package sources and tests", () => {
+	const thisFile = fileURLToPath(import.meta.url);
+	const studioMocksPrefix =
+		path.join(REPO_ROOT, "packages", "studio", "src", "mocks") + path.sep;
+	const studioExtractScript = path.join(
+		REPO_ROOT,
+		"packages",
+		"studio",
+		"scripts",
+		"extract-real-data.mjs",
+	);
+	const violations: string[] = [];
+
+	for (const file of walkAllSourceAndTestFiles(
+		path.join(REPO_ROOT, "packages"),
+	)) {
+		if (
+			file === thisFile ||
+			file === studioExtractScript ||
+			file.startsWith(studioMocksPrefix)
+		) {
+			continue;
+		}
+		const rel = path.relative(REPO_ROOT, file);
+		const lines = readFileSync(file, "utf8").split("\n");
+		for (let idx = 0; idx < lines.length; idx += 1) {
+			const line = lines[idx] ?? "";
+			if (
+				PRIVATE_EXAMPLE_REF_RE.test(line) ||
+				TEST_PRIVATE_DOMAIN_RE.test(line)
+			) {
+				violations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+			}
+		}
+	}
+
+	assert.deepEqual(
+		violations,
+		[],
+		`Found private example/ imports or domain literals in public packages (including tests):\n${violations.join("\n")}`,
+	);
+});

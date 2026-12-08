@@ -11,7 +11,6 @@ import {
 	successfulOutputs,
 } from "@aqven/patterns";
 import { z } from "zod";
-import { createOpenRouterBatchTransport } from "../../../example/agents/providers";
 import { hasActiveBatches, hasPendingBatchSyncWork } from "./api/batches";
 import {
 	type MockBatchStoredJob,
@@ -1044,27 +1043,7 @@ test("6. HTTP & OpenRouter SDK batch transports serialize metadata keys strictly
 		],
 	});
 
-	const orTransport = createOpenRouterBatchTransport({
-		apiKey: "test-or-key",
-		fetch: mockFetch,
-	});
-	await orTransport.submitBatch({
-		batchJobId: "bj_2",
-		pipelineRunId: "pr_1",
-		stageId: "s1",
-		endpoint: "/v1/chat/completions",
-		modelId: "qwen/qwen3.5-27b",
-		providerPin: "together",
-		callbackUrl: "https://hooks.example.test/batch",
-		requests: [
-			{
-				customId: "req_0",
-				body: { messages: [{ role: "user", content: "hi" }] },
-			},
-		],
-	});
-
-	assert.equal(capturedBodies.length, 2);
+	assert.equal(capturedBodies.length, 1);
 	for (const wire of capturedBodies) {
 		const requestsIdx = wire.indexOf('"requests"');
 		assert.equal(requestsIdx > 0, true);

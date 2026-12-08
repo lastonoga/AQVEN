@@ -673,8 +673,8 @@ describe("validatePipelineBatchReadiness", () => {
 					.andProbe(sectionExtractProbe)
 					.andProbe(sectionPrepareProbe)
 					.andProbe(sectionImagesProbe, {
-						adapt: (prev) => ({
-							summary: prev.summary,
+						adapt: (ctx) => ({
+							summary: ctx.data.summary,
 							inlinePreview: "aGVsbG8=",
 							localAsset: "/tmp/asset.png",
 						}),
