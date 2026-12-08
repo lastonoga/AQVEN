@@ -9,8 +9,13 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { ensureControllerRunning } from "../controller/ensure-controller";
 import { createWorkerRecomputeExecutor } from "../recompute-executor";
-import { closeApiContext, createApiContext } from "./context";
+import {
+	closeApiContext,
+	createApiContext,
+	resolveApiProbeDir,
+} from "./context";
 import { startBackgroundBatchPoller } from "./pulse";
 import { createApiApp } from "./routes";
 import { DEFAULT_API_PORT } from "./server";
@@ -49,6 +54,7 @@ export async function startStudioServer(options?: {
 	port?: number;
 	probeDir?: string;
 	dbUrl?: string;
+	enableController?: boolean;
 }): Promise<{ port: number; close: () => void }> {
 	const port =
 		options?.port ?? Number(process.env.STUDIO_PORT ?? DEFAULT_API_PORT);
@@ -63,10 +69,41 @@ export async function startStudioServer(options?: {
 		);
 	}
 
-	const ctx = await createApiContext({
-		probeDir: options?.probeDir,
-		dbUrl: options?.dbUrl,
-	});
+	const resolvedProbeDir = resolveApiProbeDir(options?.probeDir);
+	const resolvedDbUrl =
+		options?.dbUrl ??
+		process.env.PLATFORM_DB_URL ??
+		"file:./.aqven/platform.db";
+	let initialController:
+		| Awaited<ReturnType<typeof ensureControllerRunning>>
+		| undefined;
+	if (options?.enableController && !resolvedDbUrl.includes("mode=ro")) {
+		try {
+			initialController = await ensureControllerRunning({
+				workspaceRoot: process.cwd(),
+				dbUrl: resolvedDbUrl,
+				probesDir: resolvedProbeDir,
+			});
+		} catch (err) {
+			console.warn(
+				`[studio] controller auto-start unavailable, falling back to in-process handlers: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+	}
+	let ctx: Awaited<ReturnType<typeof createApiContext>>;
+	try {
+		ctx = await createApiContext({
+			probeDir: resolvedProbeDir,
+			dbUrl: resolvedDbUrl,
+		});
+	} catch (err) {
+		initialController?.close();
+		throw err;
+	}
+	if (options?.enableController && !ctx.dbUrl.includes("mode=ro")) {
+		ctx.controllerEnabled = true;
+		if (initialController) ctx.controller = initialController;
+	}
 	const app = createApiApp(ctx, {
 		recomputeExecutor: createWorkerRecomputeExecutor(),
 	});
@@ -171,7 +208,10 @@ export async function startStudioServer(options?: {
 	console.log(
 		`AQVEN Studio: http://localhost:${boundPort}  (PROBE_DIR=${ctx.probeDir}; probes: ${[...ctx.probes.keys()].join(", ")})`,
 	);
-	const batchPoller = startBackgroundBatchPoller(ctx, { label: "[studio]" });
+	const batchPoller =
+		ctx.controllerEnabled || ctx.controller
+			? { stop: () => {} }
+			: startBackgroundBatchPoller(ctx, { label: "[studio]" });
 	return {
 		port: boundPort,
 		close: () => {

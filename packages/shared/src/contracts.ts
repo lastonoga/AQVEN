@@ -10,13 +10,20 @@ import type {
 	BatchStageMode,
 	CheckStatus,
 	ContentKind,
+	ControllerLogComponent,
+	ControllerLogLevel,
+	ControllerTransport,
 	GoldenSetStatus,
 	IssueKind,
 	ItemStabilityState,
+	LlmRouteState,
 	MetricKind,
 	MetricPolarity,
 	MetricUnit,
 	NoteKind,
+	OrchestratorDesiredState,
+	OrchestratorJobKind,
+	OrchestratorJobPhase,
 	PartitionErrorCode,
 	PartitionReportStatus,
 	PipelineExecutionMode,
@@ -40,13 +47,20 @@ export type {
 	BatchStageMode,
 	CheckStatus,
 	ContentKind,
+	ControllerLogComponent,
+	ControllerLogLevel,
+	ControllerTransport,
 	GoldenSetStatus,
 	IssueKind,
 	ItemStabilityState,
+	LlmRouteState,
 	MetricKind,
 	MetricPolarity,
 	MetricUnit,
 	NoteKind,
+	OrchestratorDesiredState,
+	OrchestratorJobKind,
+	OrchestratorJobPhase,
 	PartitionErrorCode,
 	PartitionReportStatus,
 	PipelineExecutionMode,
@@ -1123,6 +1137,9 @@ export type RunControlStatus = {
 	alive: boolean;
 	pid: number | null;
 	orphan: boolean;
+	jobId?: string;
+	phase?: OrchestratorJobPhase;
+	crashCount?: number;
 };
 export type LaunchResult = {
 	launchId: string;
@@ -1480,6 +1497,7 @@ export type ApiPulseSnapshot = {
 		hitl: string;
 		reports: string;
 		definitions: string;
+		controller?: string;
 	};
 	/** Active in-flight counts for header live badge & adaptive poll cadence. */
 	active: {
@@ -1490,4 +1508,126 @@ export type ApiPulseSnapshot = {
 		suspendedHitl: number;
 	};
 	serverTime: string;
+};
+
+/* ---------- Unified Control Plane (v0.3.0 aqven controller) ---------- */
+
+export type LlmRouteLiveStats = {
+	key: string;
+	strategy: "auto" | "max" | "fixed";
+	inFlight: number;
+	capacity: number;
+	maxCapacity: number;
+	queued: number;
+	state: LlmRouteState;
+	cooldownRemainingMs: number;
+	windowRemaining?: number;
+};
+
+export type ControllerHealthSummary = {
+	ok: true;
+	controllerId: string;
+	epoch: number;
+	pid: number;
+	transport?: ControllerTransport;
+	endpoint?: string;
+	workspaceRoot: string;
+	dbUrl: string;
+	codeGeneration: number;
+	activeWorkers: number;
+	activeJobs: number;
+	startedAt: string;
+	uptimeMs: number;
+	llmRoutes?: LlmRouteLiveStats[];
+};
+
+export type ControllerStatusView =
+	| (ControllerHealthSummary & { running?: true })
+	| {
+			ok: false;
+			running: boolean;
+			staleInfoFile?: boolean;
+			lastKnownEpoch?: number | null;
+			lastKnownControllerId?: string | null;
+	  };
+
+export type ControllerLogEntry = {
+	eventId: number;
+	controllerId: string;
+	epoch: number;
+	level: ControllerLogLevel;
+	component: ControllerLogComponent;
+	action: string;
+	message: string;
+	jobId: string | null;
+	runId: string | null;
+	pipelineRunId: string | null;
+	workerPid: number | null;
+	details: Record<string, unknown> | null;
+	createdAt: string;
+};
+
+export type ControllerLogsQuery = {
+	level?: ControllerLogLevel[];
+	component?: ControllerLogComponent[];
+	epoch?: number;
+	jobId?: string;
+	runId?: string;
+	pipelineRunId?: string;
+	q?: string;
+	limit?: number;
+	offset?: number;
+};
+
+export type ControllerLogsResponse = {
+	items: ControllerLogEntry[];
+	total: number;
+	filteredTotal: number;
+	limit: number;
+	offset: number;
+	epochs: number[];
+	countsByLevel: Record<string, number>;
+	countsByComponent: Record<string, number>;
+	logFileTail?: string[];
+};
+
+export type ControllerReconcileCheckResult = {
+	ok: boolean;
+	checkedAt: string;
+	controllerId: string;
+	epoch: number;
+	pid: number;
+	codeGeneration: number;
+	activeJobsChecked: number;
+	activeWorkersAlive: number;
+	pendingBatchWork: boolean;
+	activeRunsCount: number;
+	orphanedRunsCount: number;
+	llmRoutesCount: number;
+	eventId: number | null;
+};
+
+export type OrchestratorJobSummary = {
+	jobId: string;
+	parentJobId: string | null;
+	kind: OrchestratorJobKind;
+	desiredState: OrchestratorDesiredState;
+	targetId: string;
+	expectedHash: string | null;
+	phase: OrchestratorJobPhase;
+	runId: string | null;
+	matrixId: string | null;
+	pipelineRunId: string | null;
+	itemKey: string | null;
+	stageId: string | null;
+	workerPid: number | null;
+	workerGeneration: number;
+	crashCount: number;
+	maxCrashes: number;
+	nextRetryAt: string | null;
+	error: string | null;
+	createdAt: string;
+	updatedAt: string;
+	startedAt: string | null;
+	finishedAt: string | null;
 };

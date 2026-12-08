@@ -15,7 +15,7 @@ function portFromArgs(): number {
 	return port;
 }
 
-startApiServer({ port: portFromArgs() }).then(
+startApiServer({ port: portFromArgs(), enableController: true }).then(
 	(server) => {
 		const shutdown = () => {
 			server.close();

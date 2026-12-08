@@ -1,0 +1,285 @@
+import { resolvePolicy } from "@aqven/core";
+import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
+import { type ProbeRuntime, SmokeGateError } from "../runtime";
+import { compilePipelineItemProbe } from "./compiler";
+import {
+	computeAndPersistCampaignRollup,
+	gitSha,
+	resolveEffectiveBatchConfig,
+	resolveEvaluateEmbedder,
+	resolvePipelineItems,
+	runAdaptiveItemWindow,
+} from "./rollup";
+import type {
+	PipelineCampaignItemSummary,
+	PipelineDefinition,
+	PipelineRunSummary,
+	RunPipelineOptions,
+} from "./types";
+import { CampaignWaveCoordinator } from "./wave-barrier";
+
+/** Execute a `PipelineDefinition` across 1 or N items with `aqven.config.ts`-governed concurrency, per-stage evaluation, and HITL support. */
+export async function runPipeline(
+	runtime: ProbeRuntime,
+	pipeline: PipelineDefinition,
+	options: RunPipelineOptions,
+	probesDir?: string,
+): Promise<PipelineRunSummary> {
+	const effectivePipeline: PipelineDefinition = {
+		...pipeline,
+		execution: {
+			...pipeline.execution,
+			...(options.mode ? { mode: options.mode } : {}),
+			...(options.onCheckFail ? { onCheckFail: options.onCheckFail } : {}),
+		},
+	};
+	const mode = effectivePipeline.execution?.mode ?? "settle";
+	const onCheckFail = effectivePipeline.execution?.onCheckFail ?? "block";
+	const haltOnSuspend = effectivePipeline.execution?.haltOnSuspend ?? false;
+
+	const policy = resolvePolicy({ cli: options.policyOverride });
+	const registrationProbe = compilePipelineItemProbe(effectivePipeline);
+	const { probeHash: pipelineHash } = await runtime.prepareProbeWorkflow(
+		registrationProbe,
+		{
+			policy,
+			modelOverride: options.modelOverride,
+		},
+	);
+
+	if (options.kind === "full" && !options.force) {
+		const doneSmoke = await runtime.client.execute({
+			sql: `SELECT pipeline_run_id FROM pipeline_runs
+			      WHERE pipeline_hash = ? AND kind = 'smoke' AND status = 'done'
+			        AND dataset_ref = ?
+			      ORDER BY started_at DESC LIMIT 1`,
+			args: [pipelineHash, options.datasetRef],
+		});
+		if (doneSmoke.rows.length === 0) {
+			throw new SmokeGateError(effectivePipeline.id);
+		}
+	}
+
+	const items = await resolvePipelineItems(runtime, effectivePipeline, options);
+	if (items.length === 0) {
+		throw new Error(
+			`Pipeline "${effectivePipeline.id}" prepared 0 items from "${options.datasetRef}"`,
+		);
+	}
+
+	const projectConfig =
+		runtime.config ?? (await loadAqvenConfig(probesDir)) ?? undefined;
+	const baseMaxInFlight = resolveWorkflowMaxInFlight(projectConfig);
+	const effectiveBatchConfig = resolveEffectiveBatchConfig(
+		projectConfig?.batch,
+		options.batchTransportOverride,
+	);
+
+	const rawBatchMode =
+		options.batch ??
+		effectivePipeline.execution?.batch ??
+		Boolean(options.batchTransportOverride);
+	const hasAnyBatchTransport =
+		Boolean(options.batchTransportOverride) ||
+		Boolean(
+			effectiveBatchConfig.transports &&
+				Object.keys(effectiveBatchConfig.transports).length > 0,
+		);
+	const batchActive =
+		(rawBatchMode === true ||
+			rawBatchMode === "auto" ||
+			rawBatchMode === "detach") &&
+		hasAnyBatchTransport;
+	const isDetachBatch = rawBatchMode === "detach";
+	const maxInFlight = batchActive
+		? (effectiveBatchConfig.waveMaxItems ?? Math.max(baseMaxInFlight, 256))
+		: baseMaxInFlight;
+	const pollIntervalMs = Math.max(
+		10,
+		effectiveBatchConfig.pollIntervalMs ?? 15_000,
+	);
+
+	const evaluateEmbedder = resolveEvaluateEmbedder(runtime, projectConfig);
+
+	const pipelineRunId = await runtime.journal.startPipelineRun({
+		pipelineHash,
+		pipelineId: effectivePipeline.id,
+		kind: options.kind,
+		datasetRef: options.datasetRef,
+		mode,
+		onCheckFail,
+		concurrency: Math.min(maxInFlight, items.length),
+		itemsTotal: items.length,
+		parentPipelineRunId: options.fromPipelineRunId,
+		gitSha: gitSha(),
+	});
+
+	const results: Array<PipelineCampaignItemSummary | undefined> = new Array(
+		items.length,
+	);
+	let stopLaunching = false;
+
+	if (!batchActive) {
+		await runAdaptiveItemWindow({
+			items,
+			maxInFlight,
+			shouldStopLaunching: () => stopLaunching,
+			executeItem: async (item, idx) => {
+				const itemProbe = compilePipelineItemProbe(effectivePipeline, {
+					runtime,
+					pipeline: effectivePipeline,
+					pipelineRunId,
+					datasetRef: options.datasetRef,
+					kind: options.kind,
+					itemKey: item.key,
+					itemLabel: item.label ?? item.key,
+					modelOverride: options.modelOverride,
+					policyOverride: options.policyOverride,
+					evaluateEmbedder,
+				});
+				const summary = await runtime.runProbe(itemProbe, {
+					datasetRef: options.datasetRef,
+					input: item.input,
+					kind: options.kind,
+					force: options.force,
+					skipSmokeGate: true,
+					skipLifecycleHooks: true,
+					pipelineRunId,
+					pipelineId: effectivePipeline.id,
+					itemKey: item.key,
+					itemLabel: item.label ?? item.key,
+					modelOverride: options.modelOverride,
+					policyOverride: options.policyOverride,
+				});
+				if (summary.status !== "suspended") {
+					runtime.releaseExecution?.(summary.runId);
+				}
+				results[idx] = {
+					itemKey: item.key,
+					itemLabel: item.label ?? item.key,
+					runId: summary.runId,
+					status: summary.status,
+					...(summary.error ? { error: summary.error } : {}),
+					...(summary.suspension ? { suspension: summary.suspension } : {}),
+				};
+				if (summary.status === "error" && mode === "fail_fast") {
+					stopLaunching = true;
+				}
+				if (summary.status === "suspended" && haltOnSuspend) {
+					stopLaunching = true;
+				}
+				return {
+					status: summary.status,
+					error: summary.error,
+					rateLimitedRetries: summary.rateLimitedRetries,
+				};
+			},
+		});
+	} else {
+		// Batch Wave Execution: process items in wave slices of `maxInFlight` (default 256)
+		// with a shared `CampaignWaveCoordinator` so staggered sync upstream stages
+		// converge at each batch stage barrier and submit 1 coalesced batch job per wave!
+		const sliceSize = Math.max(1, maxInFlight);
+		for (
+			let offset = 0;
+			offset < items.length && !stopLaunching;
+			offset += sliceSize
+		) {
+			const slice = items.slice(offset, offset + sliceSize);
+			const waveCoordinator = new CampaignWaveCoordinator({
+				runtime,
+				pipelineRunId,
+				pipelineId: effectivePipeline.id,
+				batchConfig: effectiveBatchConfig,
+				transportOverride: options.batchTransportOverride,
+				detach: isDetachBatch,
+				pollIntervalMs,
+			});
+			const tokens = slice.map(
+				(item, relIdx) => `${offset + relIdx}::${item.key}`,
+			);
+			for (const tok of tokens) {
+				waveCoordinator.registerActiveItem(tok);
+			}
+
+			await Promise.all(
+				slice.map(async (item, relIdx) => {
+					const idx = offset + relIdx;
+					const itemToken = tokens[relIdx] as string;
+					try {
+						const itemProbe = compilePipelineItemProbe(effectivePipeline, {
+							runtime,
+							pipeline: effectivePipeline,
+							pipelineRunId,
+							datasetRef: options.datasetRef,
+							kind: options.kind,
+							itemKey: item.key,
+							itemLabel: item.label ?? item.key,
+							itemToken,
+							waveCoordinator,
+							modelOverride: options.modelOverride,
+							policyOverride: options.policyOverride,
+							evaluateEmbedder,
+						});
+						const summary = await runtime.runProbe(itemProbe, {
+							datasetRef: options.datasetRef,
+							input: item.input,
+							kind: options.kind,
+							force: options.force,
+							skipSmokeGate: true,
+							skipLifecycleHooks: true,
+							pipelineRunId,
+							pipelineId: effectivePipeline.id,
+							itemKey: item.key,
+							itemLabel: item.label ?? item.key,
+							modelOverride: options.modelOverride,
+							policyOverride: options.policyOverride,
+						});
+						if (summary.status !== "suspended") {
+							runtime.releaseExecution?.(summary.runId);
+						}
+						results[idx] = {
+							itemKey: item.key,
+							itemLabel: item.label ?? item.key,
+							runId: summary.runId,
+							status: summary.status,
+							...(summary.error ? { error: summary.error } : {}),
+							...(summary.suspension ? { suspension: summary.suspension } : {}),
+						};
+						if (summary.status === "error" && mode === "fail_fast") {
+							stopLaunching = true;
+						}
+						if (
+							summary.status === "suspended" &&
+							summary.suspension?.reasonCode !== "waiting_batch" &&
+							haltOnSuspend
+						) {
+							stopLaunching = true;
+						}
+					} finally {
+						waveCoordinator.removeActiveItem(itemToken);
+					}
+				}),
+			);
+		}
+	}
+
+	const { status, counts } = await computeAndPersistCampaignRollup(
+		runtime,
+		pipelineRunId,
+	);
+
+	return {
+		pipelineRunId,
+		pipelineId: effectivePipeline.id,
+		pipelineHash,
+		status,
+		mode,
+		onCheckFail,
+		itemsTotal: items.length,
+		counts,
+		items: results.filter(
+			(entry): entry is PipelineCampaignItemSummary => entry !== undefined,
+		),
+	};
+}

@@ -15,7 +15,7 @@ import type { ChildProcess } from "node:child_process";
 import { createPlatformDb } from "@aqven/db";
 import { Journal } from "@aqven/journal";
 import { type PlatformInvocation, UiRunController } from "../ui-actions";
-import type { ApiContext } from "./context";
+import { type ApiContext, withApiController } from "./context";
 import { ApiError } from "./routes";
 
 export interface ActionTestHooks {
@@ -80,6 +80,25 @@ export async function runActionViaApi(
 }> {
 	if (!/^[a-zA-Z0-9-]+$/.test(runId) || runId.length > 128) {
 		throw new ApiError(400, `Run "${runId}" not found: invalid run id`);
+	}
+	if (
+		(ctx.controllerEnabled || ctx.controller) &&
+		!hooks?.spawnProcess &&
+		(action === "stop" || action === "pause" || action === "unpause")
+	) {
+		writable(ctx);
+		const desiredState =
+			action === "stop"
+				? "cancelled"
+				: action === "pause"
+					? "paused"
+					: "running";
+		const res = await withApiController(ctx, (ctl) =>
+			ctl.setDesiredState(runId, desiredState, { byRunId: true }),
+		).catch(() => ({ updatedJobIds: [] as string[] }));
+		if (res && res.updatedJobIds.length > 0) {
+			return { runId, action };
+		}
 	}
 	return withController(ctx, hooks, async (controller) => {
 		if (action === "stop") {

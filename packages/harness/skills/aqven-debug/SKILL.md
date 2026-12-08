@@ -72,6 +72,10 @@ Recover `blocked`, `error`, or `aborted` items **in place** without re-paying co
 3. **Poison-Pill `offendingCustomId` Quarantine & Failed Batch Items:**
    - When a provider rejects an entire batch submission during validation/screening due to 1 flagged request (`offendingCustomId`, e.g., prohibited image safety), AQVEN automatically quarantines **only** that `custom_id` onto the live sync fallback path (`LlmQueue` + heterogeneous VLM fallback chain) and resubmits the remaining clean requests in a fresh batch job. Inspect the quarantined item's `runId` via `aqven_run_trace({ runId, includeAttempts: true })` to verify `llm_fallback` or `content_blocked` details.
 
+### 5. Unified Control Plane Diagnostics (`aqven controller` & Studio `/system`)
+- **Controller status & diagnostic check:** `npm run aqven -- controller status [--json]` and `npm run aqven -- controller check [--json]` (REST: `GET /api/controller/health`, `POST /api/controller/reconcile`).
+- **Durable multi-epoch event log & jobs:** `npm run aqven -- controller logs [--level info,warn,error] [--component reconciler,worker,batch,llm_broker,lease,daemon] [--epoch <N>] [--job <id>] [--limit 100] [--json]` (REST: `GET /api/controller/logs`, `GET /api/controller/jobs`), or open Studio's **`System`** page (`/system`) to inspect live reconciler checks, `CrashLoopBackOff` restarts, Worker Pod PIDs, and Central `LlmBroker` route states.
+
 ---
 
 ## Symptom -> Root Cause -> Exact Fix Matrix

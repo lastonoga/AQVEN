@@ -635,6 +635,21 @@ export async function readApiPulse(
 			)
 		: Promise.resolve(null);
 
+	const controllerSelects = [
+		tables.has("controller_lease")
+			? `(SELECT COALESCE(MAX(epoch), 0) || ':' || COALESCE(MAX(code_generation), 0) || ':' || COALESCE(MAX(pid), 0) FROM controller_lease) AS lease_wm`
+			: "'0' AS lease_wm",
+		tables.has("orchestrator_jobs")
+			? `(SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(MAX(updated_at), '') || ':' || COALESCE(SUM(phase = 'running'), 0) || ':' || COALESCE(SUM(phase = 'crash_loop_backoff'), 0) || ':' || COALESCE(SUM(phase = 'waiting_batch'), 0) FROM orchestrator_jobs) AS jobs_wm`
+			: "'0' AS jobs_wm",
+		tables.has("controller_events")
+			? "(SELECT COALESCE(MAX(event_id), 0) FROM controller_events) AS ctl_events_wm"
+			: "0 AS ctl_events_wm",
+	];
+	const controllerPromise = ctx.client.execute(
+		`SELECT ${controllerSelects.join(", ")}`,
+	);
+
 	const [
 		runsRes,
 		runChildrenRes,
@@ -645,6 +660,7 @@ export async function readApiPulse(
 		hitlStagesRes,
 		reportsRes,
 		definitionsDbRes,
+		controllerRes,
 	] = await Promise.all([
 		runsPromise,
 		runChildrenPromise,
@@ -655,6 +671,7 @@ export async function readApiPulse(
 		hitlStagesPromise,
 		reportsPromise,
 		definitionsDbPromise,
+		controllerPromise,
 	]);
 
 	const runsRow = (runsRes?.rows[0] ?? {}) as unknown as Row;
@@ -666,6 +683,7 @@ export async function readApiPulse(
 	const hsRow = (hitlStagesRes?.rows[0] ?? {}) as unknown as Row;
 	const repRow = (reportsRes.rows[0] ?? {}) as unknown as Row;
 	const defRow = (definitionsDbRes?.rows[0] ?? {}) as unknown as Row;
+	const ctlRow = (controllerRes.rows[0] ?? {}) as unknown as Row;
 
 	const totalRuns = Number(runsRow.total ?? 0);
 	const runningRuns = Number(runsRow.running_runs ?? 0);
@@ -773,6 +791,12 @@ export async function readApiPulse(
 	const dbDefinitionsMaxRowid = Number(defRow.max_rowid ?? 0);
 	const definitionsStamp = `${definitionsFsStamp}:${dbDefinitionsMaxRowid}:${definitionsMemDigest}`;
 
+	const controllerRaw = [
+		ctlRow.lease_wm ?? "0",
+		ctlRow.jobs_wm ?? "0",
+		ctlRow.ctl_events_wm ?? 0,
+	].join("|");
+
 	const stamps: ApiPulseSnapshot["stamps"] = {
 		runs: `${totalRuns}:${runningRuns}:${shortDigest(runsRaw)}`,
 		pipelines: `${totalPipelines}:${runningPipelines}:${waitingBatchPipelines}:${shortDigest(pipelinesRaw)}`,
@@ -780,6 +804,7 @@ export async function readApiPulse(
 		hitl: `${suspendedHitl}:${shortDigest(hitlRaw)}`,
 		reports: shortDigest(reportsRaw),
 		definitions: shortDigest(definitionsStamp),
+		controller: shortDigest(controllerRaw),
 	};
 
 	const active: ApiPulseSnapshot["active"] = {

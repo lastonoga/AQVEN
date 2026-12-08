@@ -21,8 +21,14 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import type { OrchestratorJobPhase } from "@aqven/db/enums";
 import type { Client } from "@libsql/client";
 import { executeJournalCommand } from "../journal-read";
+import {
+	type RunLeaseRow,
+	isProcessAlive,
+	isRunExecutionLeaseAlive,
+} from "../repositories/run-leases";
 import type { ApiContext } from "./context";
 
 export interface RunControlStatus {
@@ -35,6 +41,9 @@ export interface RunControlStatus {
 	alive: boolean;
 	pid: number | null;
 	orphan: boolean;
+	jobId?: string;
+	phase?: OrchestratorJobPhase;
+	crashCount?: number;
 }
 
 export interface RegistryEntry {
@@ -88,7 +97,10 @@ export function entryAlive(entry: RegistryEntry): boolean {
 export function anyCliRunAlive(): boolean {
 	const result = spawnSync(
 		"pgrep",
-		["-f", "cli\\.ts (run|stabilize|resume|replay|pipeline)"],
+		[
+			"-f",
+			"(cli\\.(ts|js) (run|stabilize|resume|replay|pipeline|batch)|worker/entry\\.(ts|js))",
+		],
 		{ encoding: "utf8" },
 	);
 	if (result.error || result.status === null) return true;
@@ -164,6 +176,143 @@ export function ownerEntry(
 	);
 }
 
+interface ActiveControllerJobInfo {
+	jobId: string;
+	phase: OrchestratorJobPhase;
+	crashCount: number;
+	workerPid: number | null;
+}
+
+interface ActiveControllerSnapshot {
+	controllerAlive: boolean;
+	controllerPid: number | null;
+	byRunId: Map<string, ActiveControllerJobInfo>;
+	byMatrixId: Map<string, ActiveControllerJobInfo>;
+	byPipelineRunId: Map<string, ActiveControllerJobInfo>;
+}
+
+async function readActiveControllerSnapshot(
+	client: Client,
+): Promise<ActiveControllerSnapshot> {
+	const empty: ActiveControllerSnapshot = {
+		controllerAlive: false,
+		controllerPid: null,
+		byRunId: new Map(),
+		byMatrixId: new Map(),
+		byPipelineRunId: new Map(),
+	};
+	try {
+		const tablesRes = await client.execute(
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('controller_lease', 'orchestrator_jobs')",
+		);
+		const tables = new Set(tablesRes.rows.map((r) => String(r.name)));
+
+		let controllerAlive = false;
+		let controllerPid: number | null = null;
+		if (tables.has("controller_lease")) {
+			const leaseRes = await client.execute(
+				"SELECT pid, expires_at FROM controller_lease WHERE lease_key = 'singleton' LIMIT 1",
+			);
+			const leaseRow = leaseRes.rows[0];
+			if (leaseRow) {
+				const pid = Number(leaseRow.pid ?? 0);
+				const expMs = Date.parse(String(leaseRow.expires_at ?? ""));
+				if (
+					isProcessAlive(pid) &&
+					Number.isFinite(expMs) &&
+					expMs >= Date.now()
+				) {
+					controllerAlive = true;
+					controllerPid = pid;
+				}
+			}
+		}
+
+		if (tables.has("orchestrator_jobs")) {
+			const jobsRes = await client.execute(
+				`SELECT job_id, phase, crash_count, worker_pid, run_id, matrix_id, pipeline_run_id
+				 FROM orchestrator_jobs
+				 WHERE phase NOT IN ('succeeded', 'failed', 'cancelled')
+				 ORDER BY created_at DESC`,
+			);
+			for (const row of jobsRes.rows) {
+				const info: ActiveControllerJobInfo = {
+					jobId: String(row.job_id),
+					phase: String(row.phase) as OrchestratorJobPhase,
+					crashCount: Number(row.crash_count ?? 0),
+					workerPid:
+						row.worker_pid != null && Number(row.worker_pid) > 0
+							? Number(row.worker_pid)
+							: null,
+				};
+				if (typeof row.run_id === "string" && row.run_id.length > 0) {
+					if (!empty.byRunId.has(row.run_id)) {
+						empty.byRunId.set(row.run_id, info);
+					}
+				}
+				if (typeof row.matrix_id === "string" && row.matrix_id.length > 0) {
+					if (!empty.byMatrixId.has(row.matrix_id)) {
+						empty.byMatrixId.set(row.matrix_id, info);
+					}
+				}
+				if (
+					typeof row.pipeline_run_id === "string" &&
+					row.pipeline_run_id.length > 0
+				) {
+					if (!empty.byPipelineRunId.has(row.pipeline_run_id)) {
+						empty.byPipelineRunId.set(row.pipeline_run_id, info);
+					}
+				}
+			}
+		}
+		return {
+			controllerAlive,
+			controllerPid,
+			byRunId: empty.byRunId,
+			byMatrixId: empty.byMatrixId,
+			byPipelineRunId: empty.byPipelineRunId,
+		};
+	} catch {
+		return empty;
+	}
+}
+
+async function selectActiveRunsWithLeaseColumns(
+	client: Client,
+	orderDir: "ASC" | "DESC",
+): Promise<Array<Record<string, unknown>>> {
+	const colsRes = await client.execute("PRAGMA table_info(runs)");
+	const cols = new Set(colsRes.rows.map((r) => String(r.name)));
+	const hasLease = cols.has("restart_claim_token");
+	const hasPipelineRun = cols.has("pipeline_run_id");
+	const tablesRes = await client.execute(
+		"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'steps'",
+	);
+	const hasSteps = tablesRes.rows.length > 0;
+
+	const selectParts = [
+		"r.run_id",
+		"r.probe_id",
+		"r.status",
+		"r.started_at",
+		"r.matrix_id",
+		hasPipelineRun ? "r.pipeline_run_id" : "NULL AS pipeline_run_id",
+		hasLease ? "r.restart_claim_pid" : "NULL AS restart_claim_pid",
+		hasLease ? "r.restart_claimed_at" : "NULL AS restart_claimed_at",
+		hasLease ? "r.restart_claim_token" : "NULL AS restart_claim_token",
+		hasSteps
+			? "(SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at"
+			: "NULL AS last_activity_at",
+	];
+	const res = await client.execute(
+		`SELECT ${selectParts.join(", ")}
+		 FROM runs r
+		 WHERE r.status IN ('running', 'evaluating')
+		 ORDER BY r.started_at ${orderDir}`,
+	);
+	return res.rows as unknown as Array<Record<string, unknown>>;
+}
+
 /** Reconcile settle (battle 2026-11-25): finalize running/evaluating runs whose
  *  owner process is PROVABLY dead as aborted («process died», never a fake
  *  done), through the transactional journal finalize (runs/steps/attempts +
@@ -175,25 +324,65 @@ export async function settleOrphanedRuns(input: {
 	cwd?: string;
 }): Promise<string[]> {
 	if (input.dbUrl?.includes("mode=ro")) return [];
-	const rows = (
-		await input.client.execute(
-			`SELECT run_id, matrix_id FROM runs
-			 WHERE status IN ('running', 'evaluating') ORDER BY started_at`,
-		)
-	).rows;
+	const rows = await selectActiveRunsWithLeaseColumns(input.client, "ASC");
 	if (rows.length === 0) return [];
+	const ctl = await readActiveControllerSnapshot(input.client);
 	const entries = readRegistry(input.cwd ?? process.cwd());
 	const cliAlive = anyCliRunAlive();
 	const settled: string[] = [];
 	for (const row of rows) {
 		const runId = String(row.run_id);
 		const matrixId = row.matrix_id == null ? null : String(row.matrix_id);
+		const pipelineRunId =
+			row.pipeline_run_id == null ? null : String(row.pipeline_run_id);
+
+		// 1. Direct OS PID + heartbeat execution lease (`acquireRestartLease`):
+		//    covers Worker Pods, central controller batch hydration (`syncPipelineBatches`),
+		//    and live CLI runs. Never settle an actively leased run!
+		const hasLeaseToken =
+			row.restart_claim_token != null &&
+			String(row.restart_claim_token).length > 0;
+		if (hasLeaseToken && isRunExecutionLeaseAlive(row as RunLeaseRow)) {
+			continue;
+		}
+
+		// 2. Active `orchestrator_jobs` ownership (by run_id, matrix_id, or pipeline_run_id),
+		//    including `crash_loop_backoff` awaiting automatic checkpoint restart.
+		const ctlJob =
+			ctl.byRunId.get(runId) ??
+			(matrixId ? ctl.byMatrixId.get(matrixId) : undefined) ??
+			(pipelineRunId ? ctl.byPipelineRunId.get(pipelineRunId) : undefined);
+		if (ctlJob) {
+			const workerAlive =
+				ctlJob.workerPid !== null && isProcessAlive(ctlJob.workerPid);
+			if (ctl.controllerAlive || workerAlive) {
+				continue;
+			}
+		}
+
 		const entry = ownerEntry(entries, runId, matrixId);
-		const dead = entry ? deadOwnerEvidence(entry) === "dead" : !cliAlive;
+		// 3. Startup grace window (<30s) for brand-new unclaimed runs before
+		//    `acquireRestartLease` writes `restart_claim_token` (only when not
+		//    explicitly proven dead by a registry entry or dead lease token).
+		if (
+			!entry &&
+			!hasLeaseToken &&
+			isRunExecutionLeaseAlive(row as RunLeaseRow)
+		) {
+			continue;
+		}
+
+		const dead = entry
+			? deadOwnerEvidence(entry) === "dead"
+			: hasLeaseToken
+				? true
+				: !cliAlive;
 		if (!dead) continue;
 		const reason = entry
 			? `process died: UI-owned pid ${entry.pid} is no longer alive (registry liveness evidence)`
-			: "process died: no live CLI owner process exists (external run)";
+			: hasLeaseToken
+				? `process died: execution lease holder pid ${String(row.restart_claim_pid ?? "unknown")} is no longer alive`
+				: "process died: no live CLI owner process exists (external run)";
 		try {
 			await executeJournalCommand(
 				"finalize",
@@ -222,26 +411,64 @@ export async function runControlStatuses(
 	ctx: ApiContext,
 	cwd: string = process.cwd(),
 ): Promise<RunControlStatus[]> {
-	const rows = (
-		await ctx.client.execute(
-			`SELECT run_id, probe_id, status, started_at, matrix_id FROM runs
-			 WHERE status IN ('running', 'evaluating') ORDER BY started_at DESC`,
-		)
-	).rows;
+	const rows = await selectActiveRunsWithLeaseColumns(ctx.client, "DESC");
 	if (rows.length === 0) return [];
+	const ctl = await readActiveControllerSnapshot(ctx.client);
 	const entries = readRegistry(cwd);
 	const cliAlive = anyCliRunAlive();
 	return rows.map((row) => {
 		const runId = String(row.run_id);
 		const matrixId = row.matrix_id == null ? null : String(row.matrix_id);
-		const entry = ownerEntry(entries, runId, matrixId);
+		const pipelineRunId =
+			row.pipeline_run_id == null ? null : String(row.pipeline_run_id);
+		const ctlJob =
+			ctl.byRunId.get(runId) ??
+			(matrixId ? ctl.byMatrixId.get(matrixId) : undefined) ??
+			(pipelineRunId ? ctl.byPipelineRunId.get(pipelineRunId) : undefined);
 		const base = {
 			runId,
 			probeId: String(row.probe_id),
 			status: String(row.status),
 			startedAt: String(row.started_at),
-			matrixId: row.matrix_id == null ? null : String(row.matrix_id),
+			matrixId,
 		};
+		if (ctlJob) {
+			const workerAlive =
+				ctlJob.workerPid !== null && isProcessAlive(ctlJob.workerPid);
+			const leaseAlive = isRunExecutionLeaseAlive(row as RunLeaseRow);
+			const alive = ctl.controllerAlive || workerAlive || leaseAlive;
+			return {
+				...base,
+				ownership: "ui" as const,
+				alive,
+				pid:
+					ctlJob.workerPid ??
+					(row.restart_claim_pid != null
+						? Number(row.restart_claim_pid)
+						: null) ??
+					ctl.controllerPid,
+				orphan: !alive,
+				jobId: ctlJob.jobId,
+				phase: ctlJob.phase,
+				crashCount: ctlJob.crashCount,
+			};
+		}
+		const hasLeaseToken =
+			row.restart_claim_token != null &&
+			String(row.restart_claim_token).length > 0;
+		if (hasLeaseToken && isRunExecutionLeaseAlive(row as RunLeaseRow)) {
+			const leasePid = Number(row.restart_claim_pid ?? 0);
+			const isControllerOwned =
+				ctl.controllerAlive && ctl.controllerPid === leasePid;
+			return {
+				...base,
+				ownership: isControllerOwned ? ("ui" as const) : ("external" as const),
+				alive: true,
+				pid: leasePid > 0 ? leasePid : null,
+				orphan: false,
+			};
+		}
+		const entry = ownerEntry(entries, runId, matrixId);
 		if (entry) {
 			const alive = entryAlive(entry);
 			return {

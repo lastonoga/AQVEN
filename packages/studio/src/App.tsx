@@ -32,6 +32,7 @@ const DatasetsScreen = lazy(
 	() => import("./features/datasets/datasets-screen"),
 );
 const DatasetScreen = lazy(() => import("./features/datasets/dataset-screen"));
+const SystemScreen = lazy(() => import("./features/system/system-screen"));
 
 function App() {
 	return (
@@ -50,6 +51,7 @@ function App() {
 					<Route path="golden/:id" element={<GoldenScreen />} />
 					<Route path="datasets" element={<DatasetsScreen />} />
 					<Route path="datasets/*" element={<DatasetScreen />} />
+					<Route path="system" element={<SystemScreen />} />
 					<Route path="*" element={<NotFound what="Page" />} />
 				</Route>
 			</Routes>

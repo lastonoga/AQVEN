@@ -4,6 +4,31 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- **Unified Control Plane (`aqven controller`) & Ephemeral Worker Pods Data Plane (`@aqven/runtime`, `@aqven/db`, `@aqven/shared`):**
+  - Added an operator-style local control plane daemon (`aqven controller start | stop | status | check | logs`) backed by singleton SQLite CAS fencing (`controller_lease`, monotonic `epoch`, dead-PID takeover, self-fencing, 15-minute idle TTL, and stampede-safe auto-start via `ensureControllerRunning`).
+  - Added declarative `orchestrator_jobs` desired-vs-observed reconciliation (`Reconciler` + `WorkerHost`): user probe and pipeline code executes inside isolated ephemeral Worker Pods (`dist/worker/entry.js`) with sub-50ms crash detection, exponential `CrashLoopBackOff` checkpoint recovery, rolling `code_generation` hot-reload isolation (editing files on disk never kills in-flight runs), and authenticated IPC/SSE streaming over Unix domain sockets, Windows Named Pipes, or loopback TCP.
+  - Added self-healing API-to-Controller RPC reconnection (`withApiController`) so long-lived `aqven api` and `aqven studio` servers transparently reconnect or respawn the daemon across `SIGKILL` crashes or idle TTL shutdowns, plus fresh-workspace DB bootstrap before opening read-only connections.
+- **Central `LlmBroker` & Central `BatchController` (`@aqven/runtime`):**
+  - Added `LlmBroker` and `BrokeredLlmQueue` inside `aqven controller` so all concurrent Worker Pods, CLI runs, and Studio launches share one unified AIMD concurrency governor, `429` rate-limit cooldown state, priority queue, and automatic slot lease reclamation on worker exit.
+  - Consolidated background `waiting_batch` polling and wave hydration into `aqven controller` (`BatchController` + `Reconciler`), eliminating duplicate background pollers across API/Studio instances.
+- **Durable Multi-Epoch Controller Event Log & Studio `/system` Debug Page (`@aqven/studio`, `@aqven/runtime`, `@aqven/db`, `@aqven/shared`):**
+  - Added SQLite `controller_events` (`ControllerEventLogger` + `queryControllerLogs`) recording structured `daemon`, `lease`, `reconciler`, `worker`, `batch`, `llm_broker`, `definitions`, and `rpc` events that survive `SIGKILL` crashes and epoch transitions.
+  - Added `GET /api/controller/logs`, `POST /api/controller/reconcile` (on-demand diagnostic reconciliation check), `/api/pulse` `stamps.controller` live invalidation, CLI `aqven controller check` & filtered `aqven controller logs`, and the **System & Controller** debug page (`/system`) in AQVEN Studio (Controller Logs, Jobs & Worker Pods, Central LLM Broker & Active Run Leases, and Daemon Raw File views).
+
+### Changed
+
+- **SOLID / KISS / DRY Bounded-Context Module Decomposition (`@aqven/runtime`, `@aqven/patterns`):**
+  - Decomposed legacy monolithic files into focused bounded-context modules (`ports/`, `repositories/`, `checkpoints/`, `llm/`, `execution/`, `batch/`, `pipeline/`, `controller/`, `worker/`, `cli/`, and `@aqven/patterns` `inference/` + `workflow/`) while preserving 100% backward compatibility on all public `@aqven/*` exports.
+
+### Fixed
+
+- **Execution Lease Awareness in Orphan Detection & Journal Suspension (`@aqven/runtime`, `@aqven/journal`):**
+  - `settleOrphanedRuns` (`GET /api/control/runs`), `applyFinalize`, and `readActiveControllerSnapshot` now honor active controller jobs and live `restart_claim_pid` execution leases so hydrating runs are never falsely marked `orphaned` during worker recovery or batch hydration, and `journal.suspendRun` clears stale `error` fields cleanly.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added

@@ -25,6 +25,7 @@ const NAV = [
 	{ to: "/probes", label: "Probes", end: false },
 	{ to: "/pipelines", label: "Pipelines", end: false },
 	{ to: "/datasets", label: "Datasets", end: false },
+	{ to: "/system", label: "System", end: false },
 ];
 
 export function ScreenSkeleton() {

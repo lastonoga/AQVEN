@@ -39,7 +39,7 @@ import {
 } from "../pipeline";
 import { createProbeRuntime } from "../runtime";
 import { listBatchJobsOf } from "./batches";
-import type { ApiContext } from "./context";
+import { type ApiContext, withApiController } from "./context";
 import { datasetMeta, msBetween, round4 } from "./journal";
 import { ApiError } from "./routes";
 
@@ -841,7 +841,13 @@ export async function pipelineRunDetailOf(
 			durationMs: finishedAt
 				? Math.max(0, msBetween(startedAt, finishedAt))
 				: Math.max(0, Date.now() - Date.parse(startedAt)),
-			error,
+			error:
+				status === "error" ||
+				status === "aborted" ||
+				currentStageStatus === "error" ||
+				currentStageStatus === "blocked"
+					? error
+					: null,
 			suspension: isWaitingOnBatch ? null : suspension,
 			stageHeadlines,
 		});
@@ -919,6 +925,40 @@ export async function retryPipelineRunViaApi(
 			},
 		);
 	}
+	if (
+		(ctx.controllerEnabled || ctx.controller) &&
+		!ctx.dbUrl.includes("mode=ro")
+	) {
+		try {
+			const retried = await withApiController(ctx, (ctl) =>
+				ctl.retryPipeline(detail.id, {
+					stageId: body.stageId,
+					itemKeys: body.itemKeys,
+					forceDanger: body.forceDanger === true,
+				}),
+			);
+			if (retried) return retried;
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (
+				message.includes("pipeline_hash mismatch") ||
+				message.includes("probe_hash mismatch")
+			) {
+				throw new ApiError(409, message, {
+					code: "PIPELINE_HASH_MISMATCH",
+					storedHash: detail.pipelineHash,
+					liveHash: detail.livePipelineHash ?? null,
+				});
+			}
+			if (
+				message.includes("not found in pipeline") ||
+				message.includes("currently running")
+			) {
+				throw new ApiError(400, message);
+			}
+			throw err;
+		}
+	}
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -990,6 +1030,10 @@ export async function resumePipelineHitlViaApi(
 			"HITL resume requires `action` or `resumeData` in JSON body",
 		);
 	}
+	const resumedViaCtl = await withApiController(ctx, (ctl) =>
+		ctl.resumeHitl("pipeline_run", detail.id, body),
+	);
+	if (resumedViaCtl) return resumedViaCtl;
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -1083,6 +1127,10 @@ export async function resumeSingleRunHitlViaApi(
 			`Probe "${String(row.probe_id)}" is not loaded on disk`,
 		);
 	}
+	const singleResumedViaCtl = await withApiController(ctx, (ctl) =>
+		ctl.resumeHitl("run", String(row.run_id), body),
+	);
+	if (singleResumedViaCtl) return singleResumedViaCtl;
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,

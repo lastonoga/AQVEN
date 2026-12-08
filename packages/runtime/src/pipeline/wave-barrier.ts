@@ -1,0 +1,424 @@
+import type { Journal } from "@aqven/journal";
+import {
+	type BatchStageContext,
+	BatchWaveCollector,
+	createBatchStageContext,
+	hasUnrecoveredFailedBatchItems,
+	pollAndHydrateBatchJobs,
+} from "../batch-engine";
+import type { AqvenBatchConfig, BatchTransport } from "../batch-types";
+import type { ProbeRuntime } from "../runtime";
+import {
+	type StageWaveItemInfo,
+	type WavePassDirective,
+	isPlainRecord,
+} from "./types";
+
+export function createBatchPassJournalProxy(
+	baseJournal: Journal,
+	batchCtx: BatchStageContext,
+	passStepRowIds: string[],
+): Journal {
+	return new Proxy(baseJournal, {
+		get(target, prop, receiver) {
+			if (prop === "startStep") {
+				return async (step: Parameters<Journal["startStep"]>[0]) => {
+					const stepRowId = await target.startStep(step);
+					passStepRowIds.push(stepRowId);
+					batchCtx.tracker.onStepStart(stepRowId, step.parentStepRowId);
+					return stepRowId;
+				};
+			}
+			if (prop === "finishStep") {
+				return async (
+					stepRowId: string,
+					status: Parameters<Journal["finishStep"]>[1],
+					opts?: Parameters<Journal["finishStep"]>[2],
+				) => {
+					try {
+						return await target.finishStep(stepRowId, status, opts);
+					} finally {
+						batchCtx.tracker.onStepFinish(stepRowId);
+					}
+				};
+			}
+			if (prop === "emit") {
+				return async (runId: string, type: string, payload: unknown) => {
+					if (
+						type === "llm_retry" &&
+						isPlainRecord(payload) &&
+						typeof payload.stepRowId === "string" &&
+						payload.stepRowId.length > 0
+					) {
+						batchCtx.repairedStepRowIds.add(payload.stepRowId);
+					}
+					return target.emit(runId, type, payload);
+				};
+			}
+			const value = Reflect.get(target, prop, receiver);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+export async function cleanupTransientBatchPassSteps(
+	runtime: ProbeRuntime,
+	stepRowIds: readonly string[],
+): Promise<void> {
+	if (stepRowIds.length === 0) return;
+	const placeholders = stepRowIds.map(() => "?").join(", ");
+	await runtime.client.batch(
+		[
+			{
+				sql: `DELETE FROM steps
+				      WHERE step_row_id IN (${placeholders})
+				        AND status != 'success'
+				        AND NOT EXISTS (
+				          SELECT 1 FROM attempts a WHERE a.step_row_id = steps.step_row_id
+				        )`,
+				args: [...stepRowIds],
+			},
+			{
+				sql: `UPDATE steps
+				      SET status = 'skipped', error = NULL
+				      WHERE step_row_id IN (${placeholders})
+				        AND status = 'error'`,
+				args: [...stepRowIds],
+			},
+		],
+		"write",
+	);
+}
+
+export class StageWaveSession {
+	readonly collector = new BatchWaveCollector();
+	readonly mediaUrlCache = new Map<string, Promise<string>>();
+	readonly syncBypassRequestKeys = new Set<string>();
+	private readonly activeParticipants: Set<string>;
+	private waveIndex = 1;
+	private expectedInWave: number;
+	private settledInWave = 0;
+	private readonly waitingInWave = new Map<string, StageWaveItemInfo>();
+	private waveResolvers: Array<(directive: WavePassDirective) => void> = [];
+	private flushing = false;
+
+	constructor(
+		private readonly coordinator: CampaignWaveCoordinator,
+		readonly stageId: string,
+		participantTokens: readonly string[],
+	) {
+		this.activeParticipants = new Set(participantTokens);
+		this.expectedInWave = this.activeParticipants.size;
+	}
+
+	beginItemPass(
+		_itemToken: string,
+		info: StageWaveItemInfo,
+	): { waveIndex: number; batchCtx: BatchStageContext } {
+		const { coordinator } = this;
+		const batchCtx = createBatchStageContext({
+			pipelineRunId: coordinator.options.pipelineRunId,
+			pipelineId: coordinator.options.pipelineId,
+			runId: info.runId,
+			itemKey: info.itemKey,
+			stageId: this.stageId,
+			waveIndex: this.waveIndex,
+			mode: "collect_or_execute",
+			batchConfig: coordinator.options.batchConfig,
+			transportOverride: coordinator.options.transportOverride,
+			collector: this.collector,
+			mediaUrlCache: this.mediaUrlCache,
+			syncBypassRequestKeys: this.syncBypassRequestKeys,
+		});
+		return { waveIndex: this.waveIndex, batchCtx };
+	}
+
+	async completeItemPass(
+		itemToken: string,
+		outcome: "settled" | "needs_batch",
+		info?: StageWaveItemInfo,
+	): Promise<WavePassDirective> {
+		if (!this.activeParticipants.has(itemToken)) {
+			return "done";
+		}
+		if (outcome === "settled") {
+			this.activeParticipants.delete(itemToken);
+			this.settledInWave += 1;
+			this.maybeFinalizeWave();
+			return "done";
+		}
+
+		if (info) {
+			this.waitingInWave.set(itemToken, info);
+		}
+		const waitPromise = new Promise<WavePassDirective>((resolve) => {
+			this.waveResolvers.push(resolve);
+		});
+		this.settledInWave += 1;
+		this.maybeFinalizeWave();
+		return waitPromise;
+	}
+
+	removeParticipantOnAbort(itemToken: string): void {
+		if (!this.activeParticipants.has(itemToken)) return;
+		this.activeParticipants.delete(itemToken);
+		if (!this.flushing) {
+			this.expectedInWave = Math.max(
+				this.settledInWave,
+				this.expectedInWave - 1,
+			);
+			this.maybeFinalizeWave();
+		}
+	}
+
+	private maybeFinalizeWave(): void {
+		if (this.flushing) return;
+		if (this.settledInWave < this.expectedInWave) return;
+
+		if (this.waitingInWave.size === 0) {
+			const resolvers = this.waveResolvers;
+			this.waveResolvers = [];
+			for (const resolve of resolvers) resolve("done");
+			return;
+		}
+
+		this.flushing = true;
+		void this.flushAndAdvanceWave();
+	}
+
+	private async flushAndAdvanceWave(): Promise<void> {
+		const {
+			runtime,
+			pipelineRunId,
+			batchConfig,
+			transportOverride,
+			detach,
+			pollIntervalMs,
+		} = this.coordinator.options;
+		const waitingItems = [...this.waitingInWave.values()];
+		const resolvers = this.waveResolvers;
+		this.waveResolvers = [];
+
+		try {
+			const hasLinkedInFlight = this.collector.existingJobIds.length > 0;
+			const prevWaveRes = await runtime.client.execute({
+				sql: "SELECT COALESCE(MAX(wave_index), 0) AS max_wave FROM batch_jobs WHERE pipeline_run_id = ? AND stage_id = ?",
+				args: [pipelineRunId, this.stageId],
+			});
+			const nextWaveIndex = Math.max(
+				this.waveIndex,
+				Number(prevWaveRes.rows[0]?.max_wave ?? 0) + 1,
+			);
+			this.waveIndex = nextWaveIndex;
+			const { submitted, bypassedEntries } =
+				await this.collector.flushWithBypass(runtime.client, {
+					batchConfig,
+					waveIndex: nextWaveIndex,
+				});
+			for (const entry of bypassedEntries) {
+				this.syncBypassRequestKeys.add(
+					`${entry.runId}::${entry.stageId}::${entry.requestHash}`,
+				);
+			}
+
+			// Fast-path when every bucket/chunk in this wave had < minBatchSize requests
+			// (e.g. 1 single request): never create a remote batch or suspend in waiting_batch;
+			// advance immediately to the next in-process pass where syncBypassRequestKeys
+			// routes those requests straight through real-time sync LlmQueue.
+			if (submitted.length === 0 && !hasLinkedInFlight) {
+				this.collector.clear();
+				this.waitingInWave.clear();
+				this.waveIndex += 1;
+				this.settledInWave = 0;
+				this.expectedInWave = this.activeParticipants.size;
+				this.flushing = false;
+				for (const resolve of resolvers) resolve("next_wave");
+				return;
+			}
+
+			for (const item of waitingItems) {
+				await runtime.journal.finishPipelineStage({
+					pipelineRunId,
+					runId: item.runId,
+					itemKey: item.itemKey,
+					stageId: this.stageId,
+					nodeKind: "probe",
+					probeId: item.probeId,
+					status: "waiting_batch",
+				});
+			}
+			await runtime.journal.updatePipelineRunStatus(
+				pipelineRunId,
+				"waiting_batch",
+			);
+
+			if (detach) {
+				this.activeParticipants.clear();
+				this.waitingInWave.clear();
+				this.flushing = false;
+				for (const resolve of resolvers) resolve("detach");
+				return;
+			}
+
+			for (;;) {
+				const pollSummary = await pollAndHydrateBatchJobs({
+					client: runtime.client,
+					batchConfig,
+					transportOverride,
+					pipelineRunId,
+				});
+				const openCheck = (
+					await runtime.client.execute({
+						sql: `SELECT COUNT(*) AS n FROM batch_jobs
+						      WHERE pipeline_run_id = ? AND stage_id = ?
+						        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
+						args: [pipelineRunId, this.stageId],
+					})
+				).rows[0];
+				const openCount = Number(openCheck?.n ?? 0);
+				if (openCount === 0 && pollSummary.stillOpenJobIds.length === 0) {
+					break;
+				}
+				if (openCount === 0) {
+					break;
+				}
+				await new Promise<void>((r) => setTimeout(r, pollIntervalMs));
+			}
+
+			if (
+				batchConfig.onBatchFail !== "fallback_sync" &&
+				(await hasUnrecoveredFailedBatchItems(runtime.client, {
+					pipelineRunId,
+					stageId: this.stageId,
+				}))
+			) {
+				this.activeParticipants.clear();
+				this.waitingInWave.clear();
+				this.flushing = false;
+				for (const resolve of resolvers) resolve("detach");
+				return;
+			}
+
+			await runtime.journal.updatePipelineRunStatus(pipelineRunId, "running");
+			for (const item of waitingItems) {
+				await runtime.journal.startPipelineStage({
+					pipelineRunId,
+					runId: item.runId,
+					itemKey: item.itemKey,
+					stageId: this.stageId,
+					nodeKind: "probe",
+					probeId: item.probeId,
+				});
+			}
+
+			this.collector.clear();
+			this.waitingInWave.clear();
+			this.waveIndex += 1;
+			this.settledInWave = 0;
+			this.expectedInWave = this.activeParticipants.size;
+			this.flushing = false;
+			for (const resolve of resolvers) resolve("next_wave");
+		} catch (err) {
+			this.activeParticipants.clear();
+			this.waitingInWave.clear();
+			this.flushing = false;
+			for (const resolve of resolvers) resolve("done");
+			console.error(
+				`[batch-wave] Stage "${this.stageId}" wave flush failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+	}
+}
+
+export class CampaignWaveCoordinator {
+	private readonly activeTokens = new Set<string>();
+	private readonly passedStagesByToken = new Map<string, Set<string>>();
+	private readonly arrivedByStage = new Map<
+		string,
+		Map<string, (session: StageWaveSession) => void>
+	>();
+	private readonly openSessions = new Set<StageWaveSession>();
+
+	constructor(
+		readonly options: {
+			runtime: ProbeRuntime;
+			pipelineRunId: string;
+			pipelineId: string;
+			batchConfig: AqvenBatchConfig;
+			transportOverride?: BatchTransport;
+			detach: boolean;
+			pollIntervalMs: number;
+		},
+	) {}
+
+	registerActiveItem(
+		itemToken: string,
+		alreadyPassedStages?: Iterable<string>,
+	): void {
+		this.activeTokens.add(itemToken);
+		const passed = new Set<string>(alreadyPassedStages ?? []);
+		this.passedStagesByToken.set(itemToken, passed);
+	}
+
+	markStagePassed(itemToken: string, stageId: string): void {
+		let passed = this.passedStagesByToken.get(itemToken);
+		if (!passed) {
+			passed = new Set<string>();
+			this.passedStagesByToken.set(itemToken, passed);
+		}
+		passed.add(stageId);
+		this.recheckAllStageBarriers();
+	}
+
+	removeActiveItem(itemToken: string): void {
+		this.activeTokens.delete(itemToken);
+		for (const session of this.openSessions) {
+			session.removeParticipantOnAbort(itemToken);
+		}
+		this.recheckAllStageBarriers();
+	}
+
+	acquireStageSession(
+		stageId: string,
+		itemToken: string,
+	): Promise<StageWaveSession> {
+		if (!this.activeTokens.has(itemToken)) {
+			this.registerActiveItem(itemToken);
+		}
+		return new Promise<StageWaveSession>((resolve) => {
+			let arrived = this.arrivedByStage.get(stageId);
+			if (!arrived) {
+				arrived = new Map();
+				this.arrivedByStage.set(stageId, arrived);
+			}
+			arrived.set(itemToken, resolve);
+			this.tryOpenStageBarrier(stageId);
+		});
+	}
+
+	private recheckAllStageBarriers(): void {
+		for (const stageId of [...this.arrivedByStage.keys()]) {
+			this.tryOpenStageBarrier(stageId);
+		}
+	}
+
+	private tryOpenStageBarrier(stageId: string): void {
+		const arrived = this.arrivedByStage.get(stageId);
+		if (!arrived || arrived.size === 0) return;
+
+		for (const activeTok of this.activeTokens) {
+			if (arrived.has(activeTok)) continue;
+			if (this.passedStagesByToken.get(activeTok)?.has(stageId)) continue;
+			return;
+		}
+
+		this.arrivedByStage.delete(stageId);
+		const participants = [...arrived.keys()];
+		const resolvers = [...arrived.values()];
+		const session = new StageWaveSession(this, stageId, participants);
+		this.openSessions.add(session);
+		for (const resolve of resolvers) {
+			resolve(session);
+		}
+	}
+}

@@ -1,0 +1,557 @@
+import {
+	type ResolvedPolicy,
+	currentScope,
+	resolvePolicy,
+	withScope,
+} from "@aqven/core";
+import type {
+	CheckStatus,
+	PipelineExecutionMode,
+	StageCheckPolicy,
+} from "@aqven/db";
+import type { Journal } from "@aqven/journal";
+import {
+	createStepSuspendController,
+	isWorkflowControlSignal,
+} from "@aqven/patterns";
+import { WorkflowRegistry } from "@voltagent/core";
+import type { z } from "zod";
+import { isBatchPendingSignal, withBatchStageContext } from "../batch-engine";
+import { createCachedEmbedder } from "../lifecycle";
+import {
+	type OperatorGuidance,
+	withOperatorGuidance,
+} from "../operator-guidance";
+import { stripLegacyCompletedOutputs } from "./checkpoint-helper";
+import {
+	hydrateStageFromJournal,
+	resolveStageItemIdentity,
+	runWithLazyStepContext,
+} from "./lazy-steps";
+import {
+	type PriorCheckFailureTelemetry,
+	type ProbeStageRawContext,
+	handlePendingCheckFailureResume,
+	handleUniversalStageSkipOrAbort,
+	maybeAutoResumeSuspendedChild,
+	suspendForChildWorkflow,
+	suspendForStageCheckFailure,
+} from "./stage-hitl";
+import {
+	computeStageTelemetrySlice,
+	createStageEvaluateJournal,
+} from "./stage-telemetry";
+import {
+	type DurablePipelineItemState,
+	type InternalStageOp,
+	type PipelineDefinition,
+	StageBlockedError,
+	type StageRunnerContext,
+	type StageWaveItemInfo,
+	isPlainRecord,
+} from "./types";
+import {
+	cleanupTransientBatchPassSteps,
+	createBatchPassJournalProxy,
+} from "./wave-barrier";
+
+export * from "./lazy-steps";
+export * from "./stage-hitl";
+export * from "./stage-telemetry";
+
+export async function executeProbeStage(params: {
+	pipeline: PipelineDefinition;
+	runnerCtx: StageRunnerContext | undefined;
+	op: Extract<InternalStageOp, { op: "probe" }>;
+	stageId: string;
+	localId: string;
+	checkPolicy: StageCheckPolicy;
+	mode: PipelineExecutionMode;
+	rawCtx: ProbeStageRawContext;
+}): Promise<unknown> {
+	const {
+		pipeline,
+		runnerCtx,
+		op,
+		stageId,
+		localId,
+		checkPolicy,
+		mode,
+		rawCtx,
+	} = params;
+	const wfState: DurablePipelineItemState = rawCtx.state?.workflowState ?? {};
+	if (
+		wfState.completedStages &&
+		Object.values(wfState.completedStages).some(
+			(entry) => isPlainRecord(entry) && "output" in entry,
+		)
+	) {
+		wfState.completedStages = stripLegacyCompletedOutputs(
+			wfState.completedStages as Record<string, unknown>,
+		);
+		rawCtx.setWorkflowState?.((prev) => ({
+			...(prev ?? {}),
+			completedStages: stripLegacyCompletedOutputs(
+				prev?.completedStages as Record<string, unknown> | undefined,
+			),
+		}));
+	}
+
+	const runId =
+		currentScope()?.runId ?? rawCtx.state?.executionId ?? "unknown-run";
+	const {
+		itemKey: activeItemKey,
+		itemLabel: activeItemLabel,
+		itemToken: activeItemToken,
+	} = resolveStageItemIdentity(runnerCtx, runId);
+
+	if (wfState.completedStages?.[stageId]) {
+		runnerCtx?.waveCoordinator?.markStagePassed(activeItemToken, stageId);
+		return await hydrateStageFromJournal(
+			pipeline.id,
+			runnerCtx,
+			runId,
+			wfState,
+			stageId,
+		);
+	}
+
+	const policy: ResolvedPolicy = resolvePolicy({
+		probe: op.probe.defaultPolicy,
+		cli: runnerCtx?.policyOverride,
+	});
+	const persistCompleted = (skipped = false) => {
+		runnerCtx?.waveCoordinator?.markStagePassed(activeItemToken, stageId);
+		rawCtx.setWorkflowState?.((prev) => ({
+			...(prev ?? {}),
+			completedStages: {
+				...stripLegacyCompletedOutputs(prev?.completedStages),
+				[stageId]: { skipped },
+				...(localId !== stageId
+					? { [localId]: { skipped, refStepId: stageId } }
+					: {}),
+			},
+		}));
+	};
+
+	let retryOperatorGuidance: OperatorGuidance | undefined;
+	let priorCheckFailureAccum: PriorCheckFailureTelemetry = {
+		durationMs: 0,
+		inputTokens: 0,
+		outputTokens: 0,
+		costUsd: 0,
+	};
+	const pendingCheck = wfState.pendingCheckFailures?.[stageId];
+	if (pendingCheck && rawCtx.resumeData !== undefined) {
+		const outcome = await handlePendingCheckFailureResume({
+			pendingCheck,
+			rawCtx,
+			wfState,
+			runnerCtx,
+			runId,
+			activeItemKey,
+			stageId,
+			probeId: op.probe.id,
+			persistCompleted,
+		});
+		if (outcome.settled) return outcome.output;
+		retryOperatorGuidance = outcome.retryOperatorGuidance;
+		priorCheckFailureAccum = outcome.priorAccum;
+	}
+
+	await handleUniversalStageSkipOrAbort({
+		resumeData: rawCtx.resumeData,
+		runnerCtx,
+		runId,
+		activeItemKey,
+		stageId,
+		probeId: op.probe.id,
+	});
+
+	if (op.when) {
+		const shouldRun = await runWithLazyStepContext(
+			pipeline.id,
+			runnerCtx,
+			runId,
+			wfState,
+			rawCtx.data,
+			rawCtx.initialInput,
+			op.when,
+		);
+		if (!shouldRun) {
+			if (runnerCtx) {
+				await runnerCtx.runtime.journal.finishPipelineStage({
+					pipelineRunId: runnerCtx.pipelineRunId,
+					runId,
+					itemKey: activeItemKey,
+					stageId,
+					nodeKind: "probe",
+					probeId: op.probe.id,
+					status: "skipped",
+					durationMs: 0,
+				});
+			}
+			persistCompleted(true);
+			return null;
+		}
+	}
+
+	let stageInput = op.adapt
+		? await runWithLazyStepContext(
+				pipeline.id,
+				runnerCtx,
+				runId,
+				wfState,
+				rawCtx.data,
+				rawCtx.initialInput,
+				op.adapt,
+			)
+		: rawCtx.data;
+	const inputSchema = op.probe.workflow?.input as z.ZodType | undefined;
+	if (inputSchema && typeof inputSchema.parse === "function") {
+		stageInput = inputSchema.parse(stageInput);
+	}
+
+	if (!runnerCtx) {
+		throw new Error(
+			`Pipeline "${pipeline.id}" requires runtime context to execute stage "${stageId}"`,
+		);
+	}
+
+	const stageBatchEnabled =
+		retryOperatorGuidance === undefined &&
+		op.batch !== false &&
+		Boolean(runnerCtx.waveCoordinator);
+	const waveSession =
+		stageBatchEnabled && runnerCtx.waveCoordinator
+			? await runnerCtx.waveCoordinator.acquireStageSession(
+					stageId,
+					activeItemToken,
+				)
+			: undefined;
+
+	await runnerCtx.runtime.journal.startPipelineStage({
+		pipelineRunId: runnerCtx.pipelineRunId,
+		runId,
+		itemKey: activeItemKey,
+		stageId,
+		nodeKind: "probe",
+		probeId: op.probe.id,
+	});
+
+	const maxAttemptRow = (
+		await runnerCtx.runtime.client.execute({
+			sql: "SELECT COALESCE(MAX(attempt_seq), 0) AS max_seq FROM attempts WHERE run_id = ?",
+			args: [runId],
+		})
+	).rows[0];
+	const beforeAttemptSeq = Number(maxAttemptRow?.max_seq ?? 0);
+	const startedAtMs = Date.now();
+
+	const { workflow: stageWorkflow } =
+		await runnerCtx.runtime.prepareProbeWorkflow(op.probe, {
+			policy,
+			modelOverride: runnerCtx.modelOverride,
+		});
+	const suspendedChild = retryOperatorGuidance
+		? undefined
+		: wfState.suspendedChildExecutions?.[stageId];
+	const childExecutionId = retryOperatorGuidance
+		? `${runId}::stage::${stageId}::retry-${beforeAttemptSeq + 1}`
+		: (suspendedChild?.childExecutionId ?? `${runId}::stage::${stageId}`);
+	const runWithOptionalGuidance = <T>(fn: () => Promise<T>): Promise<T> =>
+		retryOperatorGuidance
+			? withOperatorGuidance(retryOperatorGuidance, fn)
+			: fn();
+
+	type StageExecResult = Awaited<ReturnType<typeof stageWorkflow.run>>;
+	const isInternalBatchResume =
+		isPlainRecord(rawCtx.resumeData) &&
+		rawCtx.resumeData.__aqvenBatchResume === true;
+
+	const runOrResumeChild = async (): Promise<StageExecResult> => {
+		if (
+			rawCtx.resumeData !== undefined &&
+			!isInternalBatchResume &&
+			suspendedChild
+		) {
+			const resumed =
+				await WorkflowRegistry.getInstance().resumeSuspendedWorkflow(
+					stageWorkflow.id,
+					suspendedChild.childExecutionId,
+					rawCtx.resumeData,
+				);
+			if (!resumed) {
+				throw new Error(
+					`Failed to resume suspended stage "${stageId}" (${suspendedChild.childExecutionId})`,
+				);
+			}
+			return resumed as unknown as StageExecResult;
+		}
+		return stageWorkflow.run(stageInput, {
+			executionId: childExecutionId,
+			checkpointInterval: 1,
+			suspendController: createStepSuspendController(),
+		});
+	};
+
+	let execRes!: StageExecResult;
+	if (!waveSession) {
+		const stageScope = {
+			itemKey: activeItemKey,
+			policy,
+			...(runnerCtx.runtime.waitForBackpressure
+				? { waitForBackpressure: runnerCtx.runtime.waitForBackpressure }
+				: {}),
+			...(runnerCtx.runtime.maxInFlightWindow !== undefined
+				? { maxInFlightWindow: runnerCtx.runtime.maxInFlightWindow }
+				: {}),
+		};
+		try {
+			execRes = await runWithOptionalGuidance(() =>
+				withScope(stageScope, runOrResumeChild),
+			);
+			execRes = await maybeAutoResumeSuspendedChild({
+				execRes,
+				mode,
+				pipeline,
+				wfState,
+				stageId,
+				stageWorkflowId: stageWorkflow.id,
+				activeItemKey,
+				activeItemLabel,
+				scope: stageScope,
+				setWorkflowState: rawCtx.setWorkflowState,
+			});
+		} catch (stageError) {
+			if (!isWorkflowControlSignal(stageError)) {
+				runnerCtx.runtime.releaseExecution?.(childExecutionId);
+			}
+			throw stageError;
+		}
+	} else {
+		const stageInfo: StageWaveItemInfo = {
+			runId,
+			itemKey: activeItemKey,
+			probeId: op.probe.id,
+		};
+		const batchMaxWindow = Math.max(
+			runnerCtx.runtime.maxInFlightWindow ?? 64,
+			1024,
+		);
+		for (;;) {
+			const passStepRowIds: string[] = [];
+			const { waveIndex, batchCtx } = waveSession.beginItemPass(
+				activeItemToken,
+				stageInfo,
+			);
+			const baseJournal = currentScope()?.journal ?? runnerCtx.runtime.journal;
+			const passJournal = createBatchPassJournalProxy(
+				baseJournal as Journal,
+				batchCtx,
+				passStepRowIds,
+			);
+			let caughtError: unknown;
+			let sawPending = false;
+			try {
+				execRes = await withBatchStageContext(batchCtx, () =>
+					withScope(
+						{
+							itemKey: activeItemKey,
+							policy,
+							journal: passJournal,
+							maxInFlightWindow: batchMaxWindow,
+						},
+						runOrResumeChild,
+					),
+				);
+				await batchCtx.tracker.waitForInFlight();
+				sawPending = batchCtx.sawPendingSignal;
+			} catch (err) {
+				await batchCtx.tracker.waitForInFlight();
+				if (batchCtx.sawPendingSignal || isBatchPendingSignal(err)) {
+					sawPending = true;
+				} else {
+					caughtError = err;
+				}
+			}
+			if (caughtError !== undefined) {
+				waveSession.removeParticipantOnAbort(activeItemToken);
+				if (!isWorkflowControlSignal(caughtError)) {
+					runnerCtx.runtime.releaseExecution?.(childExecutionId);
+				}
+				throw caughtError;
+			}
+			if (sawPending) {
+				await cleanupTransientBatchPassSteps(runnerCtx.runtime, passStepRowIds);
+				runnerCtx.runtime.releaseExecution?.(childExecutionId);
+				const directive = await waveSession.completeItemPass(
+					activeItemToken,
+					"needs_batch",
+					stageInfo,
+				);
+				if (directive === "detach") {
+					return await rawCtx.suspend(
+						`Stage "${stageId}" waiting for async batch completion`,
+						{ stageId, reasonCode: "waiting_batch", waveIndex },
+					);
+				}
+				continue;
+			}
+			execRes = await maybeAutoResumeSuspendedChild({
+				execRes,
+				mode,
+				pipeline,
+				wfState,
+				stageId,
+				stageWorkflowId: stageWorkflow.id,
+				activeItemKey,
+				activeItemLabel,
+				scope: {
+					itemKey: activeItemKey,
+					policy,
+					maxInFlightWindow: batchMaxWindow,
+				},
+				setWorkflowState: rawCtx.setWorkflowState,
+			});
+			await waveSession.completeItemPass(activeItemToken, "settled");
+			break;
+		}
+	}
+
+	const telemetry = await computeStageTelemetrySlice(
+		runnerCtx.runtime,
+		runId,
+		beforeAttemptSeq,
+	);
+	const stageTotals: PriorCheckFailureTelemetry = {
+		durationMs: priorCheckFailureAccum.durationMs + (Date.now() - startedAtMs),
+		inputTokens:
+			priorCheckFailureAccum.inputTokens + telemetry.usage.inputTokens,
+		outputTokens:
+			priorCheckFailureAccum.outputTokens + telemetry.usage.outputTokens,
+		costUsd: priorCheckFailureAccum.costUsd + telemetry.usage.cost,
+	};
+
+	if (execRes.status === "suspended") {
+		return await suspendForChildWorkflow({
+			rawCtx,
+			runnerCtx,
+			runId,
+			activeItemKey,
+			stageId,
+			probeId: op.probe.id,
+			stageWorkflow,
+			execRes,
+			telemetry: stageTotals,
+		});
+	}
+
+	runnerCtx.runtime.releaseExecution?.(childExecutionId);
+	if (execRes.executionId && execRes.executionId !== childExecutionId) {
+		runnerCtx.runtime.releaseExecution?.(execRes.executionId);
+	}
+	if (suspendedChild) {
+		rawCtx.setWorkflowState?.((prev) => {
+			const { [stageId]: _cleared, ...restSuspended } =
+				prev?.suspendedChildExecutions ?? {};
+			return { ...(prev ?? {}), suspendedChildExecutions: restSuspended };
+		});
+	}
+
+	if (execRes.status !== "completed" || execRes.result === undefined) {
+		const errMsg = `Stage "${stageId}" failed (${String(execRes.status)})`;
+		await runnerCtx.runtime.journal.finishPipelineStage({
+			pipelineRunId: runnerCtx.pipelineRunId,
+			runId,
+			itemKey: activeItemKey,
+			stageId,
+			nodeKind: "probe",
+			probeId: op.probe.id,
+			status: "error",
+			error: errMsg,
+			...stageTotals,
+		});
+		throw new Error(errMsg);
+	}
+
+	const stageOutput = execRes.result;
+	const stageChecks: Array<{
+		name: string;
+		status: CheckStatus;
+		details?: unknown;
+	}> = [];
+	const stageMetrics: Record<string, unknown> = {};
+	if (op.probe.evaluate) {
+		const stageEvalEmbedder = op.probe.stability?.embedder
+			? createCachedEmbedder(
+					runnerCtx.runtime.client,
+					op.probe.stability.embedder,
+				)
+			: runnerCtx.evaluateEmbedder;
+		await op.probe.evaluate({
+			journal: createStageEvaluateJournal(
+				runnerCtx.runtime.journal,
+				stageId,
+				telemetry,
+				stageChecks,
+				stageMetrics,
+			),
+			runId,
+			result: stageOutput,
+			input: stageInput,
+			...(stageEvalEmbedder ? { embedder: stageEvalEmbedder } : {}),
+		});
+	}
+
+	const failedChecks = stageChecks.filter((c) => c.status === "failed");
+	if (failedChecks.length > 0) {
+		const failedNames = failedChecks.map((c) => c.name);
+		if (checkPolicy === "block") {
+			await runnerCtx.runtime.journal.finishPipelineStage({
+				pipelineRunId: runnerCtx.pipelineRunId,
+				runId,
+				itemKey: activeItemKey,
+				stageId,
+				nodeKind: "probe",
+				probeId: op.probe.id,
+				status: "blocked",
+				checks: stageChecks,
+				metrics: stageMetrics,
+				error: `Stage checks failed: ${failedNames.join(", ")}`,
+				...stageTotals,
+			});
+			throw new StageBlockedError(stageId, failedNames);
+		}
+		if (checkPolicy === "suspend") {
+			return await suspendForStageCheckFailure({
+				rawCtx,
+				runnerCtx,
+				runId,
+				activeItemKey,
+				stageId,
+				probeId: op.probe.id,
+				stageOutput,
+				stageChecks,
+				failedChecks,
+				stageMetrics,
+				telemetry: stageTotals,
+			});
+		}
+	}
+
+	await runnerCtx.runtime.journal.finishPipelineStage({
+		pipelineRunId: runnerCtx.pipelineRunId,
+		runId,
+		itemKey: activeItemKey,
+		stageId,
+		nodeKind: "probe",
+		probeId: op.probe.id,
+		status: "done",
+		checks: stageChecks,
+		metrics: stageMetrics,
+		...stageTotals,
+	});
+	persistCompleted(false);
+	return stageOutput;
+}

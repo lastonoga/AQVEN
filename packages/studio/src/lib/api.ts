@@ -18,6 +18,10 @@ import type {
 	BatchSyncRequest,
 	BatchSyncResult,
 	CompareResult,
+	ControllerLogsQuery,
+	ControllerLogsResponse,
+	ControllerReconcileCheckResult,
+	ControllerStatusView,
 	DatasetDetail,
 	DatasetSummary,
 	GoldenBinding,
@@ -27,6 +31,7 @@ import type {
 	HitlResumeResult,
 	LaunchResult,
 	MatrixConfigOptions,
+	OrchestratorJobSummary,
 	OverviewData,
 	Paginated,
 	PipelineBatchReadinessReport,
@@ -232,6 +237,14 @@ export interface StudioApi {
 		batchJobId: string,
 		body?: BatchRetryRequest,
 	): Promise<BatchRetryResult>;
+	getControllerStatus?(): Promise<ControllerStatusView>;
+	listControllerJobs?(query?: {
+		activeOnly?: boolean;
+	}): Promise<OrchestratorJobSummary[]>;
+	getControllerLogs?(
+		query?: ControllerLogsQuery & { includeFileTail?: boolean },
+	): Promise<ControllerLogsResponse>;
+	reconcileController?(): Promise<ControllerReconcileCheckResult>;
 }
 
 /* ---------- HTTP adapter ---------- */
@@ -510,6 +523,34 @@ export const httpApi: StudioApi = {
 			`/api/batches/${encodeURIComponent(batchJobId)}/retry`,
 			body ?? {},
 		),
+	getControllerStatus: () =>
+		apiGet<ControllerStatusView>("/api/controller/health"),
+	listControllerJobs: async (query) => {
+		const res = await apiGet<{ jobs: OrchestratorJobSummary[] }>(
+			"/api/controller/jobs",
+			{
+				activeOnly: query?.activeOnly ? "1" : undefined,
+			},
+		);
+		return res.jobs ?? [];
+	},
+	getControllerLogs: (query) =>
+		apiGet<ControllerLogsResponse>("/api/controller/logs", {
+			level: query?.level?.length ? query.level.join(",") : undefined,
+			component: query?.component?.length
+				? query.component.join(",")
+				: undefined,
+			epoch: query?.epoch,
+			jobId: query?.jobId,
+			runId: query?.runId,
+			pipelineRunId: query?.pipelineRunId,
+			q: query?.q,
+			limit: query?.limit,
+			offset: query?.offset,
+			includeFileTail: query?.includeFileTail ? "1" : undefined,
+		}),
+	reconcileController: () =>
+		apiPost<ControllerReconcileCheckResult>("/api/controller/reconcile", {}),
 };
 
 /* ---------- adapter resolution (lazy mock import) ---------- */
@@ -1558,4 +1599,136 @@ export function usePipelineRetry(): {
 	);
 
 	return { pending, error, isHashMismatchError, clearError, retryCampaign };
+}
+
+export function useControllerStatus(
+	options?: UseLiveDataOptions,
+): AsyncState<ControllerStatusView | null> {
+	return useLiveData(
+		() =>
+			resolveApi().then((api) =>
+				api.getControllerStatus
+					? api.getControllerStatus()
+					: Promise.resolve(null),
+			),
+		["controllerStatus"],
+		(s) =>
+			Boolean(
+				s?.ok &&
+					(s.activeWorkers > 0 ||
+						s.activeJobs > 0 ||
+						s.llmRoutes?.some((r) => r.inFlight > 0 || r.queued > 0)),
+			),
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+}
+
+export function useControllerJobs(
+	query?: { activeOnly?: boolean },
+	options?: UseLiveDataOptions,
+): AsyncState<OrchestratorJobSummary[]> {
+	const activeOnly = query?.activeOnly ?? false;
+	return useLiveData(
+		() =>
+			resolveApi().then((api) =>
+				api.listControllerJobs
+					? api.listControllerJobs({ activeOnly })
+					: Promise.resolve([]),
+			),
+		["controllerJobs", activeOnly],
+		(jobs) =>
+			jobs.some(
+				(j) => statusMeta("orchestratorJobPhase", j.phase).live === true,
+			),
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+}
+
+export function useControllerLogs(
+	query?: ControllerLogsQuery & { includeFileTail?: boolean },
+	options?: UseLiveDataOptions,
+): AsyncState<ControllerLogsResponse | null> {
+	const levelKey = query?.level?.join(",") ?? "";
+	const compKey = query?.component?.join(",") ?? "";
+	const epochKey = query?.epoch ?? "";
+	const jobId = query?.jobId ?? "";
+	const runId = query?.runId ?? "";
+	const pipelineRunId = query?.pipelineRunId ?? "";
+	const q = query?.q ?? "";
+	const limit = query?.limit ?? 100;
+	const offset = query?.offset ?? 0;
+	const includeFileTail = query?.includeFileTail ?? false;
+
+	return useLiveData(
+		() =>
+			resolveApi().then((api) =>
+				api.getControllerLogs
+					? api.getControllerLogs({
+							...(query?.level?.length ? { level: query.level } : {}),
+							...(query?.component?.length
+								? { component: query.component }
+								: {}),
+							...(query?.epoch !== undefined ? { epoch: query.epoch } : {}),
+							...(jobId ? { jobId } : {}),
+							...(runId ? { runId } : {}),
+							...(pipelineRunId ? { pipelineRunId } : {}),
+							...(q ? { q } : {}),
+							limit,
+							offset,
+							...(includeFileTail ? { includeFileTail: true } : {}),
+						})
+					: Promise.resolve(null),
+			),
+		[
+			"controllerLogs",
+			levelKey,
+			compKey,
+			epochKey,
+			jobId,
+			runId,
+			pipelineRunId,
+			q,
+			limit,
+			offset,
+			includeFileTail,
+		],
+		() => false,
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+}
+
+export function useControllerReconcile(): {
+	pending: boolean;
+	error: Error | null;
+	lastCheck: ControllerReconcileCheckResult | null;
+	reconcileNow: () => Promise<ControllerReconcileCheckResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const [lastCheck, setLastCheck] =
+		useState<ControllerReconcileCheckResult | null>(null);
+
+	const reconcileNow = useCallback(async () => {
+		setPending(true);
+		setError(null);
+		try {
+			const api = await resolveApi();
+			if (!api.reconcileController) {
+				throw new Error(
+					"Mock mode — controller reconciliation requires the live API.",
+				);
+			}
+			const res = await api.reconcileController();
+			setLastCheck(res);
+			refreshAll();
+			return res;
+		} catch (err) {
+			setError(err instanceof Error ? err : new Error(String(err)));
+			return null;
+		} finally {
+			setPending(false);
+		}
+	}, []);
+
+	return { pending, error, lastCheck, reconcileNow };
 }

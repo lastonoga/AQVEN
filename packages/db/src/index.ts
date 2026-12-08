@@ -6,6 +6,7 @@ export {
 export * from "./enums";
 export {
 	BATCH_DDL,
+	ORCHESTRATOR_DDL,
 	PIPELINE_DDL,
 	PLATFORM_DDL,
 	PLATFORM_SCHEMA_VERSION,

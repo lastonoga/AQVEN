@@ -1,4 +1,8 @@
-import type { ReportKind } from "@aqven/db/enums";
+import {
+	CONTROLLER_LOG_COMPONENTS,
+	CONTROLLER_LOG_LEVELS,
+	type ReportKind,
+} from "@aqven/db/enums";
 import type {
 	AcceptanceRecordView,
 	AcceptanceView,
@@ -528,6 +532,41 @@ export const mockApi: StudioApi = {
 		await delay(200);
 		throw new Error(
 			"Mock mode — HITL resume requires the live API (no workflow is resumed in mocks).",
+		);
+	},
+	async getControllerStatus() {
+		await delay();
+		return {
+			ok: false,
+			running: false,
+		};
+	},
+	async listControllerJobs() {
+		await delay();
+		return [];
+	},
+	async getControllerLogs(query) {
+		await delay();
+		return {
+			items: [],
+			total: 0,
+			filteredTotal: 0,
+			limit: query?.limit ?? 100,
+			offset: query?.offset ?? 0,
+			epochs: [],
+			countsByLevel: Object.fromEntries(
+				CONTROLLER_LOG_LEVELS.map((l) => [l, 0]),
+			),
+			countsByComponent: Object.fromEntries(
+				CONTROLLER_LOG_COMPONENTS.map((c) => [c, 0]),
+			),
+			logFileTail: [],
+		};
+	},
+	async reconcileController() {
+		await delay(200);
+		throw new Error(
+			"Mock mode — controller reconciliation requires the live API.",
 		);
 	},
 };

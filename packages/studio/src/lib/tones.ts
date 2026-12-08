@@ -18,12 +18,18 @@ import {
 	BATCH_STAGE_MODES,
 	type BatchJobStatus,
 	CHECK_STATUSES,
+	CONTROLLER_LOG_COMPONENTS,
+	CONTROLLER_LOG_LEVELS,
 	GOLDEN_SET_STATUSES,
 	ISSUE_KINDS,
 	ITEM_STABILITY_STATES,
+	LLM_ROUTE_STATES,
 	METRIC_KINDS,
 	METRIC_POLARITIES,
 	NOTE_KINDS,
+	ORCHESTRATOR_DESIRED_STATES,
+	ORCHESTRATOR_JOB_KINDS,
+	ORCHESTRATOR_JOB_PHASES,
 	PARTITION_REPORT_STATUSES,
 	PIPELINE_RUN_STATUSES,
 	PIPELINE_STAGE_STATUSES,
@@ -53,7 +59,13 @@ export type StatusDomain =
 	| "goldenSet"
 	| "note"
 	| "issueKind"
-	| "itemStability";
+	| "itemStability"
+	| "orchestratorJobPhase"
+	| "orchestratorJobKind"
+	| "orchestratorDesiredState"
+	| "controllerLogLevel"
+	| "controllerLogComponent"
+	| "llmRouteState";
 
 export type StatusMeta = {
 	tone: Tone;
@@ -452,6 +464,251 @@ const ITEM_STABILITY: Record<
 	},
 };
 
+const ORCHESTRATOR_JOB_PHASE: Record<
+	(typeof ORCHESTRATOR_JOB_PHASES)[number],
+	StatusMeta
+> = {
+	pending: {
+		tone: "neutral",
+		glyph: "○",
+		icon: "CircleDashed",
+		live: true,
+		label: "Pending",
+	},
+	spawning: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Spawning",
+	},
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Running",
+	},
+	paused: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "Paused",
+	},
+	waiting_batch: {
+		tone: "info",
+		glyph: "◷",
+		icon: "Layers",
+		live: true,
+		label: "Waiting batch",
+	},
+	waiting_children: {
+		tone: "info",
+		glyph: "◷",
+		icon: "Layers",
+		live: true,
+		label: "Waiting children",
+	},
+	crash_loop_backoff: {
+		tone: "warning",
+		glyph: "↻",
+		icon: "RotateCw",
+		live: true,
+		label: "CrashLoopBackOff",
+	},
+	succeeded: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "Succeeded",
+	},
+	failed: {
+		tone: "error",
+		glyph: "×",
+		icon: "CircleX",
+		label: "Failed",
+	},
+	cancelled: {
+		tone: "neutral",
+		glyph: "⊘",
+		icon: "Ban",
+		label: "Cancelled",
+	},
+};
+
+const ORCHESTRATOR_JOB_KIND: Record<
+	(typeof ORCHESTRATOR_JOB_KINDS)[number],
+	StatusMeta
+> = {
+	probe_run: {
+		tone: "info",
+		glyph: "⚗",
+		icon: "FlaskConical",
+		label: "Probe run",
+	},
+	matrix_run: {
+		tone: "info",
+		glyph: "▦",
+		icon: "Layers",
+		label: "Matrix run",
+	},
+	pipeline_run: {
+		tone: "info",
+		glyph: "▦",
+		icon: "Layers",
+		label: "Pipeline run",
+	},
+	pipeline_item_stage: {
+		tone: "neutral",
+		glyph: "○",
+		icon: "Circle",
+		label: "Item stage",
+	},
+	hitl_resume: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "HITL resume",
+	},
+	checkpoint_retry: {
+		tone: "warning",
+		glyph: "↻",
+		icon: "RotateCw",
+		label: "Checkpoint retry",
+	},
+};
+
+const ORCHESTRATOR_DESIRED_STATE: Record<
+	(typeof ORCHESTRATOR_DESIRED_STATES)[number],
+	StatusMeta
+> = {
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "Check",
+		label: "Running",
+	},
+	paused: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "Paused",
+	},
+	cancelled: {
+		tone: "neutral",
+		glyph: "⊘",
+		icon: "Ban",
+		label: "Cancelled",
+	},
+};
+
+const CONTROLLER_LOG_LEVEL: Record<
+	(typeof CONTROLLER_LOG_LEVELS)[number],
+	StatusMeta
+> = {
+	info: {
+		tone: "info",
+		glyph: "●",
+		icon: "CircleCheck",
+		label: "Info",
+	},
+	warn: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "Warning",
+	},
+	error: {
+		tone: "error",
+		glyph: "×",
+		icon: "CircleX",
+		label: "Error",
+	},
+	debug: {
+		tone: "neutral",
+		glyph: "○",
+		icon: "CircleDashed",
+		label: "Debug",
+	},
+};
+
+const CONTROLLER_LOG_COMPONENT: Record<
+	(typeof CONTROLLER_LOG_COMPONENTS)[number],
+	StatusMeta
+> = {
+	daemon: {
+		tone: "neutral",
+		glyph: "⚙",
+		icon: "Bot",
+		label: "Daemon",
+	},
+	lease: {
+		tone: "info",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "Lease",
+	},
+	reconciler: {
+		tone: "info",
+		glyph: "↻",
+		icon: "RotateCw",
+		label: "Reconciler",
+	},
+	worker: {
+		tone: "info",
+		glyph: "⚗",
+		icon: "FlaskConical",
+		label: "Worker",
+	},
+	batch: {
+		tone: "info",
+		glyph: "▦",
+		icon: "Layers",
+		label: "Batch",
+	},
+	llm_broker: {
+		tone: "warning",
+		glyph: "⚙",
+		icon: "Wrench",
+		label: "LLM broker",
+	},
+	definitions: {
+		tone: "neutral",
+		glyph: "✎",
+		icon: "MessageSquare",
+		label: "Definitions",
+	},
+	rpc: {
+		tone: "neutral",
+		glyph: "○",
+		icon: "Circle",
+		label: "RPC",
+	},
+};
+
+const LLM_ROUTE_STATE: Record<(typeof LLM_ROUTE_STATES)[number], StatusMeta> = {
+	active: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "Active",
+	},
+	cooling_down: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		live: true,
+		label: "Cooling down",
+	},
+	circuit_open: {
+		tone: "error",
+		glyph: "×",
+		icon: "Ban",
+		live: true,
+		label: "Circuit open",
+	},
+};
+
 export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	run: RUN_STATUS,
 	runKind: RUN_KIND,
@@ -469,6 +726,12 @@ export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	note: NOTE_KIND,
 	issueKind: ISSUE_KIND,
 	itemStability: ITEM_STABILITY,
+	orchestratorJobPhase: ORCHESTRATOR_JOB_PHASE,
+	orchestratorJobKind: ORCHESTRATOR_JOB_KIND,
+	orchestratorDesiredState: ORCHESTRATOR_DESIRED_STATE,
+	controllerLogLevel: CONTROLLER_LOG_LEVEL,
+	controllerLogComponent: CONTROLLER_LOG_COMPONENT,
+	llmRouteState: LLM_ROUTE_STATE,
 };
 
 /** Enum list per domain — the guard source for unknown values. */
@@ -489,6 +752,12 @@ export const DOMAIN_ENUMS: Record<StatusDomain, readonly string[]> = {
 	note: NOTE_KINDS,
 	issueKind: ISSUE_KINDS,
 	itemStability: ITEM_STABILITY_STATES,
+	orchestratorJobPhase: ORCHESTRATOR_JOB_PHASES,
+	orchestratorJobKind: ORCHESTRATOR_JOB_KINDS,
+	orchestratorDesiredState: ORCHESTRATOR_DESIRED_STATES,
+	controllerLogLevel: CONTROLLER_LOG_LEVELS,
+	controllerLogComponent: CONTROLLER_LOG_COMPONENTS,
+	llmRouteState: LLM_ROUTE_STATES,
 };
 
 /**

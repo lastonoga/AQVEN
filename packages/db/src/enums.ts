@@ -192,6 +192,59 @@ export type IssueKind = (typeof ISSUE_KINDS)[number];
 export const ITEM_STABILITY_STATES = list("stable", "flaky", "never");
 export type ItemStabilityState = (typeof ITEM_STABILITY_STATES)[number];
 
+export const CONTROLLER_TRANSPORTS = list("unix", "tcp", "pipe");
+export type ControllerTransport = (typeof CONTROLLER_TRANSPORTS)[number];
+
+export const ORCHESTRATOR_JOB_KINDS = list(
+	"probe_run",
+	"matrix_run",
+	"pipeline_run",
+	"pipeline_item_stage",
+	"hitl_resume",
+	"checkpoint_retry",
+);
+export type OrchestratorJobKind = (typeof ORCHESTRATOR_JOB_KINDS)[number];
+
+export const ORCHESTRATOR_DESIRED_STATES = list(
+	"running",
+	"paused",
+	"cancelled",
+);
+export type OrchestratorDesiredState =
+	(typeof ORCHESTRATOR_DESIRED_STATES)[number];
+
+export const ORCHESTRATOR_JOB_PHASES = list(
+	"pending",
+	"spawning",
+	"running",
+	"paused",
+	"waiting_batch",
+	"waiting_children",
+	"crash_loop_backoff",
+	"succeeded",
+	"failed",
+	"cancelled",
+);
+export type OrchestratorJobPhase = (typeof ORCHESTRATOR_JOB_PHASES)[number];
+
+export const CONTROLLER_LOG_LEVELS = list("info", "warn", "error", "debug");
+export type ControllerLogLevel = (typeof CONTROLLER_LOG_LEVELS)[number];
+
+export const CONTROLLER_LOG_COMPONENTS = list(
+	"daemon",
+	"lease",
+	"reconciler",
+	"worker",
+	"batch",
+	"llm_broker",
+	"definitions",
+	"rpc",
+);
+export type ControllerLogComponent = (typeof CONTROLLER_LOG_COMPONENTS)[number];
+
+export const LLM_ROUTE_STATES = list("active", "cooling_down", "circuit_open");
+export type LlmRouteState = (typeof LLM_ROUTE_STATES)[number];
+
 /** Type guard helper for rendering paths that must not drop unknowns. */
 export const isOneOf = <T extends readonly string[]>(
 	values: T,

@@ -1,0 +1,142 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+	applyStageEvictionToState as applyPipelineStageEviction,
+	collectEvictedCompletionKeys,
+	hasHistoricalVoltAgentSnapshot,
+	checkpointSurgery as pipelineCheckpointSurgery,
+	resolveReplayTargetStepId as resolvePipelineReplayStepId,
+	stripLegacyCompletedOutputs,
+} from "../checkpoints/state-surgery";
+import type { StageCheckpointEvictionPlan } from "../ports/checkpoint-port";
+import type { ProbeRuntime } from "../runtime";
+import {
+	type DurableCompletedStageMeta,
+	type PipelineGraphNode,
+	isPlainRecord,
+} from "./types";
+
+export {
+	applyPipelineStageEviction,
+	hasHistoricalVoltAgentSnapshot,
+	pipelineCheckpointSurgery,
+	resolvePipelineReplayStepId,
+	stripLegacyCompletedOutputs,
+};
+
+export function buildStageEvictionPlan(params: {
+	hydratedCompleted: Record<string, DurableCompletedStageMeta>;
+	evictedStages: ReadonlySet<string>;
+	nodeById: ReadonlyMap<string, PipelineGraphNode>;
+	explicitContainerIds?: Iterable<string>;
+	hasExplicitStageTarget?: boolean;
+}): StageCheckpointEvictionPlan {
+	const { keysToDeleteFromCompleted, evictedContainerIds } =
+		collectEvictedCompletionKeys(
+			params.evictedStages,
+			params.nodeById.values(),
+			params.explicitContainerIds,
+		);
+
+	return {
+		hydratedCompleted: params.hydratedCompleted,
+		evictedStages: params.evictedStages,
+		evictedContainerIds,
+		keysToDeleteFromCompleted,
+		hasExplicitStageTarget: params.hasExplicitStageTarget,
+	};
+}
+
+export async function deleteEvictedStageRecords(
+	runtime: ProbeRuntime,
+	params: {
+		pipelineRunId: string;
+		runId: string;
+		evictedStages: ReadonlySet<string>;
+		preserveWaitingBatch?: boolean;
+	},
+): Promise<void> {
+	if (params.evictedStages.size === 0) return;
+	const evictedList = [...params.evictedStages];
+	const placeholders = evictedList.map(() => "?").join(", ");
+	const statusGuard = params.preserveWaitingBatch
+		? " AND status != 'waiting_batch'"
+		: "";
+	await runtime.client.execute({
+		sql: `DELETE FROM pipeline_stage_results
+		      WHERE pipeline_run_id = ? AND run_id = ? AND stage_id IN (${placeholders})${statusGuard}`,
+		args: [params.pipelineRunId, params.runId, ...evictedList],
+	});
+	for (const sid of evictedList) {
+		await runtime.client.execute({
+			sql: "DELETE FROM artifacts WHERE run_id = ? AND name LIKE ?",
+			args: [params.runId, `${sid}::%`],
+		});
+	}
+}
+
+export async function readHydratedStepOutput(
+	runtime: ProbeRuntime,
+	runId: string,
+	probeId: string,
+	stepId: string,
+	probesDir?: string,
+): Promise<{ found: boolean; value: unknown }> {
+	const res = await runtime.client.execute({
+		sql: `SELECT output_json FROM steps
+		      WHERE run_id = ? AND step_id = ? AND status = 'success'
+		      ORDER BY rowid DESC LIMIT 1`,
+		args: [runId, stepId],
+	});
+	const row = res.rows[0];
+	if (!row || row.output_json === null || row.output_json === undefined) {
+		return { found: false, value: undefined };
+	}
+	const parsed = JSON.parse(String(row.output_json)) as unknown;
+	if (
+		isPlainRecord(parsed) &&
+		parsed.truncated === true &&
+		typeof parsed.file === "string"
+	) {
+		const relFile = parsed.file;
+		const candidates = path.isAbsolute(relFile)
+			? [relFile]
+			: [
+					path.resolve(".aqven", "runs", probeId, relFile),
+					...(probesDir
+						? [
+								path.resolve(
+									probesDir,
+									"..",
+									".aqven",
+									"runs",
+									probeId,
+									relFile,
+								),
+								path.resolve(
+									probesDir,
+									"..",
+									"..",
+									".aqven",
+									"runs",
+									probeId,
+									relFile,
+								),
+							]
+						: []),
+					path.resolve(relFile),
+				];
+		for (const candidate of candidates) {
+			try {
+				const text = await readFile(candidate, "utf8");
+				return { found: true, value: JSON.parse(text) };
+			} catch {
+				// try next candidate
+			}
+		}
+		throw new Error(
+			`Cannot hydrate stage "${stepId}" for run ${runId}: external step output file "${relFile}" not found`,
+		);
+	}
+	return { found: true, value: parsed };
+}

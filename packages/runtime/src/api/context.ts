@@ -22,6 +22,11 @@ import {
 	projectEmbedderOf,
 } from "../config";
 import {
+	type ControllerClient,
+	ControllerRpcError,
+} from "../controller/client";
+import { ensureControllerRunning } from "../controller/ensure-controller";
+import {
 	type GoldenState,
 	type LifecycleContext,
 	loadGoldenState,
@@ -66,6 +71,10 @@ export interface ApiContext {
 	/** Preloaded golden-state per probe (createApiContext). Optional so
 	 * hand-built contexts (tests) lazy-load + memoize through goldenStateOf. */
 	goldenStates?: Map<string, GoldenPreload>;
+	/** Connected workspace Unified Controller client when `enableController` is active. */
+	controller?: ControllerClient;
+	/** When true, `withApiController` automatically reconnects / respawns `aqven controller` after daemon `SIGKILL` or idle TTL shutdown. */
+	controllerEnabled?: boolean;
 }
 
 export const DEFAULT_API_PROBE_DIR = "probes";
@@ -321,6 +330,66 @@ export async function refreshApiProbeState(
 	}
 }
 
+function isStaleControllerConnectionError(err: unknown): boolean {
+	if (err instanceof ControllerRpcError && err.status === 401) {
+		return true;
+	}
+	const code =
+		err && typeof err === "object" && "code" in err
+			? String((err as { code?: unknown }).code ?? "")
+			: "";
+	if (
+		code === "ECONNREFUSED" ||
+		code === "ENOENT" ||
+		code === "EPIPE" ||
+		code === "ECONNRESET"
+	) {
+		return true;
+	}
+	const msg = err instanceof Error ? err.message : String(err);
+	return /ECONNREFUSED|ENOENT|EPIPE|ECONNRESET|socket hang up|Unauthorized controller token/i.test(
+		msg,
+	);
+}
+
+/**
+ * Execute an RPC against the workspace `aqven controller`, automatically
+ * reconnecting (or auto-starting a fresh daemon when `ctx.controllerEnabled` is
+ * true) if the previous controller process was killed (`SIGKILL`) or exited via
+ * its `15 min` idle TTL.
+ */
+export async function withApiController<T>(
+	ctx: ApiContext,
+	fn: (controller: ControllerClient) => Promise<T>,
+): Promise<T | undefined> {
+	if (ctx.dbUrl.includes("mode=ro")) return undefined;
+	if (!ctx.controller && !ctx.controllerEnabled) return undefined;
+
+	const reconnect = async (): Promise<ControllerClient> => {
+		ctx.controller?.close();
+		ctx.controller = undefined;
+		const fresh = await ensureControllerRunning({
+			workspaceRoot: ctx.cwd ?? process.cwd(),
+			dbUrl: ctx.dbUrl,
+			probesDir: ctx.probeDir,
+		});
+		ctx.controller = fresh;
+		return fresh;
+	};
+
+	const client = ctx.controller ?? (await reconnect());
+	try {
+		return await fn(client);
+	} catch (err) {
+		if (!ctx.controllerEnabled || !isStaleControllerConnectionError(err)) {
+			throw err;
+		}
+		const fresh = await reconnect();
+		return await fn(fresh);
+	}
+}
+
 export function closeApiContext(ctx: ApiContext): void {
+	ctx.controller?.close();
 	ctx.client.close();
 }

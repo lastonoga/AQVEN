@@ -17,6 +17,11 @@ import { loadAqvenConfig, projectEmbedderOf } from "../config";
 import { readStabilityReport, recomputeRunEvaluation } from "../lifecycle";
 import type { PartitionReport } from "../partition";
 import { discoverProbes } from "../registry";
+import { reconcilePipelineRunHeaderFromSiblings } from "../repositories/campaign-rollup";
+import {
+	type RunLeaseRow,
+	isRunExecutionLeaseAlive,
+} from "../repositories/run-leases";
 import {
 	type RunGoldenComparisonDto,
 	deriveRunGoldenComparison,
@@ -1185,6 +1190,34 @@ async function applyFinalize(
 				true,
 				terminalStatus,
 			);
+			const runColsInfo = await transaction.execute("PRAGMA table_info(runs)");
+			const hasLeaseCols = runColsInfo.rows.some(
+				(r) => String(r.name) === "restart_claim_token",
+			);
+			let observedLeaseToken = "";
+			if (hasLeaseCols) {
+				const leaseCheck = await transaction.execute({
+					sql: `SELECT status, restart_claim_pid, restart_claimed_at, restart_claim_token, started_at
+					      FROM runs WHERE run_id = ?`,
+					args: [runId],
+				});
+				const leaseRow = leaseCheck.rows[0];
+				observedLeaseToken = leaseRow?.restart_claim_token
+					? String(leaseRow.restart_claim_token)
+					: "";
+				if (
+					leaseRow &&
+					(String(leaseRow.status) === "running" ||
+						String(leaseRow.status) === "evaluating") &&
+					observedLeaseToken.length > 0 &&
+					isRunExecutionLeaseAlive(leaseRow as RunLeaseRow)
+				) {
+					throw new JournalCliError(
+						"terminal_run",
+						`Run ${runId} holds an active execution lease (pid ${String(leaseRow.restart_claim_pid)}); orphan finalization refused`,
+					);
+				}
+			}
 			const finishedAt = new Date().toISOString();
 			const error = `orphaned: ${reason}`;
 			await transaction.execute({
@@ -1197,11 +1230,29 @@ async function applyFinalize(
 				      WHERE run_id = ? AND status = 'running'`,
 				args: [error, finishedAt, runId],
 			});
-			const updated = await transaction.execute({
-				sql: `UPDATE runs SET status = ?, error = ?, finished_at = ?
-				      WHERE run_id = ? AND status IN ('running', 'evaluating', 'aborted')`,
-				args: [terminalStatus, error, finishedAt, runId],
-			});
+			const updated = hasLeaseCols
+				? await transaction.execute({
+						sql: `UPDATE runs
+						      SET status = ?, error = ?, finished_at = ?,
+						          restart_claim_pid = NULL,
+						          restart_claimed_at = NULL,
+						          restart_claim_token = NULL
+						      WHERE run_id = ?
+						        AND status IN ('running', 'evaluating', 'aborted')
+						        AND COALESCE(restart_claim_token, '') = ?`,
+						args: [
+							terminalStatus,
+							error,
+							finishedAt,
+							runId,
+							observedLeaseToken,
+						],
+					})
+				: await transaction.execute({
+						sql: `UPDATE runs SET status = ?, error = ?, finished_at = ?
+						      WHERE run_id = ? AND status IN ('running', 'evaluating', 'aborted')`,
+						args: [terminalStatus, error, finishedAt, runId],
+					});
 			if (updated.rowsAffected !== 1) {
 				throw new JournalCliError(
 					"terminal_run",
@@ -1249,90 +1300,11 @@ async function applyFinalize(
 					});
 					const pipelineRunId = prLookup.rows[0]?.pipeline_run_id;
 					if (typeof pipelineRunId === "string" && pipelineRunId.length > 0) {
-						const siblingRuns = (
-							await transaction.execute({
-								sql: `SELECT r.run_id, r.status, r.suspend_json
-								      FROM runs r
-								      JOIN pipeline_runs pr ON pr.pipeline_run_id = r.pipeline_run_id
-								      WHERE r.pipeline_run_id = ? AND r.probe_id = pr.pipeline_id`,
-								args: [pipelineRunId],
-							})
-						).rows;
-						const waitingRunIds = new Set<string>();
-						if (tableNames.has("pipeline_stage_results")) {
-							const wbRes = await transaction.execute({
-								sql: `SELECT DISTINCT run_id FROM pipeline_stage_results
-								      WHERE pipeline_run_id = ? AND status = 'waiting_batch'`,
-								args: [pipelineRunId],
-							});
-							for (const row of wbRes.rows) {
-								waitingRunIds.add(String(row.run_id));
-							}
-						}
-						let openBatchJobs = 0;
-						if (tableNames.has("batch_jobs")) {
-							const bjRes = await transaction.execute({
-								sql: `SELECT COUNT(*) AS n FROM batch_jobs
-								      WHERE pipeline_run_id = ?
-								        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
-								args: [pipelineRunId],
-							});
-							openBatchJobs = Number(bjRes.rows[0]?.n ?? 0);
-						}
-						let runningCount = 0;
-						let waitingBatchCount = 0;
-						let suspendedCount = 0;
-						let errorCount = 0;
-						let abortedCount = 0;
-						for (const sRow of siblingRuns) {
-							const st = String(sRow.status);
-							const rid = String(sRow.run_id);
-							let isWaitingBatch = waitingRunIds.has(rid);
-							if (!isWaitingBatch && st === "suspended" && sRow.suspend_json) {
-								try {
-									const snap = JSON.parse(String(sRow.suspend_json)) as {
-										reasonCode?: unknown;
-									};
-									if (snap.reasonCode === "waiting_batch") {
-										isWaitingBatch = true;
-									}
-								} catch {
-									// ignore malformed suspend_json
-								}
-							}
-							if (st === "done") continue;
-							if (isWaitingBatch) waitingBatchCount += 1;
-							else if (st === "suspended") suspendedCount += 1;
-							else if (st === "error") errorCount += 1;
-							else if (st === "aborted") abortedCount += 1;
-							else runningCount += 1;
-						}
-						const nextCampaignStatus =
-							runningCount > 0
-								? "running"
-								: waitingBatchCount > 0 || openBatchJobs > 0
-									? "waiting_batch"
-									: suspendedCount > 0
-										? "suspended"
-										: errorCount > 0
-											? "error"
-											: abortedCount > 0
-												? "aborted"
-												: "done";
-						const isTerminalCampaign =
-							nextCampaignStatus !== "running" &&
-							nextCampaignStatus !== "waiting_batch" &&
-							nextCampaignStatus !== "suspended";
-						await transaction.execute({
-							sql: `UPDATE pipeline_runs
-							      SET status = ?, finished_at = ?
-							      WHERE pipeline_run_id = ?`,
-							args: [
-								nextCampaignStatus,
-								isTerminalCampaign ? finishedAt : null,
-								pipelineRunId,
-							],
-						});
+						await reconcilePipelineRunHeaderFromSiblings(
+							transaction,
+							pipelineRunId,
+							{ finishedAt },
+						);
 					}
 				}
 			}

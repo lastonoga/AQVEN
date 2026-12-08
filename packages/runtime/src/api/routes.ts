@@ -8,9 +8,14 @@
  * Enum filters validate against @aqven/db domains; unknown values are
  * a 400, never silently dropped.
  */
+import { existsSync, readFileSync } from "node:fs";
 import {
 	BATCH_JOB_STATUSES,
 	type BatchJobStatus,
+	CONTROLLER_LOG_COMPONENTS,
+	CONTROLLER_LOG_LEVELS,
+	type ControllerLogComponent,
+	type ControllerLogLevel,
 	RUN_KINDS,
 	RUN_STATUSES,
 	isOneOf,
@@ -22,6 +27,9 @@ import type {
 	BatchSyncRequest,
 	BatchSyncResult,
 	CompareResult,
+	ControllerLogsResponse,
+	ControllerReconcileCheckResult,
+	ControllerStatusView,
 	DatasetDetail,
 	DatasetSummary,
 	GoldenBinding,
@@ -47,6 +55,10 @@ import type {
 import type { Client } from "@libsql/client";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { readControllerStatus } from "../controller/ensure-controller";
+import { queryControllerLogs } from "../controller/event-log";
+import { JobStore } from "../controller/job-store";
+import { resolveControllerPaths } from "../controller/paths";
 import type { RecomputeExecutor } from "../recompute-executor";
 import { acceptanceOf, recordAcceptanceViaApi } from "./acceptance";
 import {
@@ -58,7 +70,7 @@ import {
 	syncBatchesViaApi,
 } from "./batches";
 import { compareOf } from "./compare";
-import { probeOf, runnableDefinitionsOf } from "./context";
+import { probeOf, runnableDefinitionsOf, withApiController } from "./context";
 import type { ApiContext } from "./context";
 import { runControlStatuses, settleOrphanedRuns } from "./control";
 import { datasetCatalog, datasetDetailOf, filterDatasets } from "./datasets";
@@ -360,6 +372,178 @@ export function createApiApp(
 			dbUrl: ctx.dbUrl,
 		}),
 	);
+
+	app.get("/api/controller/health", async (c) => {
+		try {
+			const health = await withApiController(ctx, (ctl) => ctl.health());
+			if (health) {
+				return c.json({
+					...health,
+					running: true,
+				} satisfies ControllerStatusView);
+			}
+		} catch {
+			// Fall through to passive status probe
+		}
+		const status = await readControllerStatus({
+			workspaceRoot: ctx.cwd ?? process.cwd(),
+			dbUrl: ctx.dbUrl,
+		});
+		if (status.health) {
+			return c.json({
+				...status.health,
+				running: true,
+				...(status.info
+					? {
+							transport: status.info.transport,
+							endpoint: status.info.endpoint,
+						}
+					: {}),
+			} satisfies ControllerStatusView);
+		}
+		let lastKnownEpoch: number | null = null;
+		let lastKnownControllerId: string | null = null;
+		try {
+			const evRes = await ctx.client.execute(
+				"SELECT epoch, controller_id FROM controller_events ORDER BY event_id DESC LIMIT 1",
+			);
+			if (evRes.rows[0]) {
+				lastKnownEpoch = Number(evRes.rows[0].epoch ?? 1);
+				lastKnownControllerId = String(evRes.rows[0].controller_id ?? "");
+			}
+		} catch {
+			// Optional table on legacy DBs
+		}
+		return c.json({
+			ok: false,
+			running: status.running,
+			staleInfoFile: status.staleInfoFile,
+			lastKnownEpoch,
+			lastKnownControllerId,
+		} satisfies ControllerStatusView);
+	});
+
+	app.get("/api/controller/logs", async (c) => {
+		const url = new URL(c.req.url);
+		const levelRaw = url.searchParams.get("level");
+		let levels: ControllerLogLevel[] | undefined;
+		if (levelRaw) {
+			const parts = levelRaw.split(",").filter(Boolean);
+			for (const l of parts) {
+				if (!isOneOf(CONTROLLER_LOG_LEVELS, l)) {
+					throw new ApiError(
+						400,
+						`Unknown controller log level "${l}" (domain: ${CONTROLLER_LOG_LEVELS.join(", ")})`,
+					);
+				}
+			}
+			levels = parts as ControllerLogLevel[];
+		}
+
+		const compRaw = url.searchParams.get("component");
+		let components: ControllerLogComponent[] | undefined;
+		if (compRaw) {
+			const parts = compRaw.split(",").filter(Boolean);
+			for (const comp of parts) {
+				if (!isOneOf(CONTROLLER_LOG_COMPONENTS, comp)) {
+					throw new ApiError(
+						400,
+						`Unknown controller log component "${comp}" (domain: ${CONTROLLER_LOG_COMPONENTS.join(", ")})`,
+					);
+				}
+			}
+			components = parts as ControllerLogComponent[];
+		}
+
+		const epochRaw = url.searchParams.get("epoch") ?? undefined;
+		const epoch =
+			epochRaw !== undefined ? intParam(epochRaw, 1, "epoch") : undefined;
+		const limit = intParam(
+			url.searchParams.get("limit") ?? undefined,
+			100,
+			"limit",
+		);
+		const offsetRaw = url.searchParams.get("offset");
+		let offset = 0;
+		if (offsetRaw !== null) {
+			const parsedOffset = Number(offsetRaw);
+			if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+				throw new ApiError(400, "offset must be a non-negative integer");
+			}
+			offset = parsedOffset;
+		}
+
+		const response = await queryControllerLogs(ctx.client, {
+			level: levels,
+			component: components,
+			epoch,
+			jobId: url.searchParams.get("jobId") ?? undefined,
+			runId: url.searchParams.get("runId") ?? undefined,
+			pipelineRunId: url.searchParams.get("pipelineRunId") ?? undefined,
+			q: url.searchParams.get("q") ?? undefined,
+			limit,
+			offset,
+		});
+
+		const includeFileTail = ["1", "true"].includes(
+			(url.searchParams.get("includeFileTail") ?? "").toLowerCase(),
+		);
+		if (includeFileTail) {
+			try {
+				const paths = resolveControllerPaths({
+					workspaceRoot: ctx.cwd ?? process.cwd(),
+					dbUrl: ctx.dbUrl,
+				});
+				if (existsSync(paths.logFile)) {
+					const lines = readFileSync(paths.logFile, "utf8").split("\n");
+					if (lines[lines.length - 1] === "") lines.pop();
+					response.logFileTail = lines.slice(-200);
+				} else {
+					response.logFileTail = [];
+				}
+			} catch {
+				response.logFileTail = [];
+			}
+		}
+
+		return c.json(response satisfies ControllerLogsResponse);
+	});
+
+	app.post("/api/controller/reconcile", async (c) => {
+		const check = await withApiController(ctx, (ctl) => ctl.reconcileNow());
+		if (!check) {
+			throw new ApiError(
+				409,
+				"Unified controller is disabled on this read-only API instance",
+			);
+		}
+		return c.json(check satisfies ControllerReconcileCheckResult);
+	});
+
+	app.get("/api/controller/jobs", async (c) => {
+		const url = new URL(c.req.url);
+		const activeOnly = ["1", "true"].includes(
+			(url.searchParams.get("activeOnly") ?? "").toLowerCase(),
+		);
+		try {
+			const jobs = await withApiController(ctx, (ctl) =>
+				ctl.listJobs({ activeOnly }),
+			);
+			if (jobs) return c.json({ jobs });
+		} catch {
+			// Fall through to SQLite read
+		}
+		try {
+			const tableCheck = await ctx.client.execute(
+				"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_jobs'",
+			);
+			if (tableCheck.rows.length === 0) return c.json({ jobs: [] });
+			const jobs = await new JobStore(ctx.client).listJobs({ activeOnly });
+			return c.json({ jobs });
+		} catch {
+			return c.json({ jobs: [] });
+		}
+	});
 
 	app.get("/api/pulse", async (c) => {
 		const { snapshot, etag } = await readApiPulse(ctx);

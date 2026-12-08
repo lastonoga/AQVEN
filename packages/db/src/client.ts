@@ -19,6 +19,7 @@ import {
 	ACCEPTANCE_DDL,
 	BATCH_DDL,
 	EMBEDDING_CACHE_DDL,
+	ORCHESTRATOR_DDL,
 	PIPELINE_DDL,
 	PLATFORM_DDL,
 	STABILITY_REPORTS_DDL,
@@ -61,6 +62,7 @@ export async function createPlatformDb(
 	await client.executeMultiple(PIPELINE_DDL);
 	await migratePipelineWaitingBatchCheckConstraints(client);
 	await client.executeMultiple(BATCH_DDL);
+	await client.executeMultiple(ORCHESTRATOR_DDL);
 	return client;
 }
 

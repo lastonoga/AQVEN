@@ -13,9 +13,15 @@ import {
 	BATCH_ITEM_STATUSES,
 	BATCH_JOB_STATUSES,
 	CHECK_STATUSES,
+	CONTROLLER_LOG_COMPONENTS,
+	CONTROLLER_LOG_LEVELS,
+	CONTROLLER_TRANSPORTS,
 	DEFINITION_KINDS,
 	GOLDEN_SET_STATUSES,
 	NOTE_KINDS,
+	ORCHESTRATOR_DESIRED_STATES,
+	ORCHESTRATOR_JOB_KINDS,
+	ORCHESTRATOR_JOB_PHASES,
 	PIPELINE_EXECUTION_MODES,
 	PIPELINE_NODE_KINDS,
 	PIPELINE_RUN_STATUSES,
@@ -381,4 +387,90 @@ ${PIPELINE_DDL}
 
 -- Durable provider batch jobs & content-addressed batch items.
 ${BATCH_DDL}
+`;
+
+export const ORCHESTRATOR_DDL = `
+CREATE TABLE IF NOT EXISTS controller_lease (
+  lease_key          TEXT PRIMARY KEY CHECK (lease_key = 'singleton'),
+  controller_id      TEXT NOT NULL,
+  epoch              INTEGER NOT NULL DEFAULT 1,
+  pid                INTEGER NOT NULL,
+  start_signature    TEXT,
+  transport          TEXT NOT NULL ${checkIn("transport", CONTROLLER_TRANSPORTS)},
+  endpoint           TEXT NOT NULL,
+  auth_token_hash    TEXT NOT NULL,
+  code_generation    INTEGER NOT NULL DEFAULT 1,
+  definitions_stamp  TEXT,
+  acquired_at        TEXT NOT NULL DEFAULT (${TS}),
+  heartbeat_at       TEXT NOT NULL DEFAULT (${TS}),
+  expires_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orchestrator_jobs (
+  job_id               TEXT PRIMARY KEY,
+  parent_job_id        TEXT REFERENCES orchestrator_jobs(job_id),
+  kind                 TEXT NOT NULL ${checkIn("kind", ORCHESTRATOR_JOB_KINDS)},
+  desired_state        TEXT NOT NULL DEFAULT 'running' ${checkIn("desired_state", ORCHESTRATOR_DESIRED_STATES)},
+  target_id            TEXT NOT NULL,
+  expected_hash        TEXT,
+  priority             INTEGER NOT NULL DEFAULT 0,
+  max_crashes          INTEGER NOT NULL DEFAULT 5,
+  spec_json            TEXT NOT NULL CHECK (json_valid(spec_json)),
+  phase                TEXT NOT NULL DEFAULT 'pending' ${checkIn("phase", ORCHESTRATOR_JOB_PHASES)},
+  status_json          TEXT CHECK (status_json IS NULL OR json_valid(status_json)),
+  run_id               TEXT REFERENCES runs(run_id),
+  matrix_id            TEXT,
+  pipeline_run_id      TEXT REFERENCES pipeline_runs(pipeline_run_id),
+  item_key             TEXT,
+  stage_id             TEXT,
+  lease_epoch          INTEGER,
+  worker_id            TEXT,
+  worker_pid           INTEGER,
+  worker_generation    INTEGER NOT NULL DEFAULT 0,
+  heartbeat_at         TEXT,
+  last_progress_at     TEXT,
+  crash_count          INTEGER NOT NULL DEFAULT 0,
+  next_retry_at        TEXT,
+  last_exit_code       INTEGER,
+  last_exit_signal     TEXT,
+  error                TEXT,
+  created_at           TEXT NOT NULL DEFAULT (${TS}),
+  updated_at           TEXT NOT NULL DEFAULT (${TS}),
+  started_at           TEXT,
+  finished_at          TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_orch_jobs_reconcile
+  ON orchestrator_jobs(phase, desired_state, next_retry_at, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_orch_jobs_parent
+  ON orchestrator_jobs(parent_job_id, phase);
+CREATE INDEX IF NOT EXISTS idx_orch_jobs_run
+  ON orchestrator_jobs(run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_orch_jobs_matrix
+  ON orchestrator_jobs(matrix_id) WHERE matrix_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_orch_jobs_pipeline
+  ON orchestrator_jobs(pipeline_run_id, stage_id) WHERE pipeline_run_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS controller_events (
+  event_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  controller_id    TEXT NOT NULL,
+  epoch            INTEGER NOT NULL DEFAULT 1,
+  level            TEXT NOT NULL ${checkIn("level", CONTROLLER_LOG_LEVELS)},
+  component        TEXT NOT NULL ${checkIn("component", CONTROLLER_LOG_COMPONENTS)},
+  action           TEXT NOT NULL,
+  message          TEXT NOT NULL,
+  job_id           TEXT,
+  run_id           TEXT,
+  pipeline_run_id  TEXT,
+  worker_pid       INTEGER,
+  details_json     TEXT CHECK (details_json IS NULL OR json_valid(details_json)),
+  created_at       TEXT NOT NULL DEFAULT (${TS})
+);
+
+CREATE INDEX IF NOT EXISTS idx_controller_events_created
+  ON controller_events(event_id DESC);
+CREATE INDEX IF NOT EXISTS idx_controller_events_filter
+  ON controller_events(component, level, event_id DESC);
+CREATE INDEX IF NOT EXISTS idx_controller_events_job
+  ON controller_events(job_id, event_id DESC) WHERE job_id IS NOT NULL;
 `;

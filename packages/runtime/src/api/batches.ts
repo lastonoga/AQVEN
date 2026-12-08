@@ -28,7 +28,7 @@ import {
 } from "../pipeline";
 import { inspectPipelineRunningLeases } from "../restart-lease";
 import { type ProbeDefinition, createProbeRuntime } from "../runtime";
-import type { ApiContext } from "./context";
+import { type ApiContext, withApiController } from "./context";
 import { ApiError } from "./routes";
 
 type Row = Record<string, unknown>;
@@ -438,6 +438,15 @@ export async function syncBatchesViaApi(
 	]);
 	const resumeWaitingPipelines = body.resumeWaitingPipelines ?? true;
 
+	const viaController = await withApiController(ctx, (ctl) =>
+		ctl.syncBatches({
+			...(pipelineRunId ? { pipelineRunId } : {}),
+			...(batchJobId ? { batchJobId } : {}),
+			resumeWaitingPipelines,
+		}),
+	);
+	if (viaController) return viaController;
+
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -659,6 +668,23 @@ export async function retryBatchViaApi(
 	batchJobIdOrPrefix: string,
 	body: BatchRetryRequest = {},
 ): Promise<BatchRetryResult> {
+	if (
+		(ctx.controllerEnabled || ctx.controller) &&
+		!ctx.dbUrl.includes("mode=ro")
+	) {
+		const batchJobId = await resolveBatchJobId(ctx.client, batchJobIdOrPrefix);
+		try {
+			const retried = await withApiController(ctx, (ctl) =>
+				ctl.retryBatch(batchJobId, body),
+			);
+			if (retried) return retried;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (msg.includes("not found")) throw new ApiError(404, msg);
+			if (msg.includes("only failed")) throw new ApiError(409, msg);
+			throw err;
+		}
+	}
 	return retryBatchJobById({
 		client: ctx.client,
 		dbUrl: ctx.dbUrl,

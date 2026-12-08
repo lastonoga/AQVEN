@@ -98,6 +98,8 @@ const requiredArtifacts = [
 	"packages/runtime/dist/index.js",
 	"packages/runtime/dist/cli.js",
 	"packages/runtime/dist/recompute-worker.js",
+	"packages/runtime/dist/controller/daemon.js",
+	"packages/runtime/dist/worker/entry.js",
 	"packages/runtime/ui-dist/ui.css",
 	"packages/runtime/studio-dist/index.html",
 	"packages/boilerplate/skills/aqven-loop/SKILL.md",

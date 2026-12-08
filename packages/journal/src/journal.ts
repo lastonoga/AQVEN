@@ -377,6 +377,7 @@ export class Journal {
 			      SET status = 'suspended',
 			          suspend_json = ?,
 			          stats_json = COALESCE(?, stats_json),
+			          error = NULL,
 			          finished_at = NULL
 			      WHERE run_id = ?`,
 			args: [

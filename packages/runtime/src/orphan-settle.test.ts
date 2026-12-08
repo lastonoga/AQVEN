@@ -17,8 +17,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createPlatformDb } from "@aqven/db";
 import type { Client } from "@libsql/client";
 import type { ApiContext } from "./api/context";
-import { deadOwnerEvidence, settleOrphanedRuns } from "./api/control";
+import {
+	deadOwnerEvidence,
+	runControlStatuses,
+	settleOrphanedRuns,
+} from "./api/control";
 import { createApiApp } from "./api/routes";
+import { acquireRestartLease } from "./restart-lease";
 
 function tempDir(): string {
 	return mkdtempSync(path.join(tmpdir(), "orphan-settle-"));
@@ -288,4 +293,50 @@ test("API reads reconcile: /api/control/runs and /api/matrix/:id settle the dead
 	// No persisted plan event/registry-n link for m-2's n? The registry entry
 	// carries action.n=3 → backfill applies even without a stored report.
 	assert.equal(report.repeatsPlanned, 3);
+});
+
+test("an active PID execution lease (acquireRestartLease from controller / worker pod / batch sync) is NEVER settled by /api/control/runs even without ui-processes.json or cli.ts run", async (t) => {
+	const cwd = tempDir();
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const dbUrl = `file:${path.join(cwd, "platform.db")}`;
+	const client = await createPlatformDb(dbUrl);
+	t.after(() => client.close());
+
+	await insertRun(client, {
+		runId: "leased-batch-item",
+		startedAt: "2026-11-24T05:16:18.859Z",
+	});
+	const lease = await acquireRestartLease(client, "leased-batch-item");
+	try {
+		const settled = await settleOrphanedRuns({ client, dbUrl, cwd });
+		assert.deepEqual(
+			settled,
+			[],
+			"live acquireRestartLease must prevent settleOrphanedRuns from aborting the active run",
+		);
+
+		const ctx: ApiContext = {
+			client,
+			probes: new Map(),
+			probeErrors: [],
+			config: undefined,
+			probeDir: cwd,
+			dbUrl,
+			cwd,
+		};
+		const statuses = await runControlStatuses(ctx, cwd);
+		assert.equal(statuses.length, 1);
+		assert.equal(statuses[0]?.runId, "leased-batch-item");
+		assert.equal(statuses[0]?.alive, true);
+		assert.equal(statuses[0]?.pid, process.pid);
+		assert.equal(statuses[0]?.orphan, false);
+
+		const run = await client.execute(
+			"SELECT status, error FROM runs WHERE run_id = 'leased-batch-item'",
+		);
+		assert.equal(run.rows[0]?.status, "running");
+		assert.equal(run.rows[0]?.error, null);
+	} finally {
+		await lease.release();
+	}
 });

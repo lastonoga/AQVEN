@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/runtime",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "AQVEN probe runner, stability engine, CLI, MCP server, and bundled local Studio UI.",
@@ -23,15 +23,15 @@
 	},
 	"files": ["bin", "dist", "ui-dist", "studio-dist", "LICENSE"],
 	"scripts": {
-		"build": "tsdown src/index.ts src/cli.ts src/recompute-worker.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
+		"build": "tsdown src/index.ts src/cli.ts src/recompute-worker.ts src/controller/daemon.ts src/worker/entry.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},
 	"dependencies": {
-		"@aqven/core": "^0.2.1",
-		"@aqven/db": "^0.2.1",
-		"@aqven/journal": "^0.2.1",
-		"@aqven/matching": "^0.2.1",
-		"@aqven/patterns": "^0.2.1",
-		"@aqven/shared": "^0.2.1",
+		"@aqven/core": "^0.3.0",
+		"@aqven/db": "^0.3.0",
+		"@aqven/journal": "^0.3.0",
+		"@aqven/matching": "^0.3.0",
+		"@aqven/patterns": "^0.3.0",
+		"@aqven/shared": "^0.3.0",
 		"@libsql/client": "^0.15.15",
 		"@modelcontextprotocol/server": "2.4.0",
 		"@voltagent/core": "^2.11.1",

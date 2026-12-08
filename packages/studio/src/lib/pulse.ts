@@ -43,6 +43,7 @@ export const PULSE_DOMAINS: readonly PulseDomain[] = [
 	"hitl",
 	"reports",
 	"definitions",
+	"controller",
 ];
 
 export const PULSE_DOMAIN_KEYS: Record<PulseDomain, readonly string[]> = {
@@ -104,6 +105,12 @@ export const PULSE_DOMAIN_KEYS: Record<PulseDomain, readonly string[]> = {
 		"runConfig",
 		"matrixConfig",
 	],
+	controller: [
+		"controllerStatus",
+		"controllerJobs",
+		"controllerLogs",
+		"runControl",
+	],
 };
 
 /**
@@ -116,7 +123,7 @@ export function diffPulseDomains(
 ): string[] {
 	const invalidated = new Set<string>();
 	for (const domain of PULSE_DOMAINS) {
-		if (prev.stamps[domain] !== next.stamps[domain]) {
+		if ((prev.stamps[domain] ?? "") !== (next.stamps[domain] ?? "")) {
 			for (const key of PULSE_DOMAIN_KEYS[domain]) {
 				invalidated.add(key);
 			}

@@ -29,7 +29,7 @@ import {
 	UiRunController,
 	readSmokeReviewState,
 } from "../ui-actions";
-import type { ApiContext } from "./context";
+import { type ApiContext, withApiController } from "./context";
 import { ApiError } from "./routes";
 
 const CONCURRENCY = new Set(["max", "safe", "sequential"]);
@@ -336,6 +336,63 @@ export async function launchRunViaApi(
 		await assertSmokeGate(ctx, probeId, probeHash, config.datasetRef);
 		await assertAcceptanceGate(ctx, probeId, probeHash, config.datasetRef);
 	}
+	if (
+		(ctx.controllerEnabled || ctx.controller) &&
+		!hooks?.spawnProcess &&
+		!ctx.dbUrl.includes("mode=ro")
+	) {
+		const viaCtl = await withApiController(ctx, async (ctl) => {
+			const submitted = await ctl.submitJob(
+				{
+					kind: "probe_run",
+					probeId,
+					datasetRef: config.datasetRef,
+					runKind: config.kind,
+					...(config.smokeLimit !== undefined
+						? { limit: config.smokeLimit }
+						: {}),
+					...(config.force ? { force: true } : {}),
+					...(config.matrixId ? { matrixId: config.matrixId } : {}),
+					...(config.variant ? { variant: config.variant } : {}),
+					...(config.modelOverride
+						? { modelOverride: config.modelOverride }
+						: {}),
+					policyOverride: {
+						...(config.concurrency ? { concurrency: config.concurrency } : {}),
+						retry: config.retry,
+					},
+					probesDir: ctx.probeDir,
+				},
+				{ expectedHash: probeHash },
+			);
+			const deadline = Date.now() + (hooks?.reconcileMs ?? 2000);
+			let runId = submitted.job.runId ?? null;
+			let pid = submitted.job.workerPid ?? 0;
+			while (!runId && Date.now() < deadline) {
+				const job = await ctl.getJob(submitted.jobId);
+				if (job?.workerPid) pid = job.workerPid;
+				if (job?.runId) {
+					runId = job.runId;
+					break;
+				}
+				if (
+					job &&
+					(job.phase === "succeeded" ||
+						job.phase === "failed" ||
+						job.phase === "cancelled")
+				) {
+					break;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 100));
+			}
+			if (!pid) {
+				const health = await ctl.health().catch(() => null);
+				pid = health?.pid ?? process.pid;
+			}
+			return { launchId: submitted.jobId, pid, runId };
+		});
+		if (viaCtl) return viaCtl;
+	}
 	return withController(ctx, hooks, (controller) =>
 		controller.launchRun({
 			probeId,
@@ -362,6 +419,44 @@ export async function launchStabilizeViaApi(
 	await assertSmokeGate(ctx, probeId, probeHash, config.datasetRef);
 	await assertAcceptanceGate(ctx, probeId, probeHash, config.datasetRef);
 	const preview = matrixIdPreview(probeId);
+	if (
+		(ctx.controllerEnabled || ctx.controller) &&
+		!hooks?.spawnProcess &&
+		!ctx.dbUrl.includes("mode=ro")
+	) {
+		const viaCtl = await withApiController(ctx, async (ctl) => {
+			const submitted = await ctl.submitJob(
+				{
+					kind: "matrix_run",
+					probeId,
+					datasetRef: config.datasetRef,
+					matrixId: preview,
+					repeats: config.repeats,
+					parallelReps: config.parallelReps,
+					...(config.variantOverrides
+						? { variant: config.variantOverrides }
+						: {}),
+					...(config.modelOverride
+						? { modelOverride: config.modelOverride }
+						: {}),
+					policyOverride: {
+						...(config.concurrency ? { concurrency: config.concurrency } : {}),
+						retry: config.retry,
+					},
+					probesDir: ctx.probeDir,
+				},
+				{ expectedHash: probeHash },
+			);
+			const health = await ctl.health().catch(() => null);
+			return {
+				launchId: submitted.jobId,
+				pid: submitted.job.workerPid ?? health?.pid ?? process.pid,
+				runId: submitted.job.runId ?? null,
+				matrixIdPreview: preview,
+			};
+		});
+		if (viaCtl) return viaCtl;
+	}
 	const result = await withController(ctx, hooks, (controller) =>
 		controller.launchStabilityWithAcceptance({
 			probeId,
