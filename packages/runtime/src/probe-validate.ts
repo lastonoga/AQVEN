@@ -27,6 +27,7 @@ import {
 	isWithCompleteness,
 } from "@aqven/patterns";
 import { z } from "zod";
+import { inspectZodMediaFields } from "./batch-validate";
 import { componentName } from "./components";
 import { type AqvenConfig, projectEmbedderOf } from "./config";
 import { serializeWorkflowGraph } from "./graph";
@@ -1804,6 +1805,38 @@ async function validateGolden(
 	}
 }
 
+function validateNoInlineMediaInDurableSchemas(
+	definition: ProbeDefinition,
+	sink: ValidationSink,
+): void {
+	const wf = definition.workflow as
+		| {
+				result?: unknown;
+				suspendSchema?: unknown;
+				resumeSchema?: unknown;
+		  }
+		| undefined;
+	if (!wf) return;
+	const candidates: Array<{ label: string; schema: unknown }> = [
+		{ label: "workflow.result", schema: wf.result },
+		{ label: "workflow.suspendSchema", schema: wf.suspendSchema },
+		{ label: "workflow.resumeSchema", schema: wf.resumeSchema },
+	];
+	for (const { label, schema } of candidates) {
+		if (!schema) continue;
+		for (const field of inspectZodMediaFields(schema)) {
+			if (field.source === "base64" || field.source === "inline") {
+				sink.issues.push({
+					code: "output-inline-media-forbidden",
+					message: `${label} field "${field.path}" embeds inline binary/base64 media (${field.mediaType}); persist media on disk/blobs and pass mediaPath() or mediaUrl() references instead so durable checkpoints never bloat`,
+					path: field.path === "$" ? label : `${label}.${field.path}`,
+					section: "pipeline",
+				});
+			}
+		}
+	}
+}
+
 export async function validateProbeDefinition(
 	definition: ProbeDefinition,
 	options?: ValidateProbeOptions,
@@ -1813,6 +1846,7 @@ export async function validateProbeDefinition(
 	const { stabilityNeedsEmbedder } = validateStability(definition, sink);
 	validateContentAndEvaluate(definition, sink);
 	validateInferences(definition, sink);
+	validateNoInlineMediaInDurableSchemas(definition, sink);
 	const { workflowNeedsEmbedder } = validateWorkflowAndConfig(
 		definition,
 		options,

@@ -46,6 +46,105 @@ const FORMAT_KEY = "__aqven_checkpoint_format";
 const INLINE_MAX = 4096;
 /** Bound the cross-read payload cache by approximated heap bytes (32 MB). */
 const RESOLVE_CACHE_BYTES = 32 * 1024 * 1024;
+/** Hard deterministic ceiling on durable `workflowState` and `suspendData` JSON size (512 KB). */
+export const MAX_WORKFLOW_STATE_BYTES = 512 * 1024;
+const INLINE_DATA_URI_RE =
+	/^data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{4096,}/i;
+
+function findInlineMediaInState(
+	value: unknown,
+	currentPath: string,
+	seen: Set<unknown>,
+): string | null {
+	if (typeof value === "string") {
+		if (value.length >= 4120 && INLINE_DATA_URI_RE.test(value)) {
+			return currentPath;
+		}
+		return null;
+	}
+	if (value === null || typeof value !== "object") return null;
+	if (isToken(value)) return null;
+	if (seen.has(value)) return null;
+	seen.add(value);
+	if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+		return currentPath;
+	}
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i += 1) {
+			const hit = findInlineMediaInState(
+				value[i],
+				`${currentPath}[${i}]`,
+				seen,
+			);
+			if (hit) return hit;
+		}
+		return null;
+	}
+	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+		const hit = findInlineMediaInState(
+			v,
+			currentPath ? `${currentPath}.${k}` : k,
+			seen,
+		);
+		if (hit) return hit;
+	}
+	return null;
+}
+
+export function assertBoundedWorkflowState(
+	executionId: string,
+	state: WorkflowStateEntry,
+): void {
+	if (state.workflowState !== undefined && state.workflowState !== null) {
+		const inlineHit = findInlineMediaInState(
+			state.workflowState,
+			"workflowState",
+			new Set(),
+		);
+		if (inlineHit) {
+			throw new Error(
+				`WORKFLOW_STATE_INLINE_MEDIA_FORBIDDEN: execution "${executionId}" attempted to store inline binary/base64 media at "${inlineHit}". Store media on disk/blobs and pass lightweight file/blob references instead.`,
+			);
+		}
+		if (!isToken(state.workflowState)) {
+			const serializedBytes = Buffer.byteLength(
+				JSON.stringify(state.workflowState),
+				"utf8",
+			);
+			if (serializedBytes > MAX_WORKFLOW_STATE_BYTES) {
+				throw new Error(
+					`WORKFLOW_STATE_BLOAT_FORBIDDEN: execution "${executionId}" workflowState serialized to ${serializedBytes} bytes (limit ${MAX_WORKFLOW_STATE_BYTES} bytes). Keep large stage outputs in journal steps/files, never inside workflowState.`,
+				);
+			}
+		}
+	}
+	const suspendData = isRecord(state.suspension)
+		? state.suspension.suspendData
+		: undefined;
+	if (suspendData !== undefined && suspendData !== null) {
+		const inlineHit = findInlineMediaInState(
+			suspendData,
+			"suspension.suspendData",
+			new Set(),
+		);
+		if (inlineHit) {
+			throw new Error(
+				`WORKFLOW_STATE_INLINE_MEDIA_FORBIDDEN: execution "${executionId}" attempted to store inline binary/base64 media at "${inlineHit}".`,
+			);
+		}
+		if (!isToken(suspendData)) {
+			const serializedBytes = Buffer.byteLength(
+				JSON.stringify(suspendData),
+				"utf8",
+			);
+			if (serializedBytes > MAX_WORKFLOW_STATE_BYTES) {
+				throw new Error(
+					`WORKFLOW_STATE_BLOAT_FORBIDDEN: execution "${executionId}" suspension.suspendData serialized to ${serializedBytes} bytes (limit ${MAX_WORKFLOW_STATE_BYTES} bytes).`,
+				);
+			}
+		}
+	}
+}
 
 type RecordValue = Record<string, unknown>;
 
@@ -136,6 +235,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		{ value: unknown; bytes: number }
 	>();
 	private resolveCacheBytes = 0;
+	private readonly resolveInFlight = new Map<string, Promise<unknown>>();
 
 	constructor(options: PlatformMemoryAdapterOptions) {
 		super({ url: options.url, tablePrefix: options.tablePrefix });
@@ -157,10 +257,15 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		this.payloadsReady = true;
 	}
 
+	private skipBudgetAssertionDepth = 0;
+
 	override async setWorkflowState(
 		executionId: string,
 		state: WorkflowStateEntry,
 	): Promise<void> {
+		if (this.skipBudgetAssertionDepth === 0) {
+			assertBoundedWorkflowState(executionId, state);
+		}
 		await this.initialize();
 		const pending = new Map<string, string>();
 		const compacted = await this.compactState(executionId, state, pending);
@@ -286,7 +391,12 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		if (!hydrated) {
 			return false;
 		}
-		await this.setWorkflowState(executionId, hydrated);
+		this.skipBudgetAssertionDepth += 1;
+		try {
+			await this.setWorkflowState(executionId, hydrated);
+		} finally {
+			this.skipBudgetAssertionDepth -= 1;
+		}
 		this.releaseExecution(executionId);
 		return true;
 	}
@@ -297,6 +407,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		this.stringHashBytes = 0;
 		this.resolveCache.clear();
 		this.resolveCacheBytes = 0;
+		this.resolveInFlight.clear();
 		await super.close();
 	}
 
@@ -553,7 +664,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 								cEntry.output = await slot(
 									entry.output,
 									{ kind: "so", stepId: stageId },
-									false,
+									true,
 								);
 							}
 							compactCompleted[stageId] = cEntry;
@@ -721,9 +832,20 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 					);
 				}
 				if ("suspension" in event.metadata) {
-					meta.suspension = await compactSuspensionValue(
-						event.metadata.suspension,
-					);
+					if (
+						isRecord(event.metadata.suspension) &&
+						"checkpoint" in event.metadata.suspension
+					) {
+						const {
+							checkpoint: _droppedHistoricalCheckpoint,
+							...slimEventSuspension
+						} = event.metadata.suspension;
+						meta.suspension = await compactSuspensionValue(slimEventSuspension);
+					} else {
+						meta.suspension = await compactSuspensionValue(
+							event.metadata.suspension,
+						);
+					}
 				}
 				out.metadata = meta;
 			}
@@ -739,8 +861,9 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		const hadMetadata = state.metadata !== undefined && state.metadata !== null;
 		metadata[FORMAT_KEY] = { v: 2, m: hadMetadata ? 1 : 0 };
 
+		const { suspension: _rawSuspension, ...stateWithoutSuspension } = state;
 		return {
-			...state,
+			...stateWithoutSuspension,
 			input: await slot(state.input, { kind: "ri" }, false),
 			output: await slot(state.output, undefined, false),
 			workflowState: isRecord(state.workflowState)
@@ -749,7 +872,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 						unknown
 					>)
 				: state.workflowState,
-			...(state.suspension !== undefined
+			...(state.suspension !== undefined && state.status === "suspended"
 				? {
 						suspension: (await compactSuspensionValue(
 							state.suspension,
@@ -811,65 +934,93 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 	): Promise<unknown> {
 		const cached = this.resolveCache.get(token.h);
 		if (cached) return cached.value;
-		let text: string | null = null;
-		if (token.t === "s") {
-			const row = await this.client.execute({
-				sql: `SELECT payload FROM ${CHECKPOINT_PAYLOADS_TABLE} WHERE hash = ?`,
-				args: [token.h],
-			});
-			text = row.rows[0] ? String(row.rows[0].payload) : null;
+		const inflight = this.resolveInFlight.get(token.h);
+		if (inflight) return inflight;
+
+		const loadPromise = (async () => {
+			let text: string | null = null;
+			if (token.t === "s") {
+				const row = await this.client.execute({
+					sql: `SELECT payload FROM ${CHECKPOINT_PAYLOADS_TABLE} WHERE hash = ?`,
+					args: [token.h],
+				});
+				text = row.rows[0] ? String(row.rows[0].payload) : null;
+				if (text === null) {
+					throw new Error(
+						`Checkpoint payload missing for execution ${executionId}: hash ${token.h}`,
+					);
+				}
+			} else if (token.k === "ri") {
+				const row = await this.journal.execute({
+					sql: "SELECT input_json FROM run_inputs WHERE run_id = ?",
+					args: [token.r],
+				});
+				text = row.rows[0] ? String(row.rows[0].input_json) : null;
+			} else {
+				const column = token.k === "si" ? "input_json" : "output_json";
+				const row = await this.journal.execute({
+					sql: `SELECT ${column} AS body FROM steps WHERE step_row_id = ?`,
+					args: [token.r],
+				});
+				const body = row.rows[0]?.body;
+				text = body === null || body === undefined ? null : String(body);
+				if (text !== null) {
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(text);
+					} catch {
+						parsed = undefined;
+					}
+					if (isTruncatedMarker(parsed)) {
+						text = await this.stepIoText(executionId, parsed.file);
+					}
+				}
+			}
 			if (text === null) {
 				throw new Error(
-					`Checkpoint payload missing for execution ${executionId}: hash ${token.h}`,
+					`Checkpoint journal reference missing for execution ${executionId}: ${JSON.stringify(token)}`,
 				);
 			}
-		} else if (token.k === "ri") {
-			const row = await this.journal.execute({
-				sql: "SELECT input_json FROM run_inputs WHERE run_id = ?",
-				args: [token.r],
-			});
-			text = row.rows[0] ? String(row.rows[0].input_json) : null;
-		} else {
-			const column = token.k === "si" ? "input_json" : "output_json";
-			const row = await this.journal.execute({
-				sql: `SELECT ${column} AS body FROM steps WHERE step_row_id = ?`,
-				args: [token.r],
-			});
-			const body = row.rows[0]?.body;
-			text = body === null || body === undefined ? null : String(body);
-			if (text !== null) {
-				let parsed: unknown;
-				try {
-					parsed = JSON.parse(text);
-				} catch {
-					parsed = undefined;
-				}
-				if (isTruncatedMarker(parsed)) {
-					text = await this.stepIoText(executionId, parsed.file);
-				}
+			if (sha256(text) !== token.h) {
+				throw new Error(
+					`Checkpoint payload hash mismatch for execution ${executionId}: expected ${token.h}`,
+				);
 			}
+			const value = JSON.parse(text);
+			if (value !== null && typeof value === "object") {
+				this.hashCache.set(
+					value,
+					text.length <= INLINE_MAX
+						? { hash: token.h, inlineJson: text }
+						: { hash: token.h },
+				);
+			}
+			this.cacheResolved(token.h, value, Math.max(text.length * 3, 64));
+			return value;
+		})();
+
+		this.resolveInFlight.set(token.h, loadPromise);
+		try {
+			return await loadPromise;
+		} finally {
+			this.resolveInFlight.delete(token.h);
 		}
-		if (text === null) {
-			throw new Error(
-				`Checkpoint journal reference missing for execution ${executionId}: ${JSON.stringify(token)}`,
-			);
-		}
-		if (sha256(text) !== token.h) {
-			throw new Error(
-				`Checkpoint payload hash mismatch for execution ${executionId}: expected ${token.h}`,
-			);
-		}
-		const value = JSON.parse(text);
-		this.cacheResolved(token.h, value, Math.max(text.length * 3, 64));
-		return value;
 	}
 
 	private async resolveState(
 		executionId: string,
 		state: WorkflowStateEntry,
 	): Promise<WorkflowStateEntry> {
-		const slot = async (value: unknown): Promise<unknown> =>
-			isToken(value) ? this.resolveToken(executionId, value) : value;
+		const passResolved = new Map<string, Promise<unknown>>();
+		const slot = async (value: unknown): Promise<unknown> => {
+			if (!isToken(value)) return value;
+			let pending = passResolved.get(value.h);
+			if (!pending) {
+				pending = this.resolveToken(executionId, value);
+				passResolved.set(value.h, pending);
+			}
+			return pending;
+		};
 
 		const resolveWorkflowStateValue = async (
 			wfState: unknown,

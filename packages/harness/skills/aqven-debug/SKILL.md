@@ -105,6 +105,8 @@ Always run `aqven_probe_validate({ probeId })` / `aqven_pipeline_validate({ pipe
 | `allowed-set-mismatch` / `universe-ref-missing` | Align `allowedField("x")`, `allowedSets.x`, and `withCompleteness({ universe: "x" })`. |
 | `bare-enum-in-output` / `output-object-not-strict` / `prompted-enum-duplicated` | Use `promptedEnum`, add `.strict()` to every output `z.object(...)`, and delete hand-copied enum lists from `prompt.ts`. |
 | `schema-json-unrepresentable` / `non-durable-workflow-schema` | Replace `z.date()`, `z.map()`, `z.set()`, `z.bigint()`, `z.transform()` with pure JSON Zod types. |
+| `output-inline-media-forbidden` / `PIPELINE_STAGE_OUTPUT_INLINE_MEDIA_FORBIDDEN` / `PIPELINE_OUTPUT_INLINE_MEDIA_FORBIDDEN` | Never emit `mediaBase64()` or inline base64/binary blobs in `workflow.result`, `pipeline.result`, or HITL schemas; persist files/blobs and pass `mediaPath()` / `mediaUrl()` references instead (`aqven-build`). |
+| `batch-invalid-min-batch-size` | Keep `batch.minBatchSize >= 2` (default `2`) in `aqven.config.ts`; single-request buckets automatically bypass Batch API onto live `LlmQueue` (`aqven-models`). |
 | `missing-embedder-resource` | Configure `resources.embedder` (`AiSdkEmbeddingAdapter`) in `aqven.config.ts`. |
 | `critic-loop-unbounded` / `critic-same-as-writer` / `divergent-writers-check` | Add `shouldStop` / iteration bound to `andCriticLoop`, give critic distinct instructions, and use >=2 distinct writers in `andDivergent`. |
 | `matcher-threshold-range` / `stability-fields` | Keep thresholds in `[0, 1]` (e.g. `0.85`, never `85`) and align `stability.fields` keys with `stability.items` return shape. |

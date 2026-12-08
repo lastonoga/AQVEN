@@ -159,6 +159,7 @@ dist
 .memory/
 .aqven/
 .astro/
+/datasets/
 /example/
 
 # Package build & publish artifacts

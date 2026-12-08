@@ -1344,7 +1344,10 @@ test("8. hasPendingBatchSyncWork stays true when batch_jobs are already complete
 			id: "pending.pipeline",
 			version: 1,
 			input: z.object({ k: z.string() }),
-			prepareItems: async () => [{ key: "item-1", input: { k: "item-1" } }],
+			prepareItems: async () => [
+				{ key: "item-1", input: { k: "item-1" } },
+				{ key: "item-2", input: { k: "item-2" } },
+			],
 			build: ({ chain }) => chain.andProbe(probe, { id: "stage-1" }),
 		});
 		const batchConfig = {
@@ -1400,6 +1403,268 @@ test("8. hasPendingBatchSyncWork stays true when batch_jobs are already complete
 				},
 			);
 			assert.equal(settled.resumedPipelines[0]?.status, "done");
+			assert.equal(
+				await hasPendingBatchSyncWork(runtime.client, batchConfig),
+				false,
+			);
+		} finally {
+			await runtime.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("9. minBatchSize (default 2): 1 single request never submits a remote batch and runs directly via sync LlmQueue", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "aqven-min-batch-size-"));
+	try {
+		const dbUrl = `file:${path.join(dir, "platform.db")}`;
+		const syncModel = createTestSyncModel({
+			modelId: "vendor/flash-model",
+			provider: "vendor",
+			onGenerate: async () => ({
+				text: JSON.stringify({ out: "sync-direct" }),
+			}),
+		});
+		const mockBatch = createMockBatchTransport({
+			id: "mock-batch",
+			pollsBeforeComplete: 2,
+			generateResponse: () => ({ json: { out: "from-batch" } }),
+		});
+		const probe = defineProbe({
+			id: "single.probe",
+			version: 1,
+			workflow: defineWorkflow({
+				id: "single.probe",
+				input: z.object({ k: z.string() }),
+				result: z.object({ out: z.string() }).strict(),
+				inferences: {
+					gen: defineInference({
+						agent: defineAgent({
+							name: "gen",
+							instructions: "Gen",
+							model: syncModel.model,
+						}),
+						input: z.object({ k: z.string() }),
+						prompt: { template: "K={{k}}", vars: { k: (x) => x.k } },
+						output: z.object({ out: z.string() }).strict(),
+					}),
+				},
+				build: ({ gen }, { chain }) =>
+					chain.andAgent({ id: "gen", inference: gen }),
+			}),
+		});
+		const singleItemPipeline = definePipeline({
+			id: "single.pipeline",
+			version: 1,
+			input: z.object({ k: z.string() }),
+			prepareItems: async () => [{ key: "only-1", input: { k: "only-1" } }],
+			build: ({ chain }) => chain.andProbe(probe, { id: "stage-1" }),
+		});
+		const runtime = await createProbeRuntime({
+			dbUrl,
+			blobsDir: path.join(dir, "blobs"),
+			config: {
+				batch: {
+					transports: { [mockBatch.id]: mockBatch },
+					defaultTransport: mockBatch.id,
+					pollIntervalMs: 10,
+				},
+			},
+		});
+		try {
+			// Even with batch: "detach", 1 single request (< minBatchSize=2) NEVER creates a batch_job or parks!
+			const summary = await runPipeline(runtime, singleItemPipeline, {
+				datasetRef: "mem",
+				kind: "smoke",
+				batch: "detach",
+			});
+			assert.equal(summary.status, "done");
+			assert.equal(summary.counts.done, 1);
+			assert.equal(mockBatch.counters.submitBatch, 0);
+			assert.equal(syncModel.calls.length, 1);
+		} finally {
+			await runtime.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("10. Dead-PID orphaned running items never deadlock sibling waiting_batch items (while live-PID running items defer background sync)", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "aqven-orphan-batch-sync-"));
+	try {
+		const dbUrl = `file:${path.join(dir, "platform.db")}`;
+		const syncModel = createTestSyncModel({
+			modelId: "vendor/flash-model",
+			provider: "vendor",
+			onGenerate: async () => ({ text: JSON.stringify({ out: "sync-ok" }) }),
+		});
+		const mockBatch = createMockBatchTransport({
+			id: "mock-batch",
+			pollsBeforeComplete: 0,
+			generateResponse: (req) => ({
+				json: { out: `batch:${req.customId}` },
+			}),
+		});
+		const makeStageProbe = (id: string) =>
+			defineProbe({
+				id,
+				version: 1,
+				workflow: defineWorkflow({
+					id,
+					input: z.object({ k: z.string() }),
+					result: z.object({ out: z.string() }).strict(),
+					inferences: {
+						gen: defineInference({
+							agent: defineAgent({
+								name: `${id}-agent`,
+								instructions: "Gen",
+								model: syncModel.model,
+							}),
+							input: z.object({ k: z.string() }),
+							prompt: { template: "K={{k}}", vars: { k: (x) => x.k } },
+							output: z.object({ out: z.string() }).strict(),
+						}),
+					},
+					build: ({ gen }, { chain }) =>
+						chain.andAgent({ id: "gen", inference: gen }),
+				}),
+			});
+
+		const stage1 = makeStageProbe("stage.one");
+		const stage2 = makeStageProbe("stage.two");
+		const twoStagePipeline = definePipeline({
+			id: "orphan.recovery.pipeline",
+			version: 1,
+			input: z.object({ k: z.string() }),
+			prepareItems: async () => [
+				{ key: "item-a", input: { k: "item-a" } },
+				{ key: "item-b", input: { k: "item-b" } },
+				{ key: "item-c", input: { k: "item-c" } },
+				{ key: "item-d", input: { k: "item-d" } },
+			],
+			build: ({ chain }) =>
+				chain.andProbe(stage1, { id: "stage-1" }).andProbe(stage2, {
+					id: "stage-2",
+					adapt: ({ initialInput }) => initialInput,
+				}),
+		});
+
+		const batchConfig = {
+			transports: { [mockBatch.id]: mockBatch },
+			defaultTransport: mockBatch.id,
+			pollIntervalMs: 10,
+		};
+		const runtime = await createProbeRuntime({
+			dbUrl,
+			blobsDir: path.join(dir, "blobs"),
+			config: { batch: batchConfig },
+		});
+		try {
+			const detached = await runPipeline(runtime, twoStagePipeline, {
+				datasetRef: "mem",
+				kind: "smoke",
+				batch: "detach",
+			});
+			assert.equal(detached.status, "waiting_batch");
+
+			// Poll stage-1 batch to completed WITHOUT resuming yet (0 active batches left)
+			await syncPipelineBatches(
+				runtime,
+				{ [twoStagePipeline.id]: twoStagePipeline },
+				{
+					pipelineRunId: detached.pipelineRunId,
+					resumeWaitingPipelines: false,
+				},
+			);
+			assert.equal(await hasActiveBatches(runtime.client), false);
+
+			// Simulate a crashed reload mid-sync where 2 items entered stage-2 (`running`)
+			// while 2 sibling items remained `waiting_batch` on stage-1:
+			const runsRows = (
+				await runtime.client.execute({
+					sql: "SELECT run_id, item_key FROM runs WHERE pipeline_run_id = ? ORDER BY item_key",
+					args: [detached.pipelineRunId],
+				})
+			).rows;
+			assert.equal(runsRows.length, 4);
+			const orphanRunIds = [
+				String(runsRows[0]?.run_id),
+				String(runsRows[1]?.run_id),
+			];
+
+			await runtime.client.execute({
+				sql: "UPDATE pipeline_runs SET status = 'running' WHERE pipeline_run_id = ?",
+				args: [detached.pipelineRunId],
+			});
+
+			// 1) While a LIVE PID (`process.pid`) holds the execution lease on `orphanRunIds`,
+			// `hasPendingBatchSyncWork` MUST defer (`false`) so it never races a live worker:
+			const nowIso = new Date().toISOString();
+			for (const rid of orphanRunIds) {
+				await runtime.client.execute({
+					sql: `UPDATE runs
+					      SET status = 'running',
+					          suspend_json = NULL,
+					          restart_claim_pid = ?,
+					          restart_claimed_at = ?,
+					          restart_claim_token = 'live-lease-token'
+					      WHERE run_id = ?`,
+					args: [process.pid, nowIso, rid],
+				});
+				await runtime.client.execute({
+					sql: `UPDATE pipeline_stage_results
+					      SET status = 'running', suspend_json = NULL
+					      WHERE pipeline_run_id = ? AND run_id = ? AND stage_id = 'stage-1'`,
+					args: [detached.pipelineRunId, rid],
+				});
+			}
+			assert.equal(
+				await hasPendingBatchSyncWork(runtime.client, batchConfig),
+				false,
+			);
+
+			// 2) Once the owning PID is dead (`999_999_999`), `hasPendingBatchSyncWork` MUST flip
+			// immediately to `true` and `syncPipelineBatches` MUST recover BOTH the 2 orphaned items
+			// and the 2 waiting_batch siblings without manual `run finalize` intervention!
+			for (const rid of orphanRunIds) {
+				await runtime.client.execute({
+					sql: `UPDATE runs
+					      SET restart_claim_pid = 999999999,
+					          restart_claim_token = 'dead-lease-token'
+					      WHERE run_id = ?`,
+					args: [rid],
+				});
+			}
+			assert.equal(
+				await hasPendingBatchSyncWork(runtime.client, batchConfig),
+				true,
+			);
+
+			// Sync pass 1 hydrates stage-1 for all 4 items and submits stage-2's wave batch
+			const pass1 = await syncPipelineBatches(
+				runtime,
+				{ [twoStagePipeline.id]: twoStagePipeline },
+				{
+					pipelineRunId: detached.pipelineRunId,
+					resumeWaitingPipelines: true,
+				},
+			);
+			assert.equal(pass1.resumedPipelines[0]?.resumedItemsCount, 4);
+			assert.equal(pass1.resumedPipelines[0]?.status, "waiting_batch");
+
+			// Sync pass 2 polls stage-2's batch and settles all 4 items to `done`!
+			const pass2 = await syncPipelineBatches(
+				runtime,
+				{ [twoStagePipeline.id]: twoStagePipeline },
+				{
+					pipelineRunId: detached.pipelineRunId,
+					resumeWaitingPipelines: true,
+				},
+			);
+			assert.equal(pass2.resumedPipelines[0]?.status, "done");
+			assert.equal(pass2.resumedPipelines[0]?.counts.done, 4);
 			assert.equal(
 				await hasPendingBatchSyncWork(runtime.client, batchConfig),
 				false,

@@ -49,6 +49,7 @@ import {
 	withBatchStageContext,
 } from "./batch-engine";
 import type { AqvenBatchConfig, BatchTransport } from "./batch-types";
+import { inspectZodMediaFields } from "./batch-validate";
 import { resolveProbeEvaluate } from "./builder";
 import type { createBoundCheck } from "./checks";
 import type { EvaluateComponents } from "./components";
@@ -72,6 +73,10 @@ import {
 	isProbeIgnoredSourceDir,
 	isProbeRuntimeSourceFile,
 } from "./registry";
+import {
+	finalizeOrphanedPipelineItemRuns,
+	inspectPipelineRunningLeases,
+} from "./restart-lease";
 import {
 	type ProbeDefinition,
 	type ProbeEvaluateContext,
@@ -851,6 +856,17 @@ export function validatePipelineDefinition(
 		}
 		seenIds.add(node.id);
 	}
+	if (pipeline.result) {
+		for (const field of inspectZodMediaFields(pipeline.result)) {
+			if (field.source === "base64" || field.source === "inline") {
+				diagnostics.push({
+					code: "PIPELINE_OUTPUT_INLINE_MEDIA_FORBIDDEN",
+					severity: "error",
+					message: `Pipeline "${pipeline.id}" result schema field "${field.path}" embeds inline binary/base64 media (${field.mediaType}); pass mediaPath() or mediaUrl() references instead`,
+				});
+			}
+		}
+	}
 	const checkOps = (ops: readonly InternalStageOp[], prefix = "") => {
 		for (const op of ops) {
 			const stageId = prefix ? `${prefix}/${op.id}` : op.id;
@@ -862,6 +878,30 @@ export function validatePipelineDefinition(
 						stageId,
 						message: `Stage "${stageId}" references probe "${op.probe.id}" without workflow or build()`,
 					});
+				}
+				const stageWf = op.probe.workflow as
+					| {
+							result?: unknown;
+							suspendSchema?: unknown;
+							resumeSchema?: unknown;
+					  }
+					| undefined;
+				for (const [label, schema] of [
+					["result", stageWf?.result],
+					["suspendSchema", stageWf?.suspendSchema],
+					["resumeSchema", stageWf?.resumeSchema],
+				] as const) {
+					if (!schema) continue;
+					for (const field of inspectZodMediaFields(schema)) {
+						if (field.source === "base64" || field.source === "inline") {
+							diagnostics.push({
+								code: "PIPELINE_STAGE_OUTPUT_INLINE_MEDIA_FORBIDDEN",
+								severity: "error",
+								stageId,
+								message: `Stage "${stageId}" (probe "${op.probe.id}") ${label} field "${field.path}" embeds inline binary/base64 media (${field.mediaType}); persist media on disk/blobs and pass mediaPath() or mediaUrl() references instead`,
+							});
+						}
+					}
 				}
 				if (!op.probe.evaluate) {
 					diagnostics.push({
@@ -920,8 +960,16 @@ export function collectPipelineProbes(
 	return [...map.values()];
 }
 
+interface DurableCompletedStageMeta {
+	skipped?: boolean;
+	refStepId?: string;
+	/** Legacy pre-lazy checkpoints only; stripped on write. */
+	output?: unknown;
+}
+
 interface DurablePendingCheckFailure {
-	stageOutput: unknown;
+	/** Legacy pre-lazy checkpoints only; new writes store `${stageId}::__pending_output` artifact. */
+	stageOutput?: unknown;
 	stageChecks: Array<{ name: string; status: CheckStatus; details?: unknown }>;
 	stageMetrics: Record<string, unknown>;
 	durationMs: number;
@@ -931,13 +979,50 @@ interface DurablePendingCheckFailure {
 }
 
 interface DurablePipelineItemState {
-	completedStages?: Record<string, { skipped?: boolean; output: unknown }>;
+	completedStages?: Record<string, DurableCompletedStageMeta>;
 	pendingCheckFailures?: Record<string, DurablePendingCheckFailure>;
 	suspendedChildExecutions?: Record<
 		string,
 		{ childWorkflowId: string; childExecutionId: string }
 	>;
 	autoResumedStages?: Record<string, boolean>;
+}
+
+class LazyStepMissSignal {
+	constructor(readonly stageKey: string) {}
+}
+
+function extractReferencedStepKeys(
+	// biome-ignore lint/complexity/noBannedTypes: generic function source inspection
+	fn: Function | undefined,
+	knownKeys: Iterable<string>,
+): string[] {
+	if (!fn) return [];
+	const src = Function.prototype.toString.call(fn);
+	if (!/\bsteps\b/.test(src)) return [];
+	const matched: string[] = [];
+	for (const key of knownKeys) {
+		if (src.includes(key)) {
+			matched.push(key);
+		}
+	}
+	return matched;
+}
+
+function stripLegacyCompletedOutputs(
+	raw: Record<string, unknown> | undefined,
+): Record<string, DurableCompletedStageMeta> {
+	if (!isPlainRecord(raw)) return {};
+	const clean: Record<string, DurableCompletedStageMeta> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (isPlainRecord(v)) {
+			clean[k] = {
+				skipped: Boolean(v.skipped),
+				...(typeof v.refStepId === "string" ? { refStepId: v.refStepId } : {}),
+			};
+		}
+	}
+	return clean;
 }
 
 async function computeStageTelemetrySlice(
@@ -1157,6 +1242,7 @@ type WavePassDirective = "done" | "next_wave" | "detach";
 class StageWaveSession {
 	readonly collector = new BatchWaveCollector();
 	readonly mediaUrlCache = new Map<string, Promise<string>>();
+	readonly syncBypassRequestKeys = new Set<string>();
 	private readonly activeParticipants: Set<string>;
 	private waveIndex = 1;
 	private expectedInWave: number;
@@ -1191,6 +1277,7 @@ class StageWaveSession {
 			transportOverride: coordinator.options.transportOverride,
 			collector: this.collector,
 			mediaUrlCache: this.mediaUrlCache,
+			syncBypassRequestKeys: this.syncBypassRequestKeys,
 		});
 		return { waveIndex: this.waveIndex, batchCtx };
 	}
@@ -1262,6 +1349,7 @@ class StageWaveSession {
 		this.waveResolvers = [];
 
 		try {
+			const hasLinkedInFlight = this.collector.existingJobIds.length > 0;
 			const prevWaveRes = await runtime.client.execute({
 				sql: "SELECT COALESCE(MAX(wave_index), 0) AS max_wave FROM batch_jobs WHERE pipeline_run_id = ? AND stage_id = ?",
 				args: [pipelineRunId, this.stageId],
@@ -1271,10 +1359,31 @@ class StageWaveSession {
 				Number(prevWaveRes.rows[0]?.max_wave ?? 0) + 1,
 			);
 			this.waveIndex = nextWaveIndex;
-			await this.collector.flush(runtime.client, {
-				batchConfig,
-				waveIndex: nextWaveIndex,
-			});
+			const { submitted, bypassedEntries } =
+				await this.collector.flushWithBypass(runtime.client, {
+					batchConfig,
+					waveIndex: nextWaveIndex,
+				});
+			for (const entry of bypassedEntries) {
+				this.syncBypassRequestKeys.add(
+					`${entry.runId}::${entry.stageId}::${entry.requestHash}`,
+				);
+			}
+
+			// Fast-path when every bucket/chunk in this wave had < minBatchSize requests
+			// (e.g. 1 single request): never create a remote batch or suspend in waiting_batch;
+			// advance immediately to the next in-process pass where syncBypassRequestKeys
+			// routes those requests straight through real-time sync LlmQueue.
+			if (submitted.length === 0 && !hasLinkedInFlight) {
+				this.collector.clear();
+				this.waitingInWave.clear();
+				this.waveIndex += 1;
+				this.settledInWave = 0;
+				this.expectedInWave = this.activeParticipants.size;
+				this.flushing = false;
+				for (const resolve of resolvers) resolve("next_wave");
+				return;
+			}
 
 			for (const item of waitingItems) {
 				await runtime.journal.finishPipelineStage({
@@ -1505,6 +1614,111 @@ export function compilePipelineItemProbe(
 		return { itemKey, itemLabel, itemToken };
 	};
 
+	const hydrateStageFromJournal = async (
+		resolvedRunId: string,
+		wfState: DurablePipelineItemState | undefined,
+		stageKey: string,
+	): Promise<unknown> => {
+		const meta = wfState?.completedStages?.[stageKey];
+		if (!meta) return undefined;
+		if (meta.skipped) return null;
+		const targetStepId = meta.refStepId ?? stageKey;
+		if (runnerCtx) {
+			const hydrated = await readHydratedStepOutput(
+				runnerCtx.runtime,
+				resolvedRunId,
+				pipeline.id,
+				targetStepId,
+			);
+			if (hydrated.found) {
+				return hydrated.value;
+			}
+		}
+		if ("output" in meta && meta.output !== undefined) {
+			return meta.output;
+		}
+		return undefined;
+	};
+
+	const runWithLazyStepContext = async <T>(
+		resolvedRunId: string,
+		wfState: DurablePipelineItemState | undefined,
+		data: unknown,
+		initialInput: unknown,
+		fn: (ctx: PipelineStepContext) => T | Promise<T>,
+	): Promise<T> => {
+		const completedRec = wfState?.completedStages ?? {};
+		const knownKeys = Object.keys(completedRec);
+		const localCache = new Map<string, unknown>();
+		try {
+			const preKeys = extractReferencedStepKeys(fn, knownKeys);
+			for (const k of preKeys) {
+				if (!localCache.has(k)) {
+					localCache.set(
+						k,
+						await hydrateStageFromJournal(resolvedRunId, wfState, k),
+					);
+				}
+			}
+			const stepsProxy = new Proxy({} as Record<string, unknown>, {
+				get(_target, prop) {
+					if (typeof prop !== "string" || !(prop in completedRec)) {
+						return undefined;
+					}
+					if (completedRec[prop]?.skipped) {
+						return null;
+					}
+					if (localCache.has(prop)) {
+						return localCache.get(prop);
+					}
+					throw new LazyStepMissSignal(prop);
+				},
+				has(_target, prop) {
+					return typeof prop === "string" && prop in completedRec;
+				},
+				ownKeys() {
+					return Object.keys(completedRec);
+				},
+				getOwnPropertyDescriptor(_target, prop) {
+					if (typeof prop !== "string" || !(prop in completedRec)) {
+						return undefined;
+					}
+					return {
+						configurable: true,
+						enumerable: true,
+						writable: false,
+						value: completedRec[prop]?.skipped ? null : localCache.get(prop),
+					};
+				},
+			});
+
+			for (;;) {
+				try {
+					return await fn({
+						data,
+						initialInput,
+						steps: stepsProxy,
+					});
+				} catch (err) {
+					if (err instanceof LazyStepMissSignal) {
+						localCache.set(
+							err.stageKey,
+							await hydrateStageFromJournal(
+								resolvedRunId,
+								wfState,
+								err.stageKey,
+							),
+						);
+						continue;
+					}
+					throw err;
+				}
+			}
+		} finally {
+			localCache.clear();
+		}
+	};
+
 	const itemWorkflow = defineWorkflow({
 		id: pipeline.id,
 		name: pipeline.name ?? pipeline.id,
@@ -1550,6 +1764,25 @@ export function compilePipelineItemProbe(
 							}) => {
 								const wfState: DurablePipelineItemState =
 									rawCtx.state?.workflowState ?? {};
+								if (
+									wfState.completedStages &&
+									Object.values(wfState.completedStages).some(
+										(entry) => isPlainRecord(entry) && "output" in entry,
+									)
+								) {
+									const cleaned = stripLegacyCompletedOutputs(
+										wfState.completedStages as Record<string, unknown>,
+									);
+									wfState.completedStages = cleaned;
+									rawCtx.setWorkflowState?.((prev) => ({
+										...(prev ?? {}),
+										completedStages: stripLegacyCompletedOutputs(
+											prev?.completedStages as
+												| Record<string, unknown>
+												| undefined,
+										),
+									}));
+								}
 								const earlyRunId =
 									currentScope()?.runId ??
 									rawCtx.state?.executionId ??
@@ -1561,26 +1794,12 @@ export function compilePipelineItemProbe(
 										earlyIdentity.itemToken,
 										stageId,
 									);
-									return cached.output;
+									return await hydrateStageFromJournal(
+										earlyRunId,
+										wfState,
+										stageId,
+									);
 								}
-
-								const stepCtx: PipelineStepContext = {
-									data: rawCtx.data,
-									initialInput: rawCtx.initialInput,
-									steps: {
-										...(Object.fromEntries(
-											Object.entries(wfState.completedStages ?? {}).map(
-												([k, v]) => [k, v.output],
-											),
-										) as Record<string, unknown>),
-										...(localId !== stageId &&
-										wfState.completedStages?.[stageId]
-											? {
-													[localId]: wfState.completedStages[stageId].output,
-												}
-											: {}),
-									},
-								};
 
 								const runId =
 									currentScope()?.runId ??
@@ -1596,7 +1815,7 @@ export function compilePipelineItemProbe(
 									cli: runnerCtx?.policyOverride,
 								});
 
-								const persistCompleted = (output: unknown, skipped = false) => {
+								const persistCompleted = (skipped = false) => {
 									runnerCtx?.waveCoordinator?.markStagePassed(
 										activeItemToken,
 										stageId,
@@ -1604,10 +1823,10 @@ export function compilePipelineItemProbe(
 									rawCtx.setWorkflowState?.((prev) => ({
 										...(prev ?? {}),
 										completedStages: {
-											...(prev?.completedStages ?? {}),
-											[stageId]: { skipped, output },
+											...stripLegacyCompletedOutputs(prev?.completedStages),
+											[stageId]: { skipped },
 											...(localId !== stageId
-												? { [localId]: { skipped, output } }
+												? { [localId]: { skipped, refStepId: stageId } }
 												: {}),
 										},
 									}));
@@ -1655,7 +1874,21 @@ export function compilePipelineItemProbe(
 										};
 									});
 									if (action === "continue" || resumeRec.proceed === true) {
+										const pendingArtifactKey = `${stageId}::__pending_output`;
+										const resolvedPendingOutput =
+											pendingCheck.stageOutput !== undefined
+												? pendingCheck.stageOutput
+												: runnerCtx
+													? await runnerCtx.runtime.journal.getArtifact(
+															runId,
+															pendingArtifactKey,
+														)
+													: undefined;
 										if (runnerCtx) {
+											await runnerCtx.runtime.client.execute({
+												sql: "DELETE FROM artifacts WHERE run_id = ? AND name = ?",
+												args: [runId, pendingArtifactKey],
+											});
 											await runnerCtx.runtime.journal.finishPipelineStage({
 												pipelineRunId: runnerCtx.pipelineRunId,
 												runId,
@@ -1672,8 +1905,8 @@ export function compilePipelineItemProbe(
 												costUsd: pendingCheck.costUsd,
 											});
 										}
-										persistCompleted(pendingCheck.stageOutput);
-										return pendingCheck.stageOutput;
+										persistCompleted(false);
+										return resolvedPendingOutput;
 									}
 									if (action === "retry_with_note") {
 										const rawNote =
@@ -1776,7 +2009,13 @@ export function compilePipelineItemProbe(
 
 								// 3. Conditional `when` guard
 								if (op.when) {
-									const shouldRun = await op.when(stepCtx);
+									const shouldRun = await runWithLazyStepContext(
+										runId,
+										wfState,
+										rawCtx.data,
+										rawCtx.initialInput,
+										op.when,
+									);
 									if (!shouldRun) {
 										if (runnerCtx) {
 											await runnerCtx.runtime.journal.finishPipelineStage({
@@ -1790,15 +2029,21 @@ export function compilePipelineItemProbe(
 												durationMs: 0,
 											});
 										}
-										persistCompleted(null, true);
+										persistCompleted(true);
 										return null;
 									}
 								}
 
 								// 4. Adapt & validate stage input
 								let stageInput = op.adapt
-									? await op.adapt(stepCtx)
-									: stepCtx.data;
+									? await runWithLazyStepContext(
+											runId,
+											wfState,
+											rawCtx.data,
+											rawCtx.initialInput,
+											op.adapt,
+										)
+									: rawCtx.data;
 								const inputSchema = op.probe.workflow?.input as
 									| z.ZodType
 									| undefined;
@@ -2358,12 +2603,21 @@ export function compilePipelineItemProbe(
 											"continue",
 											"block",
 										];
+										const pendingArtifactKey = `${stageId}::__pending_output`;
+										await runnerCtx.runtime.client.execute({
+											sql: "DELETE FROM artifacts WHERE run_id = ? AND name = ?",
+											args: [runId, pendingArtifactKey],
+										});
+										await runnerCtx.runtime.journal.addArtifact(
+											runId,
+											pendingArtifactKey,
+											stageOutput,
+										);
 										rawCtx.setWorkflowState?.((prev) => ({
 											...(prev ?? {}),
 											pendingCheckFailures: {
 												...(prev?.pendingCheckFailures ?? {}),
 												[stageId]: {
-													stageOutput,
 													stageChecks,
 													stageMetrics,
 													durationMs,
@@ -2424,7 +2678,7 @@ export function compilePipelineItemProbe(
 									outputTokens: totalOutputTokens,
 									costUsd: totalCostUsd,
 								});
-								persistCompleted(stageOutput);
+								persistCompleted(false);
 								return stageOutput;
 							},
 						});
@@ -2441,7 +2695,10 @@ export function compilePipelineItemProbe(
 								execute: async (rawCtx: {
 									data: unknown;
 									initialInput: unknown;
-									state?: { workflowState?: DurablePipelineItemState };
+									state?: {
+										executionId?: string;
+										workflowState?: DurablePipelineItemState;
+									};
 									setWorkflowState?: (
 										u: (
 											p: DurablePipelineItemState | undefined,
@@ -2449,27 +2706,41 @@ export function compilePipelineItemProbe(
 									) => void;
 								}) => {
 									const wfState = rawCtx.state?.workflowState ?? {};
-									const stepCtx: PipelineStepContext = {
-										data: rawCtx.data,
-										initialInput: rawCtx.initialInput,
-										steps: Object.fromEntries(
-											Object.entries(wfState.completedStages ?? {}).map(
-												([k, v]) => [k, v.output],
-											),
-										),
-									};
-									if (op.when && !(await op.when(stepCtx))) {
+									const runId =
+										currentScope()?.runId ??
+										rawCtx.state?.executionId ??
+										"unknown-run";
+									if (
+										op.when &&
+										!(await runWithLazyStepContext(
+											runId,
+											wfState,
+											rawCtx.data,
+											rawCtx.initialInput,
+											op.when,
+										))
+									) {
 										rawCtx.setWorkflowState?.((prev) => ({
 											...(prev ?? {}),
 											completedStages: {
-												...(prev?.completedStages ?? {}),
-												[stageId]: { skipped: true, output: null },
-												[op.id]: { skipped: true, output: null },
+												...stripLegacyCompletedOutputs(prev?.completedStages),
+												[stageId]: { skipped: true },
+												...(op.id !== stageId
+													? { [op.id]: { skipped: true, refStepId: stageId } }
+													: {}),
 											},
 										}));
 										return { __subPipelineSkipped: true };
 									}
-									return op.adapt ? await op.adapt(stepCtx) : rawCtx.data;
+									return op.adapt
+										? await runWithLazyStepContext(
+												runId,
+												wfState,
+												rawCtx.data,
+												rawCtx.initialInput,
+												op.adapt,
+											)
+										: rawCtx.data;
 								},
 							});
 						}
@@ -2512,9 +2783,19 @@ export function compilePipelineItemProbe(
 								rawCtx.setWorkflowState?.((prev) => ({
 									...(prev ?? {}),
 									completedStages: {
-										...(prev?.completedStages ?? {}),
-										[stageId]: { skipped: out === null, output: out },
-										[op.id]: { skipped: out === null, output: out },
+										...stripLegacyCompletedOutputs(prev?.completedStages),
+										[stageId]: {
+											skipped: out === null,
+											refStepId: `${stageId}::__exit`,
+										},
+										...(op.id !== stageId
+											? {
+													[op.id]: {
+														skipped: out === null,
+														refStepId: `${stageId}::__exit`,
+													},
+												}
+											: {}),
 									},
 								}));
 								return out;
@@ -2550,8 +2831,16 @@ export function compilePipelineItemProbe(
 							}) => {
 								let liveWorkflowState: DurablePipelineItemState =
 									rawCtx.state?.workflowState ?? {};
+								const allRunId =
+									currentScope()?.runId ??
+									rawCtx.state?.executionId ??
+									"unknown-run";
 								if (liveWorkflowState.completedStages?.[stageId]) {
-									return liveWorkflowState.completedStages[stageId].output;
+									return await hydrateStageFromJournal(
+										allRunId,
+										liveWorkflowState,
+										stageId,
+									);
 								}
 								const updateLiveWorkflowState = (
 									updater: (
@@ -2594,16 +2883,62 @@ export function compilePipelineItemProbe(
 											).steps;
 											let cursor = rawCtx.data;
 											for (const s of rawSteps) {
-												cursor = await s.execute({
-													...rawCtx,
-													state: {
-														...(rawCtx.state ?? {}),
-														workflowState: liveWorkflowState,
-													},
-													setWorkflowState: updateLiveWorkflowState,
-													data: cursor,
-													getInitData: () => rawCtx.initialInput,
-												});
+												const alreadyDone = Boolean(
+													liveWorkflowState.completedStages?.[s.id],
+												);
+												const branchStepRowId =
+													!alreadyDone && runnerCtx
+														? await runnerCtx.runtime.journal.startStep({
+																runId: allRunId,
+																stepId: s.id,
+																stepType: "probe",
+																input: null,
+															})
+														: undefined;
+												try {
+													cursor = await s.execute({
+														...rawCtx,
+														state: {
+															...(rawCtx.state ?? {}),
+															workflowState: liveWorkflowState,
+														},
+														setWorkflowState: updateLiveWorkflowState,
+														data: cursor,
+														getInitData: () => rawCtx.initialInput,
+													});
+													if (branchStepRowId && runnerCtx) {
+														const wasSkipped = Boolean(
+															liveWorkflowState.completedStages?.[s.id]
+																?.skipped,
+														);
+														await runnerCtx.runtime.journal.finishStep(
+															branchStepRowId,
+															wasSkipped ? "skipped" : "success",
+															wasSkipped ? undefined : { output: cursor },
+														);
+													}
+												} catch (stepErr) {
+													if (branchStepRowId && runnerCtx) {
+														if (isWorkflowControlSignal(stepErr)) {
+															await runnerCtx.runtime.journal.finishStep(
+																branchStepRowId,
+																"suspended",
+															);
+														} else {
+															await runnerCtx.runtime.journal.finishStep(
+																branchStepRowId,
+																"error",
+																{
+																	error:
+																		stepErr instanceof Error
+																			? stepErr.message
+																			: String(stepErr),
+																},
+															);
+														}
+													}
+													throw stepErr;
+												}
 											}
 											branchOutputs[branchKey] = cursor;
 										} catch (err) {
@@ -2622,10 +2957,10 @@ export function compilePipelineItemProbe(
 								rawCtx.setWorkflowState?.((prev) => ({
 									...(prev ?? {}),
 									completedStages: {
-										...(prev?.completedStages ?? {}),
-										[stageId]: { output: branchOutputs },
+										...stripLegacyCompletedOutputs(prev?.completedStages),
+										[stageId]: { skipped: false },
 										...(localId !== stageId
-											? { [localId]: { output: branchOutputs } }
+											? { [localId]: { skipped: false, refStepId: stageId } }
 											: {}),
 									},
 								}));
@@ -2668,7 +3003,7 @@ export function compilePipelineItemProbe(
 										activeStepItemToken,
 										stageId,
 									);
-									return wfState.completedStages[stageId].output;
+									return await hydrateStageFromJournal(runId, wfState, stageId);
 								}
 								const startedAtMs = Date.now();
 								if (runnerCtx) {
@@ -2681,16 +3016,13 @@ export function compilePipelineItemProbe(
 									});
 								}
 								try {
-									const stepCtx: PipelineStepContext = {
-										data: rawCtx.data,
-										initialInput: rawCtx.initialInput,
-										steps: Object.fromEntries(
-											Object.entries(wfState.completedStages ?? {}).map(
-												([k, v]) => [k, v.output],
-											),
-										),
-									};
-									const out = await op.execute(stepCtx);
+									const out = await runWithLazyStepContext(
+										runId,
+										wfState,
+										rawCtx.data,
+										rawCtx.initialInput,
+										op.execute,
+									);
 									if (runnerCtx) {
 										await runnerCtx.runtime.journal.finishPipelineStage({
 											pipelineRunId: runnerCtx.pipelineRunId,
@@ -2709,10 +3041,15 @@ export function compilePipelineItemProbe(
 									rawCtx.setWorkflowState?.((prev) => ({
 										...(prev ?? {}),
 										completedStages: {
-											...(prev?.completedStages ?? {}),
-											[stageId]: { output: out },
+											...stripLegacyCompletedOutputs(prev?.completedStages),
+											[stageId]: { skipped: false },
 											...(localId !== stageId
-												? { [localId]: { output: out } }
+												? {
+														[localId]: {
+															skipped: false,
+															refStepId: stageId,
+														},
+													}
 												: {}),
 										},
 									}));
@@ -3898,10 +4235,26 @@ export async function retryPipelineRun(
 			`Pipeline run ${options.pipelineRunId} belongs to "${String(campaignRow.pipeline_id)}", not "${pipeline.id}"`,
 		);
 	}
-	if (String(campaignRow.status) === "running") {
+	const retryLeaseInspection = await inspectPipelineRunningLeases(
+		runtime.client,
+		options.pipelineRunId,
+		pipeline.id,
+	);
+	if (retryLeaseInspection.liveRunIds.length > 0) {
 		throw new Error(
 			`Pipeline run ${options.pipelineRunId} is currently running; wait for active items to settle before retrying`,
 		);
+	}
+	if (retryLeaseInspection.orphanedRunIds.length > 0) {
+		await finalizeOrphanedPipelineItemRuns(
+			runtime.client,
+			options.pipelineRunId,
+			retryLeaseInspection.orphanedRunIds,
+			"owner process exited before pipeline retry",
+		);
+	}
+	if (String(campaignRow.status) === "running") {
+		await computeAndPersistCampaignRollup(runtime, options.pipelineRunId);
 	}
 
 	const campaignMode = String(
@@ -4036,7 +4389,8 @@ export async function retryPipelineRun(
 		"running",
 	);
 
-	const projectConfig = (await loadAqvenConfig(probesDir)) ?? undefined;
+	const projectConfig =
+		runtime.config ?? (await loadAqvenConfig(probesDir)) ?? undefined;
 	const maxInFlight = resolveWorkflowMaxInFlight(projectConfig);
 	const evaluateEmbedder =
 		runtime.embedder ??
@@ -4047,16 +4401,91 @@ export async function retryPipelineRun(
 				: undefined;
 		})();
 
+	let isBatchCampaign = false;
+	const batchTableCheck = await runtime.client.execute(
+		"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'batch_jobs'",
+	);
+	if (Number(batchTableCheck.rows[0]?.n ?? 0) > 0) {
+		const bjRes = await runtime.client.execute({
+			sql: "SELECT COUNT(*) AS n FROM batch_jobs WHERE pipeline_run_id = ?",
+			args: [options.pipelineRunId],
+		});
+		isBatchCampaign = Number(bjRes.rows[0]?.n ?? 0) > 0;
+	}
+	const batchConfig = projectConfig?.batch;
+	const useBatchWaveOnRetry =
+		isBatchCampaign &&
+		Boolean(batchConfig) &&
+		Object.keys(batchConfig?.transports ?? {}).length > 0;
+
+	let retryWaveCoordinator: CampaignWaveCoordinator | undefined;
+	if (useBatchWaveOnRetry && batchConfig) {
+		retryWaveCoordinator = new CampaignWaveCoordinator({
+			runtime,
+			pipelineRunId: options.pipelineRunId,
+			pipelineId: effectivePipeline.id,
+			batchConfig,
+			detach: true,
+			pollIntervalMs: Math.max(10, batchConfig.pollIntervalMs ?? 15_000),
+		});
+		const matchIds = matching.map((r) => String(r.run_id));
+		const ph = matchIds.map(() => "?").join(", ");
+		const existingStages = (
+			await runtime.client.execute({
+				sql: `SELECT run_id, stage_id, status FROM pipeline_stage_results
+				      WHERE pipeline_run_id = ? AND run_id IN (${ph})`,
+				args: [options.pipelineRunId, ...matchIds],
+			})
+		).rows;
+		const byRun = new Map<string, Array<{ stageId: string; status: string }>>();
+		for (const sr of existingStages) {
+			const rid = String(sr.run_id);
+			const list = byRun.get(rid) ?? [];
+			list.push({
+				stageId: String(sr.stage_id),
+				status: String(sr.status),
+			});
+			byRun.set(rid, list);
+		}
+		for (const row of matching) {
+			const rid = String(row.run_id);
+			const rowsForItem = byRun.get(rid) ?? [];
+			const failedSeeds = rowsForItem
+				.filter(
+					(s) =>
+						s.status === "error" ||
+						s.status === "blocked" ||
+						s.status === "running",
+				)
+				.map((s) => s.stageId);
+			const evicted = expandTransitiveDownstreamStages(
+				effectivePipeline.graph,
+				[...explicitStageEvicted, ...failedSeeds],
+			);
+			const preserved = rowsForItem
+				.filter(
+					(s) =>
+						(s.status === "done" || s.status === "skipped") &&
+						!evicted.has(s.stageId),
+				)
+				.map((s) => s.stageId);
+			retryWaveCoordinator.registerActiveItem(rid, preserved);
+		}
+	}
+
 	const topLevelSteps = collectTopLevelStepStageMap(effectivePipeline.stages);
 	const retriedItems: Array<PipelineCampaignItemSummary | undefined> =
 		new Array(matching.length);
 	let stopLaunching = false;
+	const effectiveMaxInFlight = retryWaveCoordinator
+		? Math.max(maxInFlight, matching.length)
+		: maxInFlight;
 
 	let rollup: Awaited<ReturnType<typeof computeAndPersistCampaignRollup>>;
 	try {
 		await runAdaptiveItemWindow({
 			items: matching,
-			maxInFlight,
+			maxInFlight: effectiveMaxInFlight,
 			shouldStopLaunching: () => stopLaunching,
 			executeItem: async (row, idx) => {
 				const runId = String(row.run_id);
@@ -4084,30 +4513,15 @@ export async function retryPipelineRun(
 					[...explicitStageEvicted, ...itemFailedSeeds],
 				);
 
-				const hydratedCompleted: Record<
-					string,
-					{ skipped?: boolean; output: unknown }
-				> = {};
+				const hydratedCompleted: Record<string, DurableCompletedStageMeta> = {};
 				for (const sr of stageRows) {
 					const stageId = String(sr.stage_id);
 					const st = String(sr.status);
 					if (evictedStages.has(stageId)) continue;
 					if (st === "skipped") {
-						hydratedCompleted[stageId] = { skipped: true, output: null };
+						hydratedCompleted[stageId] = { skipped: true };
 					} else if (st === "done") {
-						const stepPayload = await readHydratedStepOutput(
-							runtime,
-							runId,
-							effectivePipeline.id,
-							stageId,
-							probesDir,
-						);
-						if (stepPayload.found) {
-							hydratedCompleted[stageId] = {
-								skipped: false,
-								output: stepPayload.value,
-							};
-						}
+						hydratedCompleted[stageId] = { skipped: false };
 					}
 				}
 
@@ -4164,147 +4578,159 @@ export async function retryPipelineRun(
 					kind: String(campaignRow.kind ?? "smoke") as RunKind,
 					itemKey,
 					itemLabel,
+					itemToken: runId,
+					...(retryWaveCoordinator
+						? { waveCoordinator: retryWaveCoordinator }
+						: {}),
 					modelOverride: options.modelOverride,
 					policyOverride: options.policyOverride,
 					evaluateEmbedder,
 				});
 
-				const summary = await runtime.retryProbeInPlace(itemProbe, {
-					runId,
-					forceDanger: options.forceDanger,
-					skipLifecycleHooks: true,
-					modelOverride: options.modelOverride,
-					policyOverride: options.policyOverride,
-					mutateSourceState: (sourceState) => {
-						const rawCheckpoint = isPlainRecord(
-							sourceState.metadata?.__voltagent_restart_checkpoint,
-						)
-							? sourceState.metadata.__voltagent_restart_checkpoint
-							: undefined;
-						const cpWfState = isPlainRecord(rawCheckpoint?.workflowState)
-							? rawCheckpoint.workflowState
-							: undefined;
-						const topWfState = isPlainRecord(sourceState.workflowState)
-							? sourceState.workflowState
-							: undefined;
+				let summary: RunSummary;
+				try {
+					summary = await runtime.retryProbeInPlace(itemProbe, {
+						runId,
+						forceDanger: options.forceDanger,
+						skipLifecycleHooks: true,
+						modelOverride: options.modelOverride,
+						policyOverride: options.policyOverride,
+						mutateSourceState: (sourceState) => {
+							const rawCheckpoint = isPlainRecord(
+								sourceState.metadata?.__voltagent_restart_checkpoint,
+							)
+								? sourceState.metadata.__voltagent_restart_checkpoint
+								: undefined;
+							const cpWfState = isPlainRecord(rawCheckpoint?.workflowState)
+								? rawCheckpoint.workflowState
+								: undefined;
+							const topWfState = isPlainRecord(sourceState.workflowState)
+								? sourceState.workflowState
+								: undefined;
 
-						const existingCompleted: Record<string, unknown> = {
-							...(isPlainRecord(topWfState?.completedStages)
-								? topWfState.completedStages
-								: {}),
-							...(isPlainRecord(cpWfState?.completedStages)
-								? cpWfState.completedStages
-								: {}),
-						};
-						const mergedCompleted: Record<string, unknown> = {
-							...hydratedCompleted,
-							...existingCompleted,
-						};
-						for (const k of keysToDeleteFromCompleted) {
-							delete mergedCompleted[k];
-						}
-
-						const cleanMap = (
-							raw: unknown,
-						): Record<string, unknown> | undefined => {
-							if (!isPlainRecord(raw)) return undefined;
-							const copy = { ...raw };
-							for (const sid of evictedStages) {
-								delete copy[sid];
+							const existingCompleted = stripLegacyCompletedOutputs({
+								...(isPlainRecord(topWfState?.completedStages)
+									? topWfState.completedStages
+									: {}),
+								...(isPlainRecord(cpWfState?.completedStages)
+									? cpWfState.completedStages
+									: {}),
+							});
+							const mergedCompleted: Record<string, unknown> = {
+								...existingCompleted,
+								...hydratedCompleted,
+							};
+							for (const k of keysToDeleteFromCompleted) {
+								delete mergedCompleted[k];
 							}
-							return copy;
-						};
 
-						const baseWfState: Record<string, unknown> = {
-							...(topWfState ?? {}),
-							...(cpWfState ?? {}),
-						};
-						const nextPending = cleanMap(baseWfState.pendingCheckFailures);
-						const nextSuspended = cleanMap(
-							baseWfState.suspendedChildExecutions,
-						);
-						const nextAutoResumed = cleanMap(baseWfState.autoResumedStages);
+							const cleanMap = (
+								raw: unknown,
+							): Record<string, unknown> | undefined => {
+								if (!isPlainRecord(raw)) return undefined;
+								const copy = { ...raw };
+								for (const sid of evictedStages) {
+									delete copy[sid];
+								}
+								return copy;
+							};
 
-						const nextWfState: Record<string, unknown> = {
-							...baseWfState,
-							completedStages: mergedCompleted,
-							...(nextPending ? { pendingCheckFailures: nextPending } : {}),
-							...(nextSuspended
-								? { suspendedChildExecutions: nextSuspended }
-								: {}),
-							...(nextAutoResumed
-								? { autoResumedStages: nextAutoResumed }
-								: {}),
-						};
-
-						return {
-							...sourceState,
-							workflowState: nextWfState,
-							...(rawCheckpoint && isPlainRecord(sourceState.metadata)
-								? {
-										metadata: {
-											...sourceState.metadata,
-											__voltagent_restart_checkpoint: {
-												...rawCheckpoint,
-												workflowState: nextWfState,
-											},
-										},
-									}
-								: {}),
-						};
-					},
-					stepId: (effectiveState, workflowSteps) => {
-						const wfStateRec = isPlainRecord(effectiveState.workflowState)
-							? effectiveState.workflowState
-							: {};
-						const completedRec = isPlainRecord(wfStateRec.completedStages)
-							? wfStateRec.completedStages
-							: {};
-						const stepStagesById = new Map(
-							topLevelSteps.map((entry) => [entry.stepId, entry]),
-						);
-						for (
-							let stepIdx = 0;
-							stepIdx < workflowSteps.length;
-							stepIdx += 1
-						) {
-							const wfStep = workflowSteps[stepIdx];
-							if (!wfStep) continue;
-							if (
-								!hasHistoricalVoltAgentSnapshot(
-									effectiveState,
-									wfStep.id,
-									stepIdx,
-								)
-							) {
-								return wfStep.id;
-							}
-							const mapped = stepStagesById.get(wfStep.id);
-							if (
-								mapped?.containerId &&
-								options.stageId !== undefined &&
-								evictedContainerIds.has(mapped.containerId) &&
-								wfStep.id.endsWith("::__entry")
-							) {
-								return wfStep.id;
-							}
-							if (
-								mapped?.stageIds.some(
-									(sid) => evictedStages.has(sid) || !(sid in completedRec),
-								)
-							) {
-								return wfStep.id;
-							}
-						}
-						const lastStep = workflowSteps[workflowSteps.length - 1];
-						if (!lastStep) {
-							throw new Error(
-								`Pipeline "${effectivePipeline.id}" compiled 0 workflow steps`,
+							const baseWfState: Record<string, unknown> = {
+								...(topWfState ?? {}),
+								...(cpWfState ?? {}),
+							};
+							const nextPending = cleanMap(baseWfState.pendingCheckFailures);
+							const nextSuspended = cleanMap(
+								baseWfState.suspendedChildExecutions,
 							);
-						}
-						return lastStep.id;
-					},
-				});
+							const nextAutoResumed = cleanMap(baseWfState.autoResumedStages);
+
+							const nextWfState: Record<string, unknown> = {
+								...baseWfState,
+								completedStages: mergedCompleted,
+								...(nextPending ? { pendingCheckFailures: nextPending } : {}),
+								...(nextSuspended
+									? { suspendedChildExecutions: nextSuspended }
+									: {}),
+								...(nextAutoResumed
+									? { autoResumedStages: nextAutoResumed }
+									: {}),
+							};
+
+							return {
+								...sourceState,
+								...(sourceState.status === "running"
+									? { status: "cancelled" as const }
+									: {}),
+								workflowState: nextWfState,
+								...(rawCheckpoint && isPlainRecord(sourceState.metadata)
+									? {
+											metadata: {
+												...sourceState.metadata,
+												__voltagent_restart_checkpoint: {
+													...rawCheckpoint,
+													workflowState: nextWfState,
+												},
+											},
+										}
+									: {}),
+							};
+						},
+						stepId: (effectiveState, workflowSteps) => {
+							const wfStateRec = isPlainRecord(effectiveState.workflowState)
+								? effectiveState.workflowState
+								: {};
+							const completedRec = isPlainRecord(wfStateRec.completedStages)
+								? wfStateRec.completedStages
+								: {};
+							const stepStagesById = new Map(
+								topLevelSteps.map((entry) => [entry.stepId, entry]),
+							);
+							for (
+								let stepIdx = 0;
+								stepIdx < workflowSteps.length;
+								stepIdx += 1
+							) {
+								const wfStep = workflowSteps[stepIdx];
+								if (!wfStep) continue;
+								if (
+									!hasHistoricalVoltAgentSnapshot(
+										effectiveState,
+										wfStep.id,
+										stepIdx,
+									)
+								) {
+									return wfStep.id;
+								}
+								const mapped = stepStagesById.get(wfStep.id);
+								if (
+									mapped?.containerId &&
+									options.stageId !== undefined &&
+									evictedContainerIds.has(mapped.containerId) &&
+									wfStep.id.endsWith("::__entry")
+								) {
+									return wfStep.id;
+								}
+								if (
+									mapped?.stageIds.some(
+										(sid) => evictedStages.has(sid) || !(sid in completedRec),
+									)
+								) {
+									return wfStep.id;
+								}
+							}
+							const lastStep = workflowSteps[workflowSteps.length - 1];
+							if (!lastStep) {
+								throw new Error(
+									`Pipeline "${effectivePipeline.id}" compiled 0 workflow steps`,
+								);
+							}
+							return lastStep.id;
+						},
+					});
+				} finally {
+					retryWaveCoordinator?.removeActiveItem(runId);
+				}
 
 				if (summary.status !== "suspended") {
 					runtime.releaseExecution?.(summary.runId);
@@ -4320,7 +4746,11 @@ export async function retryPipelineRun(
 				if (summary.status === "error" && campaignMode === "fail_fast") {
 					stopLaunching = true;
 				}
-				if (summary.status === "suspended" && haltOnSuspend) {
+				if (
+					summary.status === "suspended" &&
+					summary.suspension?.reasonCode !== "waiting_batch" &&
+					haltOnSuspend
+				) {
 					stopLaunching = true;
 				}
 				return {
@@ -4733,6 +5163,12 @@ export async function syncPipelineBatches(
 						  AND psr.status = 'waiting_batch'
 					)
 					OR EXISTS (
+						SELECT 1 FROM runs rw
+						WHERE rw.pipeline_run_id = pipeline_runs.pipeline_run_id
+						  AND rw.status = 'suspended'
+						  AND json_extract(rw.suspend_json, '$.reasonCode') = 'waiting_batch'
+					)
+					OR EXISTS (
 						SELECT 1 FROM batch_job_items bji
 						JOIN runs r2 ON r2.run_id = bji.run_id
 						WHERE bji.pipeline_run_id = pipeline_runs.pipeline_run_id
@@ -4745,11 +5181,25 @@ export async function syncPipelineBatches(
 							  AND psr3.status IN ('done', 'skipped')
 						  )
 					)
-				)
-				AND NOT EXISTS (
-					SELECT 1 FROM pipeline_stage_results psr2
-					WHERE psr2.pipeline_run_id = pipeline_runs.pipeline_run_id
-					  AND psr2.status = 'running'
+					OR (
+						EXISTS (
+							SELECT 1 FROM batch_jobs bj2
+							WHERE bj2.pipeline_run_id = pipeline_runs.pipeline_run_id
+						)
+						AND (
+							EXISTS (
+								SELECT 1 FROM runs r3
+								WHERE r3.pipeline_run_id = pipeline_runs.pipeline_run_id
+								  AND r3.probe_id = pipeline_runs.pipeline_id
+								  AND r3.status IN ('running', 'evaluating')
+							)
+							OR EXISTS (
+								SELECT 1 FROM pipeline_stage_results psr4
+								WHERE psr4.pipeline_run_id = pipeline_runs.pipeline_run_id
+								  AND psr4.status = 'running'
+							)
+						)
+					)
 				)
 			)
 		)`,
@@ -4803,6 +5253,15 @@ export async function syncPipelineBatches(
 			continue;
 		}
 
+		const leases = await inspectPipelineRunningLeases(
+			runtime.client,
+			pipelineRunId,
+			pipelineId,
+		);
+		if (leases.liveRunIds.length > 0) {
+			continue;
+		}
+
 		const basePipeline = resolvePipelineFromLookup(pipelinesById, pipelineId);
 		if (!basePipeline) {
 			if (options.pipelineRunId) {
@@ -4812,6 +5271,16 @@ export async function syncPipelineBatches(
 			}
 			continue;
 		}
+
+		const autoRecoveredOrphanIds =
+			leases.orphanedRunIds.length > 0
+				? await finalizeOrphanedPipelineItemRuns(
+						runtime.client,
+						pipelineRunId,
+						leases.orphanedRunIds,
+						"owner process exited during batch campaign execution",
+					)
+				: [];
 
 		const effectivePipeline: PipelineDefinition = {
 			...basePipeline,
@@ -4827,6 +5296,11 @@ export async function syncPipelineBatches(
 				) as StageCheckPolicy,
 			},
 		};
+
+		const orphanPlaceholders =
+			autoRecoveredOrphanIds.length > 0
+				? `OR r.run_id IN (${autoRecoveredOrphanIds.map(() => "?").join(", ")})`
+				: "";
 
 		const waitingItemRows = (
 			await runtime.client.execute({
@@ -4856,9 +5330,10 @@ export async function syncPipelineBatches(
 				                )
 				            )
 				          )
+				          ${orphanPlaceholders}
 				        )
 				      ORDER BY r.started_at, r.item_key`,
-				args: [pipelineRunId, pipelineId],
+				args: [pipelineRunId, pipelineId, ...autoRecoveredOrphanIds],
 			})
 		).rows;
 
@@ -5020,29 +5495,18 @@ export async function syncPipelineBatches(
 								);
 								const hydratedCompleted: Record<
 									string,
-									{ skipped?: boolean; output: unknown }
+									DurableCompletedStageMeta
 								> = {};
 								for (const entry of completedStatusByRunId.get(runId) ?? []) {
 									if (evictedStages.has(entry.stageId)) continue;
 									if (entry.status === "skipped") {
 										hydratedCompleted[entry.stageId] = {
 											skipped: true,
-											output: null,
 										};
 									} else if (entry.status === "done") {
-										const stepPayload = await readHydratedStepOutput(
-											runtime,
-											runId,
-											effectivePipeline.id,
-											entry.stageId,
-											probesDir,
-										);
-										if (stepPayload.found) {
-											hydratedCompleted[entry.stageId] = {
-												skipped: false,
-												output: stepPayload.value,
-											};
-										}
+										hydratedCompleted[entry.stageId] = {
+											skipped: false,
+										};
 									}
 								}
 
@@ -5111,24 +5575,57 @@ export async function syncPipelineBatches(
 												? sourceState.workflowState
 												: undefined;
 											const mergedCompleted: Record<string, unknown> = {
+												...stripLegacyCompletedOutputs({
+													...(isPlainRecord(topWfState?.completedStages)
+														? topWfState.completedStages
+														: {}),
+													...(isPlainRecord(cpWfState?.completedStages)
+														? cpWfState.completedStages
+														: {}),
+												}),
 												...hydratedCompleted,
-												...(isPlainRecord(topWfState?.completedStages)
-													? topWfState.completedStages
-													: {}),
-												...(isPlainRecord(cpWfState?.completedStages)
-													? cpWfState.completedStages
-													: {}),
 											};
 											for (const k of keysToDelete) {
 												delete mergedCompleted[k];
 											}
+											const cleanStaleStageKeys = (
+												raw: unknown,
+											): Record<string, unknown> | undefined => {
+												if (!isPlainRecord(raw)) return undefined;
+												const copy = { ...raw };
+												for (const sid of evictedStages) {
+													delete copy[sid];
+												}
+												for (const sid of Object.keys(mergedCompleted)) {
+													delete copy[sid];
+												}
+												return copy;
+											};
 											const baseWfState: Record<string, unknown> = {
 												...(topWfState ?? {}),
 												...(cpWfState ?? {}),
 											};
+											const nextPending = cleanStaleStageKeys(
+												baseWfState.pendingCheckFailures,
+											);
+											const nextSuspended = cleanStaleStageKeys(
+												baseWfState.suspendedChildExecutions,
+											);
+											const nextAutoResumed = cleanStaleStageKeys(
+												baseWfState.autoResumedStages,
+											);
 											const nextWfState: Record<string, unknown> = {
 												...baseWfState,
 												completedStages: mergedCompleted,
+												...(nextPending
+													? { pendingCheckFailures: nextPending }
+													: {}),
+												...(nextSuspended
+													? { suspendedChildExecutions: nextSuspended }
+													: {}),
+												...(nextAutoResumed
+													? { autoResumedStages: nextAutoResumed }
+													: {}),
 											};
 											return {
 												...sourceState,

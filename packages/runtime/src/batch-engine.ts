@@ -177,6 +177,28 @@ export function createBatchStageStepTracker(): BatchStageStepTracker {
 	};
 }
 
+export const SELFTEST_ALLOW_SINGLE_BATCH = Symbol.for(
+	"aqven.selftest.allowSingleBatch",
+);
+
+export function resolveEffectiveMinBatchSize(
+	batchConfig: AqvenBatchConfig | undefined,
+): number {
+	const raw = batchConfig?.minBatchSize;
+	if (
+		raw === undefined &&
+		batchConfig !== undefined &&
+		(batchConfig as Record<symbol, unknown>)[SELFTEST_ALLOW_SINGLE_BATCH] ===
+			true
+	) {
+		return 1;
+	}
+	if (typeof raw === "number" && Number.isFinite(raw)) {
+		return Math.max(2, Math.floor(raw));
+	}
+	return 2;
+}
+
 export interface BatchStageContext {
 	readonly pipelineRunId: string;
 	readonly pipelineId: string;
@@ -190,6 +212,7 @@ export interface BatchStageContext {
 	readonly collector: BatchWaveCollector;
 	readonly mediaUrlCache: Map<string, Promise<string>>;
 	readonly repairedStepRowIds: Set<string>;
+	readonly syncBypassRequestKeys: Set<string>;
 	readonly consumedBatchItemsInPass: Set<string>;
 	readonly tracker: BatchStageStepTracker;
 	onPendingSignal(): void;
@@ -221,6 +244,7 @@ export function createBatchStageContext(init: {
 	transportOverride?: BatchTransport;
 	collector: BatchWaveCollector;
 	mediaUrlCache: Map<string, Promise<string>>;
+	syncBypassRequestKeys?: Set<string>;
 }): BatchStageContext {
 	let pending = false;
 	return {
@@ -236,6 +260,7 @@ export function createBatchStageContext(init: {
 		collector: init.collector,
 		mediaUrlCache: init.mediaUrlCache,
 		repairedStepRowIds: new Set<string>(),
+		syncBypassRequestKeys: init.syncBypassRequestKeys ?? new Set<string>(),
 		consumedBatchItemsInPass: new Set<string>(),
 		tracker: createBatchStageStepTracker(),
 		onPendingSignal() {
@@ -1135,9 +1160,15 @@ export interface FlushedBatchJobRecord {
 	readonly status: BatchJobStatus;
 }
 
+export interface BatchWaveFlushOutcome {
+	readonly submitted: FlushedBatchJobRecord[];
+	readonly bypassedEntries: PendingBatchWaveRequest[];
+}
+
 export class BatchWaveCollector {
 	private readonly entries = new Map<string, PendingBatchWaveRequest>();
 	private readonly linkedExistingJobIds = new Set<string>();
+	private readonly linkedExistingRuns = new Set<string>();
 	private readonly waitingRunIds = new Map<
 		string,
 		{ runId: string; itemKey: string; stageId: string; probeId?: string }
@@ -1153,6 +1184,10 @@ export class BatchWaveCollector {
 
 	get existingJobIds(): readonly string[] {
 		return [...this.linkedExistingJobIds];
+	}
+
+	get linkedExistingRunIds(): ReadonlySet<string> {
+		return this.linkedExistingRuns;
 	}
 
 	get waitingItems(): ReadonlyArray<{
@@ -1178,6 +1213,7 @@ export class BatchWaveCollector {
 		item: { runId: string; itemKey: string; stageId: string; probeId?: string },
 	): void {
 		this.linkedExistingJobIds.add(batchJobId);
+		this.linkedExistingRuns.add(item.runId);
 		this.markItemWaiting(item);
 	}
 
@@ -1196,6 +1232,7 @@ export class BatchWaveCollector {
 	clear(): void {
 		this.entries.clear();
 		this.linkedExistingJobIds.clear();
+		this.linkedExistingRuns.clear();
 		this.waitingRunIds.clear();
 	}
 
@@ -1207,8 +1244,20 @@ export class BatchWaveCollector {
 			signal?: AbortSignal;
 		},
 	): Promise<FlushedBatchJobRecord[]> {
+		const outcome = await this.flushWithBypass(client, options);
+		return outcome.submitted;
+	}
+
+	async flushWithBypass(
+		client: Client,
+		options: {
+			batchConfig: AqvenBatchConfig;
+			waveIndex: number;
+			signal?: AbortSignal;
+		},
+	): Promise<BatchWaveFlushOutcome> {
 		if (this.entries.size === 0) {
-			return [];
+			return { submitted: [], bypassedEntries: [] };
 		}
 
 		const groups = new Map<string, PendingBatchWaveRequest[]>();
@@ -1227,7 +1276,9 @@ export class BatchWaveCollector {
 		}
 
 		const { batchConfig, waveIndex, signal } = options;
+		const minBatchSize = resolveEffectiveMinBatchSize(batchConfig);
 		const submitted: FlushedBatchJobRecord[] = [];
+		const bypassedEntries: PendingBatchWaveRequest[] = [];
 
 		for (const rawGroupEntries of groups.values()) {
 			const groupEntries = [...rawGroupEntries].sort((a, b) => {
@@ -1238,6 +1289,10 @@ export class BatchWaveCollector {
 			});
 			const first = groupEntries[0];
 			if (!first) continue;
+			if (groupEntries.length < minBatchSize) {
+				bypassedEntries.push(...groupEntries);
+				continue;
+			}
 			const { transport } = first;
 
 			const maxRequests = Math.max(
@@ -1293,6 +1348,10 @@ export class BatchWaveCollector {
 			}
 
 			for (const chunk of chunks) {
+				if (chunk.length < minBatchSize) {
+					bypassedEntries.push(...chunk);
+					continue;
+				}
 				const record = await persistAndSubmitBatchChunk(client, {
 					chunk,
 					transport,
@@ -1305,7 +1364,7 @@ export class BatchWaveCollector {
 		}
 
 		this.entries.clear();
-		return submitted;
+		return { submitted, bypassedEntries };
 	}
 }
 

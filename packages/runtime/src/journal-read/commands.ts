@@ -1223,6 +1223,120 @@ async function applyFinalize(
 					}),
 				],
 			});
+
+			const tablesRes = await transaction.execute(
+				`SELECT name FROM sqlite_master
+				 WHERE type = 'table' AND name IN ('pipeline_runs', 'pipeline_stage_results', 'batch_jobs')`,
+			);
+			const tableNames = new Set(tablesRes.rows.map((r) => String(r.name)));
+			if (tableNames.has("pipeline_stage_results")) {
+				await transaction.execute({
+					sql: `UPDATE pipeline_stage_results
+					      SET status = 'error', error = ?, finished_at = ?
+					      WHERE run_id = ? AND status = 'running'`,
+					args: [error, finishedAt, runId],
+				});
+			}
+			if (tableNames.has("pipeline_runs")) {
+				const runColsRes = await transaction.execute("PRAGMA table_info(runs)");
+				const hasPipelineRunCol = runColsRes.rows.some(
+					(r) => String(r.name) === "pipeline_run_id",
+				);
+				if (hasPipelineRunCol) {
+					const prLookup = await transaction.execute({
+						sql: "SELECT pipeline_run_id FROM runs WHERE run_id = ?",
+						args: [runId],
+					});
+					const pipelineRunId = prLookup.rows[0]?.pipeline_run_id;
+					if (typeof pipelineRunId === "string" && pipelineRunId.length > 0) {
+						const siblingRuns = (
+							await transaction.execute({
+								sql: `SELECT r.run_id, r.status, r.suspend_json
+								      FROM runs r
+								      JOIN pipeline_runs pr ON pr.pipeline_run_id = r.pipeline_run_id
+								      WHERE r.pipeline_run_id = ? AND r.probe_id = pr.pipeline_id`,
+								args: [pipelineRunId],
+							})
+						).rows;
+						const waitingRunIds = new Set<string>();
+						if (tableNames.has("pipeline_stage_results")) {
+							const wbRes = await transaction.execute({
+								sql: `SELECT DISTINCT run_id FROM pipeline_stage_results
+								      WHERE pipeline_run_id = ? AND status = 'waiting_batch'`,
+								args: [pipelineRunId],
+							});
+							for (const row of wbRes.rows) {
+								waitingRunIds.add(String(row.run_id));
+							}
+						}
+						let openBatchJobs = 0;
+						if (tableNames.has("batch_jobs")) {
+							const bjRes = await transaction.execute({
+								sql: `SELECT COUNT(*) AS n FROM batch_jobs
+								      WHERE pipeline_run_id = ?
+								        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
+								args: [pipelineRunId],
+							});
+							openBatchJobs = Number(bjRes.rows[0]?.n ?? 0);
+						}
+						let runningCount = 0;
+						let waitingBatchCount = 0;
+						let suspendedCount = 0;
+						let errorCount = 0;
+						let abortedCount = 0;
+						for (const sRow of siblingRuns) {
+							const st = String(sRow.status);
+							const rid = String(sRow.run_id);
+							let isWaitingBatch = waitingRunIds.has(rid);
+							if (!isWaitingBatch && st === "suspended" && sRow.suspend_json) {
+								try {
+									const snap = JSON.parse(String(sRow.suspend_json)) as {
+										reasonCode?: unknown;
+									};
+									if (snap.reasonCode === "waiting_batch") {
+										isWaitingBatch = true;
+									}
+								} catch {
+									// ignore malformed suspend_json
+								}
+							}
+							if (st === "done") continue;
+							if (isWaitingBatch) waitingBatchCount += 1;
+							else if (st === "suspended") suspendedCount += 1;
+							else if (st === "error") errorCount += 1;
+							else if (st === "aborted") abortedCount += 1;
+							else runningCount += 1;
+						}
+						const nextCampaignStatus =
+							runningCount > 0
+								? "running"
+								: waitingBatchCount > 0 || openBatchJobs > 0
+									? "waiting_batch"
+									: suspendedCount > 0
+										? "suspended"
+										: errorCount > 0
+											? "error"
+											: abortedCount > 0
+												? "aborted"
+												: "done";
+						const isTerminalCampaign =
+							nextCampaignStatus !== "running" &&
+							nextCampaignStatus !== "waiting_batch" &&
+							nextCampaignStatus !== "suspended";
+						await transaction.execute({
+							sql: `UPDATE pipeline_runs
+							      SET status = ?, finished_at = ?
+							      WHERE pipeline_run_id = ?`,
+							args: [
+								nextCampaignStatus,
+								isTerminalCampaign ? finishedAt : null,
+								pipelineRunId,
+							],
+						});
+					}
+				}
+			}
+
 			await transaction.commit();
 			return plan;
 		} finally {

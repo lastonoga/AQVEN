@@ -203,6 +203,13 @@ export interface AqvenBatchConfig {
 	readonly maxConcurrentBatches?: number;
 	/** Max items opened simultaneously per pipeline wave in batch mode (default: 256). */
 	readonly waveMaxItems?: number;
+	/**
+	 * Minimum requests in a batch submission bucket/chunk `(stageId, transport, model, providerPin)`
+	 * required to create an asynchronous remote batch job (default: `2`, minimum: `2`).
+	 * Any bucket or tail chunk with fewer than `minBatchSize` requests (for example, a single `1/1`
+	 * request) bypasses remote batch creation and executes immediately via real-time sync `LlmQueue`.
+	 */
+	readonly minBatchSize?: number;
 	/** Override transport cap on max requests per single batch submission. */
 	readonly maxRequestsPerBatch?: number;
 	/** Override transport cap on max serialized bytes per single batch submission. */

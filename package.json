@@ -1,6 +1,6 @@
 {
 	"name": "aqven",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "AQVEN — TypeScript probe and AI workflow platform built on VoltAgent, with local Studio UI, CLI, and MCP server",
 	"homepage": "https://aqvenstudio.com",

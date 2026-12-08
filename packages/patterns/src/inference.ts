@@ -1,3 +1,7 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { classifyError, currentScope } from "@aqven/core";
 import type { RetryPolicyName } from "@aqven/core";
 import type {
@@ -1895,6 +1899,104 @@ function createDeclaredInference<I, O>(
 	};
 }
 
+const LOCAL_MEDIA_EXT_RE =
+	/\.(?:jpe?g|png|webp|gif|bmp|avif|svg|pdf|mp4|webm|mov|mp3|wav|ogg|m4a|flac)$/i;
+
+async function resolveSingleLocalMediaPayload(
+	payload: unknown,
+): Promise<unknown> {
+	if (payload instanceof URL) {
+		if (payload.protocol === "file:") {
+			const fsPath = fileURLToPath(payload);
+			if (existsSync(fsPath)) {
+				return new Uint8Array(await readFile(fsPath));
+			}
+		}
+		return payload;
+	}
+	if (typeof payload !== "string") {
+		return payload;
+	}
+	const trimmed = payload.trim();
+	if (
+		trimmed.length === 0 ||
+		/^https?:\/\//i.test(trimmed) ||
+		/^data:/i.test(trimmed)
+	) {
+		return payload;
+	}
+	if (/^file:\/\//i.test(trimmed)) {
+		try {
+			const fsPath = fileURLToPath(trimmed);
+			if (existsSync(fsPath)) {
+				return new Uint8Array(await readFile(fsPath));
+			}
+		} catch {
+			return payload;
+		}
+		return payload;
+	}
+	if (
+		trimmed.length <= 1024 &&
+		(trimmed.includes("/") ||
+			trimmed.includes("\\") ||
+			LOCAL_MEDIA_EXT_RE.test(trimmed))
+	) {
+		const resolved = path.resolve(trimmed);
+		if (existsSync(resolved)) {
+			return new Uint8Array(await readFile(resolved));
+		}
+	}
+	return payload;
+}
+
+async function resolveLocalMediaPartsInMessages(
+	messages: UIMessage[] | ModelMessage[] | undefined,
+): Promise<UIMessage[] | ModelMessage[] | undefined> {
+	if (!messages || messages.length === 0) return messages;
+	let mutated = false;
+	const resolvedMessages = await Promise.all(
+		messages.map(async (msg) => {
+			if (
+				!msg ||
+				typeof msg !== "object" ||
+				msg.role !== "user" ||
+				!("content" in msg) ||
+				!Array.isArray(msg.content)
+			) {
+				return msg;
+			}
+			let msgMutated = false;
+			const nextContent = await Promise.all(
+				msg.content.map(async (part) => {
+					if (!part || typeof part !== "object") return part;
+					const rec = part as unknown as Record<string, unknown>;
+					if (rec.type === "image" && "image" in rec) {
+						const nextImage = await resolveSingleLocalMediaPayload(rec.image);
+						if (nextImage !== rec.image) {
+							msgMutated = true;
+							return { ...rec, image: nextImage };
+						}
+					} else if (rec.type === "file" && "data" in rec) {
+						const nextData = await resolveSingleLocalMediaPayload(rec.data);
+						if (nextData !== rec.data) {
+							msgMutated = true;
+							return { ...rec, data: nextData };
+						}
+					}
+					return part;
+				}),
+			);
+			if (!msgMutated) return msg;
+			mutated = true;
+			return { ...msg, content: nextContent };
+		}),
+	);
+	return mutated
+		? (resolvedMessages as UIMessage[] | ModelMessage[])
+		: messages;
+}
+
 export function defineInference<I, O>(
 	ctx: AgentFactoryContext,
 	spec: InferenceSpec<I, O>,
@@ -2025,6 +2127,7 @@ export function defineInference<I, O>(
 				},
 			];
 		}
+		roundMessages = await resolveLocalMediaPartsInMessages(roundMessages);
 		const systemExtra =
 			options?.system ?? (options?.systemPrompt ? fullPrompt : undefined);
 		const agentMeta = (
@@ -2115,7 +2218,18 @@ export function defineInference<I, O>(
 					) {
 						return {
 							...(userRes ?? {}),
+							activeTools: userRes?.activeTools ?? [],
 							toolChoice: userRes?.toolChoice ?? "none",
+						};
+					}
+					if (
+						userRes &&
+						userRes.toolChoice === "none" &&
+						userRes.activeTools === undefined
+					) {
+						return {
+							...userRes,
+							activeTools: [],
 						};
 					}
 					return userRes;
@@ -2133,9 +2247,11 @@ export function defineInference<I, O>(
 				result = (await agent.generateText(roundMessages ?? roundPrompt, {
 					...spec.callOptions,
 					...options?.callOptions,
-					...(mergedTools !== undefined ? { tools: mergedTools } : {}),
+					...(mergedTools !== undefined && !forceFinalSchemaTurn
+						? { tools: mergedTools }
+						: {}),
 					...(forceFinalSchemaTurn
-						? { maxSteps: 1, toolChoice: "none" }
+						? { maxSteps: 1, activeTools: [], toolChoice: "none" }
 						: explicitCallMaxSteps !== undefined
 							? { maxSteps: explicitCallMaxSteps }
 							: {}),

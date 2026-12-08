@@ -24,7 +24,8 @@ import {
 } from "./batch-validate";
 import { defineProbe } from "./builder";
 import { defineAqvenConfig } from "./config";
-import { definePipeline } from "./pipeline";
+import { definePipeline, validatePipelineDefinition } from "./pipeline";
+import { validateProbeDefinition } from "./probe-validate";
 
 function makeDummyTransport(
 	id: string,
@@ -899,5 +900,75 @@ describe("selfTestPipelineBatch ($0 mock batch execution)", () => {
 		assert.equal(passedSelftest.readiness.ready, true);
 		assert.equal(passedSelftest.items.length, 1);
 		assert.equal(passedSelftest.items[0]?.status, "done");
+	});
+
+	test("deterministically forbids mediaBase64 in workflow/stage output schemas and minBatchSize < 2", async () => {
+		const bloatedOutputSchema = z
+			.object({
+				images: z.array(
+					z
+						.object({
+							id: z.string(),
+							raw: mediaBase64("image/jpeg"),
+						})
+						.strict(),
+				),
+			})
+			.strict();
+		const bloatedOutputProbe = defineProbe({
+			id: "test.bloated-output",
+			version: 1,
+			workflow: defineWorkflow({
+				id: "test.bloated-output",
+				input: z.object({ url: z.string().url() }).strict(),
+				result: bloatedOutputSchema,
+				inferences: {},
+				build: (_deps, { chain }) =>
+					chain.andThen({
+						id: "noop",
+						execute: () => ({ images: [] }),
+					}),
+			}),
+		});
+
+		const probeVal = await validateProbeDefinition(bloatedOutputProbe);
+		assert.ok(
+			probeVal.issues.some((i) => i.code === "output-inline-media-forbidden"),
+			`Expected output-inline-media-forbidden, got: ${JSON.stringify(probeVal.issues)}`,
+		);
+
+		const bloatedPipeline = definePipeline({
+			id: "test.bloated-pipeline",
+			version: 1,
+			input: z.object({ url: z.string().url() }).strict(),
+			build: ({ chain }) => chain.andProbe(bloatedOutputProbe),
+		});
+		const pipeVal = validatePipelineDefinition(bloatedPipeline);
+		assert.equal(pipeVal.valid, false);
+		assert.ok(
+			pipeVal.diagnostics.some(
+				(d) => d.code === "PIPELINE_STAGE_OUTPUT_INLINE_MEDIA_FORBIDDEN",
+			),
+		);
+
+		const openrouterTransport = makeDummyTransport(
+			"openrouter",
+			OPENROUTER_LIKE_CAPABILITIES,
+		);
+		const invalidMinBatch = validatePipelineBatchReadiness(
+			bloatedPipeline,
+			defineAqvenConfig({
+				batch: {
+					transports: { openrouter: openrouterTransport },
+					minBatchSize: 1,
+				},
+			}),
+		);
+		assert.equal(invalidMinBatch.ready, false);
+		assert.ok(
+			invalidMinBatch.issues.some(
+				(i) => i.code === "batch-invalid-min-batch-size",
+			),
+		);
 	});
 });

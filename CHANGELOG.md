@@ -4,6 +4,32 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-08
+
+### Added
+
+- **`minBatchSize` Small-Bucket Sync Bypass (`@aqven/runtime`):**
+  - Added `batch.minBatchSize` (default `2`, minimum `2`) to `AqvenBatchConfig`: 1-request buckets and tail chunks below `minBatchSize` never submit a remote `/v1/batches` job or park in `waiting_batch` — they bypass Batch API submission automatically and execute directly via real-time sync `LlmQueue` (advancing `StageWaveSession` in-process without detach parking when `0` remote batches were created).
+  - Added `$0` static pre-flight diagnostic `batch-invalid-min-batch-size` in `aqven pipeline validate <id> --batch` rejecting `minBatchSize < 2`.
+- **Deterministic Inline-Media & Workflow-State Size Guards (`@aqven/runtime`):**
+  - Added `$0` static validation diagnostics `output-inline-media-forbidden` (`aqven probe validate`), `PIPELINE_STAGE_OUTPUT_INLINE_MEDIA_FORBIDDEN`, and `PIPELINE_OUTPUT_INLINE_MEDIA_FORBIDDEN` (`aqven pipeline validate`) rejecting `mediaBase64()` / inline binary fields in `workflow.result`, `pipeline.result`, `suspendSchema`, and `resumeSchema`.
+  - Added deterministic runtime checkpoint guards `WORKFLOW_STATE_INLINE_MEDIA_FORBIDDEN` (blocking raw `data:<mime>;base64,` strings and `Uint8Array` buffers) and `WORKFLOW_STATE_BLOAT_FORBIDDEN` (`512 KiB` cap on `workflowState` and `suspension.suspendData`).
+- **Execution PID Leases & Automatic Orphan Recovery in Batch Campaigns (`@aqven/runtime`):**
+  - Attached live PID + 60s heartbeat execution leases (`acquireRestartLease` -> `restart_claim_pid` / `restart_claimed_at` / `restart_claim_token`) across `runProbe`, `resumeProbe`, `retryProbeInPlace`, `resumeHitlProbe`, and `restartProbe`.
+  - `hasPendingBatchSyncWork`, `syncPipelineBatches`, and `retryPipelineRun` now inspect `isRunExecutionLeaseAlive`: live sibling worker processes defer background sync safely without races, while dead-PID orphaned `running` items (e.g., after a dev-server reload or crash) are automatically finalized and resumed in place from their last completed stage checkpoint alongside `waiting_batch` siblings.
+
+### Fixed
+
+- **Lazy `completedStages` Journal Hydration & Multi-Wave Checkpoint OOM Elimination (`@aqven/runtime`, `@aqven/patterns`):**
+  - Eliminated multi-GB V8 heap spikes (`>4 GiB -> <150 MiB`) during multi-wave `batch sync` and `pipeline retry`: `workflowState.completedStages` now stores compact stage metadata (~30 bytes) and `pendingCheckFailures` offloads `stageOutput` to journal artifacts, hydrating referenced `steps[...]` outputs lazily on demand from journal `steps` (including journaled `andAll` branch steps).
+  - `CheckpointDedupStorage` now coalesces concurrent `$cp: 2` token reads (`resolveInFlight`), shares single JS object references across duplicate checkpoint/event pointers within a `getWorkflowState` pass, seeds `hashCache` on load (`snapshot: true`), and prunes historical `events[].metadata.suspension.checkpoint` snapshots.
+  - `defineInference` lazily resolves `mediaPath()` and `file://` multimodal `ImagePart` / `FilePart` attachments into `Uint8Array` right at VLM invocation time, keeping `workflow.ts` and `pipeline.ts` 100% I/O-free.
+- **Final-Turn Structured-Output Tool Stripping (`@aqven/patterns`):**
+  - When `defineInference` forces a final synthesis turn (`toolChoice: "none"`), `guardedPrepareStep` now also passes `activeTools: []` so providers strip tool definitions (including server-side `ProviderTool`s such as `web_search`) and strictly enforce JSON Schema `response_format`.
+- **Orphan Finalization, Wave-Batched Retry & Studio `waiting_batch` Retry Controls (`@aqven/runtime`, `@aqven/studio`):**
+  - `aqven run finalize <id> --orphaned` now closes interrupted `pipeline_stage_results` rows and reconciles `pipeline_runs.status` inside the same write transaction.
+  - `retryPipelineRun` attaches `CampaignWaveCoordinator` when retrying items inside batch campaigns and coerces stale `sourceState.status === "running"` checkpoints on finalized runs; AQVEN Studio now enables **Retry failed** directly on `waiting_batch` campaigns when sibling items fail.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

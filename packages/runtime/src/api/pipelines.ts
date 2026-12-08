@@ -895,7 +895,7 @@ export async function retryPipelineRunViaApi(
 	if (!detail) {
 		throw new ApiError(404, `Pipeline run "${idOrPrefix}" not found`);
 	}
-	if (detail.status === "running") {
+	if (detail.status === "running" && detail.counts.running > 0) {
 		throw new ApiError(
 			409,
 			`Pipeline run "${detail.id}" is currently running; wait for active items to settle before retrying`,
@@ -922,6 +922,7 @@ export async function retryPipelineRunViaApi(
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
+		...(ctx.config ? { config: ctx.config } : {}),
 	});
 	try {
 		const summary = await retryPipelineRun(
@@ -992,6 +993,7 @@ export async function resumePipelineHitlViaApi(
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
+		...(ctx.config ? { config: ctx.config } : {}),
 	});
 	try {
 		const summary = await resumePipelineHitl(
@@ -1084,6 +1086,7 @@ export async function resumeSingleRunHitlViaApi(
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
+		...(ctx.config ? { config: ctx.config } : {}),
 	});
 	try {
 		const summary = await runtime.resumeHitlProbe(probeEntry.definition, {

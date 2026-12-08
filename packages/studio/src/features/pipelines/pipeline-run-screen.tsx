@@ -590,7 +590,6 @@ export default function PipelineRunScreen() {
 	);
 	const canRetryCampaign =
 		data.status !== "running" &&
-		data.status !== "waiting_batch" &&
 		(retryableItems.length > 0 ||
 			data.counts.error > 0 ||
 			data.counts.blocked > 0 ||

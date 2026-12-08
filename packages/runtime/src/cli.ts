@@ -1448,7 +1448,9 @@ async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 			console.log(
 				`pipeline_run ${summary.pipelineRunId} matched=${summary.matchedCount} status=${summary.status} (done=${summary.counts.done}, suspended=${summary.counts.suspended}, error=${summary.counts.error})`,
 			);
-			return summary.status === "done" || summary.status === "suspended"
+			return summary.status === "done" ||
+				summary.status === "suspended" ||
+				summary.status === "waiting_batch"
 				? 0
 				: 1;
 		} finally {
@@ -1553,7 +1555,9 @@ async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 					);
 				}
 			}
-			return summary.status === "done" || summary.status === "suspended"
+			return summary.status === "done" ||
+				summary.status === "suspended" ||
+				summary.status === "waiting_batch"
 				? 0
 				: 1;
 		} catch (err) {

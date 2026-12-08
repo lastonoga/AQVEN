@@ -198,6 +198,7 @@ export default defineAqvenConfig({
     stageMedia: async ({ bytes, mediaType, sha256 }) => uploadBlobToPresignedUrl(sha256, bytes, mediaType),
     onUnsupportedMedia: "fallback_sync", // or "error" for strict batch-only pre-flight
     onBatchFail: "park",                 // default: stay in batch mode ("fallback_sync" opts into live sync fallback)
+    minBatchSize: 2,                     // default & floor 2: 1-request buckets bypass Batch API -> sync LlmQueue
     waveMaxItems: 256,
     maxConcurrentBatches: 8,
     routes: {

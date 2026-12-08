@@ -813,6 +813,18 @@ export function validatePipelineBatchReadiness(
 
 	const topLevelIssues: PipelineBatchReadinessReport["issues"] = [];
 
+	if (
+		batchConfig?.minBatchSize !== undefined &&
+		(!Number.isInteger(batchConfig.minBatchSize) ||
+			batchConfig.minBatchSize < 2)
+	) {
+		topLevelIssues.push({
+			severity: "error",
+			code: "batch-invalid-min-batch-size",
+			message: `batch.minBatchSize (${String(batchConfig.minBatchSize)}) must be an integer >= 2; a single request must never be routed to async batch.`,
+		});
+	}
+
 	let defaultTransport: BatchTransport | undefined;
 	if (!batchConfigured) {
 		topLevelIssues.push({

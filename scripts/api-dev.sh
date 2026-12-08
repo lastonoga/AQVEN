@@ -73,6 +73,7 @@ os.dup2(log.fileno(), 2)
 
 cmd = [
     'node_modules/.bin/tsx', 'watch', '--env-file=.env',
+    '--ignore', '.aqven/**', '--ignore', 'datasets/**', '--ignore', 'example/datasets/**',
     '--conditions=@aqven/source', 'packages/runtime/src/api/main.ts',
     '--port', str(port),
 ]

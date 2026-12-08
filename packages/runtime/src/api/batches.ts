@@ -26,6 +26,7 @@ import {
 	type PipelineDefinition,
 	syncPipelineBatches,
 } from "../pipeline";
+import { inspectPipelineRunningLeases } from "../restart-lease";
 import { type ProbeDefinition, createProbeRuntime } from "../runtime";
 import type { ApiContext } from "./context";
 import { ApiError } from "./routes";
@@ -93,7 +94,7 @@ export async function hasPendingBatchSyncWork(
 	if (Number(prTableRes.rows[0]?.n ?? 0) === 0) return false;
 
 	const candidatesRes = await client.execute(`
-		SELECT pr.pipeline_run_id
+		SELECT pr.pipeline_run_id, pr.pipeline_id
 		FROM pipeline_runs pr
 		WHERE (
 			pr.status = 'waiting_batch'
@@ -104,6 +105,12 @@ export async function hasPendingBatchSyncWork(
 						SELECT 1 FROM pipeline_stage_results psr
 						WHERE psr.pipeline_run_id = pr.pipeline_run_id
 						  AND psr.status = 'waiting_batch'
+					)
+					OR EXISTS (
+						SELECT 1 FROM runs rw
+						WHERE rw.pipeline_run_id = pr.pipeline_run_id
+						  AND rw.status = 'suspended'
+						  AND json_extract(rw.suspend_json, '$.reasonCode') = 'waiting_batch'
 					)
 					OR EXISTS (
 						SELECT 1 FROM batch_job_items bji
@@ -118,11 +125,25 @@ export async function hasPendingBatchSyncWork(
 							  AND psr3.status IN ('done', 'skipped')
 						  )
 					)
-				)
-				AND NOT EXISTS (
-					SELECT 1 FROM pipeline_stage_results psr2
-					WHERE psr2.pipeline_run_id = pr.pipeline_run_id
-					  AND psr2.status = 'running'
+					OR (
+						EXISTS (
+							SELECT 1 FROM batch_jobs bj2
+							WHERE bj2.pipeline_run_id = pr.pipeline_run_id
+						)
+						AND (
+							EXISTS (
+								SELECT 1 FROM runs r3
+								WHERE r3.pipeline_run_id = pr.pipeline_run_id
+								  AND r3.probe_id = pr.pipeline_id
+								  AND r3.status IN ('running', 'evaluating')
+							)
+							OR EXISTS (
+								SELECT 1 FROM pipeline_stage_results psr4
+								WHERE psr4.pipeline_run_id = pr.pipeline_run_id
+								  AND psr4.status = 'running'
+							)
+						)
+					)
 				)
 			)
 		)
@@ -137,6 +158,15 @@ export async function hasPendingBatchSyncWork(
 	for (const row of candidatesRes.rows) {
 		const pipelineRunId = String(row.pipeline_run_id ?? "");
 		if (!pipelineRunId) continue;
+		const pipelineId = row.pipeline_id ? String(row.pipeline_id) : undefined;
+		const leases = await inspectPipelineRunningLeases(
+			client,
+			pipelineRunId,
+			pipelineId,
+		);
+		if (leases.liveRunIds.length > 0) {
+			continue;
+		}
 		if (
 			batchConfig?.onBatchFail !== "fallback_sync" &&
 			(await hasUnrecoveredFailedBatchItems(client, { pipelineRunId }))

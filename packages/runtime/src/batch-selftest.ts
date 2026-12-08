@@ -346,6 +346,7 @@ function buildSelftestBatchConfig(
 		defaultTransport:
 			rawBatch?.defaultTransport ?? Object.keys(mockTransports)[0] ?? "mock",
 		pollIntervalMs: 5,
+		[Symbol.for("aqven.selftest.allowSingleBatch")]: true,
 		// Preserve whether stageMedia was configured while guaranteeing $0 offline staging
 		...(typeof rawBatch?.stageMedia === "function"
 			? {
@@ -353,7 +354,7 @@ function buildSelftestBatchConfig(
 						`https://selftest-stage.invalid/${media.sha256}`,
 				}
 			: {}),
-	};
+	} as AqvenBatchConfig;
 
 	return {
 		effectiveConfig: {

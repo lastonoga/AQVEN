@@ -108,7 +108,7 @@ import {
 	injectOperatorGuidanceIntoModelMessages,
 	withOperatorGuidance,
 } from "./operator-guidance";
-import { acquireRestartLease } from "./restart-lease";
+import { type RestartLease, acquireRestartLease } from "./restart-lease";
 
 export {
 	extractProviderFromOptions,
@@ -1230,6 +1230,7 @@ export async function createProbeRuntime(
 									}
 								} else {
 									const runId = scope?.runId ?? batchCtx.runId;
+									const requestBypassKey = `${runId}::${batchCtx.stageId}::${converted.requestHash}`;
 									const lookup = await findCompletedBatchItem(client, {
 										runId,
 										stageId: batchCtx.stageId,
@@ -1241,7 +1242,10 @@ export async function createProbeRuntime(
 									if (lookup.kind === "completed") {
 										return lookup.generateResult;
 									}
-									if (lookup.kind === "force_sync_fallback") {
+									if (
+										lookup.kind === "force_sync_fallback" ||
+										batchCtx.syncBypassRequestKeys.has(requestBypassKey)
+									) {
 										if (scope?.stepRowId) {
 											batchCtx.repairedStepRowIds.add(scope.stepRowId);
 										}
@@ -1998,8 +2002,15 @@ export async function createProbeRuntime(
 		previousActiveRunId?: string | null;
 		retryStartedAt?: string;
 		afterStepRowId?: number;
+		executionLease?: RestartLease;
+		alreadyLeased?: boolean;
 	}): Promise<RunSummary> {
 		const { probe, runId, probeHash, policy } = args;
+		const ownedLease =
+			args.executionLease ??
+			(args.alreadyLeased
+				? undefined
+				: await acquireRestartLease(client, runId));
 		let finalizedResult: unknown;
 		const finalize = async (
 			status: RunStatus,
@@ -2237,6 +2248,9 @@ export async function createProbeRuntime(
 		} catch (error) {
 			return await finalize("error", errorMessage(error));
 		} finally {
+			if (ownedLease) {
+				await ownedLease.release().catch(() => {});
+			}
 			if (!isSuspended) {
 				workflowMemory.releaseExecution(runId);
 				if (settledExecutionId && settledExecutionId !== runId) {
@@ -2618,133 +2632,148 @@ export async function createProbeRuntime(
 		}
 
 		const runId = retryOptions.runId;
-		const retryStartedAt = new Date().toISOString();
-		const maxStepRowRes = await client.execute({
-			sql: "SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM steps WHERE run_id = ?",
-			args: [runId],
-		});
-		const afterStepRowId = Number(maxStepRowRes.rows[0]?.max_rowid ?? 0);
-
-		const sourceVariant = source.variant_json
-			? (JSON.parse(String(source.variant_json)) as Record<string, unknown>)
-			: {};
-		const nextVariant: Record<string, unknown> = {
-			...sourceVariant,
-			retriedInPlaceAt: retryStartedAt,
-			replayFromStep: resolvedStepId,
-			...(hashMismatch
-				? {
-						forceDanger: true,
-						sourceProbeHash,
-					}
-				: retryOptions.forceDanger
-					? { forceDanger: true }
-					: {}),
-		};
-		const nextModelRequested =
-			retryOptions.modelOverride ??
-			(source.model_requested === null ? null : String(source.model_requested));
-
-		await client.batch(
-			[
-				{
-					sql: `UPDATE runs
-					      SET status = 'running',
-					          probe_hash = ?,
-					          suspend_json = NULL,
-					          error = NULL,
-					          finished_at = NULL,
-					          variant_json = ?,
-					          model_requested = ?,
-					          resolved_policy_json = ?
-					      WHERE run_id = ?`,
-					args: [
-						probeHash,
-						stableStringify(nextVariant),
-						nextModelRequested,
-						stableStringify(policy),
-						runId,
-					],
-				},
-				{
-					sql: "UPDATE attempts SET status = 'retried' WHERE run_id = ? AND status = 'error'",
-					args: [runId],
-				},
-				{
-					sql: "DELETE FROM checks WHERE run_id = ?",
-					args: [runId],
-				},
-				{
-					sql: "DELETE FROM metrics WHERE run_id = ?",
-					args: [runId],
-				},
-				{
-					sql: "DELETE FROM artifacts WHERE run_id = ? AND name = 'result'",
-					args: [runId],
-				},
-			],
-			"write",
-		);
-
-		const prevActiveRunId = activeRunId;
-		activeRunId = runId;
-		await markUiProcessLaunch(runId);
-		if (hashMismatch && retryOptions.forceDanger) {
-			await journal.emit(runId, "resume_force_danger", {
-				sourceRunId: runId,
-				sourceProbeHash,
-				currentProbeHash: probeHash,
-				stepId: resolvedStepId,
-				inPlace: true,
-			});
-		}
-		await journal.emit(runId, "run_retried_in_place", {
-			stepId: resolvedStepId,
-			sourceExecutionId,
-			forceDanger: Boolean(retryOptions.forceDanger),
-			...(hashMismatch ? { sourceProbeHash, currentProbeHash: probeHash } : {}),
-		});
-		if (retryOptions.inputData !== undefined) {
-			await client.execute({
-				sql: "DELETE FROM artifacts WHERE run_id = ? AND name = 'replay'",
+		const lease = await acquireRestartLease(client, runId);
+		let handedOffLease = false;
+		try {
+			const retryStartedAt = new Date().toISOString();
+			const maxStepRowRes = await client.execute({
+				sql: "SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM steps WHERE run_id = ?",
 				args: [runId],
 			});
-			await journal.addArtifact(runId, "replay", {
-				sourceRunId: runId,
-				sourceExecutionId,
-				stepId: resolvedStepId,
-				inputData: retryOptions.inputData,
-			});
-		}
+			const afterStepRowId = Number(maxStepRowRes.rows[0]?.max_rowid ?? 0);
 
-		const input = JSON.parse(String(source.input_json)) as unknown;
-		return executeAndFinalize({
-			probe,
-			workflow,
-			runId,
-			probeHash,
-			policy,
-			input,
-			skipLifecycleHooks: retryOptions.skipLifecycleHooks,
-			previousActiveRunId: prevActiveRunId,
-			retryStartedAt,
-			afterStepRowId,
-			execute: () =>
-				workflowMemory.withReplayRecovery(
+			const sourceVariant = source.variant_json
+				? (JSON.parse(String(source.variant_json)) as Record<string, unknown>)
+				: {};
+			const nextVariant: Record<string, unknown> = {
+				...sourceVariant,
+				retriedInPlaceAt: retryStartedAt,
+				replayFromStep: resolvedStepId,
+				...(hashMismatch
+					? {
+							forceDanger: true,
+							sourceProbeHash,
+						}
+					: retryOptions.forceDanger
+						? { forceDanger: true }
+						: {}),
+			};
+			const nextModelRequested =
+				retryOptions.modelOverride ??
+				(source.model_requested === null
+					? null
+					: String(source.model_requested));
+
+			await client.batch(
+				[
 					{
-						sourceExecutionId,
-						sourceState: effectiveSourceState,
-						stepIds: workflow.steps.map((step) => step.id),
-						inputData: retryOptions.inputData,
+						sql: `UPDATE runs
+						      SET status = 'running',
+						          probe_hash = ?,
+						          suspend_json = NULL,
+						          error = NULL,
+						          finished_at = NULL,
+						          variant_json = ?,
+						          model_requested = ?,
+						          resolved_policy_json = ?
+						      WHERE run_id = ?`,
+						args: [
+							probeHash,
+							stableStringify(nextVariant),
+							nextModelRequested,
+							stableStringify(policy),
+							runId,
+						],
 					},
-					() =>
-						workflow.timeTravel({
-							executionId: sourceExecutionId,
-							stepId: resolvedStepId,
+					{
+						sql: "UPDATE attempts SET status = 'retried' WHERE run_id = ? AND status = 'error'",
+						args: [runId],
+					},
+					{
+						sql: "DELETE FROM checks WHERE run_id = ?",
+						args: [runId],
+					},
+					{
+						sql: "DELETE FROM metrics WHERE run_id = ?",
+						args: [runId],
+					},
+					{
+						sql: "DELETE FROM artifacts WHERE run_id = ? AND name = 'result'",
+						args: [runId],
+					},
+				],
+				"write",
+			);
+
+			const prevActiveRunId = activeRunId;
+			activeRunId = runId;
+			await markUiProcessLaunch(runId);
+			if (hashMismatch && retryOptions.forceDanger) {
+				await journal.emit(runId, "resume_force_danger", {
+					sourceRunId: runId,
+					sourceProbeHash,
+					currentProbeHash: probeHash,
+					stepId: resolvedStepId,
+					inPlace: true,
+				});
+			}
+			await journal.emit(runId, "run_retried_in_place", {
+				stepId: resolvedStepId,
+				sourceExecutionId,
+				forceDanger: Boolean(retryOptions.forceDanger),
+				...(hashMismatch
+					? { sourceProbeHash, currentProbeHash: probeHash }
+					: {}),
+			});
+			if (retryOptions.inputData !== undefined) {
+				await client.execute({
+					sql: "DELETE FROM artifacts WHERE run_id = ? AND name = 'replay'",
+					args: [runId],
+				});
+				await journal.addArtifact(runId, "replay", {
+					sourceRunId: runId,
+					sourceExecutionId,
+					stepId: resolvedStepId,
+					inputData: retryOptions.inputData,
+				});
+			}
+
+			const input = JSON.parse(String(source.input_json)) as unknown;
+			handedOffLease = true;
+			return executeAndFinalize({
+				probe,
+				workflow,
+				runId,
+				probeHash,
+				policy,
+				input,
+				skipLifecycleHooks: retryOptions.skipLifecycleHooks,
+				previousActiveRunId: prevActiveRunId,
+				retryStartedAt,
+				afterStepRowId,
+				executionLease: lease,
+				execute: () =>
+					workflowMemory.withReplayRecovery(
+						{
+							sourceExecutionId,
+							sourceState: effectiveSourceState,
+							stepIds: workflow.steps.map((step) => step.id),
 							inputData: retryOptions.inputData,
-						}),
-				),
-		});
+						},
+						() =>
+							workflow.timeTravel({
+								executionId: sourceExecutionId,
+								stepId: resolvedStepId,
+								inputData: retryOptions.inputData,
+							}),
+					),
+			});
+		} catch (err) {
+			if (!handedOffLease) {
+				await lease.release().catch(() => {});
+			}
+			throw err;
+		}
 	}
 
 	async function resumeHitlProbe(
@@ -2826,49 +2855,60 @@ export async function createProbeRuntime(
 				// ignore malformed suspend_json
 			}
 		}
-		const prevActiveRunId = activeRunId;
-		activeRunId = hitlOptions.runId;
-		await markUiProcessLaunch(hitlOptions.runId);
-		await journal.markRunResumed(hitlOptions.runId, resumePayload);
-		return executeAndFinalize({
-			probe,
-			workflow,
-			runId: hitlOptions.runId,
-			probeHash: String(source.probe_hash),
-			policy,
-			input,
-			skipLifecycleHooks: hitlOptions.skipLifecycleHooks,
-			previousActiveRunId: prevActiveRunId,
-			execute: async () => {
-				const runResume = async () => {
-					const resumed =
-						await WorkflowRegistry.getInstance().resumeSuspendedWorkflow(
-							workflow.id,
-							executionId,
-							resumePayload,
-							hitlOptions.stepId,
-						);
-					if (!resumed) {
-						throw new Error(
-							`Failed to resume suspended workflow ${workflow.id} (${executionId})`,
+		const lease = await acquireRestartLease(client, hitlOptions.runId);
+		let handedOffLease = false;
+		try {
+			const prevActiveRunId = activeRunId;
+			activeRunId = hitlOptions.runId;
+			await markUiProcessLaunch(hitlOptions.runId);
+			await journal.markRunResumed(hitlOptions.runId, resumePayload);
+			handedOffLease = true;
+			return executeAndFinalize({
+				probe,
+				workflow,
+				runId: hitlOptions.runId,
+				probeHash: String(source.probe_hash),
+				policy,
+				input,
+				skipLifecycleHooks: hitlOptions.skipLifecycleHooks,
+				previousActiveRunId: prevActiveRunId,
+				executionLease: lease,
+				execute: async () => {
+					const runResume = async () => {
+						const resumed =
+							await WorkflowRegistry.getInstance().resumeSuspendedWorkflow(
+								workflow.id,
+								executionId,
+								resumePayload,
+								hitlOptions.stepId,
+							);
+						if (!resumed) {
+							throw new Error(
+								`Failed to resume suspended workflow ${workflow.id} (${executionId})`,
+							);
+						}
+						return resumed as unknown as DurableExecutionResult;
+					};
+					if (standaloneNote.length > 0 && !hasActiveOperatorGuidance()) {
+						return withOperatorGuidance(
+							{
+								note: standaloneNote,
+								...(priorSuspendReason
+									? { priorReason: priorSuspendReason }
+									: {}),
+							},
+							runResume,
 						);
 					}
-					return resumed as unknown as DurableExecutionResult;
-				};
-				if (standaloneNote.length > 0 && !hasActiveOperatorGuidance()) {
-					return withOperatorGuidance(
-						{
-							note: standaloneNote,
-							...(priorSuspendReason
-								? { priorReason: priorSuspendReason }
-								: {}),
-						},
-						runResume,
-					);
-				}
-				return runResume();
-			},
-		});
+					return runResume();
+				},
+			});
+		} catch (err) {
+			if (!handedOffLease) {
+				await lease.release().catch(() => {});
+			}
+			throw err;
+		}
 	}
 
 	async function restartProbe(
@@ -2956,6 +2996,7 @@ export async function createProbeRuntime(
 					policy,
 					input: state.input,
 					reuseResultArtifact: true,
+					alreadyLeased: true,
 					execute: async () => ({
 						executionId,
 						status: "completed",
@@ -2983,6 +3024,7 @@ export async function createProbeRuntime(
 				probeHash,
 				policy,
 				input: state.input,
+				alreadyLeased: true,
 				execute: () => workflow.restart(executionId),
 			});
 		} finally {

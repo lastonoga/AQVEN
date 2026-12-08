@@ -781,7 +781,74 @@ test("multi-wave suspended checkpoints compact suspension, event.metadata.suspen
 			journalClient: coldClient,
 		});
 		const restored = await coldReader.getWorkflowState(runId);
-		await assertFidelity(restored, suspendedState);
+		const { checkpoint: _prunedEventCp, ...expectedEventSusp } =
+			suspensionMetadata;
+		const expectedPrunedEvents = suspendedEvents.map((ev) => {
+			const meta = (ev as { metadata?: Record<string, unknown> }).metadata;
+			if (!meta || !("suspension" in meta)) return ev;
+			return {
+				...ev,
+				metadata: {
+					...meta,
+					suspension: expectedEventSusp,
+				},
+			};
+		});
+		await assertFidelity(restored, {
+			...suspendedState,
+			events: expectedPrunedEvents as unknown as WorkflowStateEntry["events"],
+		});
+		const lastRestoredEvent = restored?.events?.[
+			restored.events.length - 1
+		] as unknown as {
+			metadata?: { suspension?: Record<string, unknown> };
+		};
+		assert.equal(
+			lastRestoredEvent?.metadata?.suspension?.checkpoint,
+			undefined,
+			"historical event.metadata.suspension.checkpoint is pruned while top-level state.suspension.checkpoint stays intact",
+		);
+		const wfOut = (
+			restored?.workflowState as Record<
+				string,
+				Record<string, { output?: unknown }>
+			>
+		)?.completedStages?.["site.collect"]?.output;
+		const suspOut = (
+			(restored?.suspension as unknown as Record<string, unknown>)
+				?.checkpoint as Record<
+				string,
+				Record<string, Record<string, { output?: unknown }>>
+			>
+		)?.workflowState?.completedStages?.["site.collect"]?.output;
+		assert.ok(wfOut !== undefined);
+		assert.strictEqual(
+			wfOut,
+			suspOut,
+			"repeated token occurrences across workflowState and suspension share one resolved JS object reference instead of duplicating N copies in V8 heap",
+		);
+
+		// Deterministic runtime guards reject inline base64 data URIs and >512 KB bloat in workflowState
+		await assert.rejects(
+			coldReader.setWorkflowState("bad-inline-media", {
+				...base,
+				id: "bad-inline-media",
+				workflowState: {
+					preview: `data:image/png;base64,${"A".repeat(6000)}`,
+				},
+			}),
+			/WORKFLOW_STATE_INLINE_MEDIA_FORBIDDEN/,
+		);
+		await assert.rejects(
+			coldReader.setWorkflowState("bad-oversized-state", {
+				...base,
+				id: "bad-oversized-state",
+				workflowState: {
+					hugeDump: "x".repeat(600 * 1024),
+				},
+			}),
+			/WORKFLOW_STATE_BLOAT_FORBIDDEN/,
+		);
 		await coldReader.close();
 	} finally {
 		coldClient.close();
