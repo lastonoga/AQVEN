@@ -25,6 +25,11 @@ import { Button } from "@/components/ui/button";
 import { RunConfigDrawer } from "@/features/config/run-config-drawer";
 import { ChecksTable } from "@/features/shared/checks-table";
 import {
+	HitlDecisionCard,
+	buildSingleRunHitlResumeBody,
+	isRunWaitingOnBatch,
+} from "@/features/shared/hitl-workbench";
+import {
 	DIST_PALETTE,
 	FormulaDisclosureBadge,
 	MetricHeader,
@@ -36,11 +41,13 @@ import {
 import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
 import {
 	useApiMode,
+	useHitlResume,
 	useProbe,
 	useProbeRuns,
 	useRecompute,
 	useRun,
 	useRunAction,
+	useSyncBatches,
 } from "@/lib/api";
 import {
 	datasetCardOf,
@@ -64,6 +71,7 @@ import {
 } from "@aqven/shared";
 import {
 	ArrowRight,
+	Bell,
 	FileText,
 	GitCompareArrows,
 	LoaderCircle,
@@ -78,12 +86,21 @@ import {
  * `previousRunId` / `previousShortId` for Compare previous, and offers
  * `Preview | JSON` when `outputSchema` or `resultJson` carries media.
  */
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { GoldenTab } from "./golden-tab";
-import { StepsTab } from "./steps-tab";
+import {
+	StepsTab,
+	getStepRowId,
+	resolveLiveAttempt,
+	resolveLiveStep,
+	resolveStepsView,
+	sameStepIdentity,
+} from "./steps-tab";
 
-const TABS = ["steps", "result", "golden", "input", "events"] as const;
+export { getStepRowId, resolveLiveAttempt, resolveLiveStep, sameStepIdentity };
+
+const TABS = ["hitl", "steps", "result", "golden", "input", "events"] as const;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
 	return !!v && typeof v === "object" && !Array.isArray(v);
@@ -668,9 +685,14 @@ export default function RunScreen() {
 	const { id = "" } = useParams();
 	const navigate = useNavigate();
 	const run = useRun(id);
-	const probe = useProbe(run.data?.probeId ?? "");
+	const isPipelineItemRun = Boolean(
+		run.data?.pipeline || run.data?.pipelineRunId,
+	);
+	const probe = useProbe(isPipelineItemRun ? "" : (run.data?.probeId ?? ""));
 	const needsSiblingsFallback =
-		run.data != null && run.data.previousRunId === undefined;
+		!isPipelineItemRun &&
+		run.data != null &&
+		run.data.previousRunId === undefined;
 	const siblings = useProbeRuns(
 		needsSiblingsFallback ? (run.data?.probeId ?? "") : "",
 		{
@@ -678,18 +700,29 @@ export default function RunScreen() {
 			perPage: 50,
 		},
 	);
-	const [tab, setTab] = useTabParam(TABS, "steps");
+	const initialHitlSuspended = Boolean(
+		run.data &&
+			run.data.status === "suspended" &&
+			!isRunWaitingOnBatch(run.data),
+	);
+	const [tab, setTab] = useTabParam(
+		TABS,
+		initialHitlSuspended ? "hitl" : "steps",
+	);
 	const {
 		pending: recomputePending,
 		error: recomputeError,
 		recompute,
 	} = useRecompute();
 	const { pending: controlPending, error: controlError, act } = useRunAction();
+	const syncBatches = useSyncBatches();
 	const mode = useApiMode();
 	const [resumeLaunched, setResumeLaunched] = useState(false);
 	const [restartOpen, setRestartOpen] = useState(false);
+	const hitl = useHitlResume();
 
 	const r = run.data;
+	const stepsView = useMemo(() => (r ? resolveStepsView(r.steps) : null), [r]);
 	const fallbackPrev =
 		r && r.previousRunId === undefined
 			? ((siblings.data?.items ?? []).find(
@@ -712,6 +745,21 @@ export default function RunScreen() {
 	if (run.error) return <ScreenError error={run.error} reload={run.reload} />;
 	if (!r) return <NotFound what="Run" />;
 
+	const isWaitingBatch = isRunWaitingOnBatch(r);
+	const isHitlSuspended = r.status === "suspended" && !isWaitingBatch;
+	const activeTab = !isHitlSuspended && tab === "hitl" ? "steps" : tab;
+	const rawBatchSuspendData =
+		isWaitingBatch &&
+		r.suspension?.suspendData &&
+		typeof r.suspension.suspendData === "object" &&
+		!Array.isArray(r.suspension.suspendData)
+			? (r.suspension.suspendData as Record<string, unknown>)
+			: null;
+	const waitingWaveIndex =
+		typeof rawBatchSuspendData?.waveIndex === "number"
+			? rawBatchSuspendData.waveIndex
+			: null;
+
 	const live = runInProgress(r.status);
 	const isFailed = statusMeta("run", r.status).tone === "error";
 	const dsCard = datasetCardOf({
@@ -725,7 +773,54 @@ export default function RunScreen() {
 			if (ok) run.reload();
 		});
 	};
-	const stateBlock = live ? (
+	const stateBlock = isWaitingBatch ? (
+		<StateBlock
+			kind="running"
+			title="Waiting on Provider Batch"
+			partial={[
+				waitingWaveIndex !== null ? `Wave #${waitingWaveIndex}` : null,
+				r.suspension?.stageId ? `Stage ${r.suspension.stageId}` : null,
+				"Parked at $0 idle compute waiting for asynchronous provider batch completion",
+			]
+				.filter(Boolean)
+				.join(" · ")}
+			reason={syncBatches.error?.message}
+			actions={
+				<>
+					<Button
+						size="xs"
+						disabled={syncBatches.pending || mode === "mocks"}
+						onClick={() => {
+							void syncBatches
+								.syncBatches({
+									...(r.pipeline?.pipelineRunId
+										? { pipelineRunId: r.pipeline.pipelineRunId }
+										: {}),
+									resumeWaitingPipelines: true,
+								})
+								.then(() => run.reload());
+						}}
+					>
+						{syncBatches.pending ? (
+							<LoaderCircle aria-hidden className="size-3 animate-spin" />
+						) : (
+							<RefreshCw aria-hidden className="size-3" />
+						)}
+						{syncBatches.pending ? "Polling & syncing…" : "Poll & Sync Now"}
+					</Button>
+					{r.pipeline && (
+						<Button size="xs" variant="outline" asChild>
+							<Link
+								to={`/pipeline-runs/${encodeURIComponent(r.pipeline.pipelineRunId)}?tab=batches`}
+							>
+								Open Batches
+							</Link>
+						</Button>
+					)}
+				</>
+			}
+		/>
+	) : live ? (
 		<StateBlock
 			kind="running"
 			pct={prog.pct}
@@ -773,13 +868,23 @@ export default function RunScreen() {
 								</span>
 							</Tip>
 						))}
-					<Button
-						size="xs"
-						variant="outline"
-						onClick={() => setRestartOpen(true)}
-					>
-						Restart as new run
-					</Button>
+					{r.pipeline ? (
+						<Button size="xs" variant="outline" asChild>
+							<Link
+								to={`/pipeline-runs/${encodeURIComponent(r.pipeline.pipelineRunId)}?retryItem=${encodeURIComponent(r.pipeline.itemKey)}`}
+							>
+								<RotateCw aria-hidden /> Retry item in pipeline
+							</Link>
+						</Button>
+					) : (
+						<Button
+							size="xs"
+							variant="outline"
+							onClick={() => setRestartOpen(true)}
+						>
+							Restart as new run
+						</Button>
+					)}
 				</>
 			}
 		/>
@@ -792,7 +897,7 @@ export default function RunScreen() {
 				</Button>
 			}
 		/>
-	) : !r.golden.bound ? (
+	) : !r.golden.bound && !r.pipeline ? (
 		<StateBlock
 			kind="no-reference"
 			actions={
@@ -831,8 +936,9 @@ export default function RunScreen() {
 	const isSameTabDrawer = (drawer?: string) =>
 		Boolean(
 			drawer &&
-				((tab === "golden" && drawer === "golden") ||
-					(tab === "steps" && (drawer === "steps" || drawer === "attempt"))),
+				((activeTab === "golden" && drawer === "golden") ||
+					(activeTab === "steps" &&
+						(drawer === "steps" || drawer === "attempt"))),
 		);
 	const headerKpis = r.qualityKpis.map((kpi) =>
 		isSameTabDrawer(kpi.link?.drawer) ? { ...kpi, link: undefined } : kpi,
@@ -849,42 +955,90 @@ export default function RunScreen() {
 	return (
 		<div className="space-y-[var(--sp-5)]">
 			<EntityHeader
-				breadcrumb={[
-					{ label: "Overview", to: "/" },
-					{ label: r.probeId, to: `/probes/${r.probeId}` },
-					{ label: `Run ${r.shortId}` },
-				]}
+				breadcrumb={
+					r.pipeline
+						? [
+								{ label: "Overview", to: "/" },
+								{ label: "Pipelines", to: "/pipelines" },
+								{
+									label: r.pipeline.pipelineId,
+									to: `/pipelines/${encodeURIComponent(r.pipeline.pipelineId)}`,
+								},
+								{
+									label: r.pipeline.pipelineRunId.slice(0, 8),
+									to: `/pipeline-runs/${encodeURIComponent(r.pipeline.pipelineRunId)}`,
+								},
+								{
+									label: `Run ${r.shortId}`,
+								},
+							]
+						: [
+								{ label: "Overview", to: "/" },
+								{ label: r.probeId, to: `/probes/${r.probeId}` },
+								{ label: `Run ${r.shortId}` },
+							]
+				}
 				title={`Run ${r.shortId}`}
 				uuid={r.id}
-				meta={[
-					{
-						label: "Probe",
-						value: (
-							<Link
-								to={`/probes/${r.probeId}`}
-								className="font-mono text-[11px] text-accent underline-offset-3 hover:underline"
-							>
-								{r.probeId}
-							</Link>
-						),
-					},
-					{
-						label: "probe_hash",
-						value: <span className="font-mono text-[11px]">{r.probeHash}</span>,
-					},
-					{ label: "Started", value: fmtDateTime(r.startedAt) },
-					...(r.rep != null
-						? [{ label: "Repeat", value: `rep ${r.rep}` }]
-						: []),
-				]}
+				meta={
+					r.pipeline
+						? [
+								{
+									label: "Pipeline",
+									value: (
+										<Link
+											to={`/pipelines/${encodeURIComponent(r.pipeline.pipelineId)}`}
+											className="font-mono text-[11px] text-accent underline-offset-3 hover:underline"
+										>
+											{r.pipeline.pipelineId}
+										</Link>
+									),
+								},
+								{
+									label: "Item",
+									value: r.pipeline.itemLabel ?? r.pipeline.itemKey,
+								},
+								{
+									label: "pipeline_hash",
+									value: (
+										<span className="font-mono text-[11px]">{r.probeHash}</span>
+									),
+								},
+								{ label: "Started", value: fmtDateTime(r.startedAt) },
+							]
+						: [
+								{
+									label: "Probe",
+									value: (
+										<Link
+											to={`/probes/${r.probeId}`}
+											className="font-mono text-[11px] text-accent underline-offset-3 hover:underline"
+										>
+											{r.probeId}
+										</Link>
+									),
+								},
+								{
+									label: "probe_hash",
+									value: (
+										<span className="font-mono text-[11px]">{r.probeHash}</span>
+									),
+								},
+								{ label: "Started", value: fmtDateTime(r.startedAt) },
+								...(r.rep != null
+									? [{ label: "Repeat", value: `rep ${r.rep}` }]
+									: []),
+							]
+				}
 				dataset={{ name: dsCard.name, source: dsCard.source, ref: dsCard.ref }}
-				status={r.status}
+				status={isWaitingBatch ? "waiting_batch" : r.status}
+				statusDomain={isWaitingBatch ? "pipelineStage" : "run"}
 				kind={r.kind}
-				freshness={r.freshness}
-				onRecompute={doRecompute}
+				freshness={r.pipeline ? null : r.freshness}
+				onRecompute={r.pipeline ? undefined : doRecompute}
 				recomputePending={recomputePending}
-				golden={r.golden}
-				headline={headerVerdict}
+				golden={r.pipeline ? undefined : r.golden}
+				headline={r.status === "suspended" ? undefined : headerVerdict}
 				kpis={headerKpis}
 				secondary={r.processKpis}
 				onDrawer={onDrawer}
@@ -892,7 +1046,7 @@ export default function RunScreen() {
 				live={run}
 				primaryAction={
 					<>
-						{r.status === "done" && !r.freshness && (
+						{!r.pipeline && r.status === "done" && !r.freshness && (
 							<Button
 								size="sm"
 								variant="outline"
@@ -927,6 +1081,15 @@ export default function RunScreen() {
 								</Link>
 							</Button>
 						)}
+						{r.pipeline && (
+							<Button size="sm" variant="outline" asChild>
+								<Link
+									to={`/pipeline-runs/${encodeURIComponent(r.pipeline.pipelineRunId)}`}
+								>
+									Open pipeline run <ArrowRight aria-hidden />
+								</Link>
+							</Button>
+						)}
 					</>
 				}
 			/>
@@ -936,6 +1099,20 @@ export default function RunScreen() {
 					{recomputeError.message}
 				</ToneAlert>
 			)}
+			{isHitlSuspended && activeTab !== "hitl" && (
+				<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning/7 px-3.5 py-2 text-xs">
+					<span className="inline-flex items-center gap-2 text-foreground">
+						<Bell className="size-3.5 text-warning" aria-hidden />
+						<span>
+							This run is paused awaiting a human-in-the-loop decision.
+						</span>
+					</span>
+					<Button size="xs" variant="outline" onClick={() => setTab("hitl")}>
+						Open review tab
+						<ArrowRight className="size-3" aria-hidden />
+					</Button>
+				</div>
+			)}
 			{controlError && (
 				<ToneAlert tone="error" title="Run control refused">
 					{controlError.message}
@@ -943,12 +1120,16 @@ export default function RunScreen() {
 			)}
 			{resumeLaunched && (
 				<ToneAlert tone="success" title="Resume launched">
-					The recovered run appears in the probe's run list.{" "}
+					The recovered run appears in the run list.{" "}
 					<Link
-						to={`/probes/${r.probeId}`}
+						to={
+							r.pipeline
+								? `/pipelines/${encodeURIComponent(r.pipeline.pipelineId)}`
+								: `/probes/${r.probeId}`
+						}
 						className="font-medium text-accent underline-offset-3 hover:underline"
 					>
-						Open probe
+						{r.pipeline ? "Open pipeline" : "Open probe"}
 					</Link>
 				</ToneAlert>
 			)}
@@ -958,16 +1139,62 @@ export default function RunScreen() {
 			)}
 
 			<Tabs
-				value={tab}
+				value={activeTab}
 				onChange={setTab}
 				items={[
+					...(isHitlSuspended
+						? [
+								{
+									id: "hitl" as const,
+									label: "Human-in-the-loop",
+									count: 1,
+									content: (
+										<div className="space-y-3">
+											{hitl.error && (
+												<ToneAlert
+													tone="error"
+													title="Human-in-the-loop resume failed"
+												>
+													{hitl.error.message}
+												</ToneAlert>
+											)}
+											<HitlDecisionCard
+												title={
+													r.pipeline?.itemLabel ??
+													r.pipeline?.itemKey ??
+													`${r.probeId} · ${r.shortId}`
+												}
+												runId={r.id}
+												shortRunId={r.shortId}
+												suspension={
+													r.suspension ?? {
+														reason: "Workflow suspended awaiting decision.",
+														availableActions: ["continue", "skip_item"],
+														suspendedAt: r.startedAt,
+													}
+												}
+												disabled={hitl.pending || mode === "mocks"}
+												onDecide={async (action, note) => {
+													await hitl.resumeSingleRun(
+														r.id,
+														buildSingleRunHitlResumeBody(action, note),
+													);
+													run.reload();
+												}}
+											/>
+										</div>
+									),
+								},
+							]
+						: []),
 					{
 						id: "steps",
 						label: "Steps",
-						count: r.steps.length,
+						count: stepsView ? stepsView.activeRows.length : r.steps.length,
 						content: (
 							<StepsTab
 								steps={r.steps}
+								view={stepsView ?? undefined}
 								replay={
 									r.resume ? { runId: r.id, probeId: r.probeId } : undefined
 								}
@@ -1009,11 +1236,15 @@ export default function RunScreen() {
 							</div>
 						),
 					},
-					{
-						id: "golden",
-						label: "Golden",
-						content: <GoldenTab run={r} onRecompute={doRecompute} />,
-					},
+					...(!r.pipeline
+						? [
+								{
+									id: "golden" as const,
+									label: "Golden",
+									content: <GoldenTab run={r} onRecompute={doRecompute} />,
+								},
+							]
+						: []),
 					{
 						id: "input",
 						label: "Input & files",
@@ -1128,13 +1359,15 @@ export default function RunScreen() {
 				]}
 			/>
 
-			<RunConfigDrawer
-				probeId={r.probeId}
-				kind={r.kind}
-				probeModel={r.model ?? probe.data?.model ?? ""}
-				open={restartOpen}
-				onOpenChange={setRestartOpen}
-			/>
+			{!r.pipeline && restartOpen && (
+				<RunConfigDrawer
+					probeId={r.probeId}
+					kind={r.kind}
+					probeModel={r.model ?? probe.data?.model ?? ""}
+					open
+					onOpenChange={setRestartOpen}
+				/>
+			)}
 		</div>
 	);
 }

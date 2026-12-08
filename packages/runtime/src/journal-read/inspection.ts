@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { PLATFORM_SCHEMA_VERSION } from "@aqven/db";
-import type { StepRetryTraceEntry } from "@aqven/shared";
+import type { StepRetryTraceEntry, StepToolCallTrace } from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import {
 	type BodyDescriptor,
@@ -179,7 +179,12 @@ export async function getStep(
 			sql: "SELECT step_row_id, step_id FROM steps WHERE run_id = ?",
 			args: [runId],
 		}),
-		listEvents(client, runId, ["llm_retry", "llm_fallback"], FULL),
+		listEvents(
+			client,
+			runId,
+			["llm_retry", "llm_fallback", "tool_call", "tool_result", "tool_error"],
+			FULL,
+		),
 		loadRunGraphMeta(client, runProbeHash),
 	]);
 	const stepIdByRowId = new Map(
@@ -193,6 +198,7 @@ export async function getStep(
 	);
 	const retryTraces = collectStepRetryTraces(events.items);
 	const fallbackEvents = collectStepFallbackEvents(events.items);
+	const toolCallTraces = collectStepToolCallTraces(events.items);
 	const retryTrace = mergeStepScopedEvents(
 		retryTraces.byStepRowId.get(stepRowId),
 		retryTraces.byStage.get(stepId),
@@ -200,6 +206,10 @@ export async function getStep(
 	const stepFallbacks = mergeStepScopedEvents(
 		fallbackEvents.byStepRowId.get(stepRowId),
 		fallbackEvents.byStage.get(stepId),
+	);
+	const stepToolCalls = mergeStepScopedEvents(
+		toolCallTraces.byStepRowId.get(stepRowId),
+		toolCallTraces.byStage.get(stepId),
 	);
 
 	return {
@@ -217,6 +227,7 @@ export async function getStep(
 		finishedAt: nullableString(row.finished_at),
 		error: nullableStoredText(row.error, row.error_storage, "steps.error"),
 		...(retryTrace.length > 0 ? { retryTrace } : {}),
+		...(stepToolCalls.length > 0 ? { toolCalls: stepToolCalls } : {}),
 		...(stepFallbacks.length > 0 ? { fallbackEvents: stepFallbacks } : {}),
 		input: descriptor(row, "input"),
 		output: descriptor(row, "output"),
@@ -333,6 +344,7 @@ export async function getRunTrace(
 
 	const retryTraces = collectStepRetryTraces(eventsPage.items);
 	const fallbackEvents = collectStepFallbackEvents(eventsPage.items);
+	const toolCallTraces = collectStepToolCallTraces(eventsPage.items);
 
 	let retryCount = 0;
 	let fallbackCount = 0;
@@ -348,6 +360,10 @@ export async function getRunTrace(
 		const stepFallbacks = mergeStepScopedEvents(
 			fallbackEvents.byStepRowId.get(step.stepRowId),
 			fallbackEvents.byStage.get(step.stepId),
+		);
+		const stepToolCalls = mergeStepScopedEvents(
+			toolCallTraces.byStepRowId.get(step.stepRowId),
+			toolCallTraces.byStage.get(step.stepId),
 		);
 		retryCount += retryTrace.length;
 		fallbackCount += stepFallbacks.length;
@@ -381,6 +397,7 @@ export async function getRunTrace(
 			attemptCount: linkedAttempts.length,
 			...(includeAttempts ? { attempts: linkedAttempts } : {}),
 			...(retryTrace.length > 0 ? { retryTrace } : {}),
+			...(stepToolCalls.length > 0 ? { toolCalls: stepToolCalls } : {}),
 			...(stepFallbacks.length > 0 ? { fallbackEvents: stepFallbacks } : {}),
 			input: step.input,
 			output: step.output,
@@ -950,6 +967,188 @@ function collectStepScoped<T>(
 
 function collectStepRetryTraces(events: EventDto[]) {
 	return collectStepScoped(events, "llm_retry", toRetryTraceEntry);
+}
+
+/** Correlate tool_call + tool_result / tool_error events by (stepRowId | stage, toolCallId) in deterministic start order. */
+export function collectStepToolCallTraces(
+	events: ReadonlyArray<{ type: string; payload: unknown; createdAt: string }>,
+): {
+	byStepRowId: Map<string, StepToolCallTrace[]>;
+	byStage: Map<string, StepToolCallTrace[]>;
+} {
+	const byStepRowId = new Map<string, StepToolCallTrace[]>();
+	const byStage = new Map<string, StepToolCallTrace[]>();
+	const byCorrKey = new Map<string, StepToolCallTrace>();
+
+	for (const [idx, event] of events.entries()) {
+		if (
+			event.type !== "tool_call" &&
+			event.type !== "tool_result" &&
+			event.type !== "tool_error"
+		) {
+			continue;
+		}
+		const payload =
+			event.payload &&
+			typeof event.payload === "object" &&
+			!Array.isArray(event.payload)
+				? (event.payload as Record<string, unknown>)
+				: {};
+		const stepRowId =
+			typeof payload.stepRowId === "string" && payload.stepRowId.length > 0
+				? payload.stepRowId
+				: undefined;
+		const stage =
+			typeof payload.stage === "string" && payload.stage.length > 0
+				? payload.stage
+				: undefined;
+		if (!stepRowId && !stage) continue;
+
+		const toolCallId =
+			typeof payload.toolCallId === "string" && payload.toolCallId.length > 0
+				? payload.toolCallId
+				: `${event.type}-${idx}`;
+		const toolName =
+			typeof payload.toolName === "string" && payload.toolName.length > 0
+				? payload.toolName
+				: "unknown";
+		const agentName =
+			typeof payload.agentName === "string" && payload.agentName.length > 0
+				? payload.agentName
+				: undefined;
+		const scopePrefix = stepRowId ? `row:${stepRowId}` : `stage:${stage}`;
+		const corrKey = `${scopePrefix}::${toolCallId}`;
+
+		const appendToBucket = (entry: StepToolCallTrace): void => {
+			if (stepRowId) {
+				const list = byStepRowId.get(stepRowId) ?? [];
+				list.push(entry);
+				byStepRowId.set(stepRowId, list);
+			} else if (stage) {
+				const list = byStage.get(stage) ?? [];
+				list.push(entry);
+				byStage.set(stage, list);
+			}
+			byCorrKey.set(corrKey, entry);
+		};
+
+		if (event.type === "tool_call") {
+			const existing = byCorrKey.get(corrKey);
+			if (existing) {
+				existing.startedAt = existing.startedAt ?? event.createdAt;
+				if (existing.toolName === "unknown" && toolName !== "unknown") {
+					existing.toolName = toolName;
+				}
+				if (!existing.agentName && agentName) {
+					existing.agentName = agentName;
+				}
+				if (
+					existing.inputPreview === undefined &&
+					payload.inputPreview !== undefined
+				) {
+					existing.inputPreview = payload.inputPreview;
+				}
+			} else {
+				appendToBucket({
+					toolCallId,
+					toolName,
+					...(agentName ? { agentName } : {}),
+					status: "running",
+					startedAt: event.createdAt,
+					...(payload.inputPreview !== undefined
+						? { inputPreview: payload.inputPreview }
+						: {}),
+				});
+			}
+			continue;
+		}
+
+		const explicitDuration =
+			typeof payload.durationMs === "number" &&
+			Number.isFinite(payload.durationMs)
+				? Math.max(0, payload.durationMs)
+				: undefined;
+
+		if (event.type === "tool_result") {
+			const existing = byCorrKey.get(corrKey);
+			if (existing) {
+				existing.status = "ok";
+				if (explicitDuration !== undefined) {
+					existing.durationMs = explicitDuration;
+				} else if (existing.startedAt) {
+					const computed = msBetween(existing.startedAt, event.createdAt);
+					if (computed !== null) existing.durationMs = computed;
+				}
+				if (payload.outputPreview !== undefined) {
+					existing.outputPreview = payload.outputPreview;
+				}
+				if (!existing.agentName && agentName) {
+					existing.agentName = agentName;
+				}
+				if (existing.toolName === "unknown" && toolName !== "unknown") {
+					existing.toolName = toolName;
+				}
+			} else {
+				appendToBucket({
+					toolCallId,
+					toolName,
+					...(agentName ? { agentName } : {}),
+					status: "ok",
+					...(explicitDuration !== undefined
+						? { durationMs: explicitDuration }
+						: {}),
+					...(payload.outputPreview !== undefined
+						? { outputPreview: payload.outputPreview }
+						: {}),
+				});
+			}
+			continue;
+		}
+
+		// event.type === "tool_error"
+		const errText =
+			typeof payload.error === "string" && payload.error.length > 0
+				? payload.error
+				: payload.error &&
+						typeof payload.error === "object" &&
+						typeof (payload.error as { message?: unknown }).message ===
+							"string" &&
+						((payload.error as { message: string }).message?.length ?? 0) > 0
+					? (payload.error as { message: string }).message
+					: undefined;
+		const existing = byCorrKey.get(corrKey);
+		if (existing) {
+			existing.status = "error";
+			if (explicitDuration !== undefined) {
+				existing.durationMs = explicitDuration;
+			} else if (existing.startedAt) {
+				const computed = msBetween(existing.startedAt, event.createdAt);
+				if (computed !== null) existing.durationMs = computed;
+			}
+			if (errText !== undefined) {
+				existing.error = errText;
+			}
+			if (!existing.agentName && agentName) {
+				existing.agentName = agentName;
+			}
+			if (existing.toolName === "unknown" && toolName !== "unknown") {
+				existing.toolName = toolName;
+			}
+		} else {
+			appendToBucket({
+				toolCallId,
+				toolName,
+				...(agentName ? { agentName } : {}),
+				status: "error",
+				...(explicitDuration !== undefined
+					? { durationMs: explicitDuration }
+					: {}),
+				...(errText !== undefined ? { error: errText } : {}),
+			});
+		}
+	}
+
+	return { byStepRowId, byStage };
 }
 
 function collectStepFallbackEvents(events: EventDto[]) {

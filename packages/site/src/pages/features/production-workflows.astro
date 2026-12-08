@@ -1,0 +1,116 @@
+---
+import "../../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Footer2 } from "@/components/footer2";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import { CodeShowcase } from "@/components/landing/code-showcase";
+import {
+	PRODUCTION_WORKFLOWS_BREADCRUMBS,
+	PRODUCTION_WORKFLOWS_CODE_TABS,
+	ProductionWorkflowsHero,
+	ProductionWorkflowsOutcomes,
+	ProductionWorkflowsProcess,
+} from "@/components/landing/features-data";
+import {
+	AUTH,
+	FEATURE_PATHS,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE = "Connect Tested AI Steps Into Production Workflows | AQVEN";
+const DESCRIPTION =
+	"Assemble tested TypeScript steps into durable multi-stage AI workflows with human review queues for borderline items and checkpoint restarts without re-paying earlier stages.";
+
+const release = await latestRelease;
+
+const siteUrl = new URL("/", Astro.site).href;
+const pageUrl = new URL(FEATURE_PATHS.productionWorkflows, siteUrl).href;
+const breadcrumbId = `${pageUrl}#breadcrumb`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "WebPage",
+			"@id": pageUrl,
+			url: pageUrl,
+			name: TITLE,
+			description: DESCRIPTION,
+			inLanguage: "en",
+			isPartOf: {
+				"@type": "WebSite",
+				"@id": `${siteUrl}#website`,
+				name: "AQVEN",
+				url: siteUrl,
+			},
+			breadcrumb: { "@id": breadcrumbId },
+		},
+		{
+			"@id": breadcrumbId,
+			...buildBreadcrumbJsonLd(siteUrl, PRODUCTION_WORKFLOWS_BREADCRUMBS),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en" class="motion-safe:scroll-smooth">
+	<head>
+		<SeoHead
+			title={TITLE}
+			description={DESCRIPTION}
+			path={FEATURE_PATHS.productionWorkflows}
+			jsonLd={jsonLd}
+		/>
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+		<main>
+			<Breadcrumb items={PRODUCTION_WORKFLOWS_BREADCRUMBS} />
+			<ProductionWorkflowsHero />
+			<ProductionWorkflowsOutcomes />
+			<ProductionWorkflowsProcess />
+
+			<CodeShowcase
+				client:load
+				heading="Chain tested steps and restart from checkpoints."
+				description="Compose verified TypeScript steps into one workflow, pause uncertain items for human review, and retry failed downstream stages in place."
+				tabs={PRODUCTION_WORKFLOWS_CODE_TABS}
+			/>
+
+			<Cta10
+				heading="Next step: run thousands of records at up to half the API cost."
+				description="Switch high-volume workflows to official provider Batch APIs without changing your step logic."
+				buttons={{
+					primary: {
+						text: "Next: Cut Batch Costs in Half",
+						url: FEATURE_PATHS.batchProcessing,
+					},
+					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
+</html>

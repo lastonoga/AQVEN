@@ -129,4 +129,20 @@ test("smoke/full/resume/replay invocation paths keep their -- flags parseable", 
 		}).args,
 	);
 	assert.equal(replay.flags.get("--step"), "merge");
+
+	const configGovernedRun = parse(
+		buildPlatformInvocation({
+			cwd: "/project",
+			launchId: "L",
+			action: {
+				type: "run",
+				probeId: "p",
+				kind: "full",
+				dataset: "d.json",
+				options: { retry: "standard" },
+			},
+		}).args,
+	);
+	assert.equal(configGovernedRun.flags.has("--concurrency"), false);
+	assert.equal(configGovernedRun.flags.get("--retry"), "standard");
 });

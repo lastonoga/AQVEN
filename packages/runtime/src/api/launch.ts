@@ -85,7 +85,7 @@ export interface RunLaunchConfig {
 	kind: "smoke" | "full";
 	smokeLimit?: number;
 	modelOverride?: string;
-	concurrency: string;
+	concurrency?: string;
 	retry: string;
 	matrixId?: string;
 	variant?: Variant;
@@ -101,9 +101,11 @@ export function parseRunConfig(body: Record<string, unknown>): RunLaunchConfig {
 	const config: RunLaunchConfig = {
 		datasetRef,
 		kind: kind as "smoke" | "full",
-		concurrency: parseConcurrency(body.concurrency ?? "max"),
 		retry: parseRetry(body.retry ?? "standard"),
 	};
+	if (body.concurrency !== undefined) {
+		config.concurrency = parseConcurrency(body.concurrency);
+	}
 	if (body.smokeLimit !== undefined) {
 		const limit = Number(body.smokeLimit);
 		if (!Number.isInteger(limit) || limit < 1) {
@@ -131,9 +133,9 @@ export interface MatrixLaunchConfig {
 	datasetRef: string;
 	repeats: number;
 	/** Parallel-reps pool size K (owner @101): integer 1..10, default 1 =
-	 *  sequential (the CLI flag is then omitted — byte-identical invocation). */
+	 *  config-governed CLI default (the CLI flag is omitted). */
 	parallelReps: number;
-	concurrency: string;
+	concurrency?: string;
 	retry: string;
 	modelOverride?: string;
 	variantOverrides?: Variant;
@@ -147,8 +149,13 @@ export function parseMatrixConfig(
 	if (!Number.isInteger(repeats) || repeats < 2 || repeats > 100) {
 		throw new ApiError(400, "repeats must be an integer 2..100");
 	}
-	const parallelReps = Number(body.parallelReps ?? 1);
+	const parallelReps =
+		body.parallelReps === undefined ? 1 : Number(body.parallelReps);
 	if (
+		body.parallelReps === null ||
+		typeof body.parallelReps === "boolean" ||
+		(typeof body.parallelReps === "string" &&
+			body.parallelReps.trim() === "") ||
 		!Number.isInteger(parallelReps) ||
 		parallelReps < 1 ||
 		parallelReps > 10
@@ -159,9 +166,11 @@ export function parseMatrixConfig(
 		datasetRef,
 		repeats,
 		parallelReps,
-		concurrency: parseConcurrency(body.concurrency ?? "max"),
 		retry: parseRetry(body.retry ?? "standard"),
 	};
+	if (body.concurrency !== undefined) {
+		config.concurrency = parseConcurrency(body.concurrency);
+	}
 	if (body.modelOverride !== undefined) {
 		config.modelOverride = requireText(body.modelOverride, "modelOverride");
 	}
@@ -233,7 +242,7 @@ async function assertAcceptanceGate(
 }
 
 function optionsOf(config: {
-	concurrency: string;
+	concurrency?: string;
 	retry: string;
 	modelOverride?: string;
 	matrixId?: string;
@@ -241,7 +250,7 @@ function optionsOf(config: {
 	force?: boolean;
 }): LaunchOptions {
 	return {
-		concurrency: config.concurrency,
+		...(config.concurrency ? { concurrency: config.concurrency } : {}),
 		retry: config.retry,
 		...(config.modelOverride ? { model: config.modelOverride } : {}),
 		...(config.matrixId ? { matrix: config.matrixId } : {}),
@@ -360,14 +369,14 @@ export async function launchStabilizeViaApi(
 			dataset: config.datasetRef,
 			n: config.repeats,
 			options: {
-				concurrency: config.concurrency,
+				...(config.concurrency ? { concurrency: config.concurrency } : {}),
 				retry: config.retry,
 				...(config.modelOverride ? { model: config.modelOverride } : {}),
 				...(config.variantOverrides
 					? { variant: config.variantOverrides }
 					: {}),
-				// K=1 omits the option → the spawned CLI args stay byte-identical
-				// to the sequential launch (no --parallel-reps flag).
+				// K=1 omits the option → the spawned CLI args omit --parallel-reps
+				// so aqven.config.ts governs rep parallelism automatically.
 				...(config.parallelReps > 1
 					? { parallelReps: config.parallelReps }
 					: {}),

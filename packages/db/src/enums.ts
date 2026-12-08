@@ -14,7 +14,7 @@ const list = <const T extends readonly string[]>(...values: T) => values;
 export const checkIn = (column: string, values: readonly string[]): string =>
 	`CHECK (${column} IN (${values.map((value) => `'${value}'`).join(", ")}))`;
 
-export const DEFINITION_KINDS = list("probe", "agent");
+export const DEFINITION_KINDS = list("probe", "agent", "pipeline");
 export type DefinitionKind = (typeof DEFINITION_KINDS)[number];
 
 export const RUN_KINDS = list("smoke", "full");
@@ -26,11 +26,81 @@ export const RUN_STATUSES = list(
 	"done",
 	"error",
 	"aborted",
+	"suspended",
 );
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
-export const STEP_STATUSES = list("running", "success", "error", "skipped");
+export const STEP_STATUSES = list(
+	"running",
+	"success",
+	"error",
+	"skipped",
+	"suspended",
+);
 export type StepStatus = (typeof STEP_STATUSES)[number];
+
+export const PIPELINE_RUN_STATUSES = list(
+	"running",
+	"waiting_batch",
+	"suspended",
+	"done",
+	"error",
+	"aborted",
+);
+export type PipelineRunStatus = (typeof PIPELINE_RUN_STATUSES)[number];
+
+export const PIPELINE_EXECUTION_MODES = list("settle", "fail_fast", "auto");
+export type PipelineExecutionMode = (typeof PIPELINE_EXECUTION_MODES)[number];
+
+export const STAGE_CHECK_POLICIES = list("block", "continue", "suspend");
+export type StageCheckPolicy = (typeof STAGE_CHECK_POLICIES)[number];
+
+export const PIPELINE_STAGE_STATUSES = list(
+	"running",
+	"waiting_batch",
+	"suspended",
+	"done",
+	"blocked",
+	"skipped",
+	"error",
+);
+export type PipelineStageStatus = (typeof PIPELINE_STAGE_STATUSES)[number];
+
+export const BATCH_JOB_STATUSES = list(
+	"collecting",
+	"submitting",
+	"validating",
+	"in_progress",
+	"finalizing",
+	"completed",
+	"failed",
+	"expired",
+	"cancelled",
+);
+export type BatchJobStatus = (typeof BATCH_JOB_STATUSES)[number];
+
+export const BATCH_ITEM_STATUSES = list(
+	"pending",
+	"submitted",
+	"completed",
+	"failed",
+	"quarantined",
+	"cancelled",
+);
+export type BatchItemStatus = (typeof BATCH_ITEM_STATUSES)[number];
+
+export const BATCH_STAGE_MODES = list(
+	"batch",
+	"sync_tools",
+	"sync_disabled",
+	"sync_unsupported_media",
+	"sync_no_transport",
+	"non_llm_step",
+);
+export type BatchStageMode = (typeof BATCH_STAGE_MODES)[number];
+
+export const PIPELINE_NODE_KINDS = list("probe", "pipeline", "step");
+export type PipelineNodeKind = (typeof PIPELINE_NODE_KINDS)[number];
 
 export const ATTEMPT_STATUSES = list("running", "ok", "error", "retried");
 export type AttemptStatus = (typeof ATTEMPT_STATUSES)[number];

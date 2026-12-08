@@ -31,5 +31,18 @@ export {
 } from "./rep-squares";
 export { DiffSummary, DiffChip, type DiffKind } from "./diff";
 export { WorkflowGraph, type WorkflowNode } from "./workflow-graph";
+export {
+	WorkflowDagGraph,
+	allowedSetKeysOf,
+	computeDagLayout,
+	probePipelineToDag,
+	type ComputedDagEdgeRoute,
+	type ComputedDagGroupRect,
+	type ComputedDagLayout,
+	type ComputedDagNodeRect,
+	type DagCardEdge,
+	type DagCardGroup,
+	type DagCardNode,
+} from "./workflow-dag-graph";
 export { LegendRow } from "@/components/core/glossary-term";
 export type { FmtKind } from "./chart-utils";

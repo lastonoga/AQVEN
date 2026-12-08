@@ -9,6 +9,7 @@ const RESTART_CHECKPOINT_KEY = "__voltagent_restart_checkpoint";
 type RecordValue = Record<string, unknown>;
 
 interface ReplayRecoveryContext {
+	sourceExecutionId?: string;
 	sourceState: WorkflowStateEntry;
 	stepIds: readonly string[];
 	inputData?: unknown;
@@ -186,6 +187,29 @@ export class PlatformWorkflowMemory extends Memory {
 		this.adapter.releaseExecution(executionId);
 	}
 
+	compactExecutionStateIfOversized(
+		executionId: string,
+		thresholdBytes?: number,
+	): Promise<boolean> {
+		return this.adapter.compactExecutionStateIfOversized(
+			executionId,
+			thresholdBytes,
+		);
+	}
+
+	override async getWorkflowState(
+		executionId: string,
+	): Promise<WorkflowStateEntry | null> {
+		const recovery = this.replayRecovery.getStore();
+		if (
+			recovery?.sourceExecutionId !== undefined &&
+			recovery.sourceExecutionId === executionId
+		) {
+			return recovery.sourceState;
+		}
+		return super.getWorkflowState(executionId);
+	}
+
 	override async setWorkflowState(
 		executionId: string,
 		state: WorkflowStateEntry,
@@ -220,25 +244,34 @@ export class PlatformWorkflowMemory extends Memory {
 					),
 				},
 			};
-			// One statement binds replay ID → new run and replay source → old run.
-			// EXISTS prevents a replay from starting when the source has no lineage.
+			// One statement binds replay ID → target run and replay source → prior run.
+			// In-place retries execute on the same run_id (where workflow_execution_id
+			// equals replayedFromExecutionId) and must not self-link resumed_from.
 			const attached = await this.client.execute({
 				sql: `UPDATE runs
 				      SET workflow_execution_id = ?,
-				          resumed_from = (
-				            SELECT run_id FROM runs WHERE workflow_execution_id = ?
-				          ),
+				          resumed_from = CASE
+				            WHEN (SELECT run_id FROM runs WHERE workflow_execution_id = ?) = ?
+				            THEN resumed_from
+				            ELSE COALESCE((SELECT run_id FROM runs WHERE workflow_execution_id = ?), resumed_from)
+				          END,
 				          replay_from_step = ?
 				      WHERE run_id = ?
-				        AND (workflow_execution_id IS NULL OR workflow_execution_id = ?)
-				        AND EXISTS (SELECT 1 FROM runs WHERE workflow_execution_id = ?)`,
+				        AND (workflow_execution_id IS NULL OR workflow_execution_id = ? OR workflow_execution_id = ?)
+				        AND EXISTS (
+				          SELECT 1 FROM runs WHERE workflow_execution_id = ? OR workflow_execution_id = ?
+				        )`,
 				args: [
 					executionId,
+					replayedFromExecutionId,
+					scope.runId,
 					replayedFromExecutionId,
 					replayFromStepId,
 					scope.runId,
 					executionId,
 					replayedFromExecutionId,
+					replayedFromExecutionId,
+					executionId,
 				],
 			});
 			if (attached.rowsAffected !== 1) {
@@ -246,7 +279,7 @@ export class PlatformWorkflowMemory extends Memory {
 					`Cannot attach replay execution ${executionId} to run ${scope.runId}`,
 				);
 			}
-		} else {
+		} else if (!executionId.includes("::")) {
 			const attached = await this.client.execute({
 				sql: `UPDATE runs SET workflow_execution_id = ?
 				      WHERE run_id = ?

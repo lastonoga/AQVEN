@@ -15,6 +15,15 @@ const OverviewScreen = lazy(
 );
 const ProbesScreen = lazy(() => import("./features/probes/probes-screen"));
 const ProbeScreen = lazy(() => import("./features/probe/probe-screen"));
+const PipelinesScreen = lazy(
+	() => import("./features/pipelines/pipelines-screen"),
+);
+const PipelineScreen = lazy(
+	() => import("./features/pipelines/pipeline-screen"),
+);
+const PipelineRunScreen = lazy(
+	() => import("./features/pipelines/pipeline-run-screen"),
+);
 const RunScreen = lazy(() => import("./features/run/run-screen"));
 const CompareScreen = lazy(() => import("./features/compare/compare-screen"));
 const MatrixScreen = lazy(() => import("./features/matrix/matrix-screen"));
@@ -32,6 +41,9 @@ function App() {
 					<Route index element={<OverviewScreen />} />
 					<Route path="probes" element={<ProbesScreen />} />
 					<Route path="probes/:id" element={<ProbeScreen />} />
+					<Route path="pipelines" element={<PipelinesScreen />} />
+					<Route path="pipelines/:id" element={<PipelineScreen />} />
+					<Route path="pipeline-runs/:id" element={<PipelineRunScreen />} />
 					<Route path="runs/:id" element={<RunScreen />} />
 					<Route path="compare" element={<CompareScreen />} />
 					<Route path="matrix/:id" element={<MatrixScreen />} />

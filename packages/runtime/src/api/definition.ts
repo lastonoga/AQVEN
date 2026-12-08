@@ -1,3 +1,9 @@
+import { resolvePolicy } from "@aqven/core";
+import {
+	type PlatformAgentConfig,
+	createWorkflowChain,
+	defineInference,
+} from "@aqven/patterns";
 import {
 	type CheckContract,
 	type ContentDescriptor,
@@ -26,12 +32,15 @@ import {
  */
 import type { Client } from "@libsql/client";
 import { z } from "zod";
+import type { AqvenConfig as ProjectConfig } from "../config";
 import {
 	type ProbeContractSnapshot,
 	identitySourceOf,
 	probeContractSnapshot,
 } from "../contract-snapshot";
+import { serializeWorkflowGraph } from "../graph";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
+import type { ProbeDefinition as RuntimeProbeDefinition } from "../runtime";
 import {
 	projectFieldComparisonDeclaration,
 	resolveCompareRules,
@@ -767,6 +776,106 @@ function validatorLabelsOf(raw: unknown): string[] | undefined {
 	return labels.length > 0 ? labels : undefined;
 }
 
+const MULTI_AGENT_ORCHESTRATOR_PATTERNS = new Set([
+	"diverge",
+	"parallel-all",
+	"parallel-race",
+	"critic-loop",
+	"loop",
+]);
+
+function livePipelineContentOf(
+	probe: RuntimeProbeDefinition | undefined,
+	projectConfig: ProjectConfig | undefined,
+	fallbackContent: Record<string, unknown>,
+): Record<string, unknown> {
+	if (!probe || (!probe.workflow && !probe.build && !probe.customGraph)) {
+		return fallbackContent;
+	}
+	try {
+		if (probe.customGraph) {
+			return { ...fallbackContent, graph: probe.customGraph };
+		}
+		const stubAgentFor = (cfg: PlatformAgentConfig) =>
+			({
+				id: cfg.name,
+				name: cfg.name,
+				model: cfg.model,
+				generateText: async () => ({ output: null }),
+			}) as never;
+		const dryResources = {
+			embedder: async (texts: string[]) => texts.map(() => [0]),
+		};
+		const rawInferences = {
+			...(probe.workflow?.inferences ?? {}),
+			...(probe.inferences ?? {}),
+		};
+		const builtInferences = Object.fromEntries(
+			Object.entries(rawInferences).map(([key, spec]) => [
+				key,
+				defineInference({ agent: stubAgentFor }, spec as never),
+			]),
+		);
+		const rawCfg: Record<string, unknown> = {
+			...(projectConfig?.config ?? {}),
+			...(projectConfig?.probes?.[probe.id] ?? {}),
+		};
+		let resolvedCfg: Record<string, unknown> = rawCfg;
+		if (
+			probe.workflow?.config &&
+			typeof probe.workflow.config.safeParse === "function"
+		) {
+			const parsed = probe.workflow.config.safeParse(rawCfg);
+			if (parsed.success && parsed.data && typeof parsed.data === "object") {
+				resolvedCfg = parsed.data as Record<string, unknown>;
+			} else {
+				const emptyParsed = probe.workflow.config.safeParse({});
+				if (
+					emptyParsed.success &&
+					emptyParsed.data &&
+					typeof emptyParsed.data === "object"
+				) {
+					resolvedCfg = emptyParsed.data as Record<string, unknown>;
+				}
+			}
+		}
+		const chain = probe.workflow
+			? probe.workflow.build(builtInferences as never, {
+					chain: createWorkflowChain(
+						{
+							id: probe.workflow.id ?? probe.id,
+							name: probe.workflow.name ?? probe.id,
+							input: probe.workflow.input,
+							result: probe.workflow.result ?? z.any(),
+							...(probe.workflow.suspendSchema !== undefined
+								? { suspendSchema: probe.workflow.suspendSchema }
+								: {}),
+							...(probe.workflow.resumeSchema !== undefined
+								? { resumeSchema: probe.workflow.resumeSchema }
+								: {}),
+						} as never,
+						dryResources,
+					),
+					resources: dryResources,
+					config: resolvedCfg as never,
+					stability: resolvedCfg as never,
+				})
+			: probe.build?.({
+					agent: stubAgentFor,
+					inferences: builtInferences,
+					policy: resolvePolicy({}),
+				});
+		if (!chain) return fallbackContent;
+		const graph = serializeWorkflowGraph(chain as never);
+		return {
+			...fallbackContent,
+			graph,
+		};
+	} catch {
+		return fallbackContent;
+	}
+}
+
 function pipelineOf(
 	content: Record<string, unknown>,
 	evidence: LatestRunEvidence | null,
@@ -778,6 +887,10 @@ function pipelineOf(
 	const mapNode = (node: SerializedGraphNode): StepContract => {
 		const id = String(node.id ?? "");
 		const pattern = String(node.pattern ?? "func");
+		const hasChildren =
+			Array.isArray(node.children) && node.children.length > 0;
+		const isMultiAgentOrchestrator =
+			hasChildren && MULTI_AGENT_ORCHESTRATOR_PATTERNS.has(pattern);
 		const stepEvidence = evidence?.steps.find((s) => s.stepId === id);
 		const nodeInference =
 			node.inference &&
@@ -790,7 +903,9 @@ function pipelineOf(
 			nodeInference.agent.name.length > 0
 				? nodeInference.agent.name
 				: undefined;
-		const evidenceAgentName = evidence?.attemptAgents.get(id);
+		const evidenceAgentName = isMultiAgentOrchestrator
+			? undefined
+			: evidence?.attemptAgents.get(id);
 		const primaryAgentName = nodeAgentName ?? evidenceAgentName;
 		const matchedInference =
 			typeof nodeInference?.id === "string"
@@ -934,11 +1049,16 @@ export async function probeDefinitionOf(
 		liveSnapshot?.goldenTargets ??
 		golden.targets;
 	const identitySource = contract?.identitySource ?? identitySourceOf(spec);
+	const pipelineContent = livePipelineContentOf(
+		definition,
+		ctx.config,
+		content,
+	);
 	return {
 		fields,
 		resolvedIdentity: contract?.resolvedIdentity ?? resolvedIdentityOf(spec),
 		...(identitySource !== undefined ? { identitySource } : {}),
-		pipeline: pipelineOf(content, evidence),
+		pipeline: pipelineOf(pipelineContent, evidence),
 		partition: contract
 			? partitionFromContract(contractStability)
 			: partitionSpecOf(spec),

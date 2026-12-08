@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { Check, Contrast, X } from "lucide-react";
+import { Check, CircleDot, X } from "lucide-react";
 
 type Mark = "yes" | "no" | "partly";
 
@@ -18,12 +18,12 @@ export type ProductId =
 export type FeatureId =
 	| "trace"
 	| "experiments"
+	| "recheck"
 	| "stability"
 	| "sameCode"
-	| "offlineCheck"
-	| "extensible"
-	| "hosted"
-	| "local";
+	| "batch"
+	| "local"
+	| "hosted";
 
 type Product = { readonly id: ProductId; readonly name: string };
 
@@ -52,7 +52,7 @@ const PRODUCTS: Readonly<Record<ProductId, Product>> = {
 const FEATURES: Readonly<Record<FeatureId, Feature>> = {
 	trace: {
 		id: "trace",
-		label: "Full trace of every step, prompt, and cost",
+		label: "Full trace of every step, prompt, and token cost",
 		cells: {
 			aqven: YES,
 			langfuse: YES,
@@ -66,7 +66,7 @@ const FEATURES: Readonly<Record<FeatureId, Feature>> = {
 	},
 	experiments: {
 		id: "experiments",
-		label: "Side-by-side tests on your own real data",
+		label: "Side-by-side comparisons on your own saved examples",
 		cells: {
 			aqven: YES,
 			langfuse: YES,
@@ -74,19 +74,33 @@ const FEATURES: Readonly<Record<FeatureId, Feature>> = {
 			phoenix: YES,
 			promptfoo: YES,
 			deepeval: YES,
-			n8n: partly("parallelism plan-bound"),
+			n8n: partly("plan-dependent"),
 			langgraph: partly("via LangSmith"),
+		},
+	},
+	recheck: {
+		id: "recheck",
+		label: "Re-run newly added checks on saved answers for $0.00",
+		cells: {
+			aqven: YES,
+			langfuse: partly("on stored traces"),
+			langsmith: partly("on existing runs"),
+			phoenix: partly("on exported traces"),
+			promptfoo: partly("with response cache"),
+			deepeval: partly("on saved outputs"),
+			n8n: NO,
+			langgraph: NO,
 		},
 	},
 	stability: {
 		id: "stability",
-		label: "Repeated-run stability checks (spots flaky items)",
+		label: "Repeated-run consistency test that pinpoints flipping inputs",
 		cells: {
 			aqven: YES,
 			langfuse: NO,
-			langsmith: partly("repetitions, no flaky item mask"),
+			langsmith: partly("repetitions, manual diff"),
 			phoenix: NO,
-			promptfoo: partly("repeat stats, no field/cluster stability"),
+			promptfoo: partly("repeat stats only"),
 			deepeval: noWith("single-run scores"),
 			n8n: NO,
 			langgraph: NO,
@@ -94,7 +108,8 @@ const FEATURES: Readonly<Record<FeatureId, Feature>> = {
 	},
 	sameCode: {
 		id: "sameCode",
-		label: "Tested steps snap straight into production (no rewrite)",
+		label:
+			"Tested steps connect directly into production workflows with human review & checkpoint restart",
 		cells: {
 			aqven: YES,
 			langfuse: NO,
@@ -106,37 +121,38 @@ const FEATURES: Readonly<Record<FeatureId, Feature>> = {
 			langgraph: YES,
 		},
 	},
-	offlineCheck: {
-		id: "offlineCheck",
-		label: "Free offline setup checks + mock test before spending tokens",
+	batch: {
+		id: "batch",
+		label:
+			"Built-in ~50%-off provider Batch API execution across multi-stage workflows",
 		cells: {
 			aqven: YES,
 			langfuse: NO,
 			langsmith: NO,
 			phoenix: NO,
-			promptfoo: NO,
+			promptfoo: partly("single-step evals"),
 			deepeval: NO,
-			n8n: partly("config checks"),
-			langgraph: partly("graph types"),
+			n8n: partly("custom HTTP polling"),
+			langgraph: partly("custom node code"),
 		},
 	},
-	extensible: {
-		id: "extensible",
-		label: "Works with any data type (text, JSON, images) & custom matchers",
+	local: {
+		id: "local",
+		label: "Runs 100% locally in TypeScript with no vendor account",
 		cells: {
 			aqven: YES,
-			langfuse: partly("text & trace scoring"),
-			langsmith: partly("custom evaluators"),
-			phoenix: partly("custom evaluators"),
-			promptfoo: partly("custom JS assertions"),
-			deepeval: partly("custom Python metrics"),
-			n8n: partly("node plugins"),
+			langfuse: partly("Docker self-host"),
+			langsmith: noWith("Enterprise self-host"),
+			phoenix: partly("local Python server"),
+			promptfoo: YES,
+			deepeval: partly("local Python library"),
+			n8n: YES,
 			langgraph: YES,
 		},
 	},
 	hosted: {
 		id: "hosted",
-		label: "Hosted cloud dashboard for a team",
+		label: "Hosted multi-user cloud dashboard",
 		cells: {
 			aqven: NO,
 			langfuse: YES,
@@ -145,21 +161,7 @@ const FEATURES: Readonly<Record<FeatureId, Feature>> = {
 			promptfoo: partly("Enterprise"),
 			deepeval: partly("Confident AI"),
 			n8n: YES,
-			langgraph: partly("paid"),
-		},
-	},
-	local: {
-		id: "local",
-		label: "Runs locally in TypeScript, no vendor account",
-		cells: {
-			aqven: YES,
-			langfuse: YES,
-			langsmith: noWith("Enterprise self-host only"),
-			phoenix: YES,
-			promptfoo: YES,
-			deepeval: YES,
-			n8n: YES,
-			langgraph: YES,
+			langgraph: partly("paid platform"),
 		},
 	},
 };
@@ -170,20 +172,45 @@ const MARK_LABEL: Readonly<Record<Mark, string>> = {
 	partly: "Partly",
 };
 
-const MarkIcon = ({ mark }: { mark: Mark }) => {
+const MarkIcon = ({
+	mark,
+	highlighted = false,
+}: {
+	mark: Mark;
+	highlighted?: boolean;
+}) => {
 	const icons: Readonly<Record<Mark, React.ReactNode>> = {
-		yes: <Check className="size-5 text-foreground" aria-hidden="true" />,
-		no: <X className="size-5 text-muted-foreground/60" aria-hidden="true" />,
+		yes: (
+			<Check
+				className={cn(
+					"size-5",
+					highlighted
+						? "text-emerald-600 dark:text-emerald-400"
+						: "text-foreground",
+				)}
+				aria-hidden="true"
+			/>
+		),
+		no: <X className="size-4.5 text-muted-foreground/50" aria-hidden="true" />,
 		partly: (
-			<Contrast className="size-4.5 text-muted-foreground" aria-hidden="true" />
+			<CircleDot
+				className="size-4 text-amber-600 dark:text-amber-400"
+				aria-hidden="true"
+			/>
 		),
 	};
 	return icons[mark];
 };
 
-const MarkCell = ({ cell }: { cell: Cell }) => (
+const MarkCell = ({
+	cell,
+	highlighted = false,
+}: {
+	cell: Cell;
+	highlighted?: boolean;
+}) => (
 	<span className="flex flex-col items-center gap-1">
-		<MarkIcon mark={cell.mark} />
+		<MarkIcon mark={cell.mark} highlighted={highlighted} />
 		<span className="sr-only">{MARK_LABEL[cell.mark]}</span>
 		{cell.note === undefined ? null : (
 			<span className="text-center text-[11px] leading-tight text-muted-foreground">
@@ -218,9 +245,9 @@ export const CompareMatrix = ({
 							key={id}
 							scope="col"
 							className={cn(
-								"px-3 py-3 text-center font-medium",
+								"px-3 py-3.5 text-center font-medium",
 								id === "aqven"
-									? "bg-muted text-foreground"
+									? "border-x border-brand-border/60 bg-brand-soft/35 font-semibold text-foreground"
 									: "text-muted-foreground",
 							)}
 						>
@@ -242,11 +269,16 @@ export const CompareMatrix = ({
 							<td
 								key={id}
 								className={cn(
-									"px-3 py-3 align-middle",
-									id === "aqven" ? "bg-muted" : "",
+									"px-3 py-3.5 align-middle",
+									id === "aqven"
+										? "border-x border-brand-border/60 bg-brand-soft/25"
+										: "",
 								)}
 							>
-								<MarkCell cell={FEATURES[featureId].cells[id]} />
+								<MarkCell
+									cell={FEATURES[featureId].cells[id]}
+									highlighted={id === "aqven"}
+								/>
 							</td>
 						))}
 					</tr>
@@ -257,16 +289,23 @@ export const CompareMatrix = ({
 );
 
 export const MatrixLegend = () => (
-	<p className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
+	<p className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs text-muted-foreground">
 		<span className="inline-flex items-center gap-1.5">
-			<Check className="size-4 text-foreground" aria-hidden="true" /> Yes
+			<Check
+				className="size-4 text-emerald-600 dark:text-emerald-400"
+				aria-hidden="true"
+			/>{" "}
+			Yes
 		</span>
 		<span className="inline-flex items-center gap-1.5">
-			<Contrast className="size-3.5" aria-hidden="true" /> Partly, or on a paid
-			plan
+			<CircleDot
+				className="size-3.5 text-amber-600 dark:text-amber-400"
+				aria-hidden="true"
+			/>{" "}
+			Partly, or on a paid plan
 		</span>
 		<span className="inline-flex items-center gap-1.5">
-			<X className="size-4 text-muted-foreground/60" aria-hidden="true" /> No
+			<X className="size-4 text-muted-foreground/50" aria-hidden="true" /> No
 		</span>
 	</p>
 );
@@ -279,14 +318,17 @@ export const LANDING_PRODUCTS: readonly ProductId[] = [
 	"deepeval",
 	"n8n",
 ];
+
 export const LANDING_FEATURES: readonly FeatureId[] = [
 	"trace",
 	"experiments",
+	"recheck",
 	"stability",
 	"sameCode",
-	"offlineCheck",
+	"batch",
 	"hosted",
 ];
+
 export const ALL_PRODUCTS: readonly ProductId[] = [
 	"aqven",
 	"langfuse",
@@ -297,13 +339,14 @@ export const ALL_PRODUCTS: readonly ProductId[] = [
 	"n8n",
 	"langgraph",
 ];
+
 export const ALL_FEATURES: readonly FeatureId[] = [
 	"trace",
 	"experiments",
+	"recheck",
 	"stability",
 	"sameCode",
-	"offlineCheck",
-	"extensible",
-	"hosted",
+	"batch",
 	"local",
+	"hosted",
 ];

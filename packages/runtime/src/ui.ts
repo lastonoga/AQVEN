@@ -263,6 +263,7 @@ const RUN_STATUS_PRESENTATION: Record<
 	done: { tone: "success", icon: "✓", live: false },
 	error: { tone: "error", icon: "×", live: false },
 	aborted: { tone: "error", icon: "×", live: false },
+	suspended: { tone: "warning", icon: "⏸", live: false },
 };
 const SUCCESSFUL_RUN_STATUS_SQL = RUN_STATUSES.filter(
 	(status) => RUN_STATUS_PRESENTATION[status].tone === "success",
@@ -275,6 +276,7 @@ const STEP_STATUS_TONES: Record<StepStatus, UiBadgeTone> = {
 	success: "success",
 	error: "error",
 	skipped: "neutral",
+	suspended: "warning",
 };
 const ATTEMPT_STATUS_TONES: Record<AttemptStatus, UiBadgeTone> = {
 	running: "info",

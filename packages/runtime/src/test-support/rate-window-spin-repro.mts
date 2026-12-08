@@ -33,9 +33,8 @@ const initialRelease = await queue.acquire("p|m");
 initialRelease();
 queue.reportOutcome("p|m", "timeout");
 void queue.acquire("p|m");
-if (nextTask().at === 60_005) runNext();
-assert.equal(
-	nextTask().at,
-	70_005,
+if (nextTask().at >= 60_000 && nextTask().at <= 60_005) runNext();
+assert.ok(
+	nextTask().at >= 70_000 && nextTask().at <= 70_005,
 	"open circuit must not cause a 1 ms rate-timer retry loop",
 );

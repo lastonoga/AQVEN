@@ -18,6 +18,7 @@ import {
 	type LucideIcon,
 	MessageSquare,
 	Minus,
+	PauseCircle,
 	RotateCw,
 	TriangleAlert,
 	Wrench,
@@ -40,6 +41,7 @@ export const STATUS_ICONS: Record<string, LucideIcon> = {
 	Layers,
 	Bot,
 	MessageSquare,
+	PauseCircle,
 };
 
 export function statusIcon(name: string): LucideIcon {

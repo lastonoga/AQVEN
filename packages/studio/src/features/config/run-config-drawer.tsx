@@ -16,7 +16,6 @@ import { ArrowRight, Play } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
 	AcceptanceGateAlert,
-	CONCURRENCY_OPTIONS,
 	CfgCheck,
 	CfgInput,
 	CfgRow,
@@ -71,8 +70,6 @@ export function RunConfigDrawer({
 	const [datasetRef, setDatasetRef] = useState("");
 	const [limit, setLimit] = useState("10");
 	const [model, setModel] = useState("");
-	const [concurrency, setConcurrency] = useState("safe");
-	const [manualN, setManualN] = useState("4");
 	const [retry, setRetry] = useState("standard");
 	const [matrixId, setMatrixId] = useState("");
 	const [variantText, setVariantText] = useState("");
@@ -83,12 +80,6 @@ export function RunConfigDrawer({
 		setDatasetRef(opts.datasetRef);
 		setLimit(String(opts.smokeLimit ?? 10));
 		setModel(opts.modelOverride ?? "");
-		setConcurrency(
-			opts.concurrency.startsWith("manual:") ? "manual" : opts.concurrency,
-		);
-		setManualN(
-			opts.concurrency.startsWith("manual:") ? opts.concurrency.slice(7) : "4",
-		);
 		setRetry(opts.retry);
 		setMatrixId(opts.matrixId ?? "");
 		setVariantText(
@@ -105,9 +96,6 @@ export function RunConfigDrawer({
 	const limitNum = Number(limit);
 	const limitValid =
 		kind !== "smoke" || (Number.isInteger(limitNum) && limitNum >= 1);
-	const manualValid =
-		concurrency !== "manual" ||
-		(Number.isInteger(Number(manualN)) && Number(manualN) >= 1);
 	const smokeOk =
 		kind !== "full" || (opts?.smokeGate.satisfied ?? false) || force;
 	/* §8.5: acceptance gates FULL launches only — a smoke is the review entry
@@ -127,7 +115,6 @@ export function RunConfigDrawer({
 		!accepted ||
 		!smokeOk ||
 		!limitValid ||
-		!manualValid ||
 		!!variant.error ||
 		mockNeverLaunches ||
 		launchPending;
@@ -139,11 +126,9 @@ export function RunConfigDrawer({
 				? "Smoke gate not satisfied — run a done smoke of this probe_hash first."
 				: !limitValid
 					? "Smoke limit must be a positive integer."
-					: !manualValid
-						? "Manual concurrency must be a positive integer."
-						: variant.error
-							? variant.error
-							: undefined;
+					: variant.error
+						? variant.error
+						: undefined;
 	const doLaunch = () => {
 		if (!opts || launchDisabled) return;
 		const config: RunConfigOptions = {
@@ -151,9 +136,6 @@ export function RunConfigDrawer({
 			kind,
 			...(kind === "smoke" ? { smokeLimit: limitNum } : {}),
 			...(model.trim() ? { modelOverride: model.trim() } : {}),
-			concurrency: (concurrency === "manual"
-				? `manual:${Number(manualN)}`
-				: concurrency) as RunConfigOptions["concurrency"],
 			retry: retry as RunConfigOptions["retry"],
 			...(matrixId.trim() ? { matrixId: matrixId.trim() } : {}),
 			...(variant.variant ? { variant: variant.variant } : {}),
@@ -282,26 +264,11 @@ export function RunConfigDrawer({
 						</CfgRow>
 						<CfgRow
 							label="Concurrency"
-							hint="CLI --concurrency: max | safe | sequential | manual:N"
+							hint="providers, defaultLimit, and workflows.maxInFlight"
 						>
-							<div className="flex gap-2">
-								<CfgSelect
-									ariaLabel="Concurrency"
-									value={concurrency}
-									onChange={setConcurrency}
-									options={CONCURRENCY_OPTIONS}
-								/>
-								{concurrency === "manual" && (
-									<CfgInput
-										type="number"
-										min={1}
-										value={manualN}
-										onChange={(e) => setManualN(e.target.value)}
-										aria-label="Manual concurrency N"
-										className="w-20"
-									/>
-								)}
-							</div>
+							<KeyValue className="text-muted-foreground">
+								Governed by aqven.config.ts
+							</KeyValue>
 						</CfgRow>
 						<CfgRow
 							label="Retry"

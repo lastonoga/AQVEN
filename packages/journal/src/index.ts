@@ -7,10 +7,20 @@ export type {
 	AcceptanceRecord,
 	AttemptStatus,
 	CompleteAttemptInput,
+	DefinitionKind,
+	FinishPipelineStageInput,
 	JournalOptions,
+	PipelineExecutionMode,
+	PipelineNodeKind,
+	PipelineRunStatus,
+	PipelineStageStatus,
 	RunKind,
 	RunStatus,
+	RunSuspensionSnapshot,
+	StageCheckPolicy,
 	StartAttemptInput,
+	StartPipelineRunInput,
+	StartPipelineStageInput,
 	StartRunInput,
 	StepIoWriter,
 	StepStatus,
@@ -29,7 +39,16 @@ export type {
 	MediaBlobRef,
 	MediaBlobWriter,
 } from "./blobs";
-export { createJournalHooks } from "./hooks";
+export {
+	EVENT_PREVIEW_MAX_CHARS,
+	bindJournalCall,
+	boundEventPreview,
+	createJournalHooks,
+	prepareJournalStep,
+	type JournalAgentHooks,
+	type JournalCallBinding,
+	type JournalPrepareStepArgs,
+} from "./hooks";
 export { GoldenStore } from "./golden";
 export type {
 	GoldenItemInput,

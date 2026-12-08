@@ -1,5 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
-import { ATTEMPT_STATUSES, RUN_KINDS, RUN_STATUSES } from "@aqven/db";
+import { createPlatformReadDb } from "@aqven/db";
+import {
+	ATTEMPT_STATUSES,
+	BATCH_JOB_STATUSES,
+	RUN_KINDS,
+	RUN_STATUSES,
+} from "@aqven/db";
 import {
 	type CallToolResult,
 	McpServer,
@@ -9,10 +15,28 @@ import {
 	inputResponse,
 } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
+import {
+	evaluatePipelineBatchReadiness,
+	listBatchJobsOf,
+	syncBatchesViaApi,
+} from "../api/batches";
+import {
+	pipelineDetailOf,
+	pipelineRunDetailOf,
+	pipelineSummariesOf,
+} from "../api/pipelines";
+import { loadAqvenConfig } from "../config";
 import { executeJournalCommand } from "../journal-read";
 import type { JournalCommand, JournalCommandArgs } from "../journal-read";
 import type { FinalizeDto, JsonEnvelope } from "../journal-read/dto";
+import { envelope } from "../journal-read/dto";
 import { JournalCliError } from "../journal-read/errors";
+import {
+	discoverPipelines,
+	resolvePipelinesDir,
+	validatePipelineDefinition,
+} from "../pipeline";
+import { discoverProbes } from "../registry";
 import {
 	readMatrixCompare,
 	readMatrixSlices,
@@ -794,6 +818,303 @@ export function createPlatformMcpServer(
 					checkGoldenSet,
 				}),
 			),
+	);
+
+	server.registerTool(
+		"aqven_pipelines_list",
+		{
+			description:
+				"List discovered multi-probe Pipelines, their stage DAG topology, execution policies (mode, onCheckFail), and latest campaign run.",
+			inputSchema: z.object({}).strict(),
+			annotations: READ_ONLY,
+		},
+		async () =>
+			handleEnvelope(async () => {
+				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
+				const pipelinesDir = resolvePipelinesDir(probesDir);
+				const discoveredPipelines = await discoverPipelines(
+					pipelinesDir,
+					probesDir,
+				);
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const summaries = await pipelineSummariesOf({
+						client,
+						probes: new Map(),
+						probeErrors: [],
+						pipelines: discoveredPipelines.pipelines,
+						pipelineErrors: discoveredPipelines.errors,
+						config: undefined,
+						probeDir: probesDir ?? "probes",
+						dbUrl: options.dbUrl ?? "file:./.aqven/platform.db",
+					});
+					return envelope({
+						pipelines: summaries,
+						errors: discoveredPipelines.errors,
+					});
+				} finally {
+					client.close();
+				}
+			}),
+	);
+
+	server.registerTool(
+		"aqven_pipeline_get",
+		{
+			description:
+				"Read a Pipeline definition, its connected probe Stage DAG graph, and recent pipeline campaign runs.",
+			inputSchema: z
+				.object({
+					pipelineId: boundedText,
+				})
+				.strict(),
+			annotations: READ_ONLY,
+		},
+		async ({ pipelineId }) =>
+			handleEnvelope(async () => {
+				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
+				const pipelinesDir = resolvePipelinesDir(probesDir);
+				const discoveredPipelines = await discoverPipelines(
+					pipelinesDir,
+					probesDir,
+				);
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const detail = await pipelineDetailOf(
+						{
+							client,
+							probes: new Map(),
+							probeErrors: [],
+							pipelines: discoveredPipelines.pipelines,
+							pipelineErrors: discoveredPipelines.errors,
+							config: undefined,
+							probeDir: probesDir ?? "probes",
+							dbUrl: options.dbUrl ?? "file:./.aqven/platform.db",
+						},
+						pipelineId,
+					);
+					if (!detail) {
+						throw new JournalCliError(
+							"not_found",
+							`Pipeline "${pipelineId}" not found`,
+						);
+					}
+					return envelope(detail);
+				} finally {
+					client.close();
+				}
+			}),
+	);
+
+	server.registerTool(
+		"aqven_pipeline_run_get",
+		{
+			description:
+				"Inspect a Pipeline campaign run: per-stage item funnel, per-stage probe.evaluate metrics (min, p50, mean, max), stage check pass rates, HITL suspended groups by (stageId, reasonCode) with available actions, and paginated item runs.",
+			inputSchema: z
+				.object({
+					pipelineRunId: boundedText,
+					status: z.enum(RUN_STATUSES).optional(),
+					limit: detailLimit,
+					offset: chunkOffset,
+				})
+				.strict(),
+			annotations: READ_ONLY,
+		},
+		async ({ pipelineRunId, status, limit, offset }) =>
+			handleEnvelope(async () => {
+				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
+				const pipelinesDir = resolvePipelinesDir(probesDir);
+				const [discoveredPipelines, discoveredProbes] = await Promise.all([
+					discoverPipelines(pipelinesDir, probesDir),
+					probesDir
+						? discoverProbes(probesDir)
+						: Promise.resolve({ probes: new Map(), errors: [] }),
+				]);
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const detail = await pipelineRunDetailOf(
+						{
+							client,
+							probes: discoveredProbes.probes,
+							probeErrors: discoveredProbes.errors,
+							pipelines: discoveredPipelines.pipelines,
+							pipelineErrors: discoveredPipelines.errors,
+							config: undefined,
+							probeDir: probesDir ?? "probes",
+							dbUrl: options.dbUrl ?? "file:./.aqven/platform.db",
+						},
+						pipelineRunId,
+					);
+					if (!detail) {
+						throw new JournalCliError(
+							"not_found",
+							`Pipeline run "${pipelineRunId}" not found`,
+						);
+					}
+					const filteredItems = status
+						? detail.items.filter((i) => i.status === status)
+						: detail.items;
+					const pagedItems = filteredItems.slice(offset, offset + limit);
+					return envelope(
+						{
+							...detail,
+							items: pagedItems,
+						},
+						{
+							limit,
+							...(offset > 0 ? { offset } : {}),
+							returned: pagedItems.length,
+							hasMore: offset + pagedItems.length < filteredItems.length,
+						},
+					);
+				} finally {
+					client.close();
+				}
+			}),
+	);
+
+	server.registerTool(
+		"aqven_pipeline_validate",
+		{
+			description:
+				"Run $0 static validation on a Pipeline definition (stage DAG uniqueness, probe workflow contracts, execution mode and onCheckFail policies, plus optional batchReadiness pre-flight).",
+			inputSchema: z
+				.object({
+					pipelineId: boundedText,
+					checkBatch: z.boolean().optional(),
+				})
+				.strict(),
+			annotations: READ_ONLY,
+		},
+		async ({ pipelineId, checkBatch }) =>
+			handleEnvelope(async () => {
+				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
+				const pipelinesDir = resolvePipelinesDir(probesDir);
+				const discovered = await discoverPipelines(pipelinesDir, probesDir);
+				const loaded = discovered.pipelines.get(pipelineId);
+				if (!loaded) {
+					throw new JournalCliError(
+						"not_found",
+						`Pipeline "${pipelineId}" not found`,
+					);
+				}
+				const validation = validatePipelineDefinition(loaded.definition);
+				if (!checkBatch) {
+					return envelope(validation);
+				}
+				const [config, discoveredProbes] = await Promise.all([
+					loadAqvenConfig(probesDir),
+					probesDir
+						? discoverProbes(probesDir)
+						: Promise.resolve({ probes: new Map(), errors: [] }),
+				]);
+				const batchReadiness = await evaluatePipelineBatchReadiness(
+					loaded.definition,
+					{
+						config,
+						probes: discoveredProbes.probes,
+						pipelines: discovered.pipelines,
+						probesDir,
+					},
+				);
+				return envelope({
+					...validation,
+					batchReadiness,
+				});
+			}),
+	);
+
+	server.registerTool(
+		"aqven_batches_list",
+		{
+			description:
+				"List durable provider batch jobs across pipeline runs with status, wave, request progress, media counts, and cost telemetry.",
+			inputSchema: z
+				.object({
+					pipelineRunId: boundedText.optional(),
+					status: z.enum(BATCH_JOB_STATUSES).optional(),
+					activeOnly: z.boolean().optional(),
+				})
+				.strict(),
+			annotations: READ_ONLY,
+		},
+		async ({ pipelineRunId, status, activeOnly }) =>
+			handleEnvelope(async () => {
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const batches = await listBatchJobsOf(client, {
+						pipelineRunId,
+						status,
+						activeOnly,
+					});
+					return envelope({
+						batches,
+						total: batches.length,
+					});
+				} finally {
+					client.close();
+				}
+			}),
+	);
+
+	server.registerTool(
+		"aqven_batch_sync",
+		{
+			description:
+				"Poll remote provider batch jobs, ingest completed or failed batch results into the journal, and optionally resume waiting_batch pipeline runs.",
+			inputSchema: z
+				.object({
+					pipelineRunId: boundedText.optional(),
+					batchJobId: boundedText.optional(),
+					resumeWaitingPipelines: z.boolean().optional(),
+				})
+				.strict(),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: true,
+			},
+		},
+		async ({ pipelineRunId, batchJobId, resumeWaitingPipelines }) =>
+			handleEnvelope(async () => {
+				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
+				const pipelinesDir = resolvePipelinesDir(probesDir);
+				const [config, discoveredPipelines, discoveredProbes] =
+					await Promise.all([
+						loadAqvenConfig(probesDir),
+						discoverPipelines(pipelinesDir, probesDir),
+						probesDir
+							? discoverProbes(probesDir)
+							: Promise.resolve({ probes: new Map(), errors: [] }),
+					]);
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const synced = await syncBatchesViaApi(
+						{
+							client,
+							probes: discoveredProbes.probes,
+							probeErrors: discoveredProbes.errors,
+							pipelines: discoveredPipelines.pipelines,
+							pipelineErrors: discoveredPipelines.errors,
+							pipelineDir: pipelinesDir,
+							config,
+							probeDir: probesDir ?? "probes",
+							dbUrl: options.dbUrl ?? "file:./.aqven/platform.db",
+							cwd: options.cwd,
+						},
+						{
+							pipelineRunId,
+							batchJobId,
+							resumeWaitingPipelines: resumeWaitingPipelines ?? true,
+						},
+					);
+					return envelope(synced);
+				} finally {
+					client.close();
+				}
+			}),
 	);
 
 	if (options.enableFinalize) {

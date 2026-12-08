@@ -255,6 +255,51 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		}
 	}
 
+	/**
+	 * Shrink an existing oversized `voltagent_memory_workflow_states` row in place
+	 * (e.g. legacy uncompacted `suspension` / `events` payloads) so subsequent
+	 * parallel resumes never hydrate multiple multi-hundred-MB rows at once.
+	 */
+	async compactExecutionStateIfOversized(
+		executionId: string,
+		thresholdBytes = 262_144,
+	): Promise<boolean> {
+		await this.initialize();
+		const workflowStatesTable = `${this.tablePrefix}_workflow_states`;
+		const sizeRes = await this.client.execute({
+			sql: `SELECT
+			        COALESCE(LENGTH(CAST(input AS BLOB)), 0) +
+			        COALESCE(LENGTH(CAST(workflow_state AS BLOB)), 0) +
+			        COALESCE(LENGTH(CAST(suspension AS BLOB)), 0) +
+			        COALESCE(LENGTH(CAST(events AS BLOB)), 0) +
+			        COALESCE(LENGTH(CAST(output AS BLOB)), 0) +
+			        COALESCE(LENGTH(CAST(metadata AS BLOB)), 0) AS total_bytes
+			      FROM ${workflowStatesTable}
+			      WHERE id = ?`,
+			args: [executionId],
+		});
+		const totalBytes = Number(sizeRes.rows[0]?.total_bytes ?? 0);
+		if (totalBytes <= thresholdBytes) {
+			return false;
+		}
+		const hydrated = await this.getWorkflowState(executionId);
+		if (!hydrated) {
+			return false;
+		}
+		await this.setWorkflowState(executionId, hydrated);
+		this.releaseExecution(executionId);
+		return true;
+	}
+
+	override async close(): Promise<void> {
+		this.runs.clear();
+		this.stringHashes.clear();
+		this.stringHashBytes = 0;
+		this.resolveCache.clear();
+		this.resolveCacheBytes = 0;
+		await super.close();
+	}
+
 	// ---------- compaction ----------
 
 	private runIndex(runId: string): RunIndex {
@@ -488,37 +533,63 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 			return result;
 		};
 
-		const compactEvent = async (event: unknown): Promise<unknown> => {
-			if (!isRecord(event)) return event;
-			const stepId =
-				typeof event.name === "string"
-					? event.name
-					: typeof event.from === "string"
-						? event.from
-						: undefined;
-			const out = { ...event };
-			// Preserve key presence: JSON.stringify drops undefined values, so
-			// adding an absent key would diverge from the legacy parsed shape.
-			if ("input" in event) {
-				out.input = await slot(
-					event.input,
-					stepId ? { kind: "si", stepId } : undefined,
-					true,
-				);
+		const compactWorkflowStateValue = async (
+			wfState: unknown,
+		): Promise<unknown> => {
+			if (wfState === null || wfState === undefined || isToken(wfState)) {
+				return wfState;
 			}
-			if ("output" in event) {
-				out.output = await slot(
-					event.output,
-					stepId ? { kind: "so", stepId } : undefined,
-					true,
-				);
+			if (!isRecord(wfState)) {
+				return slot(wfState, undefined, false);
+			}
+			const out: RecordValue = {};
+			for (const [key, val] of Object.entries(wfState)) {
+				if (key === "completedStages" && isRecord(val)) {
+					const compactCompleted: RecordValue = {};
+					for (const [stageId, entry] of Object.entries(val)) {
+						if (isRecord(entry)) {
+							const cEntry = { ...entry };
+							if ("output" in entry) {
+								cEntry.output = await slot(
+									entry.output,
+									{ kind: "so", stepId: stageId },
+									false,
+								);
+							}
+							compactCompleted[stageId] = cEntry;
+						} else {
+							compactCompleted[stageId] = await slot(entry, undefined, false);
+						}
+					}
+					out[key] = compactCompleted;
+				} else if (key === "pendingCheckFailures" && isRecord(val)) {
+					const compactPending: RecordValue = {};
+					for (const [stageId, entry] of Object.entries(val)) {
+						if (isRecord(entry)) {
+							const cEntry = { ...entry };
+							if ("stageOutput" in entry) {
+								cEntry.stageOutput = await slot(
+									entry.stageOutput,
+									{ kind: "so", stepId: stageId },
+									false,
+								);
+							}
+							compactPending[stageId] = cEntry;
+						} else {
+							compactPending[stageId] = await slot(entry, undefined, false);
+						}
+					}
+					out[key] = compactPending;
+				} else {
+					out[key] = await slot(val, undefined, false);
+				}
 			}
 			return out;
 		};
 
-		const metadata = isRecord(state.metadata) ? { ...state.metadata } : {};
-		const checkpoint = metadata[RESTART_CHECKPOINT_KEY];
-		if (isRecord(checkpoint)) {
+		const compactCheckpointRecord = async (
+			checkpoint: RecordValue,
+		): Promise<RecordValue> => {
 			const stepData = isRecord(checkpoint.stepData)
 				? checkpoint.stepData
 				: undefined;
@@ -559,10 +630,8 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 				);
 			}
 			if ("workflowState" in checkpoint) {
-				compactCheckpoint.workflowState = await slot(
+				compactCheckpoint.workflowState = await compactWorkflowStateValue(
 					checkpoint.workflowState,
-					undefined,
-					false,
 				);
 			}
 			if (compactStepData) compactCheckpoint.stepData = compactStepData;
@@ -583,7 +652,89 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 					}),
 				);
 			}
-			metadata[RESTART_CHECKPOINT_KEY] = compactCheckpoint;
+			return compactCheckpoint;
+		};
+
+		const compactSuspensionValue = async (
+			suspension: unknown,
+		): Promise<unknown> => {
+			if (
+				suspension === null ||
+				suspension === undefined ||
+				isToken(suspension)
+			) {
+				return suspension;
+			}
+			if (!isRecord(suspension)) {
+				return slot(suspension, undefined, false);
+			}
+			const out = { ...suspension };
+			if ("checkpoint" in suspension) {
+				const cp = suspension.checkpoint;
+				out.checkpoint = isToken(cp)
+					? cp
+					: isRecord(cp)
+						? await compactCheckpointRecord(cp)
+						: await slot(cp, undefined, false);
+			}
+			if ("suspendData" in suspension) {
+				out.suspendData = await slot(suspension.suspendData, undefined, false);
+			}
+			return out;
+		};
+
+		const compactEvent = async (event: unknown): Promise<unknown> => {
+			if (!isRecord(event)) return event;
+			const stepId =
+				typeof event.name === "string"
+					? event.name
+					: typeof event.from === "string"
+						? event.from
+						: undefined;
+			const out = { ...event };
+			// Preserve key presence: JSON.stringify drops undefined values, so
+			// adding an absent key would diverge from the legacy parsed shape.
+			if ("input" in event) {
+				out.input = await slot(
+					event.input,
+					stepId ? { kind: "si", stepId } : undefined,
+					true,
+				);
+			}
+			if ("output" in event) {
+				out.output = await slot(
+					event.output,
+					stepId ? { kind: "so", stepId } : undefined,
+					true,
+				);
+			}
+			if (
+				isRecord(event.metadata) &&
+				("suspension" in event.metadata || "suspendData" in event.metadata)
+			) {
+				const meta = { ...event.metadata };
+				if ("suspendData" in event.metadata) {
+					meta.suspendData = await slot(
+						event.metadata.suspendData,
+						undefined,
+						false,
+					);
+				}
+				if ("suspension" in event.metadata) {
+					meta.suspension = await compactSuspensionValue(
+						event.metadata.suspension,
+					);
+				}
+				out.metadata = meta;
+			}
+			return out;
+		};
+
+		const metadata = isRecord(state.metadata) ? { ...state.metadata } : {};
+		const checkpoint = metadata[RESTART_CHECKPOINT_KEY];
+		if (isRecord(checkpoint)) {
+			metadata[RESTART_CHECKPOINT_KEY] =
+				await compactCheckpointRecord(checkpoint);
 		}
 		const hadMetadata = state.metadata !== undefined && state.metadata !== null;
 		metadata[FORMAT_KEY] = { v: 2, m: hadMetadata ? 1 : 0 };
@@ -593,11 +744,18 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 			input: await slot(state.input, { kind: "ri" }, false),
 			output: await slot(state.output, undefined, false),
 			workflowState: isRecord(state.workflowState)
-				? ((await slot(state.workflowState, undefined, false)) as Record<
+				? ((await compactWorkflowStateValue(state.workflowState)) as Record<
 						string,
 						unknown
 					>)
 				: state.workflowState,
+			...(state.suspension !== undefined
+				? {
+						suspension: (await compactSuspensionValue(
+							state.suspension,
+						)) as WorkflowStateEntry["suspension"],
+					}
+				: {}),
 			events: Array.isArray(state.events)
 				? ((await Promise.all(
 						state.events.map(compactEvent),
@@ -713,19 +871,54 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 		const slot = async (value: unknown): Promise<unknown> =>
 			isToken(value) ? this.resolveToken(executionId, value) : value;
 
-		const resolveEvent = async (event: unknown): Promise<unknown> => {
-			if (!isRecord(event)) return event;
-			const out = { ...event };
-			if ("input" in event) out.input = await slot(event.input);
-			if ("output" in event) out.output = await slot(event.output);
+		const resolveWorkflowStateValue = async (
+			wfState: unknown,
+		): Promise<unknown> => {
+			const top = await slot(wfState);
+			if (!isRecord(top)) return top;
+			const out: RecordValue = {};
+			for (const [key, val] of Object.entries(top)) {
+				const resolvedVal = await slot(val);
+				if (key === "completedStages" && isRecord(resolvedVal)) {
+					const rCompleted: RecordValue = {};
+					for (const [stageId, entry] of Object.entries(resolvedVal)) {
+						const rEntry = await slot(entry);
+						if (isRecord(rEntry)) {
+							const nextEntry = { ...rEntry };
+							if ("output" in rEntry) {
+								nextEntry.output = await slot(rEntry.output);
+							}
+							rCompleted[stageId] = nextEntry;
+						} else {
+							rCompleted[stageId] = rEntry;
+						}
+					}
+					out[key] = rCompleted;
+				} else if (key === "pendingCheckFailures" && isRecord(resolvedVal)) {
+					const rPending: RecordValue = {};
+					for (const [stageId, entry] of Object.entries(resolvedVal)) {
+						const rEntry = await slot(entry);
+						if (isRecord(rEntry)) {
+							const nextEntry = { ...rEntry };
+							if ("stageOutput" in rEntry) {
+								nextEntry.stageOutput = await slot(rEntry.stageOutput);
+							}
+							rPending[stageId] = nextEntry;
+						} else {
+							rPending[stageId] = rEntry;
+						}
+					}
+					out[key] = rPending;
+				} else {
+					out[key] = resolvedVal;
+				}
+			}
 			return out;
 		};
 
-		const metadata = isRecord(state.metadata) ? { ...state.metadata } : {};
-		const format = metadata[FORMAT_KEY] as { m?: number } | undefined;
-		delete metadata[FORMAT_KEY];
-		const checkpoint = metadata[RESTART_CHECKPOINT_KEY];
-		if (isRecord(checkpoint)) {
+		const resolveCheckpointRecord = async (
+			checkpoint: RecordValue,
+		): Promise<RecordValue> => {
 			const stepData = isRecord(checkpoint.stepData)
 				? checkpoint.stepData
 				: undefined;
@@ -752,7 +945,9 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 				);
 			}
 			if ("workflowState" in checkpoint) {
-				resolvedCheckpoint.workflowState = await slot(checkpoint.workflowState);
+				resolvedCheckpoint.workflowState = await resolveWorkflowStateValue(
+					checkpoint.workflowState,
+				);
 			}
 			if (resolvedStepData) resolvedCheckpoint.stepData = resolvedStepData;
 			if (Array.isArray(completed)) {
@@ -763,16 +958,73 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 					}),
 				);
 			}
-			metadata[RESTART_CHECKPOINT_KEY] = resolvedCheckpoint;
+			return resolvedCheckpoint;
+		};
+
+		const resolveSuspensionValue = async (
+			suspension: unknown,
+		): Promise<unknown> => {
+			const top = await slot(suspension);
+			if (!isRecord(top)) return top;
+			const out = { ...top };
+			if ("checkpoint" in top) {
+				const cp = await slot(top.checkpoint);
+				out.checkpoint = isRecord(cp) ? await resolveCheckpointRecord(cp) : cp;
+			}
+			if ("suspendData" in top) {
+				out.suspendData = await slot(top.suspendData);
+			}
+			return out;
+		};
+
+		const resolveEvent = async (event: unknown): Promise<unknown> => {
+			if (!isRecord(event)) return event;
+			const out = { ...event };
+			if ("input" in event) out.input = await slot(event.input);
+			if ("output" in event) out.output = await slot(event.output);
+			if (
+				isRecord(event.metadata) &&
+				("suspension" in event.metadata || "suspendData" in event.metadata)
+			) {
+				const meta = { ...event.metadata };
+				if ("suspendData" in meta) {
+					meta.suspendData = await slot(meta.suspendData);
+				}
+				if ("suspension" in meta) {
+					meta.suspension = await resolveSuspensionValue(meta.suspension);
+				}
+				out.metadata = meta;
+			}
+			return out;
+		};
+
+		const metadata = isRecord(state.metadata) ? { ...state.metadata } : {};
+		const format = metadata[FORMAT_KEY] as { m?: number } | undefined;
+		delete metadata[FORMAT_KEY];
+		const checkpoint = metadata[RESTART_CHECKPOINT_KEY];
+		if (isRecord(checkpoint)) {
+			metadata[RESTART_CHECKPOINT_KEY] =
+				await resolveCheckpointRecord(checkpoint);
 		}
 
 		return {
 			...state,
 			input: await slot(state.input),
 			output: await slot(state.output),
-			workflowState: isRecord(state.workflowState)
-				? ((await slot(state.workflowState)) as Record<string, unknown>)
-				: state.workflowState,
+			workflowState:
+				state.workflowState !== undefined && state.workflowState !== null
+					? ((await resolveWorkflowStateValue(state.workflowState)) as Record<
+							string,
+							unknown
+						>)
+					: state.workflowState,
+			...(state.suspension !== undefined
+				? {
+						suspension: (await resolveSuspensionValue(
+							state.suspension,
+						)) as WorkflowStateEntry["suspension"],
+					}
+				: {}),
 			events: Array.isArray(state.events)
 				? ((await Promise.all(
 						state.events.map(resolveEvent),

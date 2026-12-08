@@ -5,6 +5,9 @@
  */
 import type {
 	AttemptStatus,
+	BatchItemStatus,
+	BatchJobStatus,
+	BatchStageMode,
 	CheckStatus,
 	ContentKind,
 	GoldenSetStatus,
@@ -16,10 +19,15 @@ import type {
 	NoteKind,
 	PartitionErrorCode,
 	PartitionReportStatus,
+	PipelineExecutionMode,
+	PipelineNodeKind,
+	PipelineRunStatus,
+	PipelineStageStatus,
 	RunKind,
 	RunStatus,
 	SetRelationMode,
 	StabilityReportState,
+	StageCheckPolicy,
 	StepStatus,
 	Verdict,
 } from "@aqven/db/enums";
@@ -27,6 +35,9 @@ import type { ContentDescriptor } from "./media";
 
 export type {
 	AttemptStatus,
+	BatchItemStatus,
+	BatchJobStatus,
+	BatchStageMode,
 	CheckStatus,
 	ContentKind,
 	GoldenSetStatus,
@@ -38,10 +49,15 @@ export type {
 	NoteKind,
 	PartitionErrorCode,
 	PartitionReportStatus,
+	PipelineExecutionMode,
+	PipelineNodeKind,
+	PipelineRunStatus,
+	PipelineStageStatus,
 	RunKind,
 	RunStatus,
 	SetRelationMode,
 	StabilityReportState,
+	StageCheckPolicy,
 	StepStatus,
 	Verdict,
 };
@@ -321,6 +337,11 @@ export type RunSummary = {
 	datasetLabel: string;
 	datasetNote?: string;
 	matrixId: string | null;
+	pipelineRunId?: string | null;
+	pipelineId?: string | null;
+	itemKey?: string | null;
+	itemLabel?: string | null;
+	suspension?: RunSuspensionView;
 	rep: number | null;
 	variant: Variant | null;
 	headline: RunHeadline;
@@ -364,6 +385,25 @@ export type RunDetail = RunSummary & {
 	 *  UiRunController.resume(runId, false). Additive: present ONLY for
 	 *  error/aborted runs (done/running payloads stay byte-identical). */
 	resume?: { available: boolean; disabledReason?: string };
+	/** Native VoltAgent HITL suspension metadata when status === "suspended". */
+	suspension?: RunSuspensionView;
+	/** Parent pipeline campaign link when this run represents one pipeline item. */
+	pipeline?: {
+		pipelineRunId: string;
+		pipelineId: string;
+		itemKey: string;
+		itemLabel?: string;
+	};
+};
+
+export type RunSuspensionView = {
+	stepId?: string;
+	stageId?: string;
+	reason?: string;
+	reasonCode?: string;
+	suspendData?: unknown;
+	availableActions?: string[];
+	suspendedAt: string;
 };
 /** Persisted validator-issue example from an llm_retry repair round
  *  (run_events details.issuesTop; the writer records capped examples). */
@@ -393,6 +433,17 @@ export type StepRetryTraceEntry = {
 	issuesTop?: StepRetryIssue[];
 	at: string;
 };
+export type StepToolCallTrace = {
+	toolCallId: string;
+	toolName: string;
+	agentName?: string;
+	status: "ok" | "error" | "running";
+	startedAt?: string;
+	durationMs?: number;
+	inputPreview?: unknown;
+	outputPreview?: unknown;
+	error?: string;
+};
 export type Step = {
 	id: string;
 	pattern: string;
@@ -419,6 +470,9 @@ export type Step = {
 	 *  failed after ok LLM calls. Additive: only steps with journaled retry
 	 *  events carry a trace; healthy payloads are unchanged. */
 	retryTrace?: StepRetryTraceEntry[];
+	/** Correlated tool_call + tool_result / tool_error events for this step in start order.
+	 *  Additive: only steps with journaled tool events carry it. */
+	toolCalls?: StepToolCallTrace[];
 	/** Per-step Replay guard (R76) — the SAME replayDisabledReason the
 	 *  UiRunController.replay guard computes (graph/top-level/failed/durable/
 	 *  run-status). Additive: projected ONLY for error/aborted runs; absent
@@ -429,6 +483,8 @@ export type Attempt = {
 	id: string;
 	n: number;
 	status: AttemptStatus;
+	/** Persisted attempts.agent_name (distinguishes supervisor vs subagent calls). */
+	agentName?: string;
 	model: string;
 	/** Observed upstream provider from attempts.provider_observed. */
 	providerObserved?: string;
@@ -1003,7 +1059,7 @@ export type RunConfigOptions = {
 	kind: RunKind;
 	smokeLimit?: number;
 	modelOverride?: string;
-	concurrency: "max" | "safe" | "sequential" | `manual:${number}`;
+	concurrency?: "max" | "safe" | "sequential" | `manual:${number}`;
 	retry: "standard" | "aggressive" | "none";
 	matrixId?: string;
 	variant?: Variant;
@@ -1028,9 +1084,9 @@ export type MatrixConfigOptions = {
 	datasetRef: string;
 	repeats: number;
 	/** Parallel-reps pool size K (owner @101): integer 1..10; absent/1 =
-	 *  sequential. Sent to the API only when >1 (byte-identical old bodies). */
+	 *  sequential. Historical field; new runs are governed by aqven.config.ts. */
 	parallelReps?: number;
-	concurrency: RunConfigOptions["concurrency"];
+	concurrency?: RunConfigOptions["concurrency"];
 	retry: RunConfigOptions["retry"];
 	modelOverride?: string;
 	variantOverrides?: Variant;
@@ -1075,3 +1131,363 @@ export type LaunchResult = {
 	matrixIdPreview?: string;
 };
 export type RunActionName = "stop" | "resume" | "replay" | "pause" | "unpause";
+
+/* ---------- First-Class Pipelines & HITL Campaigns ---------- */
+export type PipelineGraphNodeDto = {
+	id: string;
+	kind: PipelineNodeKind;
+	label: string;
+	probeId?: string;
+	pipelineId?: string;
+	parentPipelineStageId?: string;
+	branchGroup?: string;
+	branchKey?: string;
+	conditional?: boolean;
+	onCheckFail?: StageCheckPolicy;
+	dependsOn: string[];
+	checks?: {
+		name: string;
+		desc?: string;
+		rule?: string;
+		threshold?: string;
+	}[];
+	metrics?: MetricContract[];
+};
+
+export type PipelineGraphEdgeDto = {
+	from: string;
+	to: string;
+	conditional?: boolean;
+};
+
+export type PipelineGraphDto = {
+	nodes: PipelineGraphNodeDto[];
+	edges: PipelineGraphEdgeDto[];
+};
+
+export type PipelineRunListItem = {
+	id: string;
+	shortId: string;
+	pipelineId: string;
+	pipelineHash: string;
+	kind: RunKind;
+	status: PipelineRunStatus;
+	datasetRef: string;
+	datasetLabel: string;
+	mode: PipelineExecutionMode;
+	onCheckFail: StageCheckPolicy;
+	itemsTotal: number;
+	counts: {
+		done: number;
+		suspended: number;
+		waitingBatch?: number;
+		error: number;
+		blocked: number;
+		aborted: number;
+		running: number;
+	};
+	costUsd: number;
+	durationMs: number;
+	startedAt: string;
+	finishedAt: string | null;
+};
+
+export type PipelineSummary = {
+	id: string;
+	name: string;
+	version: string;
+	description: string;
+	stageCount: number;
+	mode: PipelineExecutionMode;
+	onCheckFail: StageCheckPolicy;
+	graph: PipelineGraphDto;
+	runsTotal: number;
+	runsOk?: number;
+	latestRun: PipelineRunListItem | null;
+};
+
+export type PipelineDetail = PipelineSummary & {
+	hash: string;
+	runs: PipelineRunListItem[];
+	checks?: PipelineGraphNodeDto["checks"];
+	metrics?: MetricContract[];
+};
+
+export type PipelineStageMetricRollup = {
+	name: string;
+	label: string;
+	unit?: string;
+	polarity?: MetricPolarity;
+	primary?: boolean;
+	target?: number | MetricTarget;
+	count: number;
+	min: number;
+	p50: number;
+	mean: number;
+	max: number;
+	minItem?: { itemKey: string; runId: string };
+	maxItem?: { itemKey: string; runId: string };
+};
+
+export type PipelineStageCheckRollup = {
+	name: string;
+	desc?: string;
+	passed: number;
+	failed: number;
+	skipped: number;
+	total: number;
+	failedItems: { itemKey: string; runId: string; message?: string }[];
+};
+
+export type PipelineStageRollup = {
+	stageId: string;
+	label: string;
+	kind: PipelineNodeKind;
+	probeId?: string;
+	counts: {
+		done: number;
+		suspended: number;
+		waitingBatch?: number;
+		blocked: number;
+		skipped: number;
+		error: number;
+		running: number;
+	};
+	durationMs: { min: number; p50: number; mean: number; max: number } | null;
+	costUsd: number;
+	tokensIn: number;
+	tokensOut: number;
+	headlineMetric: PipelineStageMetricRollup | null;
+	metrics: PipelineStageMetricRollup[];
+	checks: PipelineStageCheckRollup[];
+};
+
+export type PipelineHitlGroup = {
+	stageId: string;
+	probeId?: string;
+	reasonCode: string;
+	reason: string;
+	count: number;
+	availableActions: string[];
+	sampleItems: {
+		itemKey: string;
+		itemLabel: string;
+		runId: string;
+		suspendData?: unknown;
+	}[];
+};
+
+export type PipelineItemRow = {
+	itemKey: string;
+	itemLabel: string;
+	runId: string;
+	shortRunId: string;
+	status: RunStatus;
+	currentStageId: string | null;
+	currentStageStatus: PipelineStageStatus | null;
+	stagesCompleted: number;
+	stagesTotal: number;
+	costUsd: number;
+	durationMs: number;
+	error: string | null;
+	suspension: RunSuspensionView | null;
+	stageHeadlines: Record<string, { label: string; value: number | null }>;
+};
+
+export type PipelineRunDetail = PipelineRunListItem & {
+	pipelineName: string;
+	livePipelineHash?: string | null;
+	hashMismatch?: boolean;
+	graph: PipelineGraphDto;
+	stages: PipelineStageRollup[];
+	hitlGroups: PipelineHitlGroup[];
+	batches?: BatchJobSummary[];
+	items: PipelineItemRow[];
+};
+
+export type PipelineRetryRequest = {
+	stageId?: string;
+	itemKeys?: string[];
+	forceDanger?: boolean;
+};
+
+export type PipelineRetryResult = {
+	pipelineRunId: string;
+	pipelineId: string;
+	matchedCount: number;
+	status: PipelineRunStatus;
+	retriedRunIds: string[];
+};
+
+export type HitlResumeRequest = {
+	action?: string;
+	resumeData?: unknown;
+	stageId?: string;
+	reasonCode?: string;
+	itemKeys?: string[];
+};
+
+export type HitlResumeResult = {
+	matchedCount: number;
+	status: string;
+	resumedRunIds: string[];
+};
+
+export type HitlNotificationItem = {
+	runId: string;
+	shortRunId: string;
+	probeId: string;
+	pipelineRunId: string | null;
+	shortPipelineRunId: string | null;
+	pipelineId: string | null;
+	itemKey: string | null;
+	itemLabel: string | null;
+	datasetRef: string;
+	stageId: string | null;
+	reasonCode: string | null;
+	reason: string;
+	availableActions: string[];
+	suspendData?: unknown;
+	suspendedAt: string;
+};
+
+export type HitlNotificationsSummary = {
+	totalPending: number;
+	items: HitlNotificationItem[];
+};
+
+/* ---------- Asynchronous Provider Batch Inference ---------- */
+
+export type BatchJobSummary = {
+	batchJobId: string;
+	shortBatchJobId: string;
+	pipelineRunId: string;
+	shortPipelineRunId: string;
+	pipelineId: string;
+	stageId: string;
+	waveIndex: number;
+	transportId: string;
+	externalBatchId: string | null;
+	endpoint: string;
+	modelRequested: string;
+	batchModelId: string;
+	providerPin: string | null;
+	status: BatchJobStatus;
+	totalRequests: number;
+	completedRequests: number;
+	failedRequests: number;
+	mediaItemsCount: number;
+	payloadBytes: number;
+	estimatedCostUsd: number | null;
+	actualCostUsd: number | null;
+	error: string | null;
+	/** True when this terminal failed/cancelled/expired batch has not yet been superseded by an active or completed replacement batch. */
+	canRetry?: boolean;
+	/** Configured candidate batch provider pins for this model from aqven.config.ts (if any). */
+	candidateProviders?: string[];
+	createdAt: string;
+	submittedAt: string | null;
+	lastPolledAt: string | null;
+	completedAt: string | null;
+	expiresAt: string | null;
+};
+
+export type BatchRetryRequest = {
+	/** Explicit upstream provider pin override (pass null or "" for unpinned auto-routing). */
+	providerPin?: string | null;
+	/** Optional explicit transport ID from batch.transports. */
+	transportId?: string;
+	/** Quarantine this failed batch wave to the real-time sync LlmQueue instead of submitting a new remote batch. */
+	fallbackToSync?: boolean;
+	/** Resume waiting pipeline items immediately when fallbackToSync is true (default: true). */
+	resumeWaitingPipelines?: boolean;
+};
+
+export type BatchRetryResult = {
+	originalBatchJobId: string;
+	mode: "resubmitted_batch" | "fallback_sync";
+	newBatchJob: BatchJobSummary | null;
+	resumedPipelineRunIds: string[];
+};
+
+export type BatchNotificationsSummary = {
+	totalActive: number;
+	items: BatchJobSummary[];
+};
+
+export type BatchSyncRequest = {
+	pipelineRunId?: string;
+	batchJobId?: string;
+	resumeWaitingPipelines?: boolean;
+};
+
+export type BatchSyncResult = {
+	polledBatches: number;
+	completedBatches: number;
+	failedBatches: number;
+	resumedPipelineRunIds: string[];
+	batches: BatchJobSummary[];
+};
+
+export type PipelineStageMediaFieldReport = {
+	path: string;
+	mediaType: string;
+	source: "uri" | "path" | "base64" | "inline" | "object";
+	supportedInBatch: boolean;
+	requiresMediaStager: boolean;
+	reason?: string;
+};
+
+export type PipelineStageBatchReadiness = {
+	stageId: string;
+	probeId?: string;
+	mode: BatchStageMode;
+	transportId: string | null;
+	models: string[];
+	hasTools: boolean;
+	mediaFields: PipelineStageMediaFieldReport[];
+	issues: {
+		severity: "error" | "warning";
+		code: string;
+		message: string;
+	}[];
+};
+
+export type PipelineBatchReadinessReport = {
+	pipelineId: string;
+	ready: boolean;
+	batchConfigured: boolean;
+	defaultTransportId: string | null;
+	stages: PipelineStageBatchReadiness[];
+	issues: {
+		stageId?: string;
+		severity: "error" | "warning";
+		code: string;
+		message: string;
+	}[];
+};
+
+/* ---------- Runtime Live Pulse Watermark (/api/pulse) ---------- */
+export type ApiPulseSnapshot = {
+	ok: true;
+	/** SQLite PRAGMA data_version watermark (increments on every external COMMIT). */
+	dataVersion: number;
+	/** Monotonic domain stamps — clients invalidate only domains whose stamp changed. */
+	stamps: {
+		runs: string;
+		pipelines: string;
+		batches: string;
+		hitl: string;
+		reports: string;
+		definitions: string;
+	};
+	/** Active in-flight counts for header live badge & adaptive poll cadence. */
+	active: {
+		runningRuns: number;
+		runningPipelines: number;
+		waitingBatchPipelines: number;
+		activeBatches: number;
+		suspendedHitl: number;
+	};
+	serverTime: string;
+};

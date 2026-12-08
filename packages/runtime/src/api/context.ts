@@ -26,7 +26,19 @@ import {
 	type LifecycleContext,
 	loadGoldenState,
 } from "../lifecycle";
-import { type DiscoveredProbes, discoverProbes } from "../registry";
+import {
+	type DiscoveredPipelines,
+	type LoadedPipeline,
+	compilePipelineItemProbe,
+	discoverPipelines,
+	resolvePipelinesDir,
+} from "../pipeline";
+import {
+	type DiscoveredProbes,
+	computeProbeSourceHash,
+	discoverProbes,
+	readProbeContractMeta,
+} from "../registry";
 import type { ProbeDefinition } from "../runtime";
 
 /** A preloaded golden invariant + the cheap signal that detects a change
@@ -42,6 +54,9 @@ export interface ApiContext {
 	client: Client;
 	probes: Map<string, { definition: ProbeDefinition; dir: string }>;
 	probeErrors: DiscoveredProbes["errors"];
+	pipelines?: Map<string, LoadedPipeline>;
+	pipelineErrors?: DiscoveredPipelines["errors"];
+	pipelineDir?: string;
 	config: AqvenConfig | undefined;
 	probeDir: string;
 	dbUrl: string;
@@ -75,15 +90,20 @@ export function resolveApiProbeDir(explicit?: string): string {
 
 export async function createApiContext(options?: {
 	probeDir?: string;
+	pipelineDir?: string;
 	dbUrl?: string;
 	cwd?: string;
 }): Promise<ApiContext> {
 	const probeDir = resolveApiProbeDir(options?.probeDir);
+	const pipelineDir = resolvePipelinesDir(probeDir, options?.pipelineDir);
 	const dbUrl =
 		options?.dbUrl ??
 		process.env.PLATFORM_DB_URL ??
 		"file:./.aqven/platform.db";
-	const discovered = await discoverProbes(probeDir);
+	const [discovered, discoveredPipelines] = await Promise.all([
+		discoverProbes(probeDir),
+		discoverPipelines(pipelineDir, probeDir),
+	]);
 	if (discovered.probes.size === 0) {
 		const detail =
 			discovered.errors.length > 0
@@ -115,6 +135,9 @@ export async function createApiContext(options?: {
 		client,
 		probes: discovered.probes,
 		probeErrors: discovered.errors,
+		pipelines: discoveredPipelines.pipelines,
+		pipelineErrors: discoveredPipelines.errors,
+		pipelineDir,
 		config,
 		probeDir,
 		dbUrl,
@@ -186,6 +209,41 @@ export function probeOf(
 	return ctx.probes.get(probeId)?.definition;
 }
 
+/**
+ * Resolve either a registered `ProbeDefinition` or a compiled item-level
+ * `ProbeDefinition` for a `PipelineDefinition` (used by `loadRunIndex` and
+ * `runDetailOf` so pipeline item runs resolve their declared checks/metrics
+ * without appearing as standalone probes in `ctx.probes`).
+ */
+export function runnableDefinitionsOf(
+	ctx: ApiContext,
+): ReadonlyMap<string, { definition: ProbeDefinition }> {
+	if (!ctx.pipelines || ctx.pipelines.size === 0) {
+		return ctx.probes;
+	}
+	const merged = new Map<string, { definition: ProbeDefinition }>(ctx.probes);
+	for (const [id, loaded] of ctx.pipelines) {
+		if (!merged.has(id)) {
+			merged.set(id, {
+				definition: compilePipelineItemProbe(loaded.definition),
+			});
+		}
+	}
+	return merged;
+}
+
+export function runnableDefinitionOf(
+	ctx: ApiContext,
+	id: string,
+): ProbeDefinition | undefined {
+	const direct = ctx.probes.get(id)?.definition;
+	if (direct) return direct;
+	const loadedPipeline = ctx.pipelines?.get(id);
+	return loadedPipeline
+		? compilePipelineItemProbe(loadedPipeline.definition)
+		: undefined;
+}
+
 /** Resolved embedder for a probe (spec.embedder wins over project config) —
  *  used ONLY for identity/model labels and recompute availability, never called. */
 export function embedderOf(ctx: ApiContext, definition?: ProbeDefinition) {
@@ -221,6 +279,46 @@ export function embedderModelOf(embedder: unknown): string | null {
 		}
 	}
 	return "unlabelled";
+}
+
+/** Refresh on-disk probe sourceHash, contractMeta sidecar, and golden signal
+ *  for `probeId` (or all loaded probes) so the long-lived API server never
+ *  compares a freshly worker-recomputed report against a stale startup
+ *  `sourceHash` (e.g. when unimported files in `PROBE_DIR` change without
+ *  triggering a `tsx watch` restart). */
+export async function refreshApiProbeState(
+	ctx: ApiContext,
+	probeId?: string,
+): Promise<void> {
+	if (!ctx.probeDir || !existsSync(ctx.probeDir)) return;
+	if (probeId && !ctx.probes.has(probeId)) {
+		const discovered = await discoverProbes(ctx.probeDir);
+		for (const [id, loaded] of discovered.probes) {
+			ctx.probes.set(id, loaded);
+		}
+		ctx.probeErrors = discovered.errors;
+	}
+	const targetIds = probeId ? [probeId] : [...ctx.probes.keys()];
+	for (const id of targetIds) {
+		const entry = ctx.probes.get(id);
+		if (!entry) continue;
+		const fullProbeDir = path.join(ctx.probeDir, entry.dir);
+		if (!existsSync(fullProbeDir)) continue;
+		try {
+			const [sourceHash, contractMeta] = await Promise.all([
+				computeProbeSourceHash(fullProbeDir, entry.definition),
+				readProbeContractMeta(fullProbeDir),
+			]);
+			entry.definition = {
+				...entry.definition,
+				sourceHash,
+				...(contractMeta ? { contractMeta } : {}),
+			};
+		} catch {
+			/* keep existing entry if transient write/rename is in progress */
+		}
+		ctx.goldenStates?.delete(id);
+	}
 }
 
 export function closeApiContext(ctx: ApiContext): void {

@@ -562,6 +562,31 @@ test("stability and restart invocations preserve the CLI contracts", () => {
 		"--ui-launch",
 		"launch-test-restart",
 	]);
+	const configGoverned = buildPlatformInvocation({
+		cwd: "/project",
+		launchId: "launch-test-cfg",
+		action: {
+			type: "stabilize",
+			probeId: "probe.ui",
+			dataset: "data/input.json",
+			n: 10,
+			options: { retry: "standard" },
+		},
+	});
+	assert.equal(configGoverned.args.includes("--concurrency"), false);
+	assert.equal(configGoverned.args.includes("--parallel-reps"), false);
+	assert.deepEqual(configGoverned.args.slice(-10), [
+		"stabilize",
+		"probe.ui",
+		"--dataset",
+		"data/input.json",
+		"-n",
+		"10",
+		"--retry",
+		"standard",
+		"--ui-launch",
+		"launch-test-cfg",
+	]);
 });
 
 test("full and stability launches enforce the same hash+dataset smoke gate as the CLI", async (t) => {

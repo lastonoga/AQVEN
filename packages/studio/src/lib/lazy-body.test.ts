@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { LlmMessageTrace } from "@/features/run/llm-message-trace";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LazyJsonViewer } from "./lazy-body";
+import { LazyJsonViewer, resolveLazyBodyKeys } from "./lazy-body";
 
 function renderHtml(node: React.ReactElement): string {
 	return renderToStaticMarkup(node).replace(/<!-- -->/g, "");
@@ -85,4 +85,43 @@ test("LlmMessageTrace with LazyBodyRef and defaultOpen={false} renders collapsed
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
+});
+
+test("resolveLazyBodyKeys stabilizes across fresh poll references and busts cacheKey when sizeBytes grows", () => {
+	const poll1 = resolveLazyBodyKeys({
+		__blob: {
+			href: "/api/runs/run-1/steps/row-1/io",
+			sizeBytes: 0,
+			field: "outputJson",
+		},
+	});
+	const poll2SameSize = resolveLazyBodyKeys({
+		__blob: {
+			href: "/api/runs/run-1/steps/row-1/io",
+			sizeBytes: 0,
+			field: "outputJson",
+		},
+	});
+	const poll3Grown = resolveLazyBodyKeys({
+		__blob: {
+			href: "/api/runs/run-1/steps/row-1/io",
+			sizeBytes: 43_008,
+			field: "outputJson",
+		},
+	});
+
+	assert.equal(poll1.cacheKey, poll2SameSize.cacheKey);
+	assert.equal(poll1.targetKey, poll2SameSize.targetKey);
+	assert.equal(poll1.streamKey, poll3Grown.streamKey);
+	assert.notEqual(
+		poll1.cacheKey,
+		poll3Grown.cacheKey,
+		"cacheKey must include sizeBytes so growing step output never serves stale 0 B cache",
+	);
+	assert.notEqual(poll1.targetKey, poll3Grown.targetKey);
+
+	const inlineKeys = resolveLazyBodyKeys({ items: [1, 2, 3] });
+	assert.equal(inlineKeys.href, null);
+	assert.equal(inlineKeys.cacheKey, null);
+	assert.equal(inlineKeys.targetKey, null);
 });

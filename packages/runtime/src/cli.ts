@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { ConcurrencyPolicy, RetryPolicyName } from "@aqven/core";
+import type { PipelineExecutionMode, StageCheckPolicy } from "@aqven/db";
 import {
 	DEFAULT_DB_URL,
 	createPlatformDb,
@@ -9,10 +10,22 @@ import {
 } from "@aqven/db";
 import { Journal } from "@aqven/journal";
 import {
+	cancelBatchJobById,
+	listBatchJobsOf,
+	retryBatchJobById,
+} from "./api/batches";
+import { selfTestPipelineBatch } from "./batch-selftest";
+import { validatePipelineBatchReadiness } from "./batch-validate";
+import {
 	pruneWorkflowCheckpoints,
 	resolveCheckpointRetentionDays,
 } from "./checkpoint-retention";
-import { type AqvenConfig, loadAqvenConfig, projectEmbedderOf } from "./config";
+import {
+	type AqvenConfig,
+	loadAqvenConfig,
+	projectEmbedderOf,
+	resolveWorkflowMaxInFlight,
+} from "./config";
 import { executeJournalCommand } from "./journal-read";
 import { PROBE_DIR_CANDIDATES } from "./journal-read/commands";
 import {
@@ -25,6 +38,16 @@ import {
 } from "./lifecycle";
 import { startPlatformMcp } from "./mcp/stdio";
 import { type ParsedArgs, parseArgs } from "./parse-args";
+import {
+	discoverPipelines,
+	resolvePipelinesDir,
+	resumePipelineHitl,
+	retryPipelineRun,
+	runPipeline,
+	selfTestPipeline,
+	syncPipelineBatches,
+	validatePipelineDefinition,
+} from "./pipeline";
 import { discoverProbes } from "./registry";
 import { type RunSummary, SmokeGateError, createProbeRuntime } from "./runtime";
 import { AdaptiveRepPool, parseParallelReps } from "./stability-pool";
@@ -76,6 +99,17 @@ const USAGE = `Usage:
   aqven probes
   aqven probe test <id> --dataset <path> [--limit N] [--chaos N] [--keep-db]
   aqven probe validate <id>
+  aqven pipelines
+  aqven pipeline validate <id> [--batch] [--json]
+  aqven pipeline test <id> --dataset <path> [--limit N] [--auto-action <action>] [--batch] [--simulate-disconnect]
+  aqven pipeline run <id> --dataset <path> [--smoke N|--full] [--batch|--batch-detach] [--mode settle|fail_fast|auto] [--on-check-fail block|continue|suspend] [--only k1,k2] [--from-run <id> [--stage <id>] [--reason <code>]]
+  aqven pipeline resume <pipeline-run-id> --action <name> [--stage <id>] [--reason <code>] [--items k1,k2]
+  aqven pipeline retry <pipeline-run-id> [--stage <stage-id>] [--items <k1,k2>] [--model <id>] [--force-danger] [--json]
+  aqven batch list [--pipeline-run <id>] [--active] [--json]
+  aqven batch sync [--pipeline-run <id>] [--batch <id>] [--no-resume] [--json]
+  aqven batch retry <batch-job-id> [--provider <slug>|--auto-provider|--fallback-sync] [--json]
+  aqven batch cancel <batch-job-id>
+  aqven resume <run-id> [--action <name>] [--step <id>] [--restart] [--force-danger]
   aqven evaluate recompute [<run-id>] [--probe <probe-id>] [--all] [--json]
   aqven note --run <run-id> <conclusion text>
   aqven history <probe-id> [--limit N]
@@ -86,6 +120,7 @@ const USAGE = `Usage:
   aqven golden approve --set <golden-id>
   aqven golden fork --set <golden-id>
   aqven golden list
+  aqven stabilize <probe-id> --dataset <path> [-n 10]
   aqven stability recompute <matrix-id>
   aqven db prune-checkpoints [--older-than Nd] [--dry-run]
   aqven studio [--port 4174] launch bundled AQVEN Studio SPA + JSON API
@@ -98,10 +133,12 @@ Options for run:
   --full               full run; requires a done smoke with the same probe_hash
   --force              bypass the smoke gate (recorded in the run)
   --model <id>         override the probe's model for this run
-  --concurrency <p>    max | safe | sequential | manual:N
   --retry <p>          standard | aggressive | none
   --matrix <id>        matrix group id (compare columns in UI)
   --variant <k=v,..>   variant coordinates of this matrix cell
+
+Concurrency & rate-limit strategies are configured once in aqven.config.ts
+(providers, defaultLimit, and workflows.maxInFlight).
 
 Review loop (human-in-the-loop, pre-UI):
   1. golden queue   → JSONL per run item; fill verdict/correction/rationale
@@ -245,10 +282,14 @@ async function probesCommand(): Promise<number> {
 	return discovered.errors.length > 0 ? 1 : 0;
 }
 
-/** aqven resume <run-id> [--step <id>] | --restart for a crashed running run. */
+/** aqven resume <run-id> [--step <id>] [--force-danger] | --restart for a crashed running run. */
 async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 	const restart = parsed.flags.has("--restart");
-	const runPrefix = parsed.positionals[0];
+	const forceDangerVal = parsed.flags.get("--force-danger");
+	const forceDanger = forceDangerVal !== undefined;
+	const runPrefix =
+		parsed.positionals[0] ??
+		(forceDangerVal && forceDangerVal !== "true" ? forceDangerVal : undefined);
 	if (!runPrefix) {
 		console.error("resume requires <run-id> of the failed run");
 		return 1;
@@ -257,7 +298,7 @@ async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 	let run: Record<string, unknown>;
 	try {
 		const found = await client.execute({
-			sql: `SELECT run_id, probe_id, status FROM runs
+			sql: `SELECT run_id, probe_id, status, pipeline_run_id, pipeline_id, item_key FROM runs
 			      WHERE run_id = ? OR run_id LIKE ? ORDER BY started_at DESC`,
 			args: [runPrefix, `${runPrefix}%`],
 		});
@@ -268,6 +309,75 @@ async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 		run = found.rows[0] as Record<string, unknown>;
 	} finally {
 		client.close();
+	}
+	const hitlAction = parsed.flags.get("--action");
+	const hitlDataRaw = parsed.flags.get("--resume-data");
+	if (
+		run.status === "suspended" &&
+		!restart &&
+		(hitlAction !== undefined || hitlDataRaw !== undefined)
+	) {
+		const resumeData =
+			hitlDataRaw !== undefined ? JSON.parse(hitlDataRaw) : undefined;
+		const probesDir = resolveProbesDir();
+		if (run.pipeline_run_id && run.pipeline_id && run.item_key) {
+			const discoveredPipelines = await discoverPipelines(
+				resolvePipelinesDir(probesDir),
+				probesDir,
+			);
+			const loadedPipe = discoveredPipelines.pipelines.get(
+				String(run.pipeline_id),
+			);
+			if (!loadedPipe) {
+				console.error(`Pipeline "${String(run.pipeline_id)}" not found.`);
+				return 1;
+			}
+			const runtime = await createProbeRuntime({ probesDir });
+			try {
+				const summary = await resumePipelineHitl(
+					runtime,
+					loadedPipe.definition,
+					{
+						pipelineRunId: String(run.pipeline_run_id),
+						action: hitlAction,
+						resumeData,
+						itemKeys: [String(run.item_key)],
+					},
+					probesDir,
+				);
+				console.log(
+					`pipeline_run ${summary.pipelineRunId} matched=${summary.matchedCount} status=${summary.status}`,
+				);
+				return summary.status === "done" || summary.status === "suspended"
+					? 0
+					: 1;
+			} finally {
+				await runtime.close();
+			}
+		}
+		const discoveredProbes = await discoverProbes(probesDir);
+		const loadedProbe = discoveredProbes.probes.get(String(run.probe_id));
+		if (!loadedProbe) {
+			console.error(`Probe "${String(run.probe_id)}" not found.`);
+			return 1;
+		}
+		const runtime = await createProbeRuntime({ probesDir });
+		try {
+			const summary = await runtime.resumeHitlProbe(loadedProbe.definition, {
+				runId: String(run.run_id),
+				action: hitlAction,
+				resumeData,
+			});
+			console.log(
+				`run ${summary.runId} probe=${String(run.probe_id)} status=${summary.status}`,
+			);
+			if (summary.error) console.error(summary.error);
+			return summary.status === "done" || summary.status === "suspended"
+				? 0
+				: 1;
+		} finally {
+			await runtime.close();
+		}
 	}
 	if (run.status === "running" && !restart) {
 		console.error(
@@ -292,6 +402,11 @@ async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 		);
 		return 1;
 	}
+	if (!restart && forceDanger) {
+		console.error(
+			`[FORCE-DANGER] Resuming run ${String(run.run_id)} across potential probe_hash changes — ensure upstream checkpoint schemas remain compatible.`,
+		);
+	}
 	const runtime = await createProbeRuntime({
 		probesDir: resolveProbesDir(),
 	});
@@ -310,12 +425,15 @@ async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 		const summary = restart
 			? await runtime.restartProbe(loaded.definition, {
 					runId: String(run.run_id),
+					modelOverride: parsed.flags.get("--model"),
 					policyOverride,
 				})
 			: await runtime.resumeProbe(loaded.definition, {
 					runId: String(run.run_id),
 					stepId: stepId as string,
 					useProbeDefaultInput: !explicitStep,
+					forceDanger,
+					modelOverride: parsed.flags.get("--model"),
 					policyOverride,
 				});
 		console.log(
@@ -350,24 +468,42 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 		);
 		return 1;
 	}
-	// --parallel-reps K (owner @101): bounded adaptive pool inside THIS
-	// process; default 1 keeps the legacy sequential loop byte-identical.
+	// Concurrency & parallel-reps pool size: governed by aqven.config.ts when
+	// configured; legacy --parallel-reps K (1..10) remains tolerated for tests.
+	const explicitParallelReps = parsed.flags.get("--parallel-reps");
 	let parallelReps: number;
 	try {
-		parallelReps = parseParallelReps(parsed.flags.get("--parallel-reps"));
+		parallelReps = parseParallelReps(explicitParallelReps);
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
 		return 1;
 	}
-	const discovered = await discoverProbes(resolveProbesDir());
+	const probesDir = resolveProbesDir();
+	const [discovered, projectConfig] = await Promise.all([
+		discoverProbes(probesDir),
+		loadAqvenConfig(probesDir),
+	]);
 	const loaded = discovered.probes.get(probeId);
 	if (!loaded) {
 		console.error(`Unknown probe "${probeId}".`);
 		return 1;
 	}
+	if (
+		explicitParallelReps === undefined &&
+		Boolean(
+			projectConfig?.providers ||
+				projectConfig?.defaultLimit ||
+				projectConfig?.workflows?.maxInFlight,
+		)
+	) {
+		parallelReps = Math.max(
+			1,
+			Math.min(10, n, resolveWorkflowMaxInFlight(projectConfig)),
+		);
+	}
 	const matrixId = `stab-${probeId}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "")}`;
 	const runtime = await createProbeRuntime({
-		probesDir: resolveProbesDir(),
+		probesDir,
 	});
 	// Signal handlers mirror runCommand (battle defect 2026-11-25): without
 	// them VoltAgent's sole SIGTERM handler shuts down and exit(0)s SILENTLY,
@@ -517,14 +653,14 @@ async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 
 	const client = await createPlatformDb();
 	try {
-		const config = await loadAqvenConfig(resolveProbesDir());
+		const config = projectConfig ?? (await loadAqvenConfig(probesDir));
 		const ctx = {
 			client,
 			probes: discovered.probes,
 			config,
 			// Owner @96: the finalize derive runs on a worker thread — the CLI
 			// event loop stays free. Same DB + on-disk registry as this ctx.
-			recomputeWorker: { dbUrl: DEFAULT_DB_URL, probeDir: resolveProbesDir() },
+			recomputeWorker: { dbUrl: DEFAULT_DB_URL, probeDir: probesDir },
 		};
 		// One computation owner: the built-in matrixCompleted adapter. Project
 		// hooks run afterwards; no duplicate live computation in this command.
@@ -867,6 +1003,13 @@ async function main(): Promise<number> {
 			return probesCommand();
 		case "probe":
 			return probeCommand(parsed);
+		case "pipelines":
+			return pipelinesListCommand();
+		case "pipeline":
+			return pipelineCommand(parsed);
+		case "batch":
+		case "batches":
+			return batchCommand(parsed);
 		case "note":
 			return noteCommand(parsed);
 		case "conclude":
@@ -998,6 +1141,626 @@ async function probeCommand(parsed: ParsedArgs): Promise<number> {
 	}
 
 	console.error(`Unknown probe subcommand: ${subcommand}`);
+	return 1;
+}
+
+// ---------- pipelines ----------
+
+async function pipelinesListCommand(): Promise<number> {
+	const probesDir = resolveProbesDir();
+	const pipelinesDir = resolvePipelinesDir(probesDir);
+	const discovered = await discoverPipelines(pipelinesDir, probesDir);
+	for (const [id, loaded] of discovered.pipelines) {
+		const def = loaded.definition;
+		console.log(
+			`${id}  (${loaded.dir})  stages=${def.graph.nodes.length}  mode=${def.execution?.mode ?? "settle"}  onCheckFail=${def.execution?.onCheckFail ?? "block"}`,
+		);
+	}
+	for (const err of discovered.errors) {
+		console.log(`ERROR  ${err.dir}: ${err.error}`);
+	}
+	return discovered.errors.length > 0 ? 1 : 0;
+}
+
+async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
+	const sub = parsed.positionals[0];
+	const targetArg = parsed.positionals[1];
+	const probesDir = resolveProbesDir();
+	const pipelinesDir = resolvePipelinesDir(probesDir);
+	const discovered = await discoverPipelines(pipelinesDir, probesDir);
+
+	if (sub === "validate") {
+		const checkBatch = parsed.flags.has("--batch");
+		const jsonOut = parsed.flags.has("--json");
+		const effectiveId =
+			targetArg ??
+			(() => {
+				const bVal = parsed.flags.get("--batch");
+				if (bVal && bVal !== "true") return bVal;
+				const jVal = parsed.flags.get("--json");
+				if (jVal && jVal !== "true") return jVal;
+				return undefined;
+			})();
+		if (!effectiveId) {
+			console.error(
+				"pipeline validate requires <pipeline-id> [--batch] [--json]",
+			);
+			return 1;
+		}
+		const loaded = discovered.pipelines.get(effectiveId);
+		if (!loaded) {
+			console.error(
+				`Unknown pipeline "${effectiveId}". Known: ${[...discovered.pipelines.keys()].join(", ") || "(none)"}`,
+			);
+			return 1;
+		}
+		const res = validatePipelineDefinition(loaded.definition);
+		const config = checkBatch ? await loadAqvenConfig(probesDir) : undefined;
+		const batchReport = checkBatch
+			? validatePipelineBatchReadiness(loaded.definition, config)
+			: undefined;
+
+		if (jsonOut) {
+			console.log(
+				JSON.stringify(
+					{
+						...res,
+						...(batchReport ? { batchReadiness: batchReport } : {}),
+					},
+					null,
+					2,
+				),
+			);
+			return res.valid && (!batchReport || batchReport.ready) ? 0 : 1;
+		}
+
+		for (const d of res.diagnostics) {
+			console.log(
+				`${d.severity === "error" ? "FAIL" : "WARN"} [${d.code}]${d.stageId ? ` (${d.stageId})` : ""}: ${d.message}`,
+			);
+		}
+		if (batchReport) {
+			console.log(
+				`batch readiness: ${batchReport.ready ? "ready" : "NOT READY"} (configured=${batchReport.batchConfigured}, defaultTransport=${batchReport.defaultTransportId ?? "none"})`,
+			);
+			for (const st of batchReport.stages) {
+				const mediaNote =
+					st.mediaFields.length > 0
+						? ` media=[${st.mediaFields.map((m) => `${m.path}:${m.mediaType}(${m.source}${m.requiresMediaStager ? "+stager" : ""})`).join(", ")}]`
+						: "";
+				console.log(
+					`  stage ${st.stageId}: mode=${st.mode}${st.transportId ? ` transport=${st.transportId}` : ""}${st.models.length > 0 ? ` models=${[...new Set(st.models)].join(",")}` : ""}${mediaNote}`,
+				);
+				for (const issue of st.issues) {
+					console.log(
+						`    ${issue.severity === "error" ? "FAIL" : "WARN"} [${issue.code}]: ${issue.message}`,
+					);
+				}
+			}
+			for (const issue of batchReport.issues.filter((i) => !i.stageId)) {
+				console.log(
+					`  ${issue.severity === "error" ? "FAIL" : "WARN"} [${issue.code}]: ${issue.message}`,
+				);
+			}
+		}
+		if (res.valid && (!batchReport || batchReport.ready)) {
+			console.log(`${effectiveId}: valid (${res.stageCount} stages)`);
+			return 0;
+		}
+		return 1;
+	}
+
+	if (sub === "test") {
+		const dataset = parsed.flags.get("--dataset");
+		const useBatch = parsed.flags.has("--batch");
+		const simulateDisconnect = parsed.flags.has("--simulate-disconnect");
+		const effectiveId =
+			targetArg ??
+			(() => {
+				const bVal = parsed.flags.get("--batch");
+				if (bVal && bVal !== "true") return bVal;
+				return undefined;
+			})();
+		if (!effectiveId || !dataset) {
+			console.error(
+				"pipeline test requires <pipeline-id> and --dataset <path> [--batch] [--simulate-disconnect]",
+			);
+			return 1;
+		}
+		const loaded = discovered.pipelines.get(effectiveId);
+		if (!loaded) {
+			console.error(`Unknown pipeline "${effectiveId}".`);
+			return 1;
+		}
+		const limitRaw = parsed.flags.get("--limit");
+		if (useBatch || simulateDisconnect) {
+			const config = await loadAqvenConfig(probesDir);
+			const report = await selfTestPipelineBatch(loaded.definition, {
+				datasetRef: dataset,
+				limit: limitRaw !== undefined ? Number(limitRaw) : 1,
+				config,
+				autoAction: parsed.flags.get("--auto-action"),
+				simulateDisconnect,
+			});
+			if (report.passed) {
+				console.log(
+					`${effectiveId}: batch selftest passed (pipeline_run ${report.pipelineRunId.slice(0, 8)}, status=${report.status}, stages=${report.stageCount}, batch_jobs=${report.batchJobsCount}, batch_requests=${report.batchRequestsCount}, disconnectSimulated=${report.disconnectSimulated})`,
+				);
+				return 0;
+			}
+			for (const issue of report.issues) {
+				console.error(`FAIL: ${issue}`);
+			}
+			return 1;
+		}
+		const report = await selfTestPipeline(loaded.definition, {
+			datasetRef: dataset,
+			limit: limitRaw !== undefined ? Number(limitRaw) : 1,
+			autoAction: parsed.flags.get("--auto-action"),
+		});
+		if (report.passed) {
+			console.log(
+				`${effectiveId}: selftest passed (pipeline_run ${report.pipelineRunId.slice(0, 8)}, status=${report.status}, stages=${report.stageCount})`,
+			);
+			return 0;
+		}
+		for (const issue of report.issues) {
+			console.error(`FAIL: ${issue}`);
+		}
+		return 1;
+	}
+
+	if (sub === "run") {
+		const dataset = parsed.flags.get("--dataset");
+		if (!targetArg || !dataset) {
+			console.error("pipeline run requires <pipeline-id> and --dataset <path>");
+			return 1;
+		}
+		const loaded = discovered.pipelines.get(targetArg);
+		if (!loaded) {
+			console.error(`Unknown pipeline "${targetArg}".`);
+			return 1;
+		}
+		const smoke = parsed.flags.get("--smoke");
+		const kind = smoke !== undefined ? "smoke" : "full";
+		const limit =
+			smoke !== undefined && smoke !== "true" ? Number(smoke) : undefined;
+		const onlyRaw = parsed.flags.get("--only");
+		const only = onlyRaw
+			? onlyRaw
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: undefined;
+		const batchMode = parsed.flags.has("--batch-detach")
+			? ("detach" as const)
+			: parsed.flags.has("--batch")
+				? true
+				: undefined;
+		const runtime = await createProbeRuntime({ probesDir });
+		try {
+			const summary = await runPipeline(
+				runtime,
+				loaded.definition,
+				{
+					datasetRef: dataset,
+					kind,
+					limit,
+					only,
+					force: parsed.flags.has("--force"),
+					...(batchMode !== undefined ? { batch: batchMode } : {}),
+					mode: parsed.flags.get("--mode") as PipelineExecutionMode | undefined,
+					onCheckFail: parsed.flags.get("--on-check-fail") as
+						| StageCheckPolicy
+						| undefined,
+					modelOverride: parsed.flags.get("--model"),
+					fromPipelineRunId: parsed.flags.get("--from-run"),
+					filterStageId: parsed.flags.get("--stage"),
+					filterReasonCode: parsed.flags.get("--reason"),
+					filterStatus: parsed.flags.get("--status") as never,
+				},
+				probesDir,
+			);
+			console.log(
+				`pipeline_run ${summary.pipelineRunId} pipeline=${summary.pipelineId} hash=${summary.pipelineHash.slice(0, 12)} status=${summary.status} items=${summary.itemsTotal} (done=${summary.counts.done}, waiting_batch=${summary.counts.waitingBatch ?? 0}, suspended=${summary.counts.suspended}, error=${summary.counts.error})`,
+			);
+			return summary.status === "done" ||
+				summary.status === "suspended" ||
+				summary.status === "waiting_batch"
+				? 0
+				: 1;
+		} catch (err) {
+			if (err instanceof SmokeGateError) {
+				console.error(err.message);
+				return 2;
+			}
+			console.error(err instanceof Error ? err.message : String(err));
+			return 1;
+		} finally {
+			await runtime.close();
+		}
+	}
+
+	if (sub === "resume") {
+		if (!targetArg) {
+			console.error(
+				"pipeline resume requires <pipeline-run-id> --action <name>",
+			);
+			return 1;
+		}
+		const action = parsed.flags.get("--action");
+		const resumeDataRaw = parsed.flags.get("--resume-data");
+		if (!action && resumeDataRaw === undefined) {
+			console.error(
+				"pipeline resume requires --action <name> or --resume-data <json>",
+			);
+			return 1;
+		}
+		const client = await createPlatformDb();
+		let fullPipelineRunId: string;
+		let pipelineId: string;
+		try {
+			const rows = (
+				await client.execute({
+					sql: `SELECT pipeline_run_id, pipeline_id FROM pipeline_runs
+					      WHERE pipeline_run_id = ? OR pipeline_run_id LIKE ?
+					      ORDER BY started_at DESC LIMIT 2`,
+					args: [targetArg, `${targetArg}%`],
+				})
+			).rows;
+			if (rows.length !== 1) {
+				console.error(`Pipeline run "${targetArg}" not found (or ambiguous).`);
+				return 1;
+			}
+			fullPipelineRunId = String(rows[0]?.pipeline_run_id);
+			pipelineId = String(rows[0]?.pipeline_id);
+		} finally {
+			client.close();
+		}
+		const loaded = discovered.pipelines.get(pipelineId);
+		if (!loaded) {
+			console.error(`Pipeline "${pipelineId}" not found on disk.`);
+			return 1;
+		}
+		const itemsRaw = parsed.flags.get("--items");
+		const itemKeys = itemsRaw
+			? itemsRaw
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: undefined;
+		const runtime = await createProbeRuntime({ probesDir });
+		try {
+			const summary = await resumePipelineHitl(
+				runtime,
+				loaded.definition,
+				{
+					pipelineRunId: fullPipelineRunId,
+					action,
+					resumeData:
+						resumeDataRaw !== undefined ? JSON.parse(resumeDataRaw) : undefined,
+					stageId: parsed.flags.get("--stage"),
+					reasonCode: parsed.flags.get("--reason"),
+					itemKeys,
+				},
+				probesDir,
+			);
+			console.log(
+				`pipeline_run ${summary.pipelineRunId} matched=${summary.matchedCount} status=${summary.status} (done=${summary.counts.done}, suspended=${summary.counts.suspended}, error=${summary.counts.error})`,
+			);
+			return summary.status === "done" || summary.status === "suspended"
+				? 0
+				: 1;
+		} finally {
+			await runtime.close();
+		}
+	}
+
+	if (sub === "retry") {
+		const forceDangerVal = parsed.flags.get("--force-danger");
+		const forceDanger = forceDangerVal !== undefined;
+		const jsonVal = parsed.flags.get("--json");
+		const jsonOut = jsonVal !== undefined;
+		const retryRunArg =
+			targetArg ??
+			(forceDangerVal && forceDangerVal !== "true"
+				? forceDangerVal
+				: jsonVal && jsonVal !== "true"
+					? jsonVal
+					: undefined);
+		if (!retryRunArg) {
+			console.error(
+				"pipeline retry requires <pipeline-run-id> [--stage <stage-id>] [--items <k1,k2>] [--model <id>] [--force-danger] [--json]",
+			);
+			return 1;
+		}
+		const client = await createPlatformDb();
+		let fullPipelineRunId: string;
+		let pipelineId: string;
+		try {
+			const rows = (
+				await client.execute({
+					sql: `SELECT pipeline_run_id, pipeline_id FROM pipeline_runs
+					      WHERE pipeline_run_id = ? OR pipeline_run_id LIKE ?
+					      ORDER BY started_at DESC LIMIT 2`,
+					args: [retryRunArg, `${retryRunArg}%`],
+				})
+			).rows;
+			if (rows.length !== 1) {
+				console.error(
+					`Pipeline run "${retryRunArg}" not found (or ambiguous).`,
+				);
+				return 1;
+			}
+			fullPipelineRunId = String(rows[0]?.pipeline_run_id);
+			pipelineId = String(rows[0]?.pipeline_id);
+		} finally {
+			client.close();
+		}
+		const loaded = discovered.pipelines.get(pipelineId);
+		if (!loaded) {
+			console.error(`Pipeline "${pipelineId}" not found on disk.`);
+			return 1;
+		}
+		if (forceDanger) {
+			console.error(
+				`[FORCE-DANGER] Retrying pipeline_run ${fullPipelineRunId} across potential code/hash changes — ensure upstream checkpoint schemas remain compatible.`,
+			);
+		}
+		const itemsRaw = parsed.flags.get("--items");
+		const itemKeys = itemsRaw
+			? itemsRaw
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: undefined;
+		const runtime = await createProbeRuntime({ probesDir });
+		const onSignal = async () => {
+			await runtime.abortCurrentRun();
+			await runtime.close();
+			process.exit(130);
+		};
+		process.on("SIGINT", onSignal);
+		process.on("SIGTERM", onSignal);
+		try {
+			const summary = await retryPipelineRun(
+				runtime,
+				loaded.definition,
+				{
+					pipelineRunId: fullPipelineRunId,
+					stageId: parsed.flags.get("--stage"),
+					itemKeys,
+					forceDanger,
+					modelOverride: parsed.flags.get("--model"),
+					policyOverride: {
+						concurrency: parsed.flags.get("--concurrency") as
+							| ConcurrencyPolicy
+							| undefined,
+						retry: parsed.flags.get("--retry") as RetryPolicyName | undefined,
+					},
+				},
+				probesDir,
+			);
+			if (jsonOut) {
+				console.log(JSON.stringify(summary, null, 2));
+			} else {
+				console.log(
+					`pipeline_run ${summary.pipelineRunId} pipeline=${summary.pipelineId} retried=${summary.matchedCount} status=${summary.status} cost=$${summary.costUsd.toFixed(4)} (done=${summary.counts.done}, suspended=${summary.counts.suspended}, error=${summary.counts.error}, aborted=${summary.counts.aborted})`,
+				);
+				for (const item of summary.retriedItems) {
+					console.log(
+						`  item ${item.itemKey} (${item.runId.slice(0, 8)}): ${item.status}${item.error ? ` — ${item.error}` : ""}`,
+					);
+				}
+			}
+			return summary.status === "done" || summary.status === "suspended"
+				? 0
+				: 1;
+		} catch (err) {
+			console.error(err instanceof Error ? err.message : String(err));
+			return 1;
+		} finally {
+			process.off("SIGINT", onSignal);
+			process.off("SIGTERM", onSignal);
+			await runtime.close();
+		}
+	}
+
+	console.error(
+		`Unknown pipeline subcommand "${String(sub)}". Expected: validate | test | run | resume | retry`,
+	);
+	return 1;
+}
+
+async function batchCommand(parsed: ParsedArgs): Promise<number> {
+	const sub = parsed.positionals[0] ?? "list";
+	const targetArg = parsed.positionals[1];
+	const jsonOut = parsed.flags.has("--json");
+
+	if (sub === "list") {
+		const pipelineRunId = parsed.flags.get("--pipeline-run");
+		const activeOnly = parsed.flags.has("--active");
+		const probesDir = resolveProbesDir();
+		const config = await loadAqvenConfig(probesDir);
+		const client = await createPlatformDb();
+		try {
+			const batches = await listBatchJobsOf(client, {
+				...(pipelineRunId && pipelineRunId !== "true" ? { pipelineRunId } : {}),
+				activeOnly,
+				batchConfig: config?.batch,
+			});
+			if (jsonOut) {
+				console.log(JSON.stringify({ batches }, null, 2));
+				return 0;
+			}
+			if (batches.length === 0) {
+				console.log("No batch jobs recorded.");
+				return 0;
+			}
+			for (const b of batches) {
+				const costPart =
+					b.actualCostUsd != null
+						? ` cost=$${b.actualCostUsd.toFixed(4)}`
+						: b.estimatedCostUsd != null
+							? ` est=$${b.estimatedCostUsd.toFixed(4)}`
+							: "";
+				const pinPart = b.providerPin ? ` pin=${b.providerPin}` : "";
+				const extPart = b.externalBatchId ? ` ext=${b.externalBatchId}` : "";
+				const retryPart = b.canRetry ? " [RETRYABLE]" : "";
+				console.log(
+					`batch ${b.shortBatchJobId} run=${b.shortPipelineRunId} pipeline=${b.pipelineId} stage=${b.stageId}#w${b.waveIndex} status=${b.status}${retryPart} reqs=${b.completedRequests}/${b.totalRequests}${b.failedRequests > 0 ? ` (failed=${b.failedRequests})` : ""}${b.mediaItemsCount > 0 ? ` media=${b.mediaItemsCount}` : ""} model=${b.batchModelId}${pinPart}${extPart}${costPart}`,
+				);
+				if (b.error) {
+					console.log(`  error: ${b.error}`);
+				}
+			}
+			return 0;
+		} finally {
+			client.close();
+		}
+	}
+
+	if (sub === "sync") {
+		const probesDir = resolveProbesDir();
+		const pipelinesDir = resolvePipelinesDir(probesDir);
+		const discovered = await discoverPipelines(pipelinesDir);
+		const pipelineRunArg = parsed.flags.get("--pipeline-run");
+		const batchJobArg = parsed.flags.get("--batch");
+		const resumeWaitingPipelines = !parsed.flags.has("--no-resume");
+		const runtime = await createProbeRuntime({ probesDir });
+		try {
+			const res = await syncPipelineBatches(runtime, discovered.pipelines, {
+				...(pipelineRunArg && pipelineRunArg !== "true"
+					? { pipelineRunId: pipelineRunArg }
+					: {}),
+				...(batchJobArg && batchJobArg !== "true"
+					? { batchJobId: batchJobArg }
+					: {}),
+				resumeWaitingPipelines,
+				probesDir,
+			});
+			if (jsonOut) {
+				console.log(JSON.stringify(res, null, 2));
+			} else {
+				console.log(
+					`batch sync: polled=${res.polledCount} completed=${res.completedJobIds.length} failed=${res.failedJobIds.length} resumed_runs=${res.resumedPipelines.length}`,
+				);
+				for (const resumed of res.resumedPipelines) {
+					console.log(
+						`  resumed pipeline_run ${resumed.pipelineRunId} status=${res.resumedPipelines.length > 0 ? resumed.status : ""}`.trimEnd(),
+					);
+				}
+			}
+			return 0;
+		} catch (err) {
+			console.error(err instanceof Error ? err.message : String(err));
+			return 1;
+		} finally {
+			await runtime.close();
+		}
+	}
+
+	if (sub === "cancel") {
+		const idArg =
+			targetArg ??
+			(() => {
+				const jVal = parsed.flags.get("--json");
+				return jVal && jVal !== "true" ? jVal : undefined;
+			})();
+		if (!idArg) {
+			console.error("batch cancel requires <batch-job-id>");
+			return 1;
+		}
+		const probesDir = resolveProbesDir();
+		const config = await loadAqvenConfig(probesDir);
+		const client = await createPlatformDb();
+		try {
+			const res = await cancelBatchJobById({
+				client,
+				config,
+				batchJobIdOrPrefix: idArg,
+			});
+			if (jsonOut) {
+				console.log(JSON.stringify(res, null, 2));
+			} else {
+				console.log(`batch ${res.batchJobId} status=${res.status}`);
+			}
+			return 0;
+		} catch (err) {
+			console.error(err instanceof Error ? err.message : String(err));
+			return 1;
+		} finally {
+			client.close();
+		}
+	}
+
+	if (sub === "retry") {
+		const idArg =
+			targetArg ??
+			(() => {
+				for (const flag of ["--json", "--auto-provider", "--fallback-sync"]) {
+					const val = parsed.flags.get(flag);
+					if (val && val !== "true") return val;
+				}
+				return undefined;
+			})();
+		if (!idArg) {
+			console.error(
+				"batch retry requires <batch-job-id> [--provider <slug>|--auto-provider|--fallback-sync] [--json]",
+			);
+			return 1;
+		}
+		const probesDir = resolveProbesDir();
+		const pipelinesDir = resolvePipelinesDir(probesDir);
+		const [config, discovered] = await Promise.all([
+			loadAqvenConfig(probesDir),
+			discoverPipelines(pipelinesDir),
+		]);
+		const providerArg = parsed.flags.get("--provider");
+		const autoProvider = parsed.flags.has("--auto-provider");
+		const fallbackToSync = parsed.flags.has("--fallback-sync");
+		const providerPin = autoProvider
+			? null
+			: providerArg && providerArg !== "true"
+				? providerArg
+				: undefined;
+		const client = await createPlatformDb();
+		try {
+			const res = await retryBatchJobById({
+				client,
+				probeDir: probesDir,
+				config,
+				pipelines: discovered.pipelines,
+				batchJobIdOrPrefix: idArg,
+				body: {
+					...(providerPin !== undefined ? { providerPin } : {}),
+					fallbackToSync,
+					resumeWaitingPipelines: true,
+				},
+			});
+			if (jsonOut) {
+				console.log(JSON.stringify(res, null, 2));
+			} else if (res.mode === "fallback_sync") {
+				console.log(
+					`batch ${res.originalBatchJobId} switched to real-time sync queue (resumed_runs=${res.resumedPipelineRunIds.length})`,
+				);
+			} else {
+				console.log(
+					`batch ${res.originalBatchJobId} resubmitted -> ${res.newBatchJob?.batchJobId ?? "new"} status=${res.newBatchJob?.status ?? "submitted"} provider=${res.newBatchJob?.providerPin ?? "(auto)"} ext=${res.newBatchJob?.externalBatchId ?? "—"}`,
+				);
+			}
+			return 0;
+		} catch (err) {
+			console.error(err instanceof Error ? err.message : String(err));
+			return 1;
+		} finally {
+			client.close();
+		}
+	}
+
+	console.error(
+		`Unknown batch subcommand "${String(sub)}". Expected: list | sync | retry | cancel`,
+	);
 	return 1;
 }
 

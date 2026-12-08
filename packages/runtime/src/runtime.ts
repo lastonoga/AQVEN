@@ -1,6 +1,11 @@
 import { execSync } from "node:child_process";
 import path from "node:path";
-import { contentHash, currentScope, withScope } from "@aqven/core";
+import {
+	contentHash,
+	currentScope,
+	stableStringify,
+	withScope,
+} from "@aqven/core";
 import {
 	AttemptTimeoutError,
 	type ConcurrencyPolicy,
@@ -11,10 +16,26 @@ import {
 	resolvePolicy,
 } from "@aqven/core";
 import { DEFAULT_DB_URL, createPlatformDb } from "@aqven/db";
-import { createJournalHooks } from "@aqven/journal";
-import { Journal, type RunKind, type RunStatus } from "@aqven/journal";
-import { defineInference } from "@aqven/patterns";
-import type { DatasetRef, PlatformAgentConfig } from "@aqven/patterns";
+import { bindJournalCall, createJournalHooks } from "@aqven/journal";
+import {
+	Journal,
+	type RunKind,
+	type RunStatus,
+	type RunSuspensionSnapshot,
+} from "@aqven/journal";
+import {
+	AQVEN_AGENT_META_KEY,
+	createStepSuspendController,
+	deduplicateTools,
+	defineInference,
+} from "@aqven/patterns";
+import type {
+	AqvenAgentMeta,
+	DatasetRef,
+	DeclarativeSubAgentEntry,
+	PlatformAgentConfig,
+	ToolLike,
+} from "@aqven/patterns";
 import { createWorkflowChain } from "@aqven/patterns";
 import type {
 	DefinedWorkflow,
@@ -29,33 +50,223 @@ import type {
 	MetricUnit,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
-import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
 	Agent,
+	type AgentHooks,
+	ModelProviderRegistry,
 	type ObservabilityStorageAdapter,
+	type PrepareStep,
+	type SubAgentConfig,
 	VoltAgent,
+	WorkflowRegistry,
+	type WorkflowStateEntry,
+	createSubagent,
 	createVoltAgentObservability,
 } from "@voltagent/core";
 import { createPinoLogger } from "@voltagent/logger";
 import { z } from "zod";
 import {
+	BatchPendingSignal,
+	convertCallOptionsToBatchRequest,
+	currentBatchStageContext,
+	findCompletedBatchItem,
+	hasActiveToolsInCallOptions,
+	isBatchPendingSignal,
+	resolveBatchRoute,
+} from "./batch-engine";
+import * as configMod from "./config";
+import {
+	type AqvenConfig,
 	type Embedder,
 	type EmbeddingAdapterLike,
 	loadAqvenConfig,
 	projectEmbedderOf,
 	queueOptionsOf,
+	resolveWorkflowMaxInFlight,
 } from "./config";
 import { probeContractSnapshot } from "./contract-snapshot";
 import { createDbEmbeddingCache } from "./embedding-cache";
 import { serializeWorkflowGraph } from "./graph";
 import { createCachedEmbedder, createLifecycleRegistry } from "./lifecycle";
 import { LlmQueue, type LlmQueueOptions, routeKeyOf } from "./llm-queue";
+import {
+	type ResolveProviderRouteInput,
+	extractProviderFromOptions,
+	extractRequestedModelId,
+	extractSubProviderPin,
+	isLanguageModelInstance,
+	isLiveLanguageModelInstance,
+	nonEmptyString,
+	resolveProviderRouteKey,
+	serializeModelSpec,
+	summarizeModelDisplayLabel,
+	synthesizeDisplayProviderOptions,
+} from "./model-spec";
+import {
+	currentOperatorGuidance,
+	hasActiveOperatorGuidance,
+	injectOperatorGuidanceIntoModelMessages,
+	withOperatorGuidance,
+} from "./operator-guidance";
 import { acquireRestartLease } from "./restart-lease";
+
+export {
+	extractProviderFromOptions,
+	extractSubProviderPin,
+	resolveProviderRouteKey,
+	serializeModelSpec,
+	type ResolveProviderRouteInput,
+};
 
 const SYSTEM_APPEND_KEY = Symbol.for("aqven.agent.systemAppend");
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPlainObjectLiteral(
+	value: unknown,
+): value is Record<string, unknown> {
+	if (!isPlainRecord(value)) return false;
+	const proto = Object.getPrototypeOf(value) as unknown;
+	return proto === Object.prototype || proto === null;
+}
+
+function deepMergeProviderRecords(
+	base: Record<string, unknown>,
+	override: Record<string, unknown>,
+): Record<string, unknown> {
+	const result: Record<string, unknown> = { ...base };
+	for (const [key, value] of Object.entries(override)) {
+		const prev = result[key];
+		if (isPlainObjectLiteral(prev) && isPlainObjectLiteral(value)) {
+			result[key] = deepMergeProviderRecords(prev, value);
+		} else {
+			result[key] = value;
+		}
+	}
+	return result;
+}
+
+function mergeProviderOptions(
+	base: Record<string, unknown> | undefined,
+	override: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	if (!base && !override) return undefined;
+	if (!base) return override;
+	if (!override) return base;
+	return deepMergeProviderRecords(base, override);
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return (
+		(typeof value === "object" || typeof value === "function") &&
+		value !== null &&
+		typeof (value as { then?: unknown }).then === "function"
+	);
+}
+
+function isAgentInstance(value: unknown): value is Agent {
+	return (
+		!!value &&
+		typeof value === "object" &&
+		typeof (value as { generateText?: unknown }).generateText === "function"
+	);
+}
+
+interface InheritedAgentDefaults {
+	modelOverride?: string;
+	defaultMaxRetries?: number;
+	defaultRetryPolicy?: RetryPolicyName;
+}
+
+/**
+ * Compose platform journal hooks with user-supplied `AgentHooks` so:
+ * - `onPrepareMessages` chains `{ messages }` transformations;
+ * - `onPrepareModelMessages` runs user transformations first, then journals the
+ *   final `modelMessages` actually sent to the provider;
+ * - `onToolEnd` / `onToolError` journal first, then return user `{ output }` overrides;
+ * - `onHandoffComplete` journals first, leaving `args.bail` untouched for user hooks;
+ * - all other lifecycle hooks run journal observation first, then user hooks.
+ */
+function composeAgentHooks(
+	journalHooks: AgentHooks,
+	rawUserHooks: AgentHooks | Record<string, unknown> | undefined,
+): AgentHooks {
+	if (!rawUserHooks) return { ...journalHooks };
+	const userHooks = rawUserHooks as AgentHooks & Record<string, unknown>;
+	const merged: Record<string, unknown> = { ...journalHooks };
+
+	for (const [name, hook] of Object.entries(userHooks)) {
+		if (typeof hook !== "function") continue;
+		const ours = merged[name] as ((...args: unknown[]) => unknown) | undefined;
+		if (!ours) {
+			merged[name] = hook;
+			continue;
+		}
+		if (name === "onPrepareMessages") {
+			const basePrepare = journalHooks.onPrepareMessages;
+			const userPrepare = userHooks.onPrepareMessages;
+			if (basePrepare && userPrepare) {
+				merged.onPrepareMessages = async (
+					args: Parameters<NonNullable<AgentHooks["onPrepareMessages"]>>[0],
+				) => {
+					const baseRes = await basePrepare(args);
+					const nextMessages = baseRes?.messages ?? args.messages;
+					const userRes = await userPrepare({
+						...args,
+						messages: nextMessages,
+					});
+					if (userRes?.messages) return { messages: userRes.messages };
+					if (baseRes?.messages) return { messages: baseRes.messages };
+					return {};
+				};
+			}
+			continue;
+		}
+		if (name === "onPrepareModelMessages") {
+			const basePrepareModel = journalHooks.onPrepareModelMessages;
+			const userPrepareModel = userHooks.onPrepareModelMessages;
+			if (basePrepareModel && userPrepareModel) {
+				merged.onPrepareModelMessages = async (
+					args: Parameters<
+						NonNullable<AgentHooks["onPrepareModelMessages"]>
+					>[0],
+				) => {
+					const userRes = await userPrepareModel(args);
+					const finalMessages = userRes?.modelMessages ?? args.modelMessages;
+					const baseRes = await basePrepareModel({
+						...args,
+						modelMessages: finalMessages,
+					});
+					if (baseRes?.modelMessages) {
+						return { modelMessages: baseRes.modelMessages };
+					}
+					return userRes?.modelMessages ? { modelMessages: finalMessages } : {};
+				};
+			}
+			continue;
+		}
+		if (name === "onToolEnd") {
+			const baseToolEnd = journalHooks.onToolEnd;
+			const userToolEnd = userHooks.onToolEnd;
+			if (baseToolEnd && userToolEnd) {
+				merged.onToolEnd = async (
+					args: Parameters<NonNullable<AgentHooks["onToolEnd"]>>[0],
+				) => {
+					await baseToolEnd(args);
+					return await userToolEnd(args);
+				};
+			}
+			continue;
+		}
+		merged[name] = async (...args: unknown[]) => {
+			await ours(...args);
+			return await (hook as (...a: unknown[]) => unknown)(...args);
+		};
+	}
+
+	return merged as AgentHooks;
 }
 
 const noopObservabilityStorage: ObservabilityStorageAdapter & {
@@ -101,13 +312,24 @@ interface DurableExecutionResult {
 	status: string;
 	result: unknown;
 	error?: unknown;
+	suspension?: {
+		suspendedAt?: Date | string;
+		reason?: string;
+		stepIndex?: number;
+		suspendData?: unknown;
+	};
 }
 
 interface DurableWorkflow {
+	id: string;
 	steps: Array<{ id: string }>;
 	run: (
 		input: unknown,
-		options: { executionId: string; checkpointInterval: number },
+		options: {
+			executionId: string;
+			checkpointInterval: number;
+			suspendController?: unknown;
+		},
 	) => Promise<DurableExecutionResult>;
 	timeTravel: (options: {
 		executionId: string;
@@ -137,10 +359,19 @@ export interface ProbeEvaluateContext {
 
 export type { DefinedWorkflow as WorkflowDefinition } from "@aqven/patterns";
 
-export interface ProbeDefinition {
+export interface ProbeDefinition<TInput = unknown, TResult = unknown> {
+	/** Phantom type carrier for compile-time pipeline composition (`definePipeline`). */
+	readonly __types?: {
+		readonly input: TInput;
+		readonly result: TResult;
+	};
 	id: string;
 	version: number | string;
 	description?: string;
+	/** Optional definition kind override (used by first-class `definePipeline`). */
+	definitionKind?: "probe" | "pipeline";
+	/** Optional custom static DAG topology stored on `definitions.graph_json` (used by `definePipeline`). */
+	customGraph?: unknown;
 	/** sha256 of every .ts file in the probe folder (set by the registry):
 	 * any prompt/schema/logic change — new hash. The contract «edit the
 	 * prompt → new probe_hash» holds for every probe form. */
@@ -250,6 +481,12 @@ export interface RunOptions {
 	kind: RunKind;
 	force?: boolean;
 	matrixId?: string;
+	pipelineRunId?: string;
+	pipelineId?: string;
+	itemKey?: string;
+	itemLabel?: string;
+	skipSmokeGate?: boolean;
+	skipLifecycleHooks?: boolean;
 	variant?: Record<string, unknown>;
 	modelOverride?: string;
 	policyOverride?: {
@@ -265,8 +502,26 @@ export interface ResumeProbeOptions {
 	inputData?: unknown;
 	/** Compute the probe's default override after source/hash validation. */
 	useProbeDefaultInput?: boolean;
+	/** Allow replaying across a probe_hash mismatch when upstream checkpoint schemas remain compatible. */
+	forceDanger?: boolean;
 	modelOverride?: string;
 	policyOverride?: RunOptions["policyOverride"];
+}
+
+export interface RetryProbeInPlaceOptions {
+	runId: string;
+	stepId:
+		| string
+		| ((
+				sourceState: WorkflowStateEntry,
+				workflowSteps: ReadonlyArray<{ id: string }>,
+		  ) => string);
+	inputData?: unknown;
+	forceDanger?: boolean;
+	mutateSourceState?: (state: WorkflowStateEntry) => WorkflowStateEntry;
+	modelOverride?: string;
+	policyOverride?: RunOptions["policyOverride"];
+	skipLifecycleHooks?: boolean;
 }
 
 export interface RestartProbeOptions {
@@ -275,11 +530,26 @@ export interface RestartProbeOptions {
 	policyOverride?: RunOptions["policyOverride"];
 }
 
+export interface ResumeHitlOptions {
+	runId: string;
+	/** Arbitrary resumeData passed to VoltAgent's `resumeData` (or `{ action }` when action shorthand is used). */
+	resumeData?: unknown;
+	/** Shorthand when resuming with an action string (`{ action }`). */
+	action?: string;
+	/** Optional stepId override when jumping to a different step on resume. */
+	stepId?: string;
+	skipLifecycleHooks?: boolean;
+	modelOverride?: string;
+	policyOverride?: RunOptions["policyOverride"];
+}
+
 export interface RunSummary {
 	runId: string;
 	probeHash: string;
 	status: RunStatus;
+	result?: unknown;
 	error?: string;
+	suspension?: RunSuspensionSnapshot;
 	/** Recovered 429s remain visible to adaptive scheduling; never hidden by done. */
 	rateLimitedRetries?: number;
 }
@@ -359,13 +629,16 @@ function summarizeProbeDefinition(
 			const config = agent as Record<string, unknown>;
 			return {
 				name: config.name,
-				model: typeof config.model === "string" ? config.model : "<prebuilt>",
+				model: summarizeModelDisplayLabel(config.model),
 				instructions:
 					typeof config.instructions === "string"
 						? config.instructions
 						: undefined,
 				maxRetries: config.maxRetries,
-				providerOptions: config.providerOptions,
+				providerOptions: synthesizeDisplayProviderOptions(
+					config.model,
+					config.providerOptions,
+				),
 				callDefaults: config.callDefaults,
 			};
 		};
@@ -438,6 +711,16 @@ function summarizeProbeDefinition(
 
 export interface ProbeRuntime {
 	journal: Journal;
+	client: Client;
+	config?: AqvenConfig;
+	embedder?: Embedder;
+	maxInFlightWindow?: number;
+	waitForBackpressure?: () => Promise<void>;
+	releaseExecution?: (executionId: string) => void;
+	compactExecutionStateIfOversized?: (
+		executionId: string,
+		thresholdBytes?: number,
+	) => Promise<boolean>;
 	agent: (config: PlatformAgentConfig) => Agent;
 	runProbe: (
 		probe: ProbeDefinition,
@@ -447,10 +730,22 @@ export interface ProbeRuntime {
 		probe: ProbeDefinition,
 		options: ResumeProbeOptions,
 	) => Promise<RunSummary>;
+	retryProbeInPlace: (
+		probe: ProbeDefinition,
+		options: RetryProbeInPlaceOptions,
+	) => Promise<RunSummary>;
+	resumeHitlProbe: (
+		probe: ProbeDefinition,
+		options: ResumeHitlOptions,
+	) => Promise<RunSummary>;
 	restartProbe: (
 		probe: ProbeDefinition,
 		options: RestartProbeOptions,
 	) => Promise<RunSummary>;
+	prepareProbeWorkflow: (
+		probe: ProbeDefinition,
+		options: { policy: ResolvedPolicy; modelOverride?: string },
+	) => Promise<{ workflow: DurableWorkflow; probeHash: string }>;
 	abortCurrentRun: () => Promise<void>;
 	close: () => Promise<void>;
 }
@@ -459,10 +754,11 @@ export async function createProbeRuntime(
 	options: {
 		dbUrl?: string;
 		blobsDir?: string;
-		openrouterApiKey?: string;
-		/** Model factory override (selftests: deterministic mock instead of
-		 * OpenRouter). Receives the requested model id. */
-		modelFactory?: (modelId: string) => object;
+		/** Mock/selftest model factory override (`aqven probe test`, `pipeline validate`).
+		 * Intercepts both string model IDs and live AI SDK `LanguageModelV3` objects. */
+		modelFactory?: (modelId: string) => unknown;
+		/** Direct project configuration override (takes precedence over loading `aqven.config.ts`). */
+		config?: AqvenConfig;
 		/** FIFO throttle for LLM calls per provider/model route (all calls
 		 * queue here; granted in order when capacity frees). When omitted,
 		 * the PROJECT config (aqven.config.ts) is loaded — providers,
@@ -528,12 +824,56 @@ export async function createProbeRuntime(
 			),
 	];
 	await voltAgent.ready;
-	const projectConfig = (await loadAqvenConfig(options.probesDir)) ?? undefined;
+	const projectConfig =
+		options.config ?? (await loadAqvenConfig(options.probesDir)) ?? undefined;
 	const resourceOverrides = options.resources;
 	const stabilityOverrides = options.stability;
 	const llmQueue = new LlmQueue(
 		options.llmQueue ?? queueOptionsOf(projectConfig ?? {}),
 	);
+	const effectiveConfigForQueue =
+		projectConfig ??
+		(options.llmQueue
+			? {
+					defaultLimit: options.llmQueue.defaultLimit,
+					providers: options.llmQueue.providers,
+				}
+			: undefined);
+	const maxInFlightWindow = resolveWorkflowMaxInFlight(effectiveConfigForQueue);
+	const waitForBackpressure = () => llmQueue.waitForBackpressure();
+	const wrapEmbedderForQueue = (rawEmbedder: Embedder): Embedder => {
+		const wrapFn = (
+			configMod as {
+				wrapEmbedderWithQueue?: (
+					embedder: Embedder,
+					queue: LlmQueue,
+					routeKey?: string,
+				) => Embedder;
+			}
+		).wrapEmbedderWithQueue;
+		if (typeof wrapFn === "function") {
+			return wrapFn(rawEmbedder, llmQueue, "embedder|project");
+		}
+		const embedRouteKey = "embedder|project";
+		return async (texts: string[]) => {
+			const release = await llmQueue.acquire(embedRouteKey);
+			try {
+				const vectors = await rawEmbedder(texts);
+				llmQueue.reportOutcome(embedRouteKey);
+				return vectors;
+			} catch (error) {
+				const classified = classifyError(error);
+				llmQueue.reportOutcome(
+					embedRouteKey,
+					classified.class,
+					classified.responseHeaders,
+				);
+				throw error;
+			} finally {
+				release();
+			}
+		};
+	};
 	// Lifecycle hooks (docs/stability-run.md): built-in platform.stability runs
 	// first and cannot be overridden; project hooks come from aqven.config hooks.
 	const lifecycle = createLifecycleRegistry(projectConfig?.hooks ?? []);
@@ -562,19 +902,20 @@ export async function createProbeRuntime(
 	 * still live per-attempt). */
 	const agentModels: string[] = [];
 
-	function agent(config: PlatformAgentConfig): Agent {
-		const modelRequested =
-			typeof config.model === "string"
-				? config.model
-				: Array.isArray(config.model)
-					? (() => {
-							const first =
-								config.model.find((entry) => entry.enabled !== false) ??
-								config.model[0];
-							if (!first) return undefined;
-							return typeof first.model === "string" ? first.model : first.id;
-						})()
-					: undefined;
+	function buildAgent(
+		rawConfig: PlatformAgentConfig,
+		inherited?: InheritedAgentDefaults,
+	): Agent {
+		const config: PlatformAgentConfig = inherited
+			? {
+					...rawConfig,
+					model: inherited.modelOverride ?? rawConfig.model,
+					maxRetries: rawConfig.maxRetries ?? inherited.defaultMaxRetries,
+					retryPolicy: rawConfig.retryPolicy ?? inherited.defaultRetryPolicy,
+				}
+			: rawConfig;
+		const modelRequested = extractRequestedModelId(config.model);
+		const serializedModelSpec = serializeModelSpec(config.model);
 		if (modelRequested && !agentModels.includes(modelRequested)) {
 			agentModels.push(modelRequested);
 		}
@@ -584,7 +925,7 @@ export async function createProbeRuntime(
 					kind: "agent",
 					name: config.name,
 					instructions: config.instructions,
-					model: modelRequested ?? "custom",
+					model: serializedModelSpec ?? modelRequested ?? "custom",
 				}),
 				kind: "agent",
 				id: config.name,
@@ -593,75 +934,167 @@ export async function createProbeRuntime(
 					name: config.name,
 					instructions: config.instructions,
 					model: modelRequested ?? "custom",
+					...(serializedModelSpec !== undefined &&
+					typeof serializedModelSpec !== "string"
+						? { modelSpec: serializedModelSpec }
+						: {}),
 				},
 			})
 			.catch(() => {
 				// registration is idempotent; failures must not break agent creation
 			});
 
-		const journalHooks = createJournalHooks(journal, {
+		const rawJournalHooks = createJournalHooks(journal, {
 			agentName: config.name,
 			modelRequested,
 		});
-		const userHooks = (config.hooks ?? {}) as Record<
-			string,
-			((...args: never[]) => unknown) | undefined
-		>;
-		const mergedHooks: Record<string, unknown> = { ...journalHooks };
-		for (const [name, hook] of Object.entries(userHooks)) {
-			const ours = mergedHooks[name] as
-				| ((...args: never[]) => unknown)
-				| undefined;
-			if (typeof hook !== "function") continue;
-			mergedHooks[name] = ours
-				? async (...args: unknown[]) => {
-						await (ours as (...a: unknown[]) => unknown)(...args);
-						return (hook as (...a: unknown[]) => unknown)(...args);
-					}
-				: hook;
-		}
+		const baseOnPrepareModelMessages = rawJournalHooks.onPrepareModelMessages;
+		rawJournalHooks.onPrepareModelMessages = async (args) => {
+			const guidance = currentOperatorGuidance();
+			const hasGuidance =
+				guidance !== undefined &&
+				typeof guidance.note === "string" &&
+				guidance.note.trim().length > 0;
+			const nextModelMessages = hasGuidance
+				? injectOperatorGuidanceIntoModelMessages(args.modelMessages, guidance)
+				: args.modelMessages;
+			await baseOnPrepareModelMessages?.({
+				...args,
+				modelMessages: nextModelMessages,
+			});
+			return hasGuidance ? { modelMessages: nextModelMessages } : {};
+		};
+		const journalHooks: AgentHooks = rawJournalHooks;
+		const mergedHooks = composeAgentHooks(journalHooks, config.hooks);
 
-		const resolveModelRef = (rawModel: unknown): unknown =>
-			typeof rawModel === "string"
-				? options.modelFactory
-					? options.modelFactory(rawModel)
-					: createOpenRouter({
-							apiKey:
-								options.openrouterApiKey ??
-								process.env.OPENROUTER_API_KEY ??
-								"",
-						})(rawModel)
-				: rawModel;
+		const resolveModelRef = (rawModel: unknown): unknown => {
+			if (options.modelFactory) {
+				if (typeof rawModel === "string") {
+					return options.modelFactory(rawModel);
+				}
+				if (isLiveLanguageModelInstance(rawModel)) {
+					return options.modelFactory(
+						nonEmptyString(rawModel.modelId) ?? "custom",
+					);
+				}
+				return rawModel;
+			}
+			if (typeof rawModel === "string") {
+				return ModelProviderRegistry.getInstance().resolveLanguageModel(
+					rawModel,
+				);
+			}
+			return rawModel;
+		};
 
 		const DEFAULT_ATTEMPT_TIMEOUT_MS = 1_800_000;
 		const attemptTimeoutMs =
 			config.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
-		const providerOnly = (
-			config.providerOptions as
-				| { openrouter?: { provider?: { only?: string[] } } }
-				| undefined
-		)?.openrouter?.provider?.only?.[0];
+
+		const extractResponseHeaders = (
+			outcome: unknown,
+		): Record<string, string> | undefined => {
+			if (!outcome || typeof outcome !== "object") return undefined;
+			const resp = (outcome as { response?: { headers?: unknown } }).response;
+			if (!resp?.headers || typeof resp.headers !== "object") return undefined;
+			const out: Record<string, string> = {};
+			for (const [k, v] of Object.entries(
+				resp.headers as Record<string, unknown>,
+			)) {
+				if (typeof v === "string") out[k.toLowerCase()] = v;
+			}
+			return Object.keys(out).length > 0 ? out : undefined;
+		};
 
 		const wrapModelObject = (
 			rawModelObj: unknown,
 			modelLabel: string,
 			maxRetries: number,
+			entryProviderOptions?: Record<string, unknown>,
 		): Record<string, unknown> => {
+			const rawModelProvider = (rawModelObj as { provider?: unknown } | null)
+				?.provider;
+			const rawModelSettings = isLanguageModelInstance(rawModelObj)
+				? rawModelObj.settings
+				: undefined;
+			const candidateBaseProviderOptions =
+				entryProviderOptions ?? config.providerOptions;
+			const resolvedProvider = resolveProviderRouteKey({
+				modelSettings: rawModelSettings,
+				providerOptions: candidateBaseProviderOptions,
+				rawModelProvider,
+				modelLabel,
+			});
 			const queueKey = routeKeyOf({
-				provider: providerOnly,
+				provider: resolvedProvider,
 				model: modelLabel,
 			});
-			const doGenerateOnce = async (...args: unknown[]): Promise<unknown> => {
-				// FIFO-throttle: enqueue all LLM calls by route and grant in order.
+			const doGenerateOnce = async (
+				args: unknown[],
+				priority = 0,
+				onRateLimitWait?: (waitMs: number) => void,
+			): Promise<unknown> => {
+				// Enqueue all LLM calls by route; priority=1 places 429 retries at head-of-line.
 				const queuedAt = Date.now();
-				const release = await llmQueue.acquire(queueKey);
+				const release = await llmQueue.acquire(queueKey, { priority });
 				const queueWaitMs = Date.now() - queuedAt;
 				const inner = rawModelObj as {
+					provider?: string;
 					doGenerate: (...a: never[]) => Promise<unknown>;
 				};
+				// Open-weight XGrammar / guided-decoding engines (vLLM, SGLang, DeepInfra,
+				// Together) compile response_format json_schema from token 0 even when
+				// tool_choice is "auto", physically masking out <tool_call> tokens.
+				// Suppress responseFormat while tools are active (toolChoice !== "none")
+				// on non-mock providers, and keep strict responseFormat when toolChoice === "none".
+				const rawCall = args[0] as
+					| {
+							tools?: unknown;
+							toolChoice?: { type?: unknown };
+							responseFormat?: { type?: unknown };
+							providerOptions?: unknown;
+					  }
+					| undefined;
+				const suppressGuidedSchemaForTools =
+					inner.provider !== "mock" &&
+					rawCall &&
+					typeof rawCall === "object" &&
+					Array.isArray(rawCall.tools) &&
+					rawCall.tools.length > 0 &&
+					rawCall.toolChoice?.type !== "none" &&
+					rawCall.responseFormat?.type === "json";
+				const incomingCallProviderOptions = isPlainRecord(
+					rawCall?.providerOptions,
+				)
+					? rawCall.providerOptions
+					: undefined;
+				const mergedCallProviderOptions = mergeProviderOptions(
+					candidateBaseProviderOptions,
+					incomingCallProviderOptions,
+				);
+				const hasProviderOptionsUpdate =
+					rawCall !== undefined &&
+					typeof rawCall === "object" &&
+					mergedCallProviderOptions !== undefined &&
+					mergedCallProviderOptions !== rawCall.providerOptions;
+				const callArgs =
+					suppressGuidedSchemaForTools || hasProviderOptionsUpdate
+						? [
+								{
+									...(rawCall as Record<string, unknown>),
+									...(suppressGuidedSchemaForTools
+										? { responseFormat: { type: "text" } }
+										: {}),
+									...(hasProviderOptionsUpdate
+										? { providerOptions: mergedCallProviderOptions }
+										: {}),
+								},
+								...args.slice(1),
+							]
+						: args;
 				const baseDoGenerate = inner.doGenerate.bind(inner);
 				const guarded = Promise.resolve(
-					baseDoGenerate(...(args as never[])),
+					baseDoGenerate(...(callArgs as never[])),
 				).catch((error: unknown) => {
 					throw classifyError(error);
 				});
@@ -686,14 +1119,31 @@ export async function createProbeRuntime(
 						.finally(() => clearTimeout(timer))
 						.then(
 							(result) => {
-								llmQueue.reportOutcome(queueKey);
+								llmQueue.reportOutcome(
+									queueKey,
+									undefined,
+									extractResponseHeaders(result),
+								);
 								return result;
 							},
 							(error: unknown) => {
-								llmQueue.reportOutcome(
-									queueKey,
-									error instanceof PlatformError ? error.class : undefined,
-								);
+								if (
+									error instanceof PlatformError &&
+									error.class === "rate_limited"
+								) {
+									const waitMs = llmQueue.reportRateLimit(queueKey, {
+										responseHeaders: error.responseHeaders,
+									});
+									onRateLimitWait?.(waitMs);
+								} else {
+									llmQueue.reportOutcome(
+										queueKey,
+										error instanceof PlatformError ? error.class : undefined,
+										error instanceof PlatformError
+											? error.responseHeaders
+											: undefined,
+									);
+								}
 								throw error;
 							},
 						);
@@ -715,7 +1165,141 @@ export async function createProbeRuntime(
 			const generateWithRetry = async (
 				...args: unknown[]
 			): Promise<unknown> => {
+				const batchCtx = currentBatchStageContext();
+				if (batchCtx) {
+					const scope = currentScope();
+					const syncBypassKey = `${scope?.runId ?? batchCtx.runId}::${scope?.stepRowId ?? ""}::${scope?.stage ?? ""}::${scope?.itemKey ?? batchCtx.itemKey}`;
+					const isRepairOrFallbackStep =
+						(scope?.stepRowId !== undefined &&
+							batchCtx.repairedStepRowIds.has(scope.stepRowId)) ||
+						batchCtx.repairedStepRowIds.has(syncBypassKey);
+					const isOperatorGuidedRetry = hasActiveOperatorGuidance();
+					const rawCall = args[0] as Record<string, unknown> | undefined;
+
+					if (
+						!isRepairOrFallbackStep &&
+						!isOperatorGuidedRetry &&
+						rawCall &&
+						isPlainRecord(rawCall) &&
+						!hasActiveToolsInCallOptions(rawCall)
+					) {
+						const incomingCallProviderOptions = isPlainRecord(
+							rawCall.providerOptions,
+						)
+							? rawCall.providerOptions
+							: undefined;
+						const mergedCallProviderOptions = mergeProviderOptions(
+							candidateBaseProviderOptions,
+							incomingCallProviderOptions,
+						);
+						const subProviderPin =
+							extractSubProviderPin(rawModelSettings) ??
+							extractProviderFromOptions(mergedCallProviderOptions);
+						const route = await resolveBatchRoute({
+							batchConfig: batchCtx.batchConfig,
+							transportOverride: batchCtx.transportOverride,
+							provider: resolvedProvider,
+							model: modelLabel,
+							providerPin: subProviderPin,
+						});
+						if (route) {
+							const leaveCall = batchCtx.tracker.onCallEnter(scope?.stepRowId);
+							let isBatchPendingThrow = false;
+							try {
+								const effectiveCallOptions = mergedCallProviderOptions
+									? { ...rawCall, providerOptions: mergedCallProviderOptions }
+									: rawCall;
+								const converted = await convertCallOptionsToBatchRequest({
+									callOptions: effectiveCallOptions,
+									transport: route.transport,
+									batchConfig: batchCtx.batchConfig,
+									modelRequested: modelLabel,
+									batchModelId: route.batchModelId,
+									providerPin: route.providerPin,
+									modelSettings: rawModelSettings,
+									mediaUrlCache: batchCtx.mediaUrlCache,
+								});
+								if (!converted.eligible) {
+									if (
+										converted.reason === "unsupported_media" &&
+										batchCtx.batchConfig.onUnsupportedMedia === "error"
+									) {
+										throw new Error(
+											`Stage "${batchCtx.stageId}" contains media unsupported by batch transport "${route.transport.id}" and no stageMedia hook is configured`,
+										);
+									}
+								} else {
+									const runId = scope?.runId ?? batchCtx.runId;
+									const lookup = await findCompletedBatchItem(client, {
+										runId,
+										stageId: batchCtx.stageId,
+										requestHash: converted.requestHash,
+										batchModelId: route.batchModelId,
+										consumedBatchItemsInPass: batchCtx.consumedBatchItemsInPass,
+										onBatchFail: batchCtx.batchConfig.onBatchFail,
+									});
+									if (lookup.kind === "completed") {
+										return lookup.generateResult;
+									}
+									if (lookup.kind === "force_sync_fallback") {
+										if (scope?.stepRowId) {
+											batchCtx.repairedStepRowIds.add(scope.stepRowId);
+										}
+										batchCtx.repairedStepRowIds.add(syncBypassKey);
+									} else if (batchCtx.mode === "collect_or_execute") {
+										if (lookup.kind === "in_flight") {
+											batchCtx.collector.linkExistingInFlightJob(
+												lookup.batchJobId,
+												{
+													runId,
+													itemKey: batchCtx.itemKey,
+													stageId: batchCtx.stageId,
+												},
+											);
+										} else {
+											batchCtx.collector.register({
+												pipelineRunId: batchCtx.pipelineRunId,
+												pipelineId: batchCtx.pipelineId,
+												runId,
+												itemKey: batchCtx.itemKey,
+												stageId: batchCtx.stageId,
+												agentName: config.name,
+												modelRequested: modelLabel,
+												batchModelId: route.batchModelId,
+												...(route.providerPin
+													? { providerPin: route.providerPin }
+													: {}),
+												transport: route.transport,
+												endpoint: "/v1/chat/completions",
+												requestHash: converted.requestHash,
+												body: converted.body,
+												mediaCount: converted.mediaCount,
+												payloadBytes: converted.payloadBytes,
+											});
+										}
+										batchCtx.onPendingSignal();
+										isBatchPendingThrow = true;
+										await batchCtx.tracker.onCollectorHit(scope?.stepRowId);
+										throw new BatchPendingSignal(
+											batchCtx.stageId,
+											converted.requestHash,
+										);
+									}
+								}
+							} finally {
+								leaveCall();
+								if (isBatchPendingThrow) {
+									// allow step finish tracking to settle
+								}
+							}
+						}
+					}
+				}
+
 				let attempt = 0;
+				let faultRetries = 0;
+				let priority = 0;
+				let quotaWaitElapsedMs = 0;
 				const backoffMs = (error: PlatformError, n: number): number => {
 					if (error.class === "rate_limited") {
 						const retryAfter = error.responseHeaders?.["retry-after"];
@@ -726,20 +1310,57 @@ export async function createProbeRuntime(
 					return Math.min(2000 * 2 ** n + Math.random() * 500, 60_000);
 				};
 				for (;;) {
+					let reportedRateLimitWaitMs: number | undefined;
 					try {
-						return await doGenerateOnce(...args);
+						return await doGenerateOnce(args, priority, (waitMs) => {
+							reportedRateLimitWaitMs = waitMs;
+						});
 					} catch (error) {
+						if (isBatchPendingSignal(error)) {
+							throw error;
+						}
 						const classified = classifyError(error);
-						const untilSuccess =
-							config.retryPolicy === "aggressive" &&
-							classified.class === "rate_limited";
-						if (
-							!classified.retryable ||
-							(!untilSuccess && attempt >= maxRetries)
-						) {
+						if (!classified.retryable || maxRetries === 0) {
 							throw classified;
 						}
-						const waitMs = backoffMs(classified, attempt);
+						if (classified.class === "rate_limited") {
+							const waitMs =
+								reportedRateLimitWaitMs ??
+								llmQueue.reportRateLimit(queueKey, {
+									responseHeaders: classified.responseHeaders,
+								});
+							const maxQuotaWaitMs = llmQueue.maxQuotaWaitMsOf(queueKey);
+							if (quotaWaitElapsedMs + waitMs > maxQuotaWaitMs) {
+								throw classified;
+							}
+							quotaWaitElapsedMs += waitMs;
+							priority = 1;
+							const scope = currentScope();
+							if (scope?.journal?.emit) {
+								await scope.journal.emit(scope.runId, "llm_retry", {
+									stepRowId: scope.stepRowId ?? null,
+									route: queueKey,
+									attempt: attempt + 1,
+									maxRetries,
+									retryBudget: "until_success",
+									class: classified.class,
+									retryable: classified.retryable,
+									message: classified.message,
+									statusCode: classified.statusCode,
+									responseBody: classified.responseBody,
+									causeChain: classified.causeChain,
+									waitMs,
+									stage: scope.stage,
+									itemKey: scope.itemKey,
+								});
+							}
+							attempt += 1;
+							continue;
+						}
+						if (faultRetries >= maxRetries) {
+							throw classified;
+						}
+						const waitMs = backoffMs(classified, faultRetries);
 						const scope = currentScope();
 						if (scope?.journal?.emit) {
 							await scope.journal.emit(scope.runId, "llm_retry", {
@@ -747,7 +1368,7 @@ export async function createProbeRuntime(
 								route: queueKey,
 								attempt: attempt + 1,
 								maxRetries,
-								retryBudget: untilSuccess ? "until_success" : "bounded",
+								retryBudget: "bounded",
 								class: classified.class,
 								retryable: classified.retryable,
 								message: classified.message,
@@ -760,30 +1381,64 @@ export async function createProbeRuntime(
 							});
 						}
 						await new Promise((resolve) => setTimeout(resolve, waitMs));
+						faultRetries += 1;
 						attempt += 1;
 					}
 				}
 			};
-			return {
-				...(rawModelObj as Record<string, unknown>),
-				doGenerate: generateWithRetry,
-			};
+			const rawObj = rawModelObj as Record<string, unknown>;
+			const wrapped = Object.create(
+				Object.getPrototypeOf(rawObj),
+				Object.getOwnPropertyDescriptors(rawObj),
+			) as Record<string, unknown>;
+			if (typeof rawObj.doStream === "function") {
+				wrapped.doStream = (rawObj.doStream as (...a: never[]) => unknown).bind(
+					rawObj,
+				);
+			}
+			if (rawObj.provider === "mock" && wrapped.supportedUrls === undefined) {
+				wrapped.supportedUrls = { "*/*": [/^https?:\/\//i] };
+			}
+			wrapped.doGenerate = generateWithRetry;
+			return wrapped;
 		};
 
 		const wrapModelTarget = (
 			rawTarget: unknown,
 			modelLabel: string,
 			maxRetries: number,
+			entryProviderOptions?: Record<string, unknown>,
 		) => {
 			const resolved = resolveModelRef(rawTarget);
-			return typeof resolved === "function"
-				? async (...fnArgs: unknown[]) =>
-						wrapModelObject(
-							await (resolved as (...a: unknown[]) => unknown)(...fnArgs),
-							modelLabel,
-							maxRetries,
-						)
-				: wrapModelObject(resolved, modelLabel, maxRetries);
+			if (typeof resolved === "function") {
+				return async (...fnArgs: unknown[]) => {
+					const dynamicOut = await (resolved as (...a: unknown[]) => unknown)(
+						...fnArgs,
+					);
+					const materialized = await resolveModelRef(dynamicOut);
+					return wrapModelObject(
+						materialized,
+						modelLabel,
+						maxRetries,
+						entryProviderOptions,
+					);
+				};
+			}
+			if (isPromiseLike(resolved)) {
+				return async () =>
+					wrapModelObject(
+						await resolved,
+						modelLabel,
+						maxRetries,
+						entryProviderOptions,
+					);
+			}
+			return wrapModelObject(
+				resolved,
+				modelLabel,
+				maxRetries,
+				entryProviderOptions,
+			);
 		};
 
 		// Preserve Array structure when config.model is VoltAgent's fallback list
@@ -791,11 +1446,15 @@ export async function createProbeRuntime(
 		const timedModel = Array.isArray(config.model)
 			? config.model.map((entry) => {
 					const entryLabel =
-						typeof entry.model === "string"
-							? entry.model
-							: (entry.id ??
-								(entry.model as { modelId?: string } | undefined)?.modelId ??
-								String(modelRequested));
+						extractRequestedModelId(entry.model) ??
+						entry.id ??
+						String(modelRequested);
+					const entryProviderOptions = isPlainRecord(
+						(entry as { providerOptions?: unknown }).providerOptions,
+					)
+						? ((entry as { providerOptions: Record<string, unknown> })
+								.providerOptions as Record<string, unknown>)
+						: undefined;
 					return {
 						...entry,
 						maxRetries: 0,
@@ -803,20 +1462,98 @@ export async function createProbeRuntime(
 							entry.model,
 							entryLabel,
 							entry.maxRetries ?? config.maxRetries ?? 0,
+							entryProviderOptions,
 						),
 					};
 				})
 			: wrapModelTarget(
 					config.model,
-					modelRequested ??
-						(config.model as { modelId?: string } | undefined)?.modelId ??
-						"undefined",
+					modelRequested ?? "undefined",
 					config.maxRetries ?? 0,
 				);
 
+		const materializeSubAgentEntry = (
+			entry: DeclarativeSubAgentEntry,
+		): SubAgentConfig => {
+			if (isAgentInstance(entry)) {
+				return createSubagent({
+					agent: entry,
+					method: "generateText",
+				});
+			}
+			if (
+				isPlainRecord(entry) &&
+				"agent" in entry &&
+				entry.agent &&
+				typeof entry.agent === "object"
+			) {
+				const wrapper = entry as {
+					agent: PlatformAgentConfig | Agent;
+					method?:
+						| "generateText"
+						| "streamText"
+						| "generateObject"
+						| "streamObject";
+					schema?: unknown;
+					options?: Record<string, unknown>;
+				};
+				const childAgent = isAgentInstance(wrapper.agent)
+					? wrapper.agent
+					: buildAgent(wrapper.agent, inherited);
+				const method = wrapper.method ?? "generateText";
+				if (method === "generateObject" || method === "streamObject") {
+					return createSubagent({
+						agent: childAgent,
+						method,
+						schema: wrapper.schema as z.ZodType,
+						...(wrapper.options !== undefined
+							? { options: wrapper.options }
+							: {}),
+					} as never);
+				}
+				return createSubagent({
+					agent: childAgent,
+					method,
+					...(wrapper.options !== undefined
+						? { options: wrapper.options }
+						: {}),
+				} as never);
+			}
+			const childAgent = buildAgent(entry as PlatformAgentConfig, inherited);
+			return createSubagent({
+				agent: childAgent,
+				method: "generateText",
+			});
+		};
+
+		const materializedSubAgents =
+			config.subAgents && config.subAgents.length > 0
+				? config.subAgents.map(materializeSubAgentEntry)
+				: undefined;
+
+		const resolvedToolsOption =
+			config.mcp !== undefined
+				? async (dynOptions: unknown) => {
+						const baseList =
+							typeof config.tools === "function"
+								? await config.tools(dynOptions)
+								: (config.tools ?? []);
+						const mcpTools = (await config.mcp?.getTools()) ?? [];
+						return deduplicateTools([
+							...(baseList as readonly ToolLike[]),
+							...(mcpTools as readonly ToolLike[]),
+						]);
+					}
+				: typeof config.tools === "function"
+					? config.tools
+					: config.tools !== undefined
+						? [...config.tools]
+						: undefined;
+
 		const baseInstructions = config.instructions ?? "";
-		const agent = new Agent({
+		const builtAgent = new Agent({
 			name: config.name,
+			...(config.purpose !== undefined ? { purpose: config.purpose } : {}),
 			instructions: ({
 				context,
 			}: { context: Map<string | symbol, unknown> }) => {
@@ -835,16 +1572,84 @@ export async function createProbeRuntime(
 			// they bypass journaling (incident 2026-11-20: 6 invisible retries).
 			maxRetries: 0,
 			hooks: mergedHooks as never,
+			...(config.temperature !== undefined
+				? { temperature: config.temperature }
+				: {}),
+			...(config.maxOutputTokens !== undefined
+				? { maxOutputTokens: config.maxOutputTokens }
+				: {}),
+			...(config.maxSteps !== undefined ? { maxSteps: config.maxSteps } : {}),
+			...(config.inputGuardrails !== undefined
+				? { inputGuardrails: [...config.inputGuardrails] }
+				: {}),
+			...(config.outputGuardrails !== undefined
+				? { outputGuardrails: [...config.outputGuardrails] }
+				: {}),
+			...(resolvedToolsOption !== undefined
+				? { tools: resolvedToolsOption as never }
+				: {}),
+			...(config.toolkits !== undefined
+				? { toolkits: [...config.toolkits] }
+				: {}),
+			...(materializedSubAgents !== undefined
+				? { subAgents: materializedSubAgents }
+				: {}),
+			...(config.supervisorConfig !== undefined
+				? { supervisorConfig: config.supervisorConfig }
+				: {}),
+			...(config.toolRouting !== undefined
+				? { toolRouting: config.toolRouting }
+				: {}),
+			...(config.workspace !== undefined
+				? { workspace: config.workspace }
+				: {}),
+			...(config.workspaceToolkits !== undefined
+				? { workspaceToolkits: config.workspaceToolkits }
+				: {}),
+			...(config.stopWhen !== undefined ? { stopWhen: config.stopWhen } : {}),
+			...(config.prepareStep !== undefined
+				? { prepareStep: config.prepareStep }
+				: {}),
 		});
 
-		// Agent-level defaults and per-call extra `system` instructions are applied
-		// on EVERY call via context injection so VoltAgent builds one system message.
-		const baseGenerateText = agent.generateText.bind(agent);
-		agent.generateText = ((input: unknown, callOptions: unknown) => {
+		const hasToolsOrSubAgents = Boolean(
+			(Array.isArray(config.tools) && config.tools.length > 0) ||
+				typeof config.tools === "function" ||
+				config.mcp !== undefined ||
+				(config.toolkits && config.toolkits.length > 0) ||
+				(materializedSubAgents && materializedSubAgents.length > 0) ||
+				(config.toolRouting && typeof config.toolRouting === "object") ||
+				(config.workspace && config.workspaceToolkits !== false),
+		);
+		const agentMeta: AqvenAgentMeta = {
+			...(config.maxSteps !== undefined
+				? { configuredMaxSteps: config.maxSteps }
+				: {}),
+			effectiveMaxSteps: builtAgent.maxSteps,
+			hasToolsOrSubAgents,
+			hasCustomStopWhen: config.stopWhen !== undefined,
+			...(Array.isArray(config.tools) && config.tools.length > 0
+				? { baseTools: [...config.tools] }
+				: {}),
+		};
+		Object.defineProperty(builtAgent, AQVEN_AGENT_META_KEY, {
+			value: agentMeta,
+			enumerable: false,
+			writable: false,
+			configurable: true,
+		});
+
+		// Agent-level defaults, per-call extra `system` instructions, per-call hook
+		// chaining, and per-invocation `prepareStep` attempt journaling are applied
+		// on EVERY call without shared mutable state across concurrent invocations.
+		const baseGenerateText = builtAgent.generateText.bind(builtAgent);
+		builtAgent.generateText = ((input: unknown, callOptions: unknown) => {
 			const incoming = isPlainRecord(callOptions) ? callOptions : undefined;
 			const {
 				system,
 				context: incomingContext,
+				prepareStep: incomingPrepareStepRaw,
+				hooks: incomingHooksRaw,
 				...restCallOptions
 			} = incoming ?? {};
 			let nextContext = incomingContext;
@@ -860,25 +1665,136 @@ export async function createProbeRuntime(
 				contextMap.set(SYSTEM_APPEND_KEY, system);
 				nextContext = contextMap;
 			}
-			return baseGenerateText(
-				input as never,
-				{
-					...(config.providerOptions !== undefined
-						? { providerOptions: config.providerOptions }
-						: {}),
-					...config.callDefaults,
-					...restCallOptions,
-					...(nextContext !== undefined ? { context: nextContext } : {}),
-				} as never,
+
+			// VoltAgent's getMergedHooks uses `options.hooks.onPrepareModelMessages || this.hooks.onPrepareModelMessages`
+			// instead of chaining; chain prepare hooks explicitly so per-call hooks never drop journaling.
+			let resolvedCallHooks: AgentHooks | undefined;
+			if (isPlainRecord(incomingHooksRaw)) {
+				const callHooks = incomingHooksRaw as AgentHooks;
+				resolvedCallHooks = { ...callHooks };
+				if (callHooks.onPrepareMessages && mergedHooks.onPrepareMessages) {
+					const agentPrep = mergedHooks.onPrepareMessages;
+					const callPrep = callHooks.onPrepareMessages;
+					resolvedCallHooks.onPrepareMessages = async (args) => {
+						const r1 = await agentPrep(args);
+						const nextMsgs = r1?.messages ?? args.messages;
+						const r2 = await callPrep({ ...args, messages: nextMsgs });
+						if (r2?.messages) return { messages: r2.messages };
+						if (r1?.messages) return { messages: r1.messages };
+						return {};
+					};
+				}
+				if (
+					callHooks.onPrepareModelMessages &&
+					mergedHooks.onPrepareModelMessages
+				) {
+					const agentPrepModel = mergedHooks.onPrepareModelMessages;
+					const callPrepModel = callHooks.onPrepareModelMessages;
+					resolvedCallHooks.onPrepareModelMessages = async (args) => {
+						const callRes = await callPrepModel(args);
+						const finalMessages = callRes?.modelMessages ?? args.modelMessages;
+						const agentRes = await agentPrepModel({
+							...args,
+							modelMessages: finalMessages,
+						});
+						const resolvedMessages = agentRes?.modelMessages ?? finalMessages;
+						return callRes?.modelMessages || agentRes?.modelMessages
+							? { modelMessages: resolvedMessages }
+							: {};
+					};
+				}
+			}
+
+			const callBinding = bindJournalCall(journalHooks);
+			const defaultPrepareStep = (
+				config.callDefaults as { prepareStep?: unknown } | undefined
+			)?.prepareStep;
+			const incomingPrepareStep = (
+				typeof incomingPrepareStepRaw === "function"
+					? incomingPrepareStepRaw
+					: typeof defaultPrepareStep === "function"
+						? defaultPrepareStep
+						: undefined
+			) as PrepareStep | undefined;
+			const agentPrepareStep = config.prepareStep;
+
+			const composedPrepareStep: PrepareStep | undefined =
+				callBinding || agentPrepareStep || incomingPrepareStep
+					? async (stepArgs) => {
+							if (callBinding) {
+								await callBinding.prepareStep({
+									stepNumber: stepArgs.stepNumber,
+									messages: stepArgs.messages,
+								});
+							}
+							const agentRes = agentPrepareStep
+								? await agentPrepareStep(stepArgs)
+								: undefined;
+							const callRes = incomingPrepareStep
+								? await incomingPrepareStep(stepArgs)
+								: undefined;
+							if (!agentRes && !callRes) return undefined;
+							return {
+								...(agentRes ?? {}),
+								...(callRes ?? {}),
+							};
+						}
+					: undefined;
+
+			const callDefaultProviderOptions = isPlainRecord(
+				config.callDefaults?.providerOptions,
+			)
+				? (config.callDefaults.providerOptions as Record<string, unknown>)
+				: undefined;
+			const directCallProviderOptions = isPlainRecord(
+				restCallOptions.providerOptions,
+			)
+				? restCallOptions.providerOptions
+				: undefined;
+			const perCallProviderOptions = mergeProviderOptions(
+				callDefaultProviderOptions,
+				directCallProviderOptions,
 			);
+			// For fallback lists, per-candidate `entry.providerOptions ?? config.providerOptions`
+			// is applied inside `doGenerateOnce` so primary's provider namespace never leaks onto
+			// heterogeneous fallback providers, while per-call overrides still win on top.
+			const forwardedProviderOptions = Array.isArray(config.model)
+				? perCallProviderOptions
+				: mergeProviderOptions(config.providerOptions, perCallProviderOptions);
+
+			const executeCall = () =>
+				baseGenerateText(
+					input as never,
+					{
+						...config.callDefaults,
+						...restCallOptions,
+						...(forwardedProviderOptions !== undefined
+							? { providerOptions: forwardedProviderOptions }
+							: {}),
+						...(resolvedCallHooks !== undefined
+							? { hooks: resolvedCallHooks }
+							: {}),
+						...(composedPrepareStep !== undefined
+							? { prepareStep: composedPrepareStep }
+							: {}),
+						...(nextContext !== undefined ? { context: nextContext } : {}),
+					} as never,
+				);
+
+			return callBinding ? callBinding.run(executeCall) : executeCall();
 		}) as never;
-		return agent;
+		return builtAgent;
+	}
+
+	function agent(config: PlatformAgentConfig): Agent {
+		return buildAgent(config);
 	}
 
 	const preparedWorkflowCache = new WeakMap<
 		ProbeDefinition,
 		Map<string, Promise<{ workflow: DurableWorkflow; probeHash: string }>>
 	>();
+	const ownedWorkflows = new Set<DurableWorkflow>();
 
 	async function prepareProbeWorkflowUncached(
 		probe: ProbeDefinition,
@@ -889,23 +1805,25 @@ export async function createProbeRuntime(
 	) {
 		const { policy } = options;
 		const agentFor = (config: PlatformAgentConfig) =>
-			agent({
-				...config,
-				model: options.modelOverride ?? config.model,
-				maxRetries: config.maxRetries ?? policy.maxRetries,
-				retryPolicy: policy.retry,
+			buildAgent(config, {
+				modelOverride: options.modelOverride,
+				defaultMaxRetries: policy.maxRetries,
+				defaultRetryPolicy: policy.retry,
 			});
-		const resolvedEmbedder = projectEmbedderOf(
+		const rawProjectEmbedder = projectEmbedderOf(
 			projectConfig,
 			resourceOverrides?.embedder ?? stabilityOverrides?.embedder,
 		);
+		const resolvedEmbedder = rawProjectEmbedder
+			? wrapEmbedderForQueue(rawProjectEmbedder)
+			: undefined;
 		const resolvedCache: WorkflowResources["cache"] =
 			resourceOverrides?.cache !== undefined
 				? resourceOverrides.cache
 				: stabilityOverrides?.cache !== undefined
 					? stabilityOverrides.cache
-					: resolvedEmbedder
-						? createDbEmbeddingCache(client, resolvedEmbedder)
+					: rawProjectEmbedder
+						? createDbEmbeddingCache(client, rawProjectEmbedder)
 						: undefined;
 		const mergeResources: {
 			embedder?: Embedder;
@@ -933,6 +1851,7 @@ export async function createProbeRuntime(
 			...config,
 			...stabilityOverrideRest,
 			...resources,
+			...(rawProjectEmbedder ? { embedder: rawProjectEmbedder } : {}),
 		};
 		const ctx: ProbeBuildContext = {
 			agent: agentFor,
@@ -947,27 +1866,38 @@ export async function createProbeRuntime(
 			),
 			policy,
 		};
-		const chain = (
-			probe.workflow
-				? probe.workflow.build(ctx.inferences as never, {
-						chain: createWorkflowChain(
-							{
-								id: probe.workflow.id ?? probe.id,
-								name: probe.workflow.name ?? probe.id,
-								input: probe.workflow.input,
-								result: probe.workflow.result ?? z.any(),
-							} as never,
-							mergeResources,
-						),
-						resources,
-						config,
-						stability,
-					})
-				: (probe.build as (context: ProbeBuildContext) => RunnableChain)(ctx)
-		) as RunnableChain;
+		const chain = withScope(
+			{ policy, waitForBackpressure, maxInFlightWindow },
+			() =>
+				(probe.workflow
+					? probe.workflow.build(ctx.inferences as never, {
+							chain: createWorkflowChain(
+								{
+									id: probe.workflow.id ?? probe.id,
+									name: probe.workflow.name ?? probe.id,
+									input: probe.workflow.input,
+									result: probe.workflow.result ?? z.any(),
+									...(probe.workflow.suspendSchema !== undefined
+										? { suspendSchema: probe.workflow.suspendSchema }
+										: {}),
+									...(probe.workflow.resumeSchema !== undefined
+										? { resumeSchema: probe.workflow.resumeSchema }
+										: {}),
+								} as never,
+								mergeResources,
+							),
+							resources,
+							config,
+							stability,
+						})
+					: (probe.build as (context: ProbeBuildContext) => RunnableChain)(
+							ctx,
+						)) as RunnableChain,
+		);
 		const workflow = (chain as DurableChain).toWorkflow();
 		voltAgent.registerWorkflow(workflow as never);
-		const graph = serializeWorkflowGraph(chain);
+		ownedWorkflows.add(workflow);
+		const graph = probe.customGraph ?? serializeWorkflowGraph(chain);
 		const probeHash = probe.sourceHash
 			? contentHash({
 					id: probe.id,
@@ -990,7 +1920,7 @@ export async function createProbeRuntime(
 		const contract = probeContractSnapshot(probe);
 		await journal.registerDefinition({
 			hash: probeHash,
-			kind: "probe",
+			kind: probe.definitionKind ?? "probe",
 			id: probe.id,
 			version: String(probe.version),
 			content: {
@@ -1057,14 +1987,20 @@ export async function createProbeRuntime(
 
 	async function executeAndFinalize(args: {
 		probe: ProbeDefinition;
+		workflow?: DurableWorkflow;
 		runId: string;
 		probeHash: string;
 		policy: ResolvedPolicy;
 		input?: unknown;
 		execute: () => Promise<DurableExecutionResult>;
 		reuseResultArtifact?: boolean;
+		skipLifecycleHooks?: boolean;
+		previousActiveRunId?: string | null;
+		retryStartedAt?: string;
+		afterStepRowId?: number;
 	}): Promise<RunSummary> {
 		const { probe, runId, probeHash, policy } = args;
+		let finalizedResult: unknown;
 		const finalize = async (
 			status: RunStatus,
 			error?: string,
@@ -1079,33 +2015,37 @@ export async function createProbeRuntime(
 			}
 			// Lifecycle: reporting hooks must never alter the terminal run status;
 			// log hook errors separately (docs/stability-run.md §finalize).
-			try {
-				await lifecycle.runCompleted(
-					{ runId, probeId: probe.id },
-					{
-						client,
-						...(projectConfig ? { config: projectConfig } : {}),
-						probes: new Map([[probe.id, { definition: probe }]]),
-						// Owner @96: finalize derive on a worker thread when the
-						// registry is on disk (CLI runs) and no test stability
-						// override is active — a worker reloads config from disk
-						// and must not silently drop an in-process override.
-						...(options.probesDir && !stabilityOverrides
-							? {
-									recomputeWorker: {
-										dbUrl,
-										probeDir: options.probesDir,
-									},
-								}
-							: {}),
-					},
-				);
-			} catch (hookError) {
-				console.error(
-					`[lifecycle] runCompleted hook failed for run ${runId}: ${errorMessage(hookError)}`,
-				);
+			if (!args.skipLifecycleHooks) {
+				try {
+					await lifecycle.runCompleted(
+						{ runId, probeId: probe.id },
+						{
+							client,
+							...(projectConfig ? { config: projectConfig } : {}),
+							probes: new Map([[probe.id, { definition: probe }]]),
+							// Owner @96: finalize derive on a worker thread when the
+							// registry is on disk (CLI runs) and no test stability
+							// override is active — a worker reloads config from disk
+							// and must not silently drop an in-process override.
+							...(options.probesDir && !stabilityOverrides
+								? {
+										recomputeWorker: {
+											dbUrl,
+											probeDir: options.probesDir,
+										},
+									}
+								: {}),
+						},
+					);
+				} catch (hookError) {
+					console.error(
+						`[lifecycle] runCompleted hook failed for run ${runId}: ${errorMessage(hookError)}`,
+					);
+				}
 			}
-			activeRunId = null;
+			if (activeRunId === runId) {
+				activeRunId = args.previousActiveRunId ?? null;
+			}
 			const rateLimitRows = await client.execute({
 				sql: "SELECT COUNT(*) AS count FROM run_events WHERE run_id = ? AND type = 'llm_retry' AND json_extract(payload_json, '$.class') = 'rate_limited'",
 				args: [runId],
@@ -1115,24 +2055,108 @@ export async function createProbeRuntime(
 				runId,
 				probeHash,
 				status,
+				...(finalizedResult !== undefined ? { result: finalizedResult } : {}),
 				error,
 				...(rateLimitedRetries > 0 ? { rateLimitedRetries } : {}),
 			};
 		};
 
 		let settledExecutionId: string | undefined;
+		let isSuspended = false;
 		try {
-			const result = await withScope({ runId, policy, journal }, args.execute);
+			const result = await withScope(
+				{
+					runId,
+					policy,
+					journal,
+					waitForBackpressure,
+					maxInFlightWindow,
+				},
+				args.execute,
+			);
 			settledExecutionId = result?.executionId;
+			if (result?.status === "suspended") {
+				const persistedStatus = await workflowMemory.getExecutionStatus(
+					result.executionId,
+					{ requireInput: true },
+				);
+				if (persistedStatus !== "suspended") {
+					return await finalize(
+						"error",
+						`workflow ${result.executionId} suspended without durable checkpoint (persisted=${String(persistedStatus)})`,
+					);
+				}
+				const stepIndex = result.suspension?.stepIndex;
+				const stepId =
+					typeof stepIndex === "number" && args.workflow
+						? args.workflow.steps[stepIndex]?.id
+						: undefined;
+				const suspendData = result.suspension?.suspendData;
+				const dataRecord = isPlainRecord(suspendData) ? suspendData : undefined;
+				const reasonCode =
+					typeof dataRecord?.reasonCode === "string"
+						? dataRecord.reasonCode
+						: undefined;
+				const stageId =
+					typeof dataRecord?.stageId === "string" ? dataRecord.stageId : stepId;
+				const availableActions = Array.isArray(dataRecord?.availableActions)
+					? dataRecord.availableActions.filter(
+							(item): item is string => typeof item === "string",
+						)
+					: undefined;
+				const stats = await journal.runStats(runId);
+				const suspension = await journal.suspendRun(
+					runId,
+					{
+						...(stepId ? { stepId } : {}),
+						...(stageId ? { stageId } : {}),
+						...(result.suspension?.reason
+							? { reason: result.suspension.reason }
+							: {}),
+						...(reasonCode ? { reasonCode } : {}),
+						...(suspendData !== undefined ? { suspendData } : {}),
+						...(availableActions ? { availableActions } : {}),
+						...(typeof dataRecord?.childExecutionId === "string"
+							? { childExecutionId: dataRecord.childExecutionId }
+							: {}),
+						...(typeof dataRecord?.childWorkflowId === "string"
+							? { childWorkflowId: dataRecord.childWorkflowId }
+							: {}),
+					},
+					{ stats },
+				);
+				if (activeRunId === runId) {
+					activeRunId = args.previousActiveRunId ?? null;
+				}
+				isSuspended = true;
+				return {
+					runId,
+					probeHash,
+					status: "suspended",
+					suspension,
+				};
+			}
 			const outputPayload =
 				result && typeof result === "object" && "result" in result
 					? (result as { result: unknown }).result
 					: result;
 			if (outputPayload == null) {
-				const failedSteps = await client.execute({
-					sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success'",
-					args: [runId],
-				});
+				const failedSteps = await client.execute(
+					args.afterStepRowId !== undefined
+						? {
+								sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success' AND rowid > ?",
+								args: [runId, args.afterStepRowId],
+							}
+						: args.retryStartedAt
+							? {
+									sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success' AND started_at >= ?",
+									args: [runId, args.retryStartedAt],
+								}
+							: {
+									sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success'",
+									args: [runId],
+								},
+				);
 				const detail = failedSteps.rows
 					.map((row) => `${row.step_id}: ${row.error}`)
 					.join("; ");
@@ -1165,6 +2189,7 @@ export async function createProbeRuntime(
 					`recovery result mismatch for run ${runId}: existing artifact differs from durable output`,
 				);
 			}
+			finalizedResult = outputPayload;
 			await writeRunFile(probe.id, runId, "result", outputPayload);
 			if (existingResult === undefined) {
 				await journal.addArtifact(runId, "result", outputPayload);
@@ -1176,15 +2201,19 @@ export async function createProbeRuntime(
 					? args.input
 					: (await workflowMemory.getWorkflowState(result.executionId))?.input;
 			if (probe.evaluate) {
-				const rawEvaluateEmbedder =
+				const rawEvaluateEmbedderInput =
 					probe.stability?.embedder ??
 					resourceOverrides?.embedder ??
 					stabilityOverrides?.embedder ??
 					projectConfig?.resources?.embedder;
-				const evaluateEmbedder = rawEvaluateEmbedder
+				const resolvedEvaluateEmbedder = projectEmbedderOf(
+					undefined,
+					rawEvaluateEmbedderInput,
+				);
+				const evaluateEmbedder = resolvedEvaluateEmbedder
 					? createCachedEmbedder(
 							client,
-							rawEvaluateEmbedder,
+							wrapEmbedderForQueue(resolvedEvaluateEmbedder),
 							resourceOverrides?.cache ?? stabilityOverrides?.cache,
 						)
 					: undefined;
@@ -1208,9 +2237,11 @@ export async function createProbeRuntime(
 		} catch (error) {
 			return await finalize("error", errorMessage(error));
 		} finally {
-			workflowMemory.releaseExecution(runId);
-			if (settledExecutionId && settledExecutionId !== runId) {
-				workflowMemory.releaseExecution(settledExecutionId);
+			if (!isSuspended) {
+				workflowMemory.releaseExecution(runId);
+				if (settledExecutionId && settledExecutionId !== runId) {
+					workflowMemory.releaseExecution(settledExecutionId);
+				}
 			}
 		}
 	}
@@ -1228,7 +2259,11 @@ export async function createProbeRuntime(
 			modelOverride: runOptions.modelOverride,
 		});
 
-		if (runOptions.kind === "full" && !runOptions.force) {
+		if (
+			runOptions.kind === "full" &&
+			!runOptions.force &&
+			!runOptions.skipSmokeGate
+		) {
 			// Gate on probe_hash + dataset identity. NOT input_hash: a smoke is
 			// conventionally a subset (input.limit), so identical-input matching
 			// would lock the full run forever.
@@ -1244,18 +2279,21 @@ export async function createProbeRuntime(
 		// so workflows stay I/O-free and composable. A preparation failure is
 		// an invalid invocation (like the smoke gate) — it fails before the
 		// run exists, with the error on the CLI.
-		const input: unknown = probe.prepareInput
-			? await probe.prepareInput({
-					datasetPath: runOptions.datasetRef,
-					limit: runOptions.limit,
-					only: runOptions.only,
-				})
-			: (runOptions.input ?? {
-					datasetPath: runOptions.datasetRef,
-					...(runOptions.limit !== undefined
-						? { limit: runOptions.limit }
-						: {}),
-				});
+		const input: unknown =
+			runOptions.input !== undefined
+				? runOptions.input
+				: probe.prepareInput
+					? await probe.prepareInput({
+							datasetPath: runOptions.datasetRef,
+							limit: runOptions.limit,
+							only: runOptions.only,
+						})
+					: {
+							datasetPath: runOptions.datasetRef,
+							...(runOptions.limit !== undefined
+								? { limit: runOptions.limit }
+								: {}),
+						};
 
 		const persistedInput = await journal.offloadMedia(input);
 		const runId = await journal.startRun({
@@ -1268,11 +2306,16 @@ export async function createProbeRuntime(
 			modelRequested:
 				runOptions.modelOverride ?? agentModels.values().next().value,
 			matrixId: runOptions.matrixId,
+			pipelineRunId: runOptions.pipelineRunId,
+			pipelineId: runOptions.pipelineId,
+			itemKey: runOptions.itemKey,
+			itemLabel: runOptions.itemLabel,
 			variant: runOptions.force
 				? { ...runOptions.variant, force: true }
 				: runOptions.variant,
 			gitSha: gitSha(),
 		});
+		const prevActiveRunId = activeRunId;
 		activeRunId = runId;
 		await markUiProcessLaunch(runId);
 		// Run input is persisted as a source-of-truth file alongside the result;
@@ -1281,12 +2324,19 @@ export async function createProbeRuntime(
 
 		return executeAndFinalize({
 			probe,
+			workflow,
 			runId,
 			probeHash,
 			policy,
 			input,
+			skipLifecycleHooks: runOptions.skipLifecycleHooks,
+			previousActiveRunId: prevActiveRunId,
 			execute: () =>
-				workflow.run(input, { executionId: runId, checkpointInterval: 1 }),
+				workflow.run(input, {
+					executionId: runId,
+					checkpointInterval: 1,
+					suspendController: createStepSuspendController(),
+				}),
 		});
 	}
 
@@ -1297,7 +2347,8 @@ export async function createProbeRuntime(
 		const found = await client.execute({
 			sql: `SELECT r.run_id, r.probe_id, r.probe_hash, r.kind, r.status,
 			             r.dataset_ref, r.model_requested, r.resolved_policy_json,
-			             r.matrix_id, r.variant_json, r.workflow_execution_id,
+			             r.matrix_id, r.pipeline_run_id, r.pipeline_id,
+			             r.item_key, r.item_label, r.variant_json, r.workflow_execution_id,
 			             i.input_json
 			      FROM runs r JOIN run_inputs i ON i.run_id = r.run_id
 			      WHERE r.run_id = ?`,
@@ -1337,9 +2388,10 @@ export async function createProbeRuntime(
 			policy,
 			modelOverride: resumeOptions.modelOverride,
 		});
-		if (probeHash !== source.probe_hash) {
+		const hashMismatch = probeHash !== String(source.probe_hash);
+		if (hashMismatch && !resumeOptions.forceDanger) {
 			throw new Error(
-				`probe_hash mismatch for run ${resumeOptions.runId}: source ${String(source.probe_hash)}, current ${probeHash}`,
+				`probe_hash mismatch for run ${resumeOptions.runId}: source ${String(source.probe_hash)}, current ${probeHash} (pass --force-danger only when upstream checkpoint schemas remain compatible)`,
 			);
 		}
 		const sourceExecutionId = source.workflow_execution_id
@@ -1394,15 +2446,38 @@ export async function createProbeRuntime(
 					? undefined
 					: String(source.model_requested)),
 			matrixId: source.matrix_id ? String(source.matrix_id) : undefined,
+			pipelineRunId: source.pipeline_run_id
+				? String(source.pipeline_run_id)
+				: undefined,
+			pipelineId: source.pipeline_id ? String(source.pipeline_id) : undefined,
+			itemKey: source.item_key ? String(source.item_key) : undefined,
+			itemLabel: source.item_label ? String(source.item_label) : undefined,
 			variant: {
 				...sourceVariant,
 				resumedFrom: resumeOptions.runId,
 				replayFromStep: resumeOptions.stepId,
+				...(hashMismatch
+					? {
+							forceDanger: true,
+							sourceProbeHash: String(source.probe_hash),
+						}
+					: resumeOptions.forceDanger
+						? { forceDanger: true }
+						: {}),
 			},
 			gitSha: gitSha(),
 		});
+		const prevActiveRunId = activeRunId;
 		activeRunId = runId;
 		await markUiProcessLaunch(runId);
+		if (hashMismatch && resumeOptions.forceDanger) {
+			await journal.emit(runId, "resume_force_danger", {
+				sourceRunId: resumeOptions.runId,
+				sourceProbeHash: String(source.probe_hash),
+				currentProbeHash: probeHash,
+				stepId: resumeOptions.stepId,
+			});
+		}
 		await writeRunFile(probe.id, runId, "input", input);
 		if (inputData !== undefined) {
 			// run_inputs deliberately preserves the original workflow input. Keep
@@ -1417,13 +2492,16 @@ export async function createProbeRuntime(
 
 		return executeAndFinalize({
 			probe,
+			workflow,
 			runId,
 			probeHash,
 			policy,
 			input,
+			previousActiveRunId: prevActiveRunId,
 			execute: () =>
 				workflowMemory.withReplayRecovery(
 					{
+						sourceExecutionId,
 						sourceState,
 						stepIds: workflow.steps.map((step) => step.id),
 						inputData,
@@ -1435,6 +2513,361 @@ export async function createProbeRuntime(
 							inputData,
 						}),
 				),
+		});
+	}
+
+	async function retryProbeInPlace(
+		probe: ProbeDefinition,
+		retryOptions: RetryProbeInPlaceOptions,
+	): Promise<RunSummary> {
+		const found = await client.execute({
+			sql: `SELECT r.run_id, r.probe_id, r.probe_hash, r.kind, r.status,
+			             r.dataset_ref, r.model_requested, r.resolved_policy_json,
+			             r.variant_json, r.workflow_execution_id,
+			             i.input_json
+			      FROM runs r JOIN run_inputs i ON i.run_id = r.run_id
+			      WHERE r.run_id = ?`,
+			args: [retryOptions.runId],
+		});
+		const source = found.rows[0];
+		if (!source) throw new Error(`Run not found: ${retryOptions.runId}`);
+		if (source.probe_id !== probe.id) {
+			throw new Error(
+				`Run ${retryOptions.runId} belongs to probe ${String(source.probe_id)}, not ${probe.id}`,
+			);
+		}
+		if (source.status === "running") {
+			throw new Error(
+				`run ${retryOptions.runId} is running; wait for completion or abort before retrying in place`,
+			);
+		}
+		if (source.status === "evaluating") {
+			throw new Error(
+				`run ${retryOptions.runId} is evaluating; use restart() to recover an interrupted finalize`,
+			);
+		}
+		if (source.status === "suspended") {
+			throw new Error(
+				`run ${retryOptions.runId} is suspended; use resumeHitlProbe() for human-in-the-loop resume`,
+			);
+		}
+
+		const storedPolicy = JSON.parse(
+			String(source.resolved_policy_json),
+		) as ResolvedPolicy;
+		const policy = retryOptions.policyOverride
+			? resolvePolicy({
+					probe: {
+						concurrency: storedPolicy.concurrency,
+						retry: storedPolicy.retry,
+					},
+					cli: retryOptions.policyOverride,
+				})
+			: storedPolicy;
+		let { workflow, probeHash } = await prepareProbeWorkflow(probe, {
+			policy,
+			modelOverride: retryOptions.modelOverride,
+		});
+		const sourceProbeHash = String(source.probe_hash);
+		const hashMismatch = probeHash !== sourceProbeHash;
+		if (hashMismatch && !retryOptions.forceDanger) {
+			throw new Error(
+				`probe_hash mismatch for run ${retryOptions.runId}: source ${sourceProbeHash}, current ${probeHash} (pass --force-danger only when upstream checkpoint schemas remain compatible)`,
+			);
+		}
+		if (hashMismatch) {
+			const defCheck = await client.execute({
+				sql: "SELECT 1 FROM definitions WHERE hash = ? LIMIT 1",
+				args: [probeHash],
+			});
+			if (defCheck.rows.length === 0) {
+				({ workflow, probeHash } = await prepareProbeWorkflowUncached(probe, {
+					policy,
+					modelOverride: retryOptions.modelOverride,
+				}));
+			}
+		}
+
+		const sourceExecutionId = source.workflow_execution_id
+			? String(source.workflow_execution_id)
+			: undefined;
+		const sourceState = sourceExecutionId
+			? await workflowMemory.getWorkflowState(sourceExecutionId)
+			: null;
+		if (!sourceExecutionId || !sourceState) {
+			throw new Error(
+				`run is not replayable: ${retryOptions.runId} has no durable workflow state`,
+			);
+		}
+		const effectiveSourceState = retryOptions.mutateSourceState
+			? retryOptions.mutateSourceState(sourceState)
+			: sourceState;
+		if (effectiveSourceState.status === "running") {
+			throw new Error(
+				`run ${retryOptions.runId} is running; use restart() for crash recovery instead of timeTravel`,
+			);
+		}
+		const resolvedStepId =
+			typeof retryOptions.stepId === "function"
+				? retryOptions.stepId(effectiveSourceState, workflow.steps)
+				: retryOptions.stepId;
+		if (!workflow.steps.some((step) => step.id === resolvedStepId)) {
+			throw new Error(
+				`Step '${resolvedStepId}' not found in workflow '${probe.workflow?.id ?? probe.id}'`,
+			);
+		}
+
+		const runId = retryOptions.runId;
+		const retryStartedAt = new Date().toISOString();
+		const maxStepRowRes = await client.execute({
+			sql: "SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM steps WHERE run_id = ?",
+			args: [runId],
+		});
+		const afterStepRowId = Number(maxStepRowRes.rows[0]?.max_rowid ?? 0);
+
+		const sourceVariant = source.variant_json
+			? (JSON.parse(String(source.variant_json)) as Record<string, unknown>)
+			: {};
+		const nextVariant: Record<string, unknown> = {
+			...sourceVariant,
+			retriedInPlaceAt: retryStartedAt,
+			replayFromStep: resolvedStepId,
+			...(hashMismatch
+				? {
+						forceDanger: true,
+						sourceProbeHash,
+					}
+				: retryOptions.forceDanger
+					? { forceDanger: true }
+					: {}),
+		};
+		const nextModelRequested =
+			retryOptions.modelOverride ??
+			(source.model_requested === null ? null : String(source.model_requested));
+
+		await client.batch(
+			[
+				{
+					sql: `UPDATE runs
+					      SET status = 'running',
+					          probe_hash = ?,
+					          suspend_json = NULL,
+					          error = NULL,
+					          finished_at = NULL,
+					          variant_json = ?,
+					          model_requested = ?,
+					          resolved_policy_json = ?
+					      WHERE run_id = ?`,
+					args: [
+						probeHash,
+						stableStringify(nextVariant),
+						nextModelRequested,
+						stableStringify(policy),
+						runId,
+					],
+				},
+				{
+					sql: "UPDATE attempts SET status = 'retried' WHERE run_id = ? AND status = 'error'",
+					args: [runId],
+				},
+				{
+					sql: "DELETE FROM checks WHERE run_id = ?",
+					args: [runId],
+				},
+				{
+					sql: "DELETE FROM metrics WHERE run_id = ?",
+					args: [runId],
+				},
+				{
+					sql: "DELETE FROM artifacts WHERE run_id = ? AND name = 'result'",
+					args: [runId],
+				},
+			],
+			"write",
+		);
+
+		const prevActiveRunId = activeRunId;
+		activeRunId = runId;
+		await markUiProcessLaunch(runId);
+		if (hashMismatch && retryOptions.forceDanger) {
+			await journal.emit(runId, "resume_force_danger", {
+				sourceRunId: runId,
+				sourceProbeHash,
+				currentProbeHash: probeHash,
+				stepId: resolvedStepId,
+				inPlace: true,
+			});
+		}
+		await journal.emit(runId, "run_retried_in_place", {
+			stepId: resolvedStepId,
+			sourceExecutionId,
+			forceDanger: Boolean(retryOptions.forceDanger),
+			...(hashMismatch ? { sourceProbeHash, currentProbeHash: probeHash } : {}),
+		});
+		if (retryOptions.inputData !== undefined) {
+			await client.execute({
+				sql: "DELETE FROM artifacts WHERE run_id = ? AND name = 'replay'",
+				args: [runId],
+			});
+			await journal.addArtifact(runId, "replay", {
+				sourceRunId: runId,
+				sourceExecutionId,
+				stepId: resolvedStepId,
+				inputData: retryOptions.inputData,
+			});
+		}
+
+		const input = JSON.parse(String(source.input_json)) as unknown;
+		return executeAndFinalize({
+			probe,
+			workflow,
+			runId,
+			probeHash,
+			policy,
+			input,
+			skipLifecycleHooks: retryOptions.skipLifecycleHooks,
+			previousActiveRunId: prevActiveRunId,
+			retryStartedAt,
+			afterStepRowId,
+			execute: () =>
+				workflowMemory.withReplayRecovery(
+					{
+						sourceExecutionId,
+						sourceState: effectiveSourceState,
+						stepIds: workflow.steps.map((step) => step.id),
+						inputData: retryOptions.inputData,
+					},
+					() =>
+						workflow.timeTravel({
+							executionId: sourceExecutionId,
+							stepId: resolvedStepId,
+							inputData: retryOptions.inputData,
+						}),
+				),
+		});
+	}
+
+	async function resumeHitlProbe(
+		probe: ProbeDefinition,
+		hitlOptions: ResumeHitlOptions,
+	): Promise<RunSummary> {
+		const found = await client.execute({
+			sql: `SELECT r.run_id, r.probe_id, r.probe_hash, r.status,
+			             r.resolved_policy_json, r.workflow_execution_id, r.suspend_json,
+			             i.input_json
+			      FROM runs r JOIN run_inputs i ON i.run_id = r.run_id
+			      WHERE r.run_id = ?`,
+			args: [hitlOptions.runId],
+		});
+		const source = found.rows[0];
+		if (!source) throw new Error(`Run not found: ${hitlOptions.runId}`);
+		if (source.probe_id !== probe.id) {
+			throw new Error(
+				`Run ${hitlOptions.runId} belongs to probe ${String(source.probe_id)}, not ${probe.id}`,
+			);
+		}
+		if (source.status !== "suspended") {
+			throw new Error(
+				`Run ${hitlOptions.runId} is in status "${String(source.status)}", expected "suspended"`,
+			);
+		}
+		const storedPolicy = JSON.parse(
+			String(source.resolved_policy_json),
+		) as ResolvedPolicy;
+		const policy = hitlOptions.policyOverride
+			? resolvePolicy({
+					probe: {
+						concurrency: storedPolicy.concurrency,
+						retry: storedPolicy.retry,
+					},
+					cli: hitlOptions.policyOverride,
+				})
+			: storedPolicy;
+		const { workflow, probeHash } = await prepareProbeWorkflow(probe, {
+			policy,
+			modelOverride: hitlOptions.modelOverride,
+		});
+		const executionId = source.workflow_execution_id
+			? String(source.workflow_execution_id)
+			: hitlOptions.runId;
+		const input = JSON.parse(String(source.input_json)) as unknown;
+		const resumePayload =
+			hitlOptions.resumeData !== undefined
+				? isPlainRecord(hitlOptions.resumeData) &&
+					hitlOptions.action !== undefined &&
+					hitlOptions.resumeData.action === undefined
+					? { action: hitlOptions.action, ...hitlOptions.resumeData }
+					: hitlOptions.resumeData
+				: hitlOptions.action !== undefined
+					? { action: hitlOptions.action }
+					: {};
+		const standaloneNote = isPlainRecord(resumePayload)
+			? typeof resumePayload.note === "string" &&
+				resumePayload.note.trim().length > 0
+				? resumePayload.note.trim()
+				: typeof resumePayload.comment === "string" &&
+						resumePayload.comment.trim().length > 0
+					? resumePayload.comment.trim()
+					: typeof resumePayload.guidance === "string" &&
+							resumePayload.guidance.trim().length > 0
+						? resumePayload.guidance.trim()
+						: ""
+			: "";
+		let priorSuspendReason: string | undefined;
+		if (standaloneNote.length > 0 && typeof source.suspend_json === "string") {
+			try {
+				const parsedSusp = JSON.parse(source.suspend_json) as {
+					reason?: unknown;
+				};
+				if (typeof parsedSusp.reason === "string" && parsedSusp.reason.trim()) {
+					priorSuspendReason = parsedSusp.reason.trim();
+				}
+			} catch {
+				// ignore malformed suspend_json
+			}
+		}
+		const prevActiveRunId = activeRunId;
+		activeRunId = hitlOptions.runId;
+		await markUiProcessLaunch(hitlOptions.runId);
+		await journal.markRunResumed(hitlOptions.runId, resumePayload);
+		return executeAndFinalize({
+			probe,
+			workflow,
+			runId: hitlOptions.runId,
+			probeHash: String(source.probe_hash),
+			policy,
+			input,
+			skipLifecycleHooks: hitlOptions.skipLifecycleHooks,
+			previousActiveRunId: prevActiveRunId,
+			execute: async () => {
+				const runResume = async () => {
+					const resumed =
+						await WorkflowRegistry.getInstance().resumeSuspendedWorkflow(
+							workflow.id,
+							executionId,
+							resumePayload,
+							hitlOptions.stepId,
+						);
+					if (!resumed) {
+						throw new Error(
+							`Failed to resume suspended workflow ${workflow.id} (${executionId})`,
+						);
+					}
+					return resumed as unknown as DurableExecutionResult;
+				};
+				if (standaloneNote.length > 0 && !hasActiveOperatorGuidance()) {
+					return withOperatorGuidance(
+						{
+							note: standaloneNote,
+							...(priorSuspendReason
+								? { priorReason: priorSuspendReason }
+								: {}),
+						},
+						runResume,
+					);
+				}
+				return runResume();
+			},
 		});
 	}
 
@@ -1557,12 +2990,42 @@ export async function createProbeRuntime(
 		}
 	}
 
+	const defaultResolvedEmbedder = projectEmbedderOf(
+		projectConfig,
+		resourceOverrides?.embedder ?? stabilityOverrides?.embedder,
+	);
+	const runtimeEmbedder = defaultResolvedEmbedder
+		? createCachedEmbedder(
+				client,
+				wrapEmbedderForQueue(defaultResolvedEmbedder),
+				resourceOverrides?.cache ?? stabilityOverrides?.cache,
+			)
+		: undefined;
+
 	return {
 		journal,
+		client,
+		...(projectConfig ? { config: projectConfig } : {}),
+		...(runtimeEmbedder ? { embedder: runtimeEmbedder } : {}),
+		maxInFlightWindow,
+		waitForBackpressure,
+		releaseExecution: (executionId: string) =>
+			workflowMemory.releaseExecution(executionId),
+		compactExecutionStateIfOversized: (
+			executionId: string,
+			thresholdBytes?: number,
+		) =>
+			workflowMemory.compactExecutionStateIfOversized(
+				executionId,
+				thresholdBytes,
+			),
 		agent,
 		runProbe,
 		resumeProbe,
+		retryProbeInPlace,
+		resumeHitlProbe,
 		restartProbe,
+		prepareProbeWorkflow,
 		abortCurrentRun: async () => {
 			const runId = activeRunId;
 			if (!runId) return;
@@ -1571,6 +3034,7 @@ export async function createProbeRuntime(
 			await journal.finishRun(runId, "aborted", {
 				error: "aborted by signal",
 			});
+			workflowMemory.releaseExecution(runId);
 		},
 		close: async () => {
 			let closeError: unknown;
@@ -1588,6 +3052,13 @@ export async function createProbeRuntime(
 			for (const removeListener of ownedListenerRemovers) {
 				removeListener();
 			}
+			const wfRegistry = WorkflowRegistry.getInstance();
+			for (const wf of ownedWorkflows) {
+				if (wfRegistry.getWorkflow(wf.id)?.workflow === (wf as never)) {
+					wfRegistry.unregisterWorkflow(wf.id);
+				}
+			}
+			ownedWorkflows.clear();
 			if (closeError) throw closeError;
 		},
 	};

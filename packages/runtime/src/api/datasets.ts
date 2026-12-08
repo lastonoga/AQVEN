@@ -4,7 +4,7 @@
  * runsUsing. The golden file is a BINDING, not a dataset_ref (§5.11) — it
  * never appears in this catalog. Server-side search/type filter/pagination.
  */
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { DatasetDetail, DatasetSummary } from "@aqven/shared";
 import type { Client } from "@libsql/client";
@@ -117,7 +117,7 @@ export function previewStructure(
 
 async function resolveDatasetInputSchema(
 	client: Client,
-	matchingRuns: RunRecord[],
+	matchingRuns: ReadonlyArray<{ probeHash: string }>,
 ): Promise<unknown | undefined> {
 	for (const run of matchingRuns) {
 		const row = (
@@ -144,16 +144,52 @@ async function resolveDatasetInputSchema(
 	return undefined;
 }
 
-export async function datasetDetailOf(
-	client: Client,
+const MAX_DATASET_PREVIEW_CACHE = 64;
+
+interface CachedDatasetPreview {
+	mtimeMs: number;
+	size: number;
+	ref: string;
+	preview: DatasetDetail["preview"];
+}
+
+const datasetPreviewCache = new Map<string, CachedDatasetPreview>();
+
+/**
+ * Load a dataset file preview with strict `mtimeMs:size` invariant memoization
+ * (bounded to 64 entries) so repeated `/api/datasets/:ref` reads never re-read
+ * or re-parse multi-MB JSON files from disk when unchanged.
+ */
+export async function readDatasetPreview(
 	ref: string,
-	index: RunRecord[],
-): Promise<DatasetDetail | null> {
-	const catalog = await datasetCatalog(client);
-	const summary = catalog.find((entry) => entry.ref === ref);
-	if (!summary) return null;
+): Promise<{ preview: DatasetDetail["preview"]; fromCache: boolean }> {
 	const absolute = path.resolve(ref);
-	let preview: DatasetDetail["preview"] = { exists: false };
+	let info: Awaited<ReturnType<typeof stat>>;
+	try {
+		info = await stat(absolute);
+	} catch {
+		datasetPreviewCache.delete(absolute);
+		return { preview: { exists: false }, fromCache: false };
+	}
+	if (!info.isFile()) {
+		datasetPreviewCache.delete(absolute);
+		return { preview: { exists: false }, fromCache: false };
+	}
+
+	const cached = datasetPreviewCache.get(absolute);
+	if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+		datasetPreviewCache.delete(absolute);
+		datasetPreviewCache.set(absolute, cached);
+		const preview =
+			cached.ref === ref || !cached.preview.structure
+				? cached.preview
+				: {
+						...cached.preview,
+						structure: { ...cached.preview.structure, source: ref },
+					};
+		return { preview, fromCache: true };
+	}
+
 	try {
 		const text = await readFile(absolute, "utf8");
 		let parsed: unknown = null;
@@ -162,15 +198,64 @@ export async function datasetDetailOf(
 		} catch {
 			/* non-JSON source — structure-only preview */
 		}
-		preview = {
+		const preview: DatasetDetail["preview"] = {
 			exists: true,
 			...(parsed != null ? { json: parsed } : {}),
 			structure: previewStructure(parsed, ref),
 		};
+		if (
+			!datasetPreviewCache.has(absolute) &&
+			datasetPreviewCache.size >= MAX_DATASET_PREVIEW_CACHE
+		) {
+			const oldestKey = datasetPreviewCache.keys().next().value;
+			if (oldestKey !== undefined) {
+				datasetPreviewCache.delete(oldestKey);
+			}
+		}
+		datasetPreviewCache.set(absolute, {
+			mtimeMs: info.mtimeMs,
+			size: info.size,
+			ref,
+			preview,
+		});
+		return { preview, fromCache: false };
 	} catch {
-		/* ENOENT — honest exists:false */
+		datasetPreviewCache.delete(absolute);
+		return { preview: { exists: false }, fromCache: false };
 	}
-	const matchingRuns = index.filter((run) => run.datasetRef === ref);
+}
+
+export async function datasetDetailOf(
+	client: Client,
+	ref: string,
+	index?: RunRecord[],
+): Promise<DatasetDetail | null> {
+	const catalog = await datasetCatalog(client);
+	const summary = catalog.find((entry) => entry.ref === ref);
+	if (!summary) return null;
+	const { preview } = await readDatasetPreview(ref);
+	const matchingRuns: Array<{
+		id: string;
+		probeId: string;
+		probeHash: string;
+		status: string;
+	}> = index
+		? index.filter((run) => run.datasetRef === ref)
+		: (
+				(
+					await client.execute({
+						sql: `SELECT run_id, probe_id, probe_hash, status
+						      FROM runs WHERE dataset_ref = ?
+						      ORDER BY started_at DESC, run_id DESC`,
+						args: [ref],
+					})
+				).rows as unknown as Row[]
+			).map((row) => ({
+				id: String(row.run_id),
+				probeId: String(row.probe_id),
+				probeHash: String(row.probe_hash),
+				status: String(row.status),
+			}));
 	const inputSchema = await resolveDatasetInputSchema(client, matchingRuns);
 	return {
 		...summary,

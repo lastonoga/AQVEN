@@ -11,6 +11,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createWorkerRecomputeExecutor } from "../recompute-executor";
 import { closeApiContext, createApiContext } from "./context";
+import { startBackgroundBatchPoller } from "./pulse";
 import { createApiApp } from "./routes";
 import { DEFAULT_API_PORT } from "./server";
 
@@ -170,9 +171,11 @@ export async function startStudioServer(options?: {
 	console.log(
 		`AQVEN Studio: http://localhost:${boundPort}  (PROBE_DIR=${ctx.probeDir}; probes: ${[...ctx.probes.keys()].join(", ")})`,
 	);
+	const batchPoller = startBackgroundBatchPoller(ctx, { label: "[studio]" });
 	return {
 		port: boundPort,
 		close: () => {
+			batchPoller.stop();
 			server.closeAllConnections?.();
 			server.close();
 			closeApiContext(ctx);

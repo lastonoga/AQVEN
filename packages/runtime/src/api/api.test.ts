@@ -40,11 +40,17 @@ import { check, evaluateProbe, metric } from "../components";
 import { probeContractSnapshot } from "../contract-snapshot";
 import { loadGoldenState, stabilityFingerprintBase } from "../lifecycle";
 import type { StabilityReportPayload } from "../lifecycle";
+import { computeProbeSourceHash } from "../registry";
 import type { RunGoldenComparisonDto } from "../run-golden";
 import type { ProbeDefinition } from "../runtime";
 import { normalizeText, toStabilityItem } from "../stability";
 import { inferUniqueKeyField, itemDiffOf } from "./compare";
-import { type ApiContext, embedderModelOf, embedderOf } from "./context";
+import {
+	type ApiContext,
+	embedderModelOf,
+	embedderOf,
+	refreshApiProbeState,
+} from "./context";
 import {
 	fieldRuleTexts,
 	fieldRulesFromContract,
@@ -3254,5 +3260,83 @@ test("POST /api/recompute refreshes probe.evaluate on non-Golden runs, Golden ru
 	} finally {
 		client.close();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("unit test files (*.test.ts, *.spec.ts, *.d.ts) do not dirty probe sourceHash and refreshApiProbeState syncs in-memory sourceHash after disk changes", async () => {
+	const rootDir = mkdtempSync(path.join(tmpdir(), "api-sourcehash-"));
+	const probeFolder = path.join(rootDir, "sample-probe");
+	mkdirSync(probeFolder, { recursive: true });
+	try {
+		const probeTs = path.join(probeFolder, "probe.ts");
+		writeFileSync(probeTs, "export const probe = { id: 'sample.probe' };\n");
+		utimesSync(probeTs, PAST, PAST);
+
+		const baseHash = await computeProbeSourceHash(probeFolder, {});
+		// Adding or editing *.test.ts, *.spec.ts, *.d.ts, or __tests__/* must NOT change sourceHash or mtime freshness
+		const testFile = path.join(probeFolder, "sample-probe.test.ts");
+		writeFileSync(testFile, "import { test } from 'node:test';\n");
+		utimesSync(testFile, FUTURE, FUTURE);
+		writeFileSync(path.join(probeFolder, "types.d.ts"), "export type X = 1;\n");
+		mkdirSync(path.join(probeFolder, "__tests__"), { recursive: true });
+		writeFileSync(
+			path.join(probeFolder, "__tests__", "helper.ts"),
+			"export const x = 1;\n",
+		);
+
+		const afterTestEditHash = await computeProbeSourceHash(probeFolder, {});
+		assert.equal(afterTestEditHash, baseHash);
+
+		const staleReasonsWithNewTest = await buildStaleReasons("stale", {
+			computedAt: COMPUTED_AT,
+			probeDir: probeFolder,
+		});
+		assert.equal(
+			staleReasonsWithNewTest?.some((r) =>
+				r.includes("probe source changed after computation"),
+			),
+			false,
+		);
+
+		// When a real runtime .ts file changes on disk, refreshApiProbeState updates ctx.probes sourceHash
+		writeFileSync(
+			path.join(probeFolder, "helper.ts"),
+			"export const helper = 42;\n",
+		);
+		const updatedRuntimeHash = await computeProbeSourceHash(probeFolder, {});
+		assert.notEqual(updatedRuntimeHash, baseHash);
+
+		const dummyClient = await createPlatformDb(":memory:");
+		try {
+			const fakeCtx: ApiContext = {
+				client: dummyClient,
+				probes: new Map([
+					[
+						"sample.probe",
+						{
+							definition: {
+								id: "sample.probe",
+								version: 1,
+								sourceHash: baseHash,
+							} as ProbeDefinition,
+							dir: "sample-probe",
+						},
+					],
+				]),
+				probeErrors: [],
+				config: undefined,
+				probeDir: rootDir,
+				dbUrl: ":memory:",
+			};
+			await refreshApiProbeState(fakeCtx, "sample.probe");
+			assert.equal(
+				fakeCtx.probes.get("sample.probe")?.definition.sourceHash,
+				updatedRuntimeHash,
+			);
+		} finally {
+			dummyClient.close();
+		}
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
 	}
 });

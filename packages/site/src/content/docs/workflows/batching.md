@@ -3,6 +3,9 @@ title: Parallel batching & Map-Reduce (andForEach)
 description: Partition large workloads deterministically with chunkByBudget, isolate per-batch failures with containment, recover failed batches sequentially, and reduce results cleanly.
 ---
 
+> [!TIP]
+> **Prompt chunking (`andForEach`) vs. Provider Batch APIs (`--batch`):** This page covers **L2 prompt-level chunking**—packing `N` records into a single LLM prompt (`chunkByBudget` / `chunkBySize`) to prevent context rot and share system-prompt tokens. To submit entire pipeline stage waves to asynchronous provider Batch APIs (OpenRouter, OpenAI, Anthropic, Gemini/Vertex, Together) for a **~50% token discount** and detached `waiting_batch` execution, see [Asynchronous Batch Inference](/workflows/batch-inference/). Both compose seamlessly together.
+
 ## When you need this
 
 Use `andForEach` when input volume triggers "lost in the middle" recall drops, context-window limits, or unacceptable blast radius on a single provider timeout.
@@ -85,5 +88,6 @@ Batching improves recall inside each window, but independent batches can emit du
 
 ## See also
 
+- [Asynchronous Batch Inference (`--batch` & `--batch-detach`)](/workflows/batch-inference/)
 - [Composable matching & merging (`andMerge`)](/workflows/matching-and-merge/)
 - [Provider governance & `LlmQueue`](/tooling/config-and-queues/)

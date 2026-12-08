@@ -173,10 +173,10 @@ export async function listSteps(
 		             CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
 		             started_at, finished_at,
 		             (input_json IS NULL) AS input_absent,
-		             COALESCE(length(CAST(input_json AS BLOB)), 0) AS input_bytes,
+		             COALESCE(octet_length(input_json), 0) AS input_bytes,
 		             CASE WHEN input_json IS NULL THEN NULL ELSE json_valid(input_json) END AS input_json_valid,
 		             (output_json IS NULL) AS output_absent,
-		             COALESCE(length(CAST(output_json AS BLOB)), 0) AS output_bytes,
+		             COALESCE(octet_length(output_json), 0) AS output_bytes,
 		             CASE WHEN output_json IS NULL THEN NULL ELSE json_valid(output_json) END AS output_json_valid
 		      FROM steps WHERE run_id = ?
 		      ORDER BY started_at, step_row_id LIMIT ? OFFSET ?`,
@@ -292,9 +292,9 @@ export async function listRunStepAttempts(
 		             CAST(usage_json AS BLOB) AS usage_json,
 		             typeof(usage_json) AS usage_json_storage,
 		             (raw_output IS NULL) AS raw_absent,
-		             COALESCE(length(CAST(raw_output AS BLOB)), 0) AS raw_bytes,
+		             COALESCE(octet_length(raw_output), 0) AS raw_bytes,
 		             (parsed_output IS NULL) AS parsed_absent,
-		             COALESCE(length(CAST(parsed_output AS BLOB)), 0) AS parsed_bytes,
+		             COALESCE(octet_length(parsed_output), 0) AS parsed_bytes,
 		             CASE WHEN parsed_output IS NULL THEN NULL ELSE json_valid(parsed_output) END AS parsed_json_valid
 		      FROM attempts WHERE run_id = ?
 		      ORDER BY started_at, attempt_seq, attempt_id`,
@@ -348,9 +348,9 @@ export async function listAttempts(
 	const result = await client.execute({
 		sql: `SELECT ${ATTEMPT_METADATA_COLUMNS},
 		             (raw_output IS NULL) AS raw_absent,
-		             COALESCE(length(CAST(raw_output AS BLOB)), 0) AS raw_bytes,
+		             COALESCE(octet_length(raw_output), 0) AS raw_bytes,
 		             (parsed_output IS NULL) AS parsed_absent,
-		             COALESCE(length(CAST(parsed_output AS BLOB)), 0) AS parsed_bytes,
+		             COALESCE(octet_length(parsed_output), 0) AS parsed_bytes,
 		             CASE WHEN parsed_output IS NULL THEN NULL ELSE json_valid(parsed_output) END AS parsed_json_valid
 		      FROM attempts WHERE ${where.join(" AND ")}
 		      ORDER BY started_at, attempt_seq, attempt_id LIMIT ? OFFSET ?`,
@@ -372,23 +372,23 @@ export async function getAttempt(
 	const result = await client.execute({
 		sql: `SELECT ${ATTEMPT_METADATA_COLUMNS},
 		             (raw_output IS NULL) AS raw_absent,
-		             COALESCE(length(CAST(raw_output AS BLOB)), 0) AS raw_bytes,
+		             COALESCE(octet_length(raw_output), 0) AS raw_bytes,
 		             (parsed_output IS NULL) AS parsed_absent,
-		             COALESCE(length(CAST(parsed_output AS BLOB)), 0) AS parsed_bytes,
+		             COALESCE(octet_length(parsed_output), 0) AS parsed_bytes,
 		             CASE WHEN parsed_output IS NULL THEN NULL ELSE json_valid(parsed_output) END AS parsed_json_valid,
 		             (input_json IS NULL) AS input_absent,
-		             COALESCE(length(CAST(input_json AS BLOB)), 0) AS input_bytes,
+		             COALESCE(octet_length(input_json), 0) AS input_bytes,
 		             CASE WHEN input_json IS NULL THEN NULL ELSE json_valid(input_json) END AS input_json_valid,
 		             (prompt IS NULL) AS prompt_absent,
-		             COALESCE(length(CAST(prompt AS BLOB)), 0) AS prompt_bytes,
+		             COALESCE(octet_length(prompt), 0) AS prompt_bytes,
 		             (model_messages IS NULL) AS messages_absent,
-		             COALESCE(length(CAST(model_messages AS BLOB)), 0) AS messages_bytes,
+		             COALESCE(octet_length(model_messages), 0) AS messages_bytes,
 		             CASE WHEN model_messages IS NULL THEN NULL ELSE json_valid(model_messages) END AS messages_json_valid,
 		             (error_details_json IS NULL) AS errorDetails_absent,
-		             COALESCE(length(CAST(error_details_json AS BLOB)), 0) AS errorDetails_bytes,
+		             COALESCE(octet_length(error_details_json), 0) AS errorDetails_bytes,
 		             CASE WHEN error_details_json IS NULL THEN NULL ELSE json_valid(error_details_json) END AS errorDetails_json_valid,
 		             (usage_json IS NULL) AS usage_absent,
-		             COALESCE(length(CAST(usage_json AS BLOB)), 0) AS usage_bytes,
+		             COALESCE(octet_length(usage_json), 0) AS usage_bytes,
 		             CASE WHEN usage_json IS NULL THEN NULL ELSE json_valid(usage_json) END AS usage_json_valid
 		      FROM attempts WHERE attempt_id = ?`,
 		args: [attemptId],
@@ -533,7 +533,7 @@ export async function listArtifacts(
 ): Promise<CollectionDto<ArtifactDescriptorDto>> {
 	const result = await client.execute({
 		sql: `SELECT name, created_at,
-		             COALESCE(length(CAST(json AS BLOB)), 0) AS bytes,
+		             COALESCE(octet_length(json), 0) AS bytes,
 		             json_valid(json) AS json_valid
 		      FROM artifacts WHERE run_id = ? ORDER BY name LIMIT ? OFFSET ?`,
 		args: [runId, limit + 1, offset],

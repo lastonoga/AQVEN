@@ -54,27 +54,27 @@ export const AfterAqvenVisual = () => (
 		</div>
 		<div className="space-y-1.5">
 			<div className="flex items-center justify-between">
-				<span className="text-muted-foreground">Offline check</span>
+				<span className="text-muted-foreground">Saved re-check</span>
 				<span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-					<Check className="size-3" /> 0 errors ($0.00)
+					<Check className="size-3" /> 0 API calls ($0.00)
 				</span>
 			</div>
 			<div className="flex items-center justify-between">
-				<span className="text-muted-foreground">Exact cover</span>
+				<span className="text-muted-foreground">Rows covered</span>
 				<span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
 					<Check className="size-3" /> 40 / 40 items
 				</span>
 			</div>
 			<div className="flex items-center justify-between">
-				<span className="text-muted-foreground">Allowed IDs</span>
+				<span className="text-muted-foreground">Input ID match</span>
 				<span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-					<Check className="size-3" /> 0 invented
+					<Check className="size-3" /> 0 made-up IDs
 				</span>
 			</div>
 			<div className="flex items-center justify-between">
-				<span className="text-muted-foreground">10-run stability</span>
+				<span className="text-muted-foreground">10 repeated runs</span>
 				<span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-					<Check className="size-3" /> 98% · ready to ship
+					<Check className="size-3" /> 10 / 10 consistent
 				</span>
 			</div>
 		</div>
@@ -122,7 +122,9 @@ export const StepInspectVisual = () => (
 	<div className="flex flex-col gap-1.5 rounded-lg border border-border bg-background px-3 py-3 font-mono text-[11px]">
 		<div className="flex items-center justify-between text-muted-foreground">
 			<span>v1 &rarr; v2 diff</span>
-			<span className="text-emerald-700 dark:text-emerald-400">+14% match</span>
+			<span className="text-emerald-700 dark:text-emerald-400">
+				10 / 10 matched
+			</span>
 		</div>
 		<div className="flex items-center justify-between">
 			<span className="text-muted-foreground">cost / run</span>
@@ -245,17 +247,19 @@ export const StudioRepSquaresVisual = () => (
 	<div className="rounded-lg border border-border bg-background p-4 font-mono text-xs">
 		<div className="mb-3 grid grid-cols-3 gap-2 border-b border-border pb-3 text-[11px]">
 			<div>
-				<div className="text-muted-foreground">Consistency</div>
-				<div className="mt-0.5 text-sm font-semibold text-foreground">95%</div>
+				<div className="text-muted-foreground">Consistent</div>
+				<div className="mt-0.5 text-sm font-semibold text-foreground">
+					5 of 6
+				</div>
 			</div>
 			<div>
-				<div className="text-muted-foreground">Flaky items</div>
+				<div className="text-muted-foreground">Flipping items</div>
 				<div className="mt-0.5 text-sm font-semibold text-amber-600 dark:text-amber-400">
 					1 of 6
 				</div>
 			</div>
 			<div>
-				<div className="text-muted-foreground">Infra errors</div>
+				<div className="text-muted-foreground">API errors</div>
 				<div className="mt-0.5 text-sm font-semibold text-emerald-700 dark:text-emerald-400">
 					0
 				</div>
@@ -276,7 +280,7 @@ export const StudioRepSquaresVisual = () => (
 					<div className="flex gap-1">
 						{row.runs.map((ok, i) => (
 							<span
-								key={i}
+								key={`${row.id}-${i + 1}`}
 								className={
 									ok
 										? "size-3 rounded-[3px] bg-emerald-500/80"
@@ -338,7 +342,7 @@ export const EscalationLadderVisual = () => (
 				{
 					lvl: "1",
 					name: "Single LLM call",
-					tag: "80% of tasks",
+					tag: "start here",
 					active: true,
 				},
 				{
@@ -414,26 +418,28 @@ export const CopyIcon = Copy;
 export const ProcessSplitGraphVisual = () => (
 	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
 		<div className="mb-3.5 flex items-center justify-between border-b border-zinc-800/90 pb-2.5 text-[11px]">
-			<span className="text-zinc-300">Pipeline &mdash; example.classify</span>
+			<span className="text-zinc-300">Workflow · support.triage</span>
 			<span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-emerald-400">
-				<Check className="size-3" /> Build clean &middot; $0
+				<Check className="size-3" /> Setup valid &middot; $0.00
 			</span>
 		</div>
 
 		<div className="space-y-2">
 			<div className="rounded-lg border border-zinc-700/80 bg-[#14161d] p-3">
 				<div className="flex items-center justify-between">
-					<span className="font-semibold text-zinc-100">classify-tickets</span>
+					<span className="font-semibold text-zinc-100">
+						1. classify-tickets
+					</span>
 					<span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300">
-						agent &middot; LLM
+						AI step
 					</span>
 				</div>
 				<div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px] text-zinc-400">
 					<span className="rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5">
-						allowedField(&quot;itemId&quot;)
+						input IDs locked
 					</span>
 					<span className="rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5">
-						withCompleteness
+						all rows required
 					</span>
 				</div>
 			</div>
@@ -444,14 +450,15 @@ export const ProcessSplitGraphVisual = () => (
 
 			<div className="rounded-lg border border-zinc-800 bg-[#14161d] p-3">
 				<div className="flex items-center justify-between">
-					<span className="font-semibold text-zinc-100">rollup-incidents</span>
+					<span className="font-semibold text-zinc-100">
+						2. group-incidents
+					</span>
 					<span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
-						reduce &middot; TS
+						TypeScript step
 					</span>
 				</div>
 				<div className="mt-1 text-[11px] text-zinc-400">
-					partition: <span className="text-zinc-200">ticket</span> &rarr;{" "}
-					<span className="text-zinc-200">incidentGroup</span> (ARI + F1)
+					groups related tickets without dropping source IDs
 				</div>
 			</div>
 		</div>
@@ -522,9 +529,9 @@ export const ProcessMissingDiffVisual = () => (
 		</div>
 
 		<div className="mt-3 flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px]">
-			<span className="text-zinc-300">After 1 rule edit:</span>
+			<span className="text-zinc-300">After 1 rule edit ($0 re-check):</span>
 			<span className="font-semibold text-emerald-400">
-				8/10 &rarr; 10/10 &middot; ARI 1.00
+				8/10 &rarr; 10/10 matched
 			</span>
 		</div>
 	</div>
@@ -575,37 +582,68 @@ export const ProcessShipPipelineVisual = () => (
 	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
 		<div className="mb-3 grid grid-cols-3 gap-2 border-b border-zinc-800/90 pb-3 text-[11px]">
 			<div>
-				<div className="text-zinc-400">Coverage</div>
+				<div className="text-zinc-400">Clean items</div>
 				<div className="mt-0.5 text-sm font-semibold text-emerald-400">
-					10/10
+					97 / 100
 				</div>
 			</div>
 			<div>
-				<div className="text-zinc-400">Grouping ARI</div>
-				<div className="mt-0.5 text-sm font-semibold text-emerald-400">
-					0.980
+				<div className="text-zinc-400">Human review</div>
+				<div className="mt-0.5 text-sm font-semibold text-amber-300">
+					3 paused
 				</div>
 			</div>
 			<div>
-				<div className="text-zinc-400">Checks</div>
+				<div className="text-zinc-400">Checkpoints</div>
 				<div className="mt-0.5 text-sm font-semibold text-emerald-400">
-					2/2 ✓
+					saved ✓
 				</div>
 			</div>
 		</div>
 
 		<div className="space-y-2 text-[11px]">
-			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
-				<span>1. support.triage</span>
-				<span className="text-emerald-400">verified ✓</span>
+			<div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="truncate">Stage 1 · extract-orders</span>
+				<span className="shrink-0 text-emerald-400">100 / 100 saved ✓</span>
 			</div>
-			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
-				<span>2. support.draftReply</span>
-				<span className="text-emerald-400">verified ✓</span>
+			<div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="truncate">Stage 2 · verify-totals</span>
+				<span className="shrink-0 text-amber-300">3 paused for review</span>
 			</div>
-			<div className="flex items-center justify-between rounded-lg border border-violet-500/35 bg-violet-500/15 px-3 py-2 font-semibold text-violet-200">
-				<span>chain.andWorkflow(...)</span>
-				<span>Ship same TS &rarr;</span>
+			<div className="flex items-center justify-between gap-2 rounded-lg border border-violet-500/35 bg-violet-500/15 px-3 py-2 font-semibold text-violet-200">
+				<span>Approve 3 items in browser</span>
+				<span className="shrink-0">Resume Stage 2 &rarr;</span>
+			</div>
+		</div>
+	</div>
+);
+
+export const BatchWaveSavingsVisual = () => (
+	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
+		<div className="mb-3 flex items-center justify-between border-b border-zinc-800/90 pb-2.5 text-[11px]">
+			<span className="text-zinc-200">
+				Provider Batch Mode (--batch-detach)
+			</span>
+			<span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-400">
+				up to 50% off
+			</span>
+		</div>
+		<div className="space-y-2 text-[11px]">
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="text-zinc-400">Live synchronous rate</span>
+				<span className="text-zinc-400 line-through">100% token rate</span>
+			</div>
+			<div className="flex items-center justify-between rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2">
+				<span className="font-semibold text-zinc-100">
+					Official 24h Batch API
+				</span>
+				<span className="font-semibold text-emerald-400">
+					50% token discount
+				</span>
+			</div>
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2 text-zinc-300">
+				<span>Bad-file quarantine</span>
+				<span className="text-emerald-400">1 isolated · 999 submitted ✓</span>
 			</div>
 		</div>
 	</div>
@@ -661,13 +699,9 @@ export const RoadmapCompareVisual = () => (
 				<div className="mt-1 text-[11px] text-emerald-400">&uarr; +2 items</div>
 			</div>
 			<div className="rounded-lg border border-zinc-800 bg-[#14161d] p-3">
-				<div className="text-[11px] text-zinc-400">Grouping ARI A &rarr; B</div>
-				<div className="mt-1 text-base font-semibold text-zinc-50">
-					0.9009 &rarr; 1.0000
-				</div>
-				<div className="mt-1 text-[11px] text-emerald-400">
-					&uarr; +0.0991 (F1 1.00)
-				</div>
+				<div className="text-[11px] text-zinc-400">Saved re-check cost</div>
+				<div className="mt-1 text-base font-semibold text-zinc-50">$0.00</div>
+				<div className="mt-1 text-[11px] text-emerald-400">0 new API calls</div>
 			</div>
 		</div>
 		<div className="divide-y divide-zinc-800/80 rounded-lg border border-zinc-800 bg-[#14161d] px-3 text-[11px]">
@@ -685,6 +719,95 @@ export const RoadmapCompareVisual = () => (
 				<span className="text-zinc-400">incident-clusters</span>
 				<span>6 &rarr; 5</span>
 				<span className="text-zinc-300">exact 5 groups</span>
+			</div>
+		</div>
+	</div>
+);
+
+export const PhotoPdfFallbackVisual = () => (
+	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
+		<div className="mb-3 flex items-center justify-between border-b border-zinc-800/90 pb-2.5 text-[11px]">
+			<span className="font-semibold text-zinc-200">
+				Photo &amp; PDF Classification · 340 files
+			</span>
+			<span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-400">
+				339 classified · 1 review
+			</span>
+		</div>
+		<div className="space-y-2 text-[11px]">
+			<div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="truncate text-zinc-200">
+					room-suite-04.jpg &middot; exterior/pool
+				</span>
+				<span className="shrink-0 text-emerald-400">primary VLM ✓</span>
+			</div>
+			<div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2">
+				<span className="truncate text-zinc-100">
+					spa-treatment-19.jpg &middot; safety-filtered
+				</span>
+				<span className="shrink-0 font-semibold text-emerald-400">
+					backup VLM rescued ✓
+				</span>
+			</div>
+			<div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+				<span className="truncate text-zinc-200">
+					scan-088-blurry.pdf &middot; low confidence
+				</span>
+				<span className="shrink-0 text-amber-300">paused for human click</span>
+			</div>
+		</div>
+	</div>
+);
+
+export const InvoiceTableCheckVisual = () => (
+	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
+		<div className="mb-3 flex items-center justify-between border-b border-zinc-800/90 pb-2.5 text-[11px]">
+			<span className="font-semibold text-zinc-200">
+				price-schedule-2026.pdf · 28 source rows
+			</span>
+			<span className="text-emerald-400">Checks 3/3 ✓</span>
+		</div>
+		<div className="space-y-2 text-[11px]">
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="text-zinc-300">Line-item ID completeness</span>
+				<span className="font-semibold text-emerald-400">
+					28 / 28 rows (0 dropped)
+				</span>
+			</div>
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="text-zinc-300">Currency &amp; unit tuples</span>
+				<span className="text-emerald-400">0 duplicate price keys</span>
+			</div>
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span className="text-zinc-300">10-run header consistency</span>
+				<span className="text-emerald-400">10 / 10 identical</span>
+			</div>
+		</div>
+	</div>
+);
+
+export const MegaPromptSplitVisual = () => (
+	<div className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-4 font-mono text-xs text-zinc-100">
+		<div className="mb-3 flex items-center justify-between border-b border-zinc-800/90 pb-2.5 text-[11px]">
+			<span className="font-semibold text-zinc-200">
+				4,000-word mega-prompt &rarr; 3 small steps
+			</span>
+			<span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-400">
+				flash models ✓
+			</span>
+		</div>
+		<div className="space-y-2 text-[11px]">
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span>Step 1 · extract raw mentions</span>
+				<span className="text-emerald-400">10 / 10 &middot; $0.0008</span>
+			</div>
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span>Step 2 · group &amp; deduplicate</span>
+				<span className="text-emerald-400">10 / 10 &middot; $0.0011</span>
+			</div>
+			<div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#14161d] px-3 py-2">
+				<span>Step 3 · verify against source quotes</span>
+				<span className="text-emerald-400">10 / 10 &middot; $0.0007</span>
 			</div>
 		</div>
 	</div>

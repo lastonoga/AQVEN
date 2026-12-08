@@ -13,8 +13,9 @@ import { RunCardList } from "@/features/shared/run-card";
 import { ScreenError } from "@/features/shared/screen";
 import { useOverview } from "@/lib/api";
 import { datasetCardOf, fmtDateTime } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import type { DatasetSummary } from "@aqven/shared";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, RefreshCw } from "lucide-react";
 /**
  * Overview (/) — attention summary, probes table (quality first, cost
  * secondary, local-scale sparklines), runs with pagination (full access),
@@ -103,7 +104,24 @@ export default function OverviewScreen() {
 				]}
 			/>
 
-			<Section title="Probes">
+			<Section
+				title="Probes"
+				actions={
+					<Button
+						size="xs"
+						variant="ghost"
+						disabled={overview.refreshing}
+						onClick={overview.reload}
+						aria-label="Refresh overview"
+					>
+						<RefreshCw
+							aria-hidden
+							className={cn("size-3", overview.refreshing && "animate-spin")}
+						/>
+						Refresh
+					</Button>
+				}
+			>
 				<ProbeTable probes={data.probes} />
 			</Section>
 

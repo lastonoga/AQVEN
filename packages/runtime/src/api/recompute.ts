@@ -39,7 +39,12 @@ import {
 } from "../lifecycle";
 import type { RecomputeExecutor } from "../recompute-executor";
 import { deriveRunGoldenComparison } from "../run-golden";
-import { type ApiContext, embedderOf, probeOf } from "./context";
+import {
+	type ApiContext,
+	embedderOf,
+	probeOf,
+	refreshApiProbeState,
+} from "./context";
 import { recomputeAvailability, runRecomputeAvailability } from "./freshness";
 import { loadRunIndex } from "./journal";
 import { ApiError } from "./routes";
@@ -213,6 +218,7 @@ export async function recomputeReportViaApi(
 			if (!outcome.ok) {
 				throw new ApiError(outcome.httpStatus, outcome.message, outcome.detail);
 			}
+			await refreshApiProbeState(ctx, probeId);
 			return {
 				reportKind,
 				id: resolvedId,
@@ -220,6 +226,7 @@ export async function recomputeReportViaApi(
 				state: "fresh",
 			};
 		}
+		await refreshApiProbeState(ctx, probeId);
 		const client = await createPlatformDb(ctx.dbUrl);
 		try {
 			if (reportKind === "matrix") {

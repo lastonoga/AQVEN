@@ -5,6 +5,10 @@ import { Footer2 } from "@/components/footer2";
 import { Hero1 } from "@/components/hero1";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import {
 	ComparisonAtGlance,
 	UseTogether,
 	WhoDoesWhat,
@@ -27,14 +31,19 @@ import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
 const TITLE =
-	"AQVEN compared with tracing platforms, eval libraries, and builders";
+	"Compare AQVEN with AI tracing platforms, prompt eval runners, and agent SDKs";
 const DESCRIPTION =
-	"Traces watch production. Eval libraries score detached scripts. AQVEN lets you test and harden the actual TypeScript workflow steps you ship.";
+	"An honest look at when to choose production tracing tools (LangSmith, Langfuse), standalone prompt runners (Promptfoo, DeepEval), workflow builders (n8n, LangGraph), or AQVEN.";
 
 const release = await latestRelease;
 
 const siteUrl = new URL("/", Astro.site).href;
 const pageUrl = new URL(COMPARE_PATH, siteUrl).href;
+
+const breadcrumbItems = [
+	{ label: "Home", href: "/" },
+	{ label: "Compare" },
+] as const;
 
 const jsonLd = {
 	"@context": "https://schema.org",
@@ -44,6 +53,7 @@ const jsonLd = {
 	name: TITLE,
 	description: DESCRIPTION,
 	inLanguage: "en",
+	breadcrumb: buildBreadcrumbJsonLd(siteUrl, breadcrumbItems),
 	isPartOf: {
 		"@type": "WebSite",
 		"@id": `${siteUrl}#website`,
@@ -58,45 +68,47 @@ const jsonLd = {
 };
 
 const startButtons = {
-	primary: { text: "Get started", url: QUICKSTART },
-	secondary: { text: "GitHub", url: REPO },
+	primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+	secondary: { text: "View on GitHub", url: REPO },
 };
 ---
 
 <!doctype html>
 <html lang="en" class="motion-safe:scroll-smooth">
-  <head>
-    <SeoHead title={TITLE} description={DESCRIPTION} path={COMPARE_PATH} jsonLd={jsonLd} />
-  </head>
-  <body>
-    <Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+	<head>
+		<SeoHead title={TITLE} description={DESCRIPTION} path={COMPARE_PATH} jsonLd={jsonLd} />
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
 
-    <main>
-      <Hero1
-        badge={{ text: "Compare" }}
-        heading="You have traces and evals. Why AQVEN?"
-        description="Tracing tools watch what already happened in production. Eval libraries score prompts in a separate harness. AQVEN tests the actual VoltAgent workflow code—and ships it without rewriting."
-        buttons={startButtons}
-        visual={compareHeroVisual}
-      />
+		<main>
+			<Breadcrumb items={breadcrumbItems} />
 
-      <ComparisonAtGlance />
-      <WhoDoesWhat />
-      <UseTogether />
+			<Hero1
+				badge={{ text: "Comparison Guide · Updated December 2026" }}
+				heading="How AQVEN fits alongside tracing tools, eval runners, and SDKs."
+				description="Production tracers record live traffic after launch. Prompt test runners score templates in separate configs. AQVEN gives you and your coding agent a local TypeScript workspace to build, test, and run the actual multi-step workflow code you ship."
+				buttons={startButtons}
+				visual={compareHeroVisual}
+			/>
 
-      <Cta10
-        heading="Test your first AI step in 10 minutes."
-        description="Run free offline checks, test on 3 real items, and inspect everything in local Studio."
-        buttons={startButtons}
-      />
-    </main>
+			<WhoDoesWhat />
+			<ComparisonAtGlance />
+			<UseTogether />
 
-    <Footer2
-      logo={FOOTER_LOGO}
-      description={FOOTER_DESCRIPTION}
-      sections={FOOTER_SECTIONS}
-      copyright={FOOTER_COPYRIGHT}
-      legalLinks={FOOTER_LEGAL}
-    />
-  </body>
+			<Cta10
+				heading="Test your first AI step in two minutes."
+				description="Run $0.00 offline checks, verify 3 real examples in your local browser UI, and scale when your numbers hold up."
+				buttons={startButtons}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
 </html>

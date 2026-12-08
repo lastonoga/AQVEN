@@ -53,6 +53,17 @@ Every scaffolded workspace includes out-of-the-box wiring for **Claude Code, Cur
 - **`AGENTS.md` & `CLAUDE.md`** — enforces single-variable experiments, smoke gates, and zero deterministic semantic string rewriting.
 - **`.agents/skills/` & `.claude/skills/`** — installs all 6 skills from `@aqven/harness` (`aqven-docs`, `aqven-loop`, `aqven-models`, `aqven-build`, `aqven-evaluate`, `aqven-debug`). Refresh anytime via `npm run skills:sync`.
 
+### 4. Scale multi-probe Pipelines & Async Batch campaigns
+
+```bash
+npm run aqven -- pipeline validate invoice.audit --batch
+npm run aqven -- pipeline test invoice.audit --dataset data/invoices.json --batch --simulate-disconnect
+npm run aqven -- pipeline run invoice.audit --dataset data/invoices.json --full --batch-detach
+npm run aqven -- batch list --active
+npm run aqven -- batch sync             # Poll finished provider batches & resume waiting_batch stages
+npm run aqven -- batch retry <id> --provider morph/fp8  # Switch batch provider in batch mode if an upstream fails
+```
+
 ---
 
 ## What AQVEN solves
@@ -63,7 +74,7 @@ Most AI teams separate "evaluation scripts" from "production code": someone twea
 
 1. **Slice** complex processes into small, sequential `Input -> Output` probes (keeping deterministic math, parsing, and I/O in TypeScript).
 2. **Prove each probe in isolation**—starting with a single `andAgent` call, validating offline for `$0`, inspecting smoke traces in **AQVEN Studio**, and escalating to batching (`andForEach`), semantic deduplication (`andMerge`), critic loops (`andCriticLoop`), or multi-model synthesis (`andDivergent`) *only* when metrics prove a single call hits a ceiling.
-3. **Compose proven probes (`chain.andWorkflow`)** into unified production workflows sharing `LlmQueue` rate-limit lanes, durable step checkpoints (`aqven resume`), traces, checks, and metrics.
+3. **Orchestrate proven probes into first-class Pipelines (`definePipeline`)**—connecting verified probes across `1..N` dataset items into a typed stage DAG (`.andProbe`, `.andAll`, `.andPipeline`, `.andThen`, plus intra-probe `chain.andWorkflow`) with per-stage `probe.evaluate` gates (`onCheckFail: "block" | "suspend" | "continue"`), zero-token **Human-in-the-Loop (HITL)** suspension & bulk resolution in **AQVEN Studio** (Header Notifications + HITL Workbench), **provider-agnostic Asynchronous Batch Inference (`--batch` / `--batch-detach`)** for ~50% batch token savings & zero-idle-compute `waiting_batch` overnight queues (with SHA-256-deduplicated `stageMedia` presigned blob staging, poison-pill `offendingCustomId` quarantine, and `$0` `pipeline validate --batch` / `pipeline test --batch` pre-flight), **in-place checkpoint retries** (`aqven pipeline retry` / `aqven resume --force-danger`), **provider-agnostic AI SDK `LanguageModelV3` + heterogeneous model fallbacks**, and **unified `p-queue` concurrency (`auto` | `max` | `fixed`)** with V8 GC pull-backpressure.
 
 ---
 
@@ -92,15 +103,15 @@ Every project created with `npm create @aqven@latest` ships with a runnable **Su
 | Package | Purpose |
 |---|---|
 | **`@aqven/create`** | Zero-dependency project scaffolder (`npm create @aqven@latest <dir>`), bundling starter probes, MCP configs, and the 6-skill suite. |
-| **`@aqven/patterns`** | Declarative agent/prompt/inference/workflow SDK (`defineAgent`, `definePrompt`, `defineInference`, `defineWorkflow`, `andForEach`, `andMerge`, `andCriticLoop`, `andDivergent`, `promptedEnum`, `allowedField`, `withCompleteness`, multimodal `mediaPath`/`mediaUrl`/`mediaBase64`, and merge-graph/shard helpers). |
+| **`@aqven/patterns`** | Declarative agent/prompt/inference/workflow SDK (`defineAgent` with provider-agnostic AI SDK `LanguageModelV3`, heterogeneous fallback chains & AI SDK v6 `ProviderTool`s, `definePrompt`, `defineInference`, `defineWorkflow`, `andForEach`, `andMerge`, `andCriticLoop`, `andDivergent`, `promptedEnum`, `allowedField`, `withCompleteness`, multimodal `mediaPath`/`mediaUrl`/`mediaBase64`, and merge-graph/shard helpers). |
 | **`@aqven/matching`** | Type-agnostic `FieldMatcher` primitives (normalized text, token Jaccard, cosine embeddings, `identifierSafeEmbeddingMatcher`, `aliasField`, custom matchers) for deduplication and Golden alignment. |
-| **`@aqven/runtime`** | `defineProbe`, relational `check.*` & typed `metric.*` algebras, `aqven` CLI, stdio MCP server (`aqven mcp`), local React Studio (`aqven studio`), `LlmQueue`, Golden evaluation (`Recall`/`Precision`/`F1`/`ARI`), and 3-layer `StabilityReport` (`pass^m`). |
+| **`@aqven/runtime`** | `defineProbe`, first-class `definePipeline` DAG orchestration & campaign rollups, provider-agnostic Asynchronous Batch Inference (`BatchTransport`, `--batch` / `--batch-detach`, `fallbackProviderPins`, `onBatchFail: "park"`, `aqven batch list\|sync\|retry\|cancel`), zero-token HITL suspension/resume & operator-guided `retry_with_note` (`aqven pipeline resume`), in-place checkpoint retries (`aqven pipeline retry`, `--force-danger`), relational `check.*` & typed `metric.*` algebras, `aqven` CLI, stdio MCP server (`aqven mcp`), local React Studio (`aqven studio`: Unified HITL & Batch Notifications, HITL Workbench, Pipeline Batch Monitor & Retry Drawer, collapsible Step Tree), unified `p-queue` `LlmQueue` (`auto` \| `max` \| `fixed`) with V8 GC backpressure, Golden evaluation (`Recall`/`Precision`/`F1`/`ARI`), and 3-layer `StabilityReport` (`pass^m`). |
 | **`@aqven/harness`** | The 6-skill coding-agent suite (`aqven-docs`, `aqven-loop`, `aqven-models`, `aqven-build`, `aqven-evaluate`, `aqven-debug`) + `aqven-skills sync` CLI. |
 | **`@aqven/docs`** | Compact single-file `llm.txt` library reference shipped inside `node_modules/@aqven/docs/llm.txt`. |
-| **`@aqven/journal`** | Append-only LibSQL + `.aqven/` artifact & content-addressed media blob store for runs, steps, attempts, checkpoints, Golden versions, and stability matrices. |
-| **`@aqven/db`** | Canonical database schemas and single-source-of-truth status/verdict enums (`VERDICTS`, `RUN_STATUSES`). |
-| **`@aqven/shared`** | Shared TypeScript DTO contracts between `@aqven/runtime` and Studio UI. |
-| **`@aqven/core`** | Content hashing, deterministic serialization, error classification, and concurrency/retry policies. |
+| **`@aqven/journal`** | Append-only LibSQL + `.aqven/` artifact & content-addressed media blob store for runs, pipeline campaigns, steps, attempts, checkpoints, Golden versions, and stability matrices. |
+| **`@aqven/db`** | Canonical database schemas (`runs`, `pipeline_runs`, `batch_jobs`, `batch_job_items`) and single-source-of-truth status/verdict enums (`VERDICTS`, `RUN_STATUSES`, `BATCH_JOB_STATUSES`). |
+| **`@aqven/shared`** | Shared TypeScript DTO contracts between `@aqven/runtime` and Studio UI (runs, pipelines, HITL, async batch jobs & readiness reports). |
+| **`@aqven/core`** | Content hashing, deterministic serialization, unified `PlatformError` registry (`content_blocked`, `context_length_exceeded`, `invalid_request` immediate fallbacks + CDN/Undici resiliency), and concurrency/retry policies. |
 
 ---
 

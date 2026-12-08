@@ -1,4 +1,9 @@
-import { JsonViewer, MediaValue, ToneAlert } from "@/components/core";
+import {
+	JsonViewer,
+	MediaValue,
+	TONE_BADGE_SOFT,
+	ToneAlert,
+} from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -73,6 +78,188 @@ function metadataOf(
 	return entries.length > 0 ? Object.fromEntries(entries) : null;
 }
 
+function ToolPayloadBody({
+	value,
+	title,
+}: {
+	value: unknown;
+	title: string;
+}) {
+	if (typeof value === "string") return <JsonText text={value} />;
+	return (
+		<JsonViewer
+			data={value}
+			title={title}
+			defaultOpen={estimateMessageChars(value) <= MESSAGE_AUTO_EXPAND_LIMIT}
+		/>
+	);
+}
+
+function ToolCallPartCard({
+	rec,
+	metadataTitle,
+}: {
+	rec: Record<string, unknown>;
+	metadataTitle?: string;
+}) {
+	const toolName =
+		typeof rec.toolName === "string" && rec.toolName.length > 0
+			? rec.toolName
+			: "unknown";
+	const toolCallId =
+		typeof rec.toolCallId === "string" && rec.toolCallId.length > 0
+			? rec.toolCallId
+			: undefined;
+	const hasInput = "input" in rec || "args" in rec;
+	const inputValue = "input" in rec ? rec.input : rec.args;
+	const metadata = metadataOf(rec, [
+		"type",
+		"toolName",
+		"toolCallId",
+		"input",
+		"args",
+	]);
+
+	return (
+		<div
+			data-trace-part="tool-call"
+			className="space-y-1.5 rounded-md border border-border bg-card/40 p-2"
+		>
+			<div className="flex flex-wrap items-center gap-1.5">
+				<Badge
+					variant="outline"
+					className={cn(
+						"h-4 px-1.5 font-mono text-[10px]",
+						TONE_BADGE_SOFT.info,
+					)}
+				>
+					tool-call
+				</Badge>
+				<span className="font-mono text-xs font-semibold text-foreground">
+					{toolName}
+				</span>
+				{toolCallId && (
+					<span className="font-mono text-[11px] text-muted-foreground">
+						{toolCallId}
+					</span>
+				)}
+			</div>
+			{hasInput && <ToolPayloadBody value={inputValue} title="Input" />}
+			{metadata && metadataTitle && (
+				<JsonViewer data={metadata} title={metadataTitle} defaultOpen />
+			)}
+		</div>
+	);
+}
+
+function ToolResultPartCard({
+	rec,
+	metadataTitle,
+}: {
+	rec: Record<string, unknown>;
+	metadataTitle?: string;
+}) {
+	const isError = rec.type === "tool-error" || rec.isError === true;
+	const badgeLabel = rec.type === "tool-error" ? "tool-error" : "tool-result";
+	const tone = isError ? "error" : "success";
+	const toolName =
+		typeof rec.toolName === "string" && rec.toolName.length > 0
+			? rec.toolName
+			: "unknown";
+	const toolCallId =
+		typeof rec.toolCallId === "string" && rec.toolCallId.length > 0
+			? rec.toolCallId
+			: undefined;
+	const hasPayload = "output" in rec || "result" in rec || "error" in rec;
+	const payload =
+		"output" in rec ? rec.output : "result" in rec ? rec.result : rec.error;
+	const metadata = metadataOf(rec, [
+		"type",
+		"toolName",
+		"toolCallId",
+		"output",
+		"result",
+		"error",
+		"isError",
+	]);
+
+	return (
+		<div
+			data-trace-part={badgeLabel}
+			className="space-y-1.5 rounded-md border border-border bg-card/40 p-2"
+		>
+			<div className="flex flex-wrap items-center gap-1.5">
+				<Badge
+					variant="outline"
+					className={cn(
+						"h-4 px-1.5 font-mono text-[10px]",
+						TONE_BADGE_SOFT[tone],
+					)}
+				>
+					{badgeLabel}
+				</Badge>
+				<span className="font-mono text-xs font-semibold text-foreground">
+					{toolName}
+				</span>
+				{toolCallId && (
+					<span className="font-mono text-[11px] text-muted-foreground">
+						{toolCallId}
+					</span>
+				)}
+			</div>
+			{hasPayload && (
+				<ToolPayloadBody value={payload} title={isError ? "Error" : "Result"} />
+			)}
+			{metadata && metadataTitle && (
+				<JsonViewer data={metadata} title={metadataTitle} defaultOpen />
+			)}
+		</div>
+	);
+}
+
+function ReasoningPartCard({
+	rec,
+	metadataTitle,
+}: {
+	rec: Record<string, unknown>;
+	metadataTitle?: string;
+}) {
+	const reasoningText =
+		typeof rec.text === "string"
+			? rec.text
+			: typeof rec.reasoning === "string"
+				? rec.reasoning
+				: undefined;
+	const metadata = metadataOf(rec, ["type", "text", "reasoning"]);
+
+	return (
+		<div
+			data-trace-part="reasoning"
+			className="space-y-1.5 rounded-md border border-border bg-card/40 p-2"
+		>
+			<div className="flex flex-wrap items-center gap-1.5">
+				<Badge
+					variant="outline"
+					className={cn(
+						"h-4 px-1.5 font-mono text-[10px]",
+						TONE_BADGE_SOFT.neutral,
+					)}
+				>
+					reasoning
+				</Badge>
+			</div>
+			{reasoningText !== undefined ? (
+				<JsonText text={reasoningText} />
+			) : (
+				<JsonViewer data={rec} title="Reasoning" defaultOpen />
+			)}
+			{metadata && metadataTitle && (
+				<JsonViewer data={metadata} title={metadataTitle} defaultOpen />
+			)}
+		</div>
+	);
+}
+
 function MessageContent({ content }: { content: unknown }) {
 	if (typeof content === "string") return <JsonText text={content} />;
 	if (isMediaBlobRef(content)) {
@@ -140,6 +327,36 @@ function MessageContent({ content }: { content: unknown }) {
 								/>
 							)}
 						</div>
+					);
+				}
+				if (rec.type === "tool-call") {
+					return (
+						<ToolCallPartCard
+							// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
+							key={index}
+							rec={rec}
+							metadataTitle={`Content part ${index + 1} metadata`}
+						/>
+					);
+				}
+				if (rec.type === "tool-result" || rec.type === "tool-error") {
+					return (
+						<ToolResultPartCard
+							// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
+							key={index}
+							rec={rec}
+							metadataTitle={`Content part ${index + 1} metadata`}
+						/>
+					);
+				}
+				if (rec.type === "reasoning") {
+					return (
+						<ReasoningPartCard
+							// biome-ignore lint/suspicious/noArrayIndexKey: journaled content order is stable and semantic
+							key={index}
+							rec={rec}
+							metadataTitle={`Content part ${index + 1} metadata`}
+						/>
 					);
 				}
 			}
@@ -248,6 +465,27 @@ function MessageCard({
 	);
 }
 
+function extractToolCallsEnvelope(
+	value: unknown,
+): Record<string, unknown> | null {
+	let candidate = value;
+	if (typeof value === "string") {
+		try {
+			candidate = JSON.parse(value);
+		} catch {
+			return null;
+		}
+	}
+	if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+		return null;
+	}
+	const rec = candidate as Record<string, unknown>;
+	if (!Array.isArray(rec.toolCalls) || rec.toolCalls.length === 0) {
+		return null;
+	}
+	return rec;
+}
+
 function OutputCard({
 	index,
 	value,
@@ -258,25 +496,100 @@ function OutputCard({
 	isRaw: boolean;
 }) {
 	const sizeChars = estimateMessageChars(value);
+	const toolEnvelope = extractToolCallsEnvelope(value);
+	const toolCalls = Array.isArray(toolEnvelope?.toolCalls)
+		? toolEnvelope.toolCalls
+		: null;
+	const toolResults = Array.isArray(toolEnvelope?.toolResults)
+		? toolEnvelope.toolResults
+		: null;
+	const extraFields = toolEnvelope
+		? metadataOf(toolEnvelope, ["text", "toolCalls", "toolResults"])
+		: null;
 
 	return (
 		<TraceCard
 			index={index}
 			badge="output"
 			extraBadge={
-				isRaw ? (
-					<Badge
-						variant="outline"
-						className="px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
-					>
-						raw
-					</Badge>
-				) : undefined
+				<>
+					{toolCalls && (
+						<Badge
+							variant="outline"
+							className={cn(
+								"px-1.5 py-0.5 font-mono text-[10px]",
+								TONE_BADGE_SOFT.info,
+							)}
+						>
+							{toolCalls.length}{" "}
+							{toolCalls.length === 1 ? "tool call" : "tool calls"}
+						</Badge>
+					)}
+					{isRaw && (
+						<Badge
+							variant="outline"
+							className="px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+						>
+							raw
+						</Badge>
+					)}
+				</>
 			}
 			ariaLabel={`Message ${index + 1}: output${isRaw ? " (raw)" : ""}`}
 			sizeChars={sizeChars}
 		>
-			{typeof value === "string" ? (
+			{toolEnvelope && toolCalls ? (
+				<div className="space-y-2">
+					{typeof toolEnvelope.text === "string" &&
+						toolEnvelope.text.length > 0 && (
+							<JsonText text={toolEnvelope.text} />
+						)}
+					{toolCalls.map((tc, tcIndex) =>
+						tc && typeof tc === "object" && !Array.isArray(tc) ? (
+							<ToolCallPartCard
+								// biome-ignore lint/suspicious/noArrayIndexKey: journaled tool call order is stable
+								key={`tc-${tcIndex}`}
+								rec={{ type: "tool-call", ...(tc as Record<string, unknown>) }}
+							/>
+						) : (
+							<JsonViewer
+								// biome-ignore lint/suspicious/noArrayIndexKey: journaled tool call order is stable
+								key={`tc-${tcIndex}`}
+								data={tc}
+								title={`Tool call ${tcIndex + 1}`}
+								defaultOpen
+							/>
+						),
+					)}
+					{toolResults?.map((tr, trIndex) =>
+						tr && typeof tr === "object" && !Array.isArray(tr) ? (
+							<ToolResultPartCard
+								// biome-ignore lint/suspicious/noArrayIndexKey: journaled tool result order is stable
+								key={`tr-${trIndex}`}
+								rec={{
+									type: "tool-result",
+									...(tr as Record<string, unknown>),
+								}}
+							/>
+						) : (
+							<JsonViewer
+								// biome-ignore lint/suspicious/noArrayIndexKey: journaled tool result order is stable
+								key={`tr-${trIndex}`}
+								data={tr}
+								title={`Tool result ${trIndex + 1}`}
+								defaultOpen
+							/>
+						),
+					)}
+					{extraFields && (
+						<JsonViewer
+							data={extraFields}
+							title="Additional output fields"
+							defaultOpen
+						/>
+					)}
+				</div>
+			) : typeof value === "string" ? (
 				<JsonText text={value} />
 			) : (
 				<JsonViewer data={value} title="Output" defaultOpen />

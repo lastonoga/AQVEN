@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -24,6 +25,7 @@ import {
 const SCRIPT_PATH = fileURLToPath(
 	new URL("./prune-checkpoints.ts", import.meta.url),
 );
+const TSX_CLI = createRequire(import.meta.url).resolve("tsx/cli");
 const NOW = new Date("2026-11-25T12:00:00.000Z");
 const OLD = "2026-11-01T00:00:00.000Z";
 const RECENT = "2026-11-24T00:00:00.000Z";
@@ -603,11 +605,18 @@ test("CLI: --apply end-to-end, and default dry-run leaves the database file byte
 	client.close();
 	const hashBeforeDry = sha256File(dbPath);
 
-	const dry = spawnSync("npx", ["tsx", SCRIPT_PATH, "--db", dbPath], {
-		cwd: process.cwd(),
-		encoding: "utf8",
-		timeout: 120_000,
-	});
+	const runCli = (args: string[]) =>
+		spawnSync(
+			process.execPath,
+			[TSX_CLI, "--conditions=@aqven/source", SCRIPT_PATH, ...args],
+			{
+				cwd: process.cwd(),
+				encoding: "utf8",
+				timeout: 120_000,
+			},
+		);
+
+	const dry = runCli(["--db", dbPath]);
 	assert.equal(dry.status, 0, dry.stderr);
 	const dryReport = JSON.parse(dry.stdout);
 	assert.equal(dryReport.dryRun, true);
@@ -617,11 +626,7 @@ test("CLI: --apply end-to-end, and default dry-run leaves the database file byte
 	assert.equal(sha256File(dbPath), hashBeforeDry);
 	const hashAfterDry = sha256File(dbPath);
 
-	const applied = spawnSync(
-		"npx",
-		["tsx", SCRIPT_PATH, "--db", dbPath, "--apply"],
-		{ cwd: process.cwd(), encoding: "utf8", timeout: 120_000 },
-	);
+	const applied = runCli(["--db", dbPath, "--apply"]);
 	assert.equal(applied.status, 0, applied.stderr);
 	const report = JSON.parse(applied.stdout);
 	assert.equal(report.dryRun, false);
@@ -647,15 +652,26 @@ test("CLI: --apply end-to-end, and default dry-run leaves the database file byte
 });
 
 test("CLI rejects --vacuum without --apply and missing --db", () => {
-	const noDb = spawnSync("npx", ["tsx", SCRIPT_PATH], {
-		cwd: process.cwd(),
-		encoding: "utf8",
-		timeout: 120_000,
-	});
+	const noDb = spawnSync(
+		process.execPath,
+		[TSX_CLI, "--conditions=@aqven/source", SCRIPT_PATH],
+		{
+			cwd: process.cwd(),
+			encoding: "utf8",
+			timeout: 120_000,
+		},
+	);
 	assert.equal(noDb.status, 2);
 	const vacuumDry = spawnSync(
-		"npx",
-		["tsx", SCRIPT_PATH, "--db", "whatever.db", "--vacuum"],
+		process.execPath,
+		[
+			TSX_CLI,
+			"--conditions=@aqven/source",
+			SCRIPT_PATH,
+			"--db",
+			"whatever.db",
+			"--vacuum",
+		],
 		{ cwd: process.cwd(), encoding: "utf8", timeout: 120_000 },
 	);
 	assert.equal(vacuumDry.status, 2);

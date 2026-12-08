@@ -1,6 +1,6 @@
 import { TextDecoder } from "node:util";
 import type { StabilityReportState } from "@aqven/db";
-import type { StepRetryTraceEntry } from "@aqven/shared";
+import type { StepRetryTraceEntry, StepToolCallTrace } from "@aqven/shared";
 import type {
 	RunGoldenComparisonDto,
 	RunGoldenDeriveStatus,
@@ -340,6 +340,7 @@ export interface StepDetailDto extends StepDto {
 	parentStepId?: string;
 	iteration?: number;
 	retryTrace?: StepRetryTraceEntry[];
+	toolCalls?: StepToolCallTrace[];
 	fallbackEvents?: StepFallbackEventDto[];
 	attempts?: StepAttemptDto[];
 	inputBody?: unknown;
@@ -365,6 +366,7 @@ export interface RunTraceStepNodeDto {
 	attemptCount: number;
 	attempts?: StepAttemptDto[];
 	retryTrace?: StepRetryTraceEntry[];
+	toolCalls?: StepToolCallTrace[];
 	fallbackEvents?: StepFallbackEventDto[];
 	input: BodyDescriptor;
 	output: BodyDescriptor;

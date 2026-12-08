@@ -5,7 +5,12 @@ import { Footer2 } from "@/components/footer2";
 import { Hero1 } from "@/components/hero1";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import {
 	AUTH,
+	FEATURES_PATH,
 	FOOTER_COPYRIGHT,
 	FOOTER_DESCRIPTION,
 	FOOTER_LEGAL,
@@ -23,20 +28,24 @@ import {
 } from "@/components/landing/situations";
 import {
 	SituationSections,
-	WhoDoesWhat,
 	useCasesIndexVisual,
 } from "@/components/landing/use-cases";
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "Use cases — Five problems every AI workflow hits";
+const TITLE = "Use Cases: Real-world TypeScript AI workflows built with AQVEN";
 const DESCRIPTION =
-	"Stop silent mistakes, test cheap before scaling, catch flaky answers across 10 runs, start simple, and ship the exact TypeScript code you tested.";
+	"See how engineering teams use AQVEN to clean and deduplicate multi-source catalogs, classify thousands of photos and PDFs, extract financial tables without dropped rows, and split slow mega-prompts.";
 
 const release = await latestRelease;
 
 const siteUrl = new URL("/", Astro.site).href;
 const pageUrl = new URL(USE_CASES_PATH, siteUrl).href;
+
+const breadcrumbItems = [
+	{ label: "Home", href: "/" },
+	{ label: "Use Cases" },
+] as const;
 
 const jsonLd = {
 	"@context": "https://schema.org",
@@ -46,6 +55,7 @@ const jsonLd = {
 	name: TITLE,
 	description: DESCRIPTION,
 	inLanguage: "en",
+	breadcrumb: buildBreadcrumbJsonLd(siteUrl, breadcrumbItems),
 	isPartOf: {
 		"@type": "WebSite",
 		"@id": `${siteUrl}#website`,
@@ -68,43 +78,44 @@ const jsonLd = {
 
 <!doctype html>
 <html lang="en" class="motion-safe:scroll-smooth">
-  <head>
-    <SeoHead title={TITLE} description={DESCRIPTION} path={USE_CASES_PATH} jsonLd={jsonLd} />
-  </head>
-  <body>
-    <Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+	<head>
+		<SeoHead title={TITLE} description={DESCRIPTION} path={USE_CASES_PATH} jsonLd={jsonLd} />
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
 
-    <main>
-      <Hero1
-        badge={{ text: "Use cases" }}
-        heading="Five problems every AI automation hits."
-        description="See how AQVEN catches silent LLM failures, measures real stability, and connects proven steps straight into production."
-        buttons={{
-          primary: { text: "Get started", url: QUICKSTART },
-          secondary: { text: "GitHub", url: REPO },
-        }}
-        visual={useCasesIndexVisual}
-      />
+		<main>
+			<Breadcrumb items={breadcrumbItems} />
 
-      <WhoDoesWhat />
-      <SituationSections />
+			<Hero1
+				badge={{ text: "Use Cases" }}
+				heading="Four messy data jobs where small tested steps beat one big prompt."
+				description="Whenever an AI task touches hundreds or thousands of real records, missing a single row or silently inventing an ID forces a human to re-check the whole batch. Here is how teams structure those workloads in AQVEN."
+				buttons={{
+					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+					secondary: { text: "Explore Features", url: FEATURES_PATH },
+				}}
+				visual={useCasesIndexVisual}
+			/>
 
-      <Cta10
-        heading="Test your first AI step in 10 minutes."
-        description="Start with one simple LLM call. Inspect real results locally. Scale only when needed."
-        buttons={{
-          primary: { text: "Get started", url: QUICKSTART },
-          secondary: { text: "GitHub", url: REPO },
-        }}
-      />
-    </main>
+			<SituationSections />
 
-    <Footer2
-      logo={FOOTER_LOGO}
-      description={FOOTER_DESCRIPTION}
-      sections={FOOTER_SECTIONS}
-      copyright={FOOTER_COPYRIGHT}
-      legalLinks={FOOTER_LEGAL}
-    />
-  </body>
+			<Cta10
+				heading="Test your first AI step in two minutes."
+				description="Scaffold a local project with one command, verify 3 real examples in your browser, and scale when your numbers hold up."
+				buttons={{
+					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+					secondary: { text: "View on GitHub", url: REPO },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
 </html>

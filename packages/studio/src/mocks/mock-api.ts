@@ -7,6 +7,7 @@ import type {
 	RunSummary,
 } from "@aqven/shared";
 import type { CompareScenario, RunQuery, StudioApi } from "../lib/api";
+import { statusMeta } from "../lib/tones";
 import {
 	DATASETS,
 	DATASET_REF,
@@ -264,6 +265,45 @@ function genericCompare(
 }
 
 export const mockApi: StudioApi = {
+	async getPulse() {
+		await delay();
+		const allRuns = [...ZONE_RUNS, ...Object.values(OTHER_RUNS).flat()];
+		const runningRuns = allRuns.filter(
+			(r) => statusMeta("run", r.status).live === true,
+		).length;
+		const recomputeStamp =
+			recomputeLog.size > 0
+				? Array.from(recomputeLog.entries())
+						.map(([k, v]) => `${k}@${v}`)
+						.join(",")
+				: "0";
+		const acceptanceStamp =
+			acceptanceLog.size > 0
+				? Array.from(acceptanceLog.entries())
+						.map(([k, v]) => `${k}@${v.acceptedAt}`)
+						.join(",")
+				: "0";
+		return {
+			ok: true,
+			dataVersion: 1 + recomputeLog.size + acceptanceLog.size,
+			stamps: {
+				runs: `mock-runs:${allRuns.length}:${runningRuns}:${acceptanceStamp}`,
+				pipelines: "mock-pipelines:0",
+				batches: "mock-batches:0",
+				hitl: "mock-hitl:0",
+				reports: `mock-reports:${recomputeStamp}`,
+				definitions: `mock-defs:${PROBE_VERSIONS[0]?.hash ?? "0"}`,
+			},
+			active: {
+				runningRuns,
+				runningPipelines: 0,
+				waitingBatchPipelines: 0,
+				activeBatches: 0,
+				suspendedHitl: 0,
+			},
+			serverTime: "2026-01-01T00:00:00.000Z",
+		};
+	},
 	async getOverview(query) {
 		await delay();
 		return overviewData(query?.page ?? 1, query?.perPage ?? 10);
@@ -431,7 +471,7 @@ export const mockApi: StudioApi = {
 		await delay();
 		const runs = [...ZONE_RUNS, ...Object.values(OTHER_RUNS).flat()];
 		return runs
-			.filter((r) => r.status === "running" || r.status === "evaluating")
+			.filter((r) => statusMeta("run", r.status).live === true)
 			.map((r) => ({
 				runId: r.id,
 				probeId: r.probeId,
@@ -460,6 +500,34 @@ export const mockApi: StudioApi = {
 		await delay(200);
 		throw new Error(
 			`Mock mode — run ${action} requires the live API (no process is signalled or relaunched in mocks).`,
+		);
+	},
+	async listPipelines() {
+		await delay();
+		return [];
+	},
+	async getPipeline() {
+		await delay();
+		return null;
+	},
+	async getPipelineRun() {
+		await delay();
+		return null;
+	},
+	async getHitlNotifications() {
+		await delay();
+		return { totalPending: 0, items: [] };
+	},
+	async resumePipelineHitl() {
+		await delay(200);
+		throw new Error(
+			"Mock mode — HITL resume requires the live API (no workflow is resumed in mocks).",
+		);
+	},
+	async resumeRunHitl() {
+		await delay(200);
+		throw new Error(
+			"Mock mode — HITL resume requires the live API (no workflow is resumed in mocks).",
 		);
 	},
 };

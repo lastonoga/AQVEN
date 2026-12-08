@@ -1,0 +1,117 @@
+---
+import "../../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Footer2 } from "@/components/footer2";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import { CodeShowcase } from "@/components/landing/code-showcase";
+import {
+	AGENT_WORKFLOW_BREADCRUMBS,
+	AGENT_WORKFLOW_CODE_TABS,
+	AgentWorkflowHero,
+	AgentWorkflowOutcomes,
+	AgentWorkflowProcess,
+} from "@/components/landing/features-data";
+import {
+	AUTH,
+	FEATURE_PATHS,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE =
+	"Work With Your Coding Agent (Claude Code, Cursor, Codex) | AQVEN";
+const DESCRIPTION =
+	"Give Claude Code, Cursor, or Codex structured test tools and built-in engineering rules so your agent improves AI workflows one small step at a time.";
+
+const release = await latestRelease;
+
+const siteUrl = new URL("/", Astro.site).href;
+const pageUrl = new URL(FEATURE_PATHS.agentWorkflow, siteUrl).href;
+const breadcrumbId = `${pageUrl}#breadcrumb`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "WebPage",
+			"@id": pageUrl,
+			url: pageUrl,
+			name: TITLE,
+			description: DESCRIPTION,
+			inLanguage: "en",
+			isPartOf: {
+				"@type": "WebSite",
+				"@id": `${siteUrl}#website`,
+				name: "AQVEN",
+				url: siteUrl,
+			},
+			breadcrumb: { "@id": breadcrumbId },
+		},
+		{
+			"@id": breadcrumbId,
+			...buildBreadcrumbJsonLd(siteUrl, AGENT_WORKFLOW_BREADCRUMBS),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en" class="motion-safe:scroll-smooth">
+	<head>
+		<SeoHead
+			title={TITLE}
+			description={DESCRIPTION}
+			path={FEATURE_PATHS.agentWorkflow}
+			jsonLd={jsonLd}
+		/>
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+		<main>
+			<Breadcrumb items={AGENT_WORKFLOW_BREADCRUMBS} />
+			<AgentWorkflowHero />
+			<AgentWorkflowOutcomes />
+			<AgentWorkflowProcess />
+
+			<CodeShowcase
+				client:load
+				heading="Pre-wired MCP server and $0.00 offline checks."
+				description="Every scaffolded repository connects Claude Code, Cursor, Codex, and OpenCode to structured local validation and trace tools out of the box."
+				tabs={AGENT_WORKFLOW_CODE_TABS}
+			/>
+
+			<Cta10
+				heading="Next step: see how each small AI step is tested."
+				description="Learn how AQVEN catches skipped items, made-up IDs, and inconsistent answers on tiny samples before you scale."
+				buttons={{
+					primary: {
+						text: "Next: Test Small Steps First",
+						url: FEATURE_PATHS.stepTesting,
+					},
+					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
+</html>

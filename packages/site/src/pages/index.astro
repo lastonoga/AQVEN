@@ -2,15 +2,14 @@
 import "../styles/landing.css";
 import { Cta10 } from "@/components/cta10";
 import { Faq1 } from "@/components/faq1";
-import { Feature101 } from "@/components/feature101";
 import { Footer2 } from "@/components/footer2";
 import { Hero206 } from "@/components/hero206";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import { CodeShowcase } from "@/components/landing/code-showcase";
 import { Providers } from "@/components/landing/provider-logos";
 import {
-	Comparison,
 	FAQS,
+	HomeCapabilities,
 	HomeCompare,
 	HomeProcess,
 	TrustStrip,
@@ -30,16 +29,22 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "AQVEN — Make AI workflows reliable before they hit production";
+const TITLE =
+	"AQVEN: Build reliable AI workflows step by step, then run at half the API cost";
 const SITE_DESCRIPTION =
-	"A TypeScript toolkit and local Studio built on VoltAgent. Your coding agent runs small, fast tests on every LLM step; you inspect the results, approve what works, and ship the exact same code.";
+	"Break complex AI automation into small testable TypeScript steps with your coding agent, verify every output in a local browser UI, and process large batches for up to 50% less.";
 const LICENSE = `${REPO}/blob/main/LICENSE`;
 
 const release = await latestRelease;
 
-const startButtons = {
-	primary: { text: "Get started", url: QUICKSTART },
-	secondary: { text: "GitHub", url: REPO },
+const heroButtons = {
+	primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+	secondary: { text: "View on GitHub", url: REPO },
+};
+
+const ctaButtons = {
+	primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+	secondary: { text: "Star on GitHub", url: REPO },
 };
 
 const siteUrl = new URL("/", Astro.site).href;
@@ -103,53 +108,52 @@ const jsonLd = {
 
 <!doctype html>
 <html lang="en">
-  <head>
-    <SeoHead title={TITLE} description={SITE_DESCRIPTION} path="/" jsonLd={jsonLd} />
-  </head>
-  <body>
-    <Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+	<head>
+		<SeoHead title={TITLE} description={SITE_DESCRIPTION} path="/" jsonLd={jsonLd} />
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
 
-    <main>
-      <Hero206
-        badge="TypeScript · Built on VoltAgent · Local Studio"
-        heading="Make AI workflows reliable before they hit production."
-        description="Your coding agent tests every LLM step locally. You inspect results in Studio and ship the exact same code."
-        command="npm create @aqven@latest my-project"
-        buttons={startButtons}
-        image={{
-          sources: [{ type: "image/webp", srcSet: "/screenshots/crop-hero-run.webp" }],
-          src: "/screenshots/crop-hero-run.png",
-          srcSet: "/screenshots/crop-hero-run.png",
-          sizes: "(min-width: 1280px) 1152px, 100vw",
-          alt: "AQVEN Studio showing verified support ticket triage run with 10/10 Golden coverage, ARI 1.00 partition agreement, 5 incident clusters, and 2/2 contract checks",
-          width: 1500,
-          height: 1038,
-        }}
-        mockupUrl="127.0.0.1:4174/runs/d1ae29a3"
-      />
+		<main>
+			<Hero206
+				badge="Open-Source TypeScript · Local Browser UI · Works With Claude Code & Cursor"
+				heading="Ship AI workflows that hold up on messy real data."
+				description="Split complex automation into small TypeScript steps with your coding agent, verify every output visually on localhost, and run high-volume jobs for up to 50% less through provider Batch APIs."
+				command="npx @aqven/create@latest my-project"
+				buttons={heroButtons}
+				image={{
+					sources: [{ type: "image/webp", srcSet: "/screenshots/crop-hero-run.webp" }],
+					src: "/screenshots/crop-hero-run.png",
+					srcSet: "/screenshots/crop-hero-run.png",
+					sizes: "(min-width: 1280px) 1152px, 100vw",
+					alt: "AQVEN local browser UI showing a 10-ticket test run with 10 of 10 input records matched, 2 of 2 data checks passing, and exact token cost.",
+					width: 1500,
+					height: 1038,
+				}}
+				mockupUrl="127.0.0.1:4174/runs/d1ae29a3"
+			/>
 
-      <TrustStrip />
-      <HomeCompare />
-      <CodeShowcase client:load />
-      <HomeProcess client:load />
-      <Feature101 />
-      <Comparison />
-      <Providers />
-      <Faq1 client:load items={FAQS} />
+			<TrustStrip />
+			<HomeCompare />
+			<HomeProcess client:load />
+			<HomeCapabilities />
+			<CodeShowcase client:load />
+			<Providers />
+			<Faq1 client:load heading="Questions engineers ask first" items={FAQS} />
 
-      <Cta10
-        heading="Test your first AI step in 10 minutes."
-        description="Run free offline checks, test on 3 real items, and inspect everything in local Studio."
-        buttons={startButtons}
-      />
-    </main>
+			<Cta10
+				heading="Test your first AI step in two minutes."
+				description="Scaffold a local project with one command. Runs on your machine, free and open source under Apache-2.0, no account required."
+				buttons={ctaButtons}
+			/>
+		</main>
 
-    <Footer2
-      logo={FOOTER_LOGO}
-      description={FOOTER_DESCRIPTION}
-      sections={FOOTER_SECTIONS}
-      copyright={FOOTER_COPYRIGHT}
-      legalLinks={FOOTER_LEGAL}
-    />
-  </body>
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
 </html>

@@ -95,15 +95,15 @@ const Logo = ({ url, className, children, ...props }: LogoProps) => {
 };
 
 const LogoImage = ({ src, alt, className, ...props }: LogoImageProps) => (
-	<img src={src} alt={alt} className={cn("block h-8", className)} {...props} />
+	<img {...props} src={src} alt={alt} className={cn("block h-8", className)} />
 );
 
 const LogoImageMobile = ({ src, alt, className, ...props }: LogoImageProps) => (
 	<img
+		{...props}
 		src={src}
 		alt={alt}
 		className={cn("flex h-8 md:hidden", className)}
-		{...props}
 	/>
 );
 
@@ -114,10 +114,10 @@ const LogoImageDesktop = ({
 	...props
 }: LogoImageProps) => (
 	<img
+		{...props}
 		src={src}
 		alt={alt}
 		className={cn("hidden h-8 md:flex", className)}
-		{...props}
 	/>
 );
 

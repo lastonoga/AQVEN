@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/core",
-	"version": "0.1.6",
+	"version": "0.2.0",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Core hashing, canonical serialization, scope, and policy primitives for AQVEN.",
@@ -18,10 +18,7 @@
 			"default": "./dist/index.js"
 		}
 	},
-	"files": [
-		"dist",
-		"LICENSE"
-	],
+	"files": ["dist", "LICENSE"],
 	"scripts": {
 		"build": "tsdown src/index.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},

@@ -1056,6 +1056,93 @@ export function eventText(type: string, p: Record<string, unknown>): string {
 		}
 		case "output_normalized":
 			return `output normalized, stage ${p.stage ?? ""}`;
+		case "tool_call": {
+			const toolName =
+				typeof p.toolName === "string" && p.toolName.length > 0
+					? p.toolName
+					: "unknown";
+			const qualifiers = [
+				typeof p.agentName === "string" && p.agentName.length > 0
+					? p.agentName
+					: undefined,
+				typeof p.stage === "string" && p.stage.length > 0 ? p.stage : undefined,
+			].filter((value): value is string => Boolean(value));
+			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+			return `tool call ${toolName}${meta}`;
+		}
+		case "tool_result": {
+			const toolName =
+				typeof p.toolName === "string" && p.toolName.length > 0
+					? p.toolName
+					: "unknown";
+			const qualifiers = [
+				typeof p.agentName === "string" && p.agentName.length > 0
+					? p.agentName
+					: undefined,
+				typeof p.stage === "string" && p.stage.length > 0 ? p.stage : undefined,
+			].filter((value): value is string => Boolean(value));
+			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+			const dur =
+				typeof p.durationMs === "number" && Number.isFinite(p.durationMs)
+					? ` in ${p.durationMs}ms`
+					: "";
+			return `tool result ${toolName}${meta}${dur}`;
+		}
+		case "tool_error": {
+			const toolName =
+				typeof p.toolName === "string" && p.toolName.length > 0
+					? p.toolName
+					: "unknown";
+			const qualifiers = [
+				typeof p.agentName === "string" && p.agentName.length > 0
+					? p.agentName
+					: undefined,
+				typeof p.stage === "string" && p.stage.length > 0 ? p.stage : undefined,
+			].filter((value): value is string => Boolean(value));
+			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+			const dur =
+				typeof p.durationMs === "number" && Number.isFinite(p.durationMs)
+					? ` in ${p.durationMs}ms`
+					: "";
+			const detail =
+				typeof p.error === "string" && p.error.length > 0 ? p.error : "";
+			const suffix = detail ? `: ${detail.slice(0, 100)}` : "";
+			return `tool error ${toolName}${meta}${dur}${suffix}`;
+		}
+		case "subagent_handoff": {
+			const target =
+				typeof p.targetAgentName === "string" && p.targetAgentName.length > 0
+					? p.targetAgentName
+					: typeof p.agentName === "string" && p.agentName.length > 0
+						? p.agentName
+						: "subagent";
+			const source =
+				typeof p.sourceAgentName === "string" && p.sourceAgentName.length > 0
+					? p.sourceAgentName
+					: undefined;
+			const stage =
+				typeof p.stage === "string" && p.stage.length > 0
+					? ` (${p.stage})`
+					: "";
+			return `subagent handoff ${source ? `${source} -> ${target}` : target}${stage}`;
+		}
+		case "subagent_handoff_complete": {
+			const target =
+				typeof p.targetAgentName === "string" && p.targetAgentName.length > 0
+					? p.targetAgentName
+					: typeof p.agentName === "string" && p.agentName.length > 0
+						? p.agentName
+						: "subagent";
+			const source =
+				typeof p.sourceAgentName === "string" && p.sourceAgentName.length > 0
+					? p.sourceAgentName
+					: undefined;
+			const stage =
+				typeof p.stage === "string" && p.stage.length > 0
+					? ` (${p.stage})`
+					: "";
+			return `subagent handoff complete ${source ? `${source} <- ${target}` : target}${stage}`;
+		}
 		default:
 			return `${type}: ${JSON.stringify(p).slice(0, 120)}`;
 	}
@@ -3797,7 +3884,6 @@ export function runConfigOptions(kind: RunKind): RunConfigOptions {
 		datasetRef: DATASET_REF,
 		kind,
 		smokeLimit: kind === "smoke" ? 10 : undefined,
-		concurrency: "max", // real resolved policy default
 		retry: "standard",
 		variant: undefined,
 		force: false,
@@ -3823,7 +3909,6 @@ export function matrixConfigOptions(): MatrixConfigOptions {
 	return {
 		datasetRef: DATASET_REF,
 		repeats: 10,
-		concurrency: "max",
 		retry: "standard",
 		matrixIdPreview: `stab-${PROBE_ID}-${new Date().toISOString().slice(0, 10)}${new Date().toISOString().slice(11, 16).replace(":", "")}`,
 		ownerAcceptance: { accepted: false, record: null },

@@ -1,0 +1,132 @@
+---
+import "../../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Feature101 } from "@/components/feature101";
+import { Footer2 } from "@/components/footer2";
+import { Hero206 } from "@/components/hero206";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import {
+	VISUAL_STUDIO_BREADCRUMBS,
+	VisualStudioTimeline,
+} from "@/components/landing/features-data";
+import {
+	AUTH,
+	FEATURE_PATHS,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE = "Local Visual Browser UI for AI Workflows | AQVEN Studio";
+const DESCRIPTION =
+	"Inspect rendered prompts, visual field diffs, images, PDFs, cent-level token costs, and human review queues locally in your browser with zero cloud signup.";
+
+const release = await latestRelease;
+
+const siteUrl = new URL("/", Astro.site).href;
+const pageUrl = new URL(FEATURE_PATHS.visualStudio, siteUrl).href;
+const breadcrumbId = `${pageUrl}#breadcrumb`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "WebPage",
+			"@id": pageUrl,
+			url: pageUrl,
+			name: TITLE,
+			description: DESCRIPTION,
+			inLanguage: "en",
+			isPartOf: {
+				"@type": "WebSite",
+				"@id": `${siteUrl}#website`,
+				name: "AQVEN",
+				url: siteUrl,
+			},
+			breadcrumb: { "@id": breadcrumbId },
+		},
+		{
+			"@id": breadcrumbId,
+			...buildBreadcrumbJsonLd(siteUrl, VISUAL_STUDIO_BREADCRUMBS),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en" class="motion-safe:scroll-smooth">
+	<head>
+		<SeoHead
+			title={TITLE}
+			description={DESCRIPTION}
+			path={FEATURE_PATHS.visualStudio}
+			jsonLd={jsonLd}
+		/>
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+		<main>
+			<Breadcrumb items={VISUAL_STUDIO_BREADCRUMBS} />
+
+			<Hero206
+				badge="Step 3 of the Workflow · Local Browser UI"
+				heading="See every prompt, diff, photo, and cent in your browser."
+				description="Open localhost and see right away why an item failed, what changed between two prompt versions, and how much each step cost, without scrolling terminal logs or uploading client files to an external service."
+				buttons={{
+					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+					secondary: { text: "Studio Docs", url: "/tooling/" },
+				}}
+				mockupUrl="127.0.0.1:4174/runs/d1ae29a3"
+				image={{
+					sources: [
+						{
+							type: "image/webp",
+							srcSet: "/screenshots/crop-hero-run.webp",
+						},
+					],
+					src: "/screenshots/crop-hero-run.png",
+					srcSet: "/screenshots/crop-hero-run.png",
+					sizes: "(min-width: 1280px) 1152px, 100vw",
+					alt: "AQVEN Studio running on localhost showing matched items, passed checks, and total run cost",
+					width: 1500,
+					height: 1038,
+				}}
+			/>
+
+			<Feature101 />
+			<VisualStudioTimeline />
+
+			<Cta10
+				heading="Next step: snap your proven steps into a production workflow."
+				description="Connect tested steps together with zero rewrite, human review on rare edge cases, and checkpoint restarts."
+				buttons={{
+					primary: {
+						text: "Next: Connect Into Production",
+						url: FEATURE_PATHS.productionWorkflows,
+					},
+					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
+</html>

@@ -27,16 +27,18 @@ const ROADMAP_ENTRIES: readonly Changelog1Entry[] = [
 	{
 		id: "now",
 		version: "Now",
-		date: "In progress today",
+		date: "Shipped & active today",
 		active: true,
-		title: "Public SDK, Studio polish, and agent-ready workflows",
+		title:
+			"Connected production workflows, 50%-off batch mode, human review queues, and multi-provider fallbacks",
 		description:
-			"Hardening the local developer experience so both humans and coding agents can build and prove steps cleanly.",
+			"Connecting tested TypeScript steps end-to-end with up to 50%-cheaper provider batch waves, browser review queues for edge cases, checkpoint restarts, and any Vercel AI SDK model.",
 		items: [
-			"Public TypeScript SDK packaging, clean docs site, and agent-ready /llms.txt.",
-			"Polishing AQVEN Studio UI for workflow graphs, run diffs, and repeated-run stability views.",
-			"Hardening MCP trace tools and coding-agent skills for Claude Code, Cursor, and Codex.",
-			"Expanding cross-domain playbooks: triage, auditing, extraction, and multimodal pipelines.",
+			"Multi-stage workflows that inherit every step's data checks, metric summaries, and saved-checkpoint restarts without re-paying for completed stages.",
+			"Detached background batch execution across official provider Batch APIs (OpenAI, Anthropic, Google Gemini, OpenRouter) with automatic bad-file isolation and live batch tracking in local Studio.",
+			"Human review pauses for rare borderline items managed from Studio's browser workbench, notification center, CLI, or REST API.",
+			"Provider-agnostic Vercel AI SDK model arrays, multi-provider backup chains for text, PDFs, and images, and adaptive request concurrency.",
+			"Pre-wired MCP tools, six coding-agent skills, and machine-readable /llms.txt documentation.",
 		],
 		media: <RoadmapCompareVisual />,
 	},
@@ -44,27 +46,26 @@ const ROADMAP_ENTRIES: readonly Changelog1Entry[] = [
 		id: "next",
 		version: "Next",
 		date: "Queued next",
-		title: "Zero-glue pipelines, model cascading, and CI gates",
+		title: "Model cost cascading, prompt cache tracking, and CI budget gates",
 		description:
-			"Removing the remaining boilerplate between single proven steps, multi-step pipelines, and automated pull-request checks.",
+			"Lowering everyday token spend automatically and catching regressions inside pull requests.",
 		items: [
-			"Zero-glue pipeline assembly (andProbe / composeProbes) that auto-inherits every sub-step's checks and metrics.",
-			"Cost-aware model cascading (andCascade): run a fast cheap model first and escalate only hard items to a reasoning model.",
-			"Automatic prompt prefix cache optimization and cached-token cost tracking in Studio.",
-			"Declarative CI regression gates (platform gate) with PR pass/fail budget summaries.",
+			"Cost-aware model cascading: run a fast, inexpensive model first and route only uncertain items to a larger reasoning model.",
+			"Prompt prefix-cache diagnostics and cached-token savings breakdowns inside local Studio.",
+			"Pull-request regression gates in CI with clear pass/fail score and cost summaries.",
 		],
 	},
 	{
 		id: "later",
 		version: "Later",
 		date: "Shaped by feedback",
-		title: "Production feedback loops and git-native team benchmarks",
+		title: "Production edge-case imports and git-native team benchmarks",
 		description:
-			"Closing the loop from live production edge cases back into local benchmarks without forcing cloud lock-in.",
+			"Turning real production mistakes into repeatable local test examples without requiring a hosted vendor cloud.",
 		items: [
-			"Production trace sampling (dataset import-traces) to turn live edge cases into new local test benchmarks.",
-			"Expanded multimodal matchers and provider adapters out of the box.",
-			"Git-native team workflows for sharing approved benchmarks and review verdicts without cloud lock-in.",
+			"One-command import of real production failure examples into local test datasets.",
+			"Expanded visual, document, and tabular comparison helpers out of the box.",
+			"Git-native workflows for sharing approved reference sets and review decisions across an engineering team.",
 		],
 		button: {
 			url: DISCUSSIONS_URL,

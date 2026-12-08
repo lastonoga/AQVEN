@@ -1,7 +1,21 @@
 "use client";
 
 import { cn } from "cn";
-import { Book, Menu, Sunset, Trees, Zap } from "lucide-react";
+import {
+	ArrowRight,
+	Book,
+	Bot,
+	CheckSquare,
+	ChevronDown,
+	Coins,
+	Layers,
+	Menu,
+	Monitor,
+	Sunset,
+	Trees,
+	Workflow,
+	Zap,
+} from "lucide-react";
 
 import {
 	Accordion,
@@ -18,13 +32,50 @@ import {
 	SheetTrigger,
 } from "@/components/ui/sheet";
 import type { Release } from "@/lib/latest-release";
-interface MenuItem {
+export type NavIconName =
+	| "bot"
+	| "check-square"
+	| "monitor"
+	| "workflow"
+	| "coins"
+	| "layers";
+
+export interface MenuItem {
 	title: string;
 	url: string;
 	description?: string;
 	icon?: React.ReactNode;
+	iconName?: NavIconName;
 	items?: MenuItem[];
 }
+
+const NAV_ICONS: Record<NavIconName, React.ReactNode> = {
+	bot: <Bot className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />,
+	"check-square": (
+		<CheckSquare
+			className="mt-0.5 size-4 shrink-0 text-brand"
+			aria-hidden="true"
+		/>
+	),
+	monitor: (
+		<Monitor className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
+	),
+	workflow: (
+		<Workflow
+			className="mt-0.5 size-4 shrink-0 text-brand"
+			aria-hidden="true"
+		/>
+	),
+	coins: (
+		<Coins className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
+	),
+	layers: (
+		<Layers
+			className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+			aria-hidden="true"
+		/>
+	),
+};
 
 interface Navbar1Props {
 	className?: string;
@@ -148,21 +199,26 @@ const Navbar1 = ({
 	className,
 }: Navbar1Props) => {
 	return (
-		<section className={cn("py-4", className)}>
+		<header
+			className={cn(
+				"sticky top-0 z-40 border-b border-border/80 bg-background/90 py-3 backdrop-blur-md",
+				className,
+			)}
+		>
 			<div className="container mx-auto px-6">
 				{/* Desktop Menu */}
 				<nav className="hidden items-center justify-between lg:flex">
 					<div className="flex items-center gap-6">
 						{/* Logo */}
-						<a href={logo.url} className="flex shrink-0 items-center gap-2">
+						<a href={logo.url} className="flex shrink-0 items-center gap-2.5">
 							{logo.src && (
 								<img
 									src={logo.src}
-									className="max-h-8 shrink-0"
+									className="size-6 shrink-0 rounded-md"
 									alt={logo.alt ?? logo.title}
 								/>
 							)}
-							<span className="shrink-0 text-2xl font-bold whitespace-nowrap">
+							<span className="shrink-0 text-xl font-bold tracking-tight whitespace-nowrap">
 								{logo.title}
 							</span>
 						</a>
@@ -189,17 +245,21 @@ const Navbar1 = ({
 							{logo.src && (
 								<img
 									src={logo.src}
-									className="max-h-8"
+									className="size-6 rounded-md"
 									alt={logo.alt ?? logo.title}
 								/>
 							)}
-							<span className="text-xl font-bold whitespace-nowrap">
+							<span className="text-xl font-bold tracking-tight whitespace-nowrap">
 								{logo.title}
 							</span>
 						</a>
 						<Sheet>
 							<SheetTrigger asChild>
-								<Button variant="outline" size="icon">
+								<Button
+									variant="outline"
+									size="icon"
+									aria-label="Open navigation menu"
+								>
 									<Menu className="size-4" />
 								</Button>
 							</SheetTrigger>
@@ -247,24 +307,73 @@ const Navbar1 = ({
 					</div>
 				</div>
 			</div>
-		</section>
+		</header>
 	);
 };
 
 const renderMenuItem = (item: MenuItem) => {
 	if (item.items) {
+		const hasFooterSummary =
+			item.items.length >= 5 &&
+			item.items[item.items.length - 1]?.url === item.url;
+		const primaryItems = hasFooterSummary
+			? item.items.slice(0, -1)
+			: item.items;
+		const footerItem = hasFooterSummary
+			? item.items[item.items.length - 1]
+			: undefined;
+
 		return (
 			<li key={item.title} className="group relative">
-				<button
-					type="button"
-					className="inline-flex h-10 w-max items-center justify-center rounded-md bg-background px-4 py-2 text-sm font-medium transition-colors hover:bg-muted hover:text-accent-foreground"
+				<a
+					href={item.url}
+					className="inline-flex h-9 w-max items-center justify-center gap-1 rounded-md px-3.5 py-2 text-sm font-medium transition-colors hover:bg-muted hover:text-accent-foreground"
 				>
-					{item.title}
-				</button>
-				<div className="invisible absolute top-full left-0 z-50 grid gap-1 rounded-md border bg-popover p-2 text-popover-foreground opacity-0 shadow-md transition-opacity group-hover:visible group-hover:opacity-100">
-					{item.items.map((subItem) => (
-						<SubMenuLink key={subItem.title} item={subItem} />
-					))}
+					<span>{item.title}</span>
+					<ChevronDown
+						className="size-3.5 text-muted-foreground transition-transform duration-150 group-focus-within:rotate-180 group-hover:rotate-180"
+						aria-hidden="true"
+					/>
+				</a>
+				<div className="invisible absolute top-full left-0 z-50 pt-2 opacity-0 transition-opacity group-focus-within:visible group-focus-within:opacity-100 group-hover:visible group-hover:opacity-100">
+					<div
+						className={cn(
+							"rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-xl",
+							primaryItems.length >= 4 ? "w-[38rem]" : "w-[23rem]",
+						)}
+					>
+						<div
+							className={cn(
+								"grid gap-1",
+								primaryItems.length >= 4 ? "grid-cols-2" : "grid-cols-1",
+							)}
+						>
+							{primaryItems.map((subItem) => (
+								<SubMenuLink key={subItem.title} item={subItem} />
+							))}
+						</div>
+						{footerItem && (
+							<div className="mt-2 border-t border-border pt-2">
+								<a
+									href={footerItem.url}
+									className="flex items-center justify-between rounded-lg bg-muted/50 px-3.5 py-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+								>
+									<span className="flex items-center gap-2">
+										<span className="font-semibold">{footerItem.title}</span>
+										{footerItem.description && (
+											<span className="text-muted-foreground">
+												· {footerItem.description}
+											</span>
+										)}
+									</span>
+									<ArrowRight
+										className="size-3.5 shrink-0 text-brand"
+										aria-hidden="true"
+									/>
+								</a>
+							</div>
+						)}
+					</div>
 				</div>
 			</li>
 		);
@@ -274,7 +383,7 @@ const renderMenuItem = (item: MenuItem) => {
 		<li key={item.title}>
 			<a
 				href={item.url}
-				className="group inline-flex h-10 w-max items-center justify-center rounded-md bg-background px-4 py-2 text-sm font-medium transition-colors hover:bg-muted hover:text-accent-foreground"
+				className="group inline-flex h-9 w-max items-center justify-center rounded-md px-3.5 py-2 text-sm font-medium transition-colors hover:bg-muted hover:text-accent-foreground"
 			>
 				{item.title}
 			</a>
@@ -306,16 +415,18 @@ const renderMobileMenuItem = (item: MenuItem) => {
 };
 
 const SubMenuLink = ({ item }: { item: MenuItem }) => {
+	const resolvedIcon =
+		item.icon ?? (item.iconName ? NAV_ICONS[item.iconName] : null);
 	return (
 		<a
-			className="flex min-w-80 flex-row gap-4 rounded-md p-3 leading-none no-underline transition-colors outline-none select-none hover:bg-muted hover:text-accent-foreground"
+			className="flex flex-row items-start gap-3.5 rounded-lg p-3 leading-none no-underline transition-colors outline-none select-none hover:bg-muted hover:text-accent-foreground"
 			href={item.url}
 		>
-			<div className="text-foreground">{item.icon}</div>
-			<div>
+			{resolvedIcon && <div className="text-foreground">{resolvedIcon}</div>}
+			<div className="space-y-1">
 				<div className="text-sm font-semibold">{item.title}</div>
 				{item.description && (
-					<p className="text-sm leading-snug text-muted-foreground">
+					<p className="text-xs leading-relaxed text-muted-foreground">
 						{item.description}
 					</p>
 				)}

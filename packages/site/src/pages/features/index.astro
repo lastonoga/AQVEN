@@ -1,0 +1,118 @@
+---
+import "../../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Footer2 } from "@/components/footer2";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import {
+	FEATURES_HUB_BREADCRUMBS,
+	FEATURE_DIRECTORY,
+	FeaturesHubFoundations,
+	FeaturesHubHero,
+	FeaturesHubTimeline,
+} from "@/components/landing/features-data";
+import {
+	AUTH,
+	FEATURES_PATH,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+	REPO,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE =
+	"Features: From small tested AI steps to half-price batch production | AQVEN";
+const DESCRIPTION =
+	"See how AQVEN pairs coding-agent skills, local step testing, a browser inspection UI, durable production workflows, and 50%-off provider Batch API execution.";
+
+const release = await latestRelease;
+
+const siteUrl = new URL("/", Astro.site).href;
+const pageUrl = new URL(FEATURES_PATH, siteUrl).href;
+const breadcrumbId = `${pageUrl}#breadcrumb`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "WebPage",
+			"@id": pageUrl,
+			url: pageUrl,
+			name: TITLE,
+			description: DESCRIPTION,
+			inLanguage: "en",
+			isPartOf: {
+				"@type": "WebSite",
+				"@id": `${siteUrl}#website`,
+				name: "AQVEN",
+				url: siteUrl,
+			},
+			breadcrumb: { "@id": breadcrumbId },
+			mainEntity: {
+				"@type": "ItemList",
+				name: "AQVEN features",
+				numberOfItems: FEATURE_DIRECTORY.length,
+				itemListElement: FEATURE_DIRECTORY.map((feature, index) => ({
+					"@type": "ListItem",
+					position: index + 1,
+					name: feature.title,
+					url: new URL(feature.url, siteUrl).href,
+				})),
+			},
+		},
+		{
+			"@id": breadcrumbId,
+			...buildBreadcrumbJsonLd(siteUrl, FEATURES_HUB_BREADCRUMBS),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en" class="motion-safe:scroll-smooth">
+	<head>
+		<SeoHead
+			title={TITLE}
+			description={DESCRIPTION}
+			path={FEATURES_PATH}
+			jsonLd={jsonLd}
+		/>
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+		<main>
+			<Breadcrumb items={FEATURES_HUB_BREADCRUMBS} />
+			<FeaturesHubHero />
+			<FeaturesHubTimeline />
+			<FeaturesHubFoundations />
+
+			<Cta10
+				heading="Test your first AI step in two minutes."
+				description="Scaffold a local project with one command. Runs on your machine, free and open source under Apache-2.0, no account required."
+				buttons={{
+					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+					secondary: { text: "View on GitHub", url: REPO },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
+</html>

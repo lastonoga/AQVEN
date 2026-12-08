@@ -14,12 +14,12 @@ import { TOP_NAV_LINKS } from "./src/lib/nav-links.mjs";
 
 const SITE = "https://aqvenstudio.com";
 const SITE_DESCRIPTION =
-	"AQVEN is a TypeScript probe and AI workflow platform built on VoltAgent, with a local Studio UI and MCP server. Test hypotheses fast, prove every step with Golden benchmarks and stability matrices, and assemble verified end-to-end workflows.";
+	"Open-source TypeScript toolkit and local browser UI for building, testing, and running multi-step AI workflows alongside your coding agent, with up to 50% lower API costs on batch runs.";
 const SOCIAL_CARD = Object.freeze({
 	url: `${SITE}/og.png`,
 	width: "1200",
 	height: "630",
-	alt: "AQVEN Studio showing an AI workflow graph, traces, and stability analytics",
+	alt: "AQVEN local browser UI showing a verified multi-step AI workflow, diffs, and token costs",
 });
 
 const SITE_ROOT = fileURLToPath(new URL(".", import.meta.url));
@@ -36,6 +36,31 @@ const PAGE_SOURCES = Object.freeze({
 		"src/pages/index.astro",
 		"src/components/landing",
 		"src/components/hero206.tsx",
+	],
+	"/features/": [
+		"src/pages/features/index.astro",
+		"src/components/landing/features-data.tsx",
+	],
+	"/features/agent-workflow/": [
+		"src/pages/features/agent-workflow.astro",
+		"src/components/landing/features-data.tsx",
+	],
+	"/features/step-testing/": [
+		"src/pages/features/step-testing.astro",
+		"src/components/landing/features-data.tsx",
+	],
+	"/features/visual-studio/": [
+		"src/pages/features/visual-studio.astro",
+		"src/components/feature101.tsx",
+		"src/components/landing/features-data.tsx",
+	],
+	"/features/production-workflows/": [
+		"src/pages/features/production-workflows.astro",
+		"src/components/landing/features-data.tsx",
+	],
+	"/features/batch-processing/": [
+		"src/pages/features/batch-processing.astro",
+		"src/components/landing/features-data.tsx",
 	],
 	"/use-cases/": [
 		"src/pages/use-cases.astro",
@@ -185,6 +210,8 @@ export default defineConfig({
 						{ slug: "workflows/critic-loop" },
 						{ slug: "workflows/divergent" },
 						{ slug: "workflows/assembling-pipelines" },
+						{ slug: "workflows/human-in-the-loop" },
+						{ slug: "workflows/batch-inference" },
 					],
 				},
 				{

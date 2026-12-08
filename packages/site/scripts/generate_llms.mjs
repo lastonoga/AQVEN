@@ -118,6 +118,8 @@ const AREAS = [
 			"workflows/critic-loop.md",
 			"workflows/divergent.md",
 			"workflows/assembling-pipelines.md",
+			"workflows/human-in-the-loop.md",
+			"workflows/batch-inference.md",
 		],
 	],
 	[

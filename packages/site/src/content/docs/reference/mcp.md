@@ -1,6 +1,6 @@
 ---
 title: MCP server reference
-description: Input contracts, payload caps, offset pagination, and byte-range content reads for all aqven_* tools exposed by aqven mcp to AI coding agents.
+description: Input contracts, payload caps, offset pagination, and byte-range content reads for all aqven_* probe and pipeline tools exposed by aqven mcp to AI coding agents.
 ---
 
 ## Starting the MCP stdio server
@@ -13,7 +13,7 @@ npm run --silent mcp
 
 All read-only tools return `{ schemaVersion: 1, data, page }` with a `128 KiB` summary cap and `32 KiB` maximum chunk size (`16 KiB` default) for byte-ranged content reads. List, detail, and trace tools accept `offset` (default `0`) alongside `limit` for deterministic pagination without blowing context windows. Content tools support `encoding: "base64" | "utf8"` (default `"base64"`) and optional `jsonPath` extraction so agents can inspect structured slices directly.
 
-## Read-only inspection, evaluation & validation tools
+## Probe, run, step & matrix inspection tools
 
 | Tool | Key arguments | Purpose |
 |---|---|---|
@@ -34,6 +34,17 @@ All read-only tools return `{ schemaVersion: 1, data, page }` with a `128 KiB` s
 | `aqven_matrix_content` | `matrixId`, `part?` (`"full" \| "report" \| "goldenReport" \| "items" \| "betweenValues"`), `encoding?`, `jsonPath?`, `byteOffset?`, `maxBytes?` | Bounded byte-range reads (`base64` or `utf8`, optional `jsonPath`) of large stored matrix stability reports with `sha256` descriptor. |
 | `aqven_history` | `probeId`, `limit?`, `offset?` | Probe iteration chain with metrics, check pass/fail counts, Golden totals, and notes. |
 | `aqven_probe_validate` | `probeId`, `checkGoldenSet?` | Run zero-cost static & dry-build validation (`validateProbeDefinition`) with loaded `AqvenConfig`. |
+
+## Multi-stage pipeline, HITL & Batch Inference tools
+
+| Tool | Key arguments | Purpose |
+|---|---|---|
+| `aqven_pipelines_list` | *(none)* | List all discovered `definePipeline` definitions (`pipelines/<name>/pipeline.ts`), stage counts, execution modes, `onCheckFail` policies, latest campaign summaries, and any load errors. |
+| `aqven_pipeline_get` | `pipelineId` | Read a pipeline definition, its compiled Stage DAG (`nodes`, `edges`, `branchGroup`, `conditional`, inherited stage `checks` and `metrics` contracts), and recent campaign runs. |
+| `aqven_pipeline_run_get` | `pipelineRunId`, `status?`, `limit?`, `offset?` | Inspect a pipeline campaign run: per-stage item funnel (including `waitingBatch` counts), stage `probe.evaluate` metric quantiles (`min`, `p50`, `mean`, `max`), stage check pass rates, `batches` summaries, **`hitlGroups`** grouped by `(stageId, reasonCode)` with `availableActions`, `hashMismatch` flag, and paginated item runs (`limit <= 100`, default `50`). |
+| `aqven_pipeline_validate` | `pipelineId`, `checkBatch?` | Run `$0` static validation (`validatePipelineDefinition`); when `checkBatch: true`, also evaluates `batchReadiness` (`stages` `BatchStageMode`, Zod multimodal `mediaFields`, `BatchTransportCapabilities`, and `batch-*` issues). |
+| `aqven_batches_list` | `pipelineRunId?`, `status?`, `activeOnly?` | List durable provider batch jobs (`batch_jobs`) across pipeline runs with status, wave index, stage, transport, model, request progress (`completedRequests / totalRequests`), `mediaItemsCount`, `payloadBytes`, and `estimatedCostUsd` / `actualCostUsd`. |
+| `aqven_batch_sync` | `pipelineRunId?`, `batchJobId?`, `resumeWaitingPipelines?` | Poll remote provider `BatchTransport` jobs, ingest completed or failed results (with poison-pill `offendingCustomId` quarantine) into `.aqven/platform.db`, and automatically advance `waiting_batch` pipeline runs (default `resumeWaitingPipelines: true`). |
 
 ## Append-only & write-gated tools
 

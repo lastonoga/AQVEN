@@ -3,6 +3,9 @@ import { test } from "node:test";
 import {
 	AbortRunError,
 	AttemptTimeoutError,
+	ContentBlockedError,
+	ContextLengthExceededError,
+	InvalidRequestError,
 	NetworkError,
 	OutputParseError,
 	OutputTruncatedError,
@@ -195,4 +198,140 @@ test("finishReason: length errors classify as OutputTruncatedError and stay retr
 	assert.ok(aiSdkTruncated instanceof OutputTruncatedError);
 	assert.equal(aiSdkTruncated.class, "truncated");
 	assert.equal(aiSdkTruncated.retryable, true);
+});
+
+test("content_blocked classifies safety/moderation blocks as non-retryable (skips same-model retries, triggers model fallback)", () => {
+	const geminiBlocked = classifyError(
+		new Error(
+			"[Google AI Studio] Gemini blocked the request: PROHIBITED_CONTENT",
+		),
+	);
+	assert.ok(geminiBlocked instanceof ContentBlockedError);
+	assert.equal(geminiBlocked.class, "content_blocked");
+	assert.equal(geminiBlocked.retryable, false);
+	assert.equal(geminiBlocked.isRetryable, false);
+
+	const wrappedInBody = classifyError({
+		name: "APICallError",
+		message: "Provider returned error",
+		statusCode: 400,
+		responseBody: JSON.stringify({
+			error: {
+				message: "Provider returned error",
+				metadata: { raw: "IMAGE_SAFETY: blocked by safety settings" },
+			},
+		}),
+	});
+	assert.ok(wrappedInBody instanceof ContentBlockedError);
+	assert.equal(wrappedInBody.class, "content_blocked");
+	assert.equal(wrappedInBody.retryable, false);
+
+	const finishFiltered = classifyError({
+		message: "No content generated",
+		finishReason: "content-filter",
+	});
+	assert.ok(finishFiltered instanceof ContentBlockedError);
+	assert.equal(finishFiltered.retryable, false);
+});
+
+test("context_length_exceeded and invalid_request classify deterministic client/window limits as non-retryable", () => {
+	const ctxErr = classifyError({
+		message: "Provider returned error",
+		statusCode: 400,
+		responseBody:
+			'{"error":{"code":"context_length_exceeded","message":"This model\'s maximum context length is 131072 tokens."}}',
+	});
+	assert.ok(ctxErr instanceof ContextLengthExceededError);
+	assert.equal(ctxErr.class, "context_length_exceeded");
+	assert.equal(ctxErr.retryable, false);
+
+	const payload413 = classifyError({
+		message: "Payload Too Large",
+		statusCode: 413,
+	});
+	assert.ok(payload413 instanceof ContextLengthExceededError);
+	assert.equal(payload413.retryable, false);
+
+	const badImage = classifyError({
+		message: "Unsupported image MIME type: image/tiff",
+		statusCode: 400,
+	});
+	assert.ok(badImage instanceof InvalidRequestError);
+	assert.equal(badImage.class, "invalid_request");
+	assert.equal(badImage.retryable, false);
+});
+
+test("CDN, edge gateway, Envoy, and Node/Undici stream-drop errors classify into accurate retryable classes", () => {
+	// Cloudflare WAF Error 1015 (arrives with HTTP 403 and isRetryable=false in SDKs)
+	const cf1015 = classifyError({
+		message: "Access denied",
+		statusCode: 403,
+		isRetryable: false,
+		responseBody:
+			"<html><title>Error 1015</title>You are being rate limited</html>",
+	});
+	assert.ok(cf1015 instanceof RateLimitedError);
+	assert.equal(cf1015.class, "rate_limited");
+	assert.equal(cf1015.retryable, true);
+
+	// Cloudflare 524 origin timeout & Undici headers timeout
+	const cf524 = classifyError({
+		message: "Origin error",
+		statusCode: 524,
+		isRetryable: false,
+	});
+	assert.ok(cf524 instanceof AttemptTimeoutError);
+	assert.equal(cf524.retryable, true);
+
+	const undiciTimeout = classifyError({
+		message: "fetch failed",
+		cause: {
+			message: "Headers Timeout Error",
+			code: "UND_ERR_HEADERS_TIMEOUT",
+		},
+	});
+	assert.ok(undiciTimeout instanceof AttemptTimeoutError);
+	assert.equal(undiciTimeout.retryable, true);
+
+	// Cloudflare 522 HTML & Anthropic/SSE overloaded_error inside HTTP 200 stream
+	const sseOverloaded = classifyError({
+		message: "Stream error",
+		statusCode: 200,
+		isRetryable: false,
+		responseBody:
+			'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+	});
+	assert.ok(sseOverloaded instanceof UpstreamServerError);
+	assert.equal(sseOverloaded.class, "upstream_error");
+	assert.equal(sseOverloaded.retryable, true);
+
+	const envoyReset = classifyError(
+		new Error(
+			"upstream connect error or disconnect/reset before headers. reset reason: connection termination",
+		),
+	);
+	assert.ok(envoyReset instanceof UpstreamServerError);
+	assert.equal(envoyReset.retryable, true);
+
+	// Node/Undici mid-stream CDN termination & HTTP/2 GOAWAY
+	const terminated = classifyError(new TypeError("terminated"));
+	assert.ok(terminated instanceof NetworkError);
+	assert.equal(terminated.class, "network");
+	assert.equal(terminated.retryable, true);
+
+	const h2Goaway = classifyError({
+		message: "request failed",
+		cause: {
+			code: "ERR_HTTP2_GOAWAY_SESSION",
+			message: "The remote peer sent GOAWAY",
+		},
+	});
+	assert.ok(h2Goaway instanceof NetworkError);
+	assert.equal(h2Goaway.retryable, true);
+
+	const noEndpoints = classifyError(
+		new Error("No endpoints found matching your data policy and parameters"),
+	);
+	assert.ok(noEndpoints instanceof ProviderUnavailableError);
+	assert.equal(noEndpoints.retryable, true);
 });

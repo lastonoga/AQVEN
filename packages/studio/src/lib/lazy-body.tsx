@@ -18,11 +18,22 @@ import { Braces, ChevronRight } from "lucide-react";
  */
 import { useCallback, useEffect, useState } from "react";
 
+const MAX_BODY_CACHE_ENTRIES = 200;
 const bodyCache = new Map<string, Promise<unknown>>();
 
-function fetchBody(href: string): Promise<unknown> {
-	let pending = bodyCache.get(href);
+export function clearLazyBodyCache(): void {
+	bodyCache.clear();
+}
+
+function fetchBody(cacheKey: string, href: string): Promise<unknown> {
+	let pending = bodyCache.get(cacheKey);
 	if (!pending) {
+		if (bodyCache.size >= MAX_BODY_CACHE_ENTRIES) {
+			const oldest = bodyCache.keys().next().value;
+			if (oldest !== undefined) {
+				bodyCache.delete(oldest);
+			}
+		}
 		pending = fetch(href, { headers: { Accept: "application/json" } }).then(
 			async (response) => {
 				if (!response.ok) {
@@ -36,9 +47,9 @@ function fetchBody(href: string): Promise<unknown> {
 				return response.json();
 			},
 		);
-		bodyCache.set(href, pending);
+		bodyCache.set(cacheKey, pending);
 		// A failed fetch must not poison the cache — allow retry.
-		pending.catch(() => bodyCache.delete(href));
+		pending.catch(() => bodyCache.delete(cacheKey));
 	}
 	return pending;
 }
@@ -48,6 +59,24 @@ export function fmtBytes(bytes: number | null): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function resolveLazyBodyKeys(value: unknown): {
+	href: string | null;
+	field: string | undefined;
+	sizeBytes: number | null;
+	streamKey: string | null;
+	cacheKey: string | null;
+	targetKey: string | null;
+} {
+	const ref = isLazyBodyRef(value) ? value.__blob : null;
+	const href = ref?.href ?? null;
+	const field = ref?.field;
+	const sizeBytes = ref?.sizeBytes ?? null;
+	const streamKey = href ? `${href}::${field ?? ""}` : null;
+	const cacheKey = href ? `${href}::s=${sizeBytes ?? ""}` : null;
+	const targetKey = cacheKey ? `${cacheKey}::${field ?? ""}` : null;
+	return { href, field, sizeBytes, streamKey, cacheKey, targetKey };
 }
 
 export function useLazyBody(
@@ -61,45 +90,67 @@ export function useLazyBody(
 	reload: () => void;
 } {
 	const ref = isLazyBodyRef(value) ? value.__blob : null;
-	const href = ref?.href ?? null;
-	const field = ref?.field;
-	const targetKey = href ? `${href}::${field ?? ""}` : null;
+	const { href, field, sizeBytes, streamKey, cacheKey, targetKey } =
+		resolveLazyBodyKeys(value);
 	const [tick, setTick] = useState(0);
 	const [state, setState] = useState<{
+		streamKey: string | null;
 		key: string | null;
 		data: unknown;
 		loading: boolean;
 		error: Error | null;
 	}>({
+		streamKey,
 		key: targetKey,
-		data: !enabled ? null : ref ? null : value,
+		data: null,
 		loading: Boolean(ref && enabled),
 		error: null,
 	});
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: tick is the intentional retry trigger — reload() bumps it to force a refetch after a failed body load; href/field/value/enabled drive normal resolution.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: tick is the intentional retry trigger — reload() bumps it to force a refetch after a failed body load; value is intentionally excluded so fresh {__blob} object references on background polls never re-fire or unmount open viewers.
 	useEffect(() => {
-		if (!enabled) {
+		if (!enabled || !href || !cacheKey) {
 			setState((s) =>
-				s.key === targetKey && !s.loading
+				s.key === null && s.streamKey === null && !s.loading && s.error === null
 					? s
-					: { key: targetKey, data: null, loading: false, error: null },
+					: {
+							streamKey: null,
+							key: null,
+							data: null,
+							loading: false,
+							error: null,
+						},
 			);
 			return;
 		}
-		if (!href) {
-			setState({ key: null, data: value, loading: false, error: null });
-			return;
-		}
 		let cancelled = false;
-		setState((s) => ({ ...s, key: targetKey, loading: true, error: null }));
-		fetchBody(href)
+		setState((s) => {
+			// SWR for open JSON: when the same href::field already resolved non-null
+			// data and simply grew in sizeBytes, keep loading=false while fetching the
+			// updated body in the background so JsonViewer updates in place.
+			const keepStaleWhileRefreshing =
+				s.streamKey === streamKey && s.data !== null && s.error === null;
+			if (keepStaleWhileRefreshing) {
+				return s.loading === false && s.error === null
+					? s
+					: { ...s, loading: false, error: null };
+			}
+			return {
+				streamKey,
+				key: targetKey,
+				data: s.streamKey === streamKey ? s.data : null,
+				loading: true,
+				error: null,
+			};
+		});
+		fetchBody(cacheKey, href)
 			.then((payload) => {
 				if (cancelled) return;
 				const data = field
 					? (payload as Record<string, unknown>)?.[field]
 					: payload;
 				setState({
+					streamKey,
 					key: targetKey,
 					data: data ?? null,
 					loading: false,
@@ -108,38 +159,57 @@ export function useLazyBody(
 			})
 			.catch((err: unknown) => {
 				if (cancelled) return;
-				setState({
+				setState((s) => ({
+					streamKey,
 					key: targetKey,
-					data: null,
+					data: s.streamKey === streamKey ? s.data : null,
 					loading: false,
 					error: err instanceof Error ? err : new Error(String(err)),
-				});
+				}));
 			});
 		return () => {
 			cancelled = true;
 		};
-	}, [href, field, targetKey, tick, value, enabled]);
+	}, [href, field, sizeBytes, streamKey, cacheKey, targetKey, tick, enabled]);
 
 	const reload = useCallback(() => {
-		if (href) bodyCache.delete(href);
+		if (cacheKey) bodyCache.delete(cacheKey);
 		setTick((t) => t + 1);
-	}, [href]);
+	}, [cacheKey]);
 
 	if (!enabled) {
 		return {
 			data: null,
 			loading: false,
 			error: null,
-			sizeBytes: ref?.sizeBytes ?? null,
+			sizeBytes,
 			reload,
 		};
 	}
 
+	if (!ref) {
+		return {
+			data: value,
+			loading: false,
+			error: null,
+			sizeBytes: null,
+			reload,
+		};
+	}
+
+	const hasStaleForStream =
+		state.streamKey === streamKey && state.data !== null;
+	const pendingKeyTransition = state.key !== targetKey;
+
 	return {
-		data: state.data,
-		loading: state.loading,
-		error: state.error,
-		sizeBytes: ref?.sizeBytes ?? null,
+		data: hasStaleForStream
+			? state.data
+			: pendingKeyTransition
+				? null
+				: state.data,
+		loading: pendingKeyTransition ? !hasStaleForStream : state.loading,
+		error: pendingKeyTransition && hasStaleForStream ? null : state.error,
+		sizeBytes,
 		reload,
 	};
 }

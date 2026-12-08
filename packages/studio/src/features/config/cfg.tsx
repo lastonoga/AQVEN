@@ -111,13 +111,6 @@ export function CfgInput(props: React.ComponentProps<typeof Input>) {
 	return <Input {...props} className="h-8 bg-muted text-xs" />;
 }
 
-export const CONCURRENCY_OPTIONS = [
-	{ value: "max", label: "max" },
-	{ value: "safe", label: "safe" },
-	{ value: "sequential", label: "sequential" },
-	{ value: "manual", label: "manual:N" },
-];
-
 export const RETRY_OPTIONS = [
 	{ value: "standard", label: "standard" },
 	{ value: "aggressive", label: "aggressive" },

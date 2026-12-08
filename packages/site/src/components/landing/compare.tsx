@@ -6,40 +6,29 @@ import {
 	MatrixLegend,
 } from "@/components/landing/compare-matrix";
 import { cn } from "cn";
-import { Bot, CircleAlert, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Activity, CircleAlert, FlaskConical, ShieldCheck } from "lucide-react";
 import type { ReactNode } from "react";
 
-const ROLE_FEATURES: readonly Feature43Item[] = [
+const CATEGORY_FEATURES: readonly Feature43Item[] = [
 	{
-		eyebrow: "You",
-		heading: "Decide what counts as good enough.",
+		eyebrow: "Production Observability",
+		heading: "LangSmith, Langfuse, Arize Phoenix",
 		description:
-			"Inspect real prompts, diffs, costs, and flaky items locally in Studio, then approve benchmarks and unlock full runs.",
-		secondary:
-			"With separate trace viewers and eval scripts, you still manually glue tests and rewrite code for production.",
-		icon: (
-			<SlidersHorizontal
-				className="size-5 text-foreground"
-				aria-hidden="true"
-			/>
-		),
+			"Choose these when your application is already live and your team needs a hosted cloud dashboard to monitor customer traffic, latency, and live user sessions. Many teams keep Langfuse or LangSmith in production while building and hardening steps locally in AQVEN.",
+		icon: <Activity className="size-5 text-foreground" aria-hidden="true" />,
 	},
 	{
-		eyebrow: "Coding Agent",
-		heading: "Edit the real workflow and prove it.",
+		eyebrow: "Standalone Prompt Runners",
+		heading: "promptfoo, DeepEval",
 		description:
-			"Clean TypeScript files, free offline validation, mock tests, and bounded MCP trace tools so Claude Code or Codex iterates safely.",
-		secondary:
-			"Other platforms let an agent read traces, while the workflow itself lives somewhere else.",
-		icon: <Bot className="size-5 text-brand" aria-hidden="true" />,
+			"Choose these when you want language-agnostic YAML or Python red-teaming and prompt benchmarks independent of how your production backend is orchestrated.",
+		icon: <FlaskConical className="size-5 text-brand" aria-hidden="true" />,
 	},
 	{
-		eyebrow: "AQVEN",
-		heading: "Enforce rules and ship on VoltAgent.",
+		eyebrow: "Local Workflow Engineering",
+		heading: "AQVEN (Built on VoltAgent & Vercel AI SDK)",
 		description:
-			"Blocks invalid IDs and skipped items, measures repeated-run stability, and snaps proven steps straight into production.",
-		secondary:
-			"Detached eval runners score prompts in isolation and leave production plumbing to you.",
+			"Choose AQVEN when you are building multi-step AI automation in TypeScript and want your coding agent to test each step locally, reuse those exact steps in a durable workflow with human review, and run large batches for up to 50% less.",
 		icon: (
 			<ShieldCheck className="size-5 text-emerald-400" aria-hidden="true" />
 		),
@@ -47,9 +36,9 @@ const ROLE_FEATURES: readonly Feature43Item[] = [
 ];
 
 const NOT_FOR: readonly string[] = [
-	"You only want passive tracing on an app already running in production: a hosted tracing tool fits better.",
-	"You need a managed cloud dashboard for a large team today: AQVEN Studio runs locally on your machine.",
-	"You want a no-code drag-and-drop canvas instead of TypeScript files in git.",
+	"You only need passive cloud log monitoring on an application that is already live: choose Langfuse, LangSmith, or Arize Phoenix.",
+	"You need a hosted multi-seat SaaS dashboard in the cloud today: AQVEN Studio runs locally on your machine.",
+	"You want a drag-and-drop no-code canvas instead of TypeScript files in git: choose n8n.",
 ];
 
 type Lens = {
@@ -60,32 +49,41 @@ type Lens = {
 
 const LENSES: readonly Lens[] = [
 	{
-		tool: "Traces",
-		answers: "What did my app do in production?",
+		tool: "Production Tracers",
+		answers: "What happened in live traffic?",
 		strong: false,
 	},
-	{ tool: "Evals", answers: "What score did this prompt get?", strong: false },
+	{
+		tool: "Prompt Eval Runners",
+		answers: "How did this prompt template score?",
+		strong: false,
+	},
 	{
 		tool: "AQVEN",
-		answers: "Does every step hold up, and can I ship this exact code?",
+		answers:
+			"Does every step hold up on real data, and can I run this exact workflow at half the batch cost?",
 		strong: true,
 	},
 ];
 
 const CompareLenses = () => (
-	<div className="w-full overflow-hidden rounded-xl border border-border bg-card">
+	<div className="w-full overflow-hidden rounded-xl border border-border bg-card shadow-2xs">
+		<div className="grid grid-cols-1 gap-1 border-b border-border bg-muted/40 px-6 py-3 text-left font-mono text-xs text-muted-foreground sm:grid-cols-[10.5rem_1fr] sm:gap-5">
+			<span>Tool category</span>
+			<span>Primary question answered</span>
+		</div>
 		<ol className="divide-y divide-border">
 			{LENSES.map((lens) => (
 				<li
 					key={lens.tool}
 					className={cn(
-						"flex items-center justify-between gap-6 px-6 py-5",
-						lens.strong ? "bg-brand-soft/45" : "",
+						"grid grid-cols-1 gap-1.5 px-6 py-4 text-left sm:grid-cols-[10.5rem_1fr] sm:items-baseline sm:gap-5",
+						lens.strong ? "bg-brand-soft/40" : "",
 					)}
 				>
 					<span
 						className={cn(
-							"font-mono text-sm",
+							"font-mono text-xs sm:text-sm",
 							lens.strong
 								? "font-semibold text-brand"
 								: "text-muted-foreground",
@@ -95,7 +93,7 @@ const CompareLenses = () => (
 					</span>
 					<span
 						className={cn(
-							"text-right text-sm lg:text-base",
+							"text-sm leading-relaxed",
 							lens.strong
 								? "font-semibold text-foreground"
 								: "text-muted-foreground",
@@ -121,51 +119,55 @@ const Section = ({
 	</section>
 );
 
+export const WhoDoesWhat = () => (
+	<Feature43
+		id="categories"
+		className="bg-background-subtle"
+		title="Which tool category fits which job"
+		description="Each category solves a distinct part of shipping reliable AI software. Pick the tool built for your stage and stack."
+		features={CATEGORY_FEATURES}
+	/>
+);
+
 export const ComparisonAtGlance = () => (
 	<Section id="at-a-glance">
 		<div className="mx-auto max-w-6xl">
 			<div className="max-w-2xl space-y-2">
 				<h2 className="text-3xl font-semibold tracking-tight text-balance md:text-4xl">
-					What each tool actually gives you.
+					Side-by-side feature comparison
 				</h2>
 				<p className="text-base text-muted-foreground">
-					Tracing tools watch production. Eval libraries score prompts. AQVEN
-					tests the actual TypeScript workflow steps you ship.
+					How AQVEN compares with production tracing platforms, standalone
+					prompt eval runners, visual builders, and agent SDKs.
 				</p>
 			</div>
 			<div className="mt-10 flex flex-col gap-4">
 				<CompareMatrix
 					products={ALL_PRODUCTS}
 					features={ALL_FEATURES}
-					caption="AQVEN compared with tracing platforms, eval libraries, visual builders, and agent frameworks"
+					caption="AQVEN compared with production tracing platforms, standalone prompt eval runners, visual builders, and agent frameworks"
 				/>
 				<MatrixLegend />
+				<p className="text-center text-xs text-muted-foreground/80">
+					Verified against public documentation, December 2026.
+				</p>
 			</div>
 		</div>
 	</Section>
 );
 
-export const WhoDoesWhat = () => (
-	<Feature43
-		id="roles"
-		className="bg-background-subtle"
-		title="Your agent runs the tests. You decide. AQVEN ships the same code."
-		description="The difference is not another dashboard. It is testing the real workflow steps before they reach customers."
-		features={ROLE_FEATURES}
-	/>
-);
-
 export const UseTogether = () => (
-	<Section id="together">
+	<Section id="together" className="bg-background-subtle">
 		<div className="mx-auto grid max-w-6xl items-start gap-10 lg:grid-cols-2">
 			<div className="flex flex-col gap-3">
 				<h2 className="text-3xl font-semibold tracking-tight text-balance">
-					Use them together.
+					Use them together
 				</h2>
 				<p className="text-base leading-relaxed text-muted-foreground">
-					Keep your favorite production monitoring tool if you already run one.
-					Use AQVEN locally while building and hardening each AI step, so you
-					ship reliable VoltAgent workflows from day one.
+					Keep your production tracing dashboard if you already run Langfuse,
+					LangSmith, or Arize Phoenix on live customer traffic. Use AQVEN
+					locally with your coding agent while building, testing, and
+					batch-running the TypeScript workflow steps you ship.
 				</p>
 			</div>
 			<div className="flex items-start gap-3 rounded-xl border border-border bg-card px-6 py-5">
@@ -175,7 +177,7 @@ export const UseTogether = () => (
 				/>
 				<div className="flex flex-col gap-3">
 					<h3 className="font-mono text-xs font-semibold tracking-wider text-muted-foreground uppercase">
-						When AQVEN is not the right tool
+						When AQVEN is the wrong choice
 					</h3>
 					<ul className="flex flex-col gap-2 text-sm leading-relaxed text-foreground/90">
 						{NOT_FOR.map((line) => (

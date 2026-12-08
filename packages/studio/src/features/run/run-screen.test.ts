@@ -9,10 +9,20 @@ import {
 import { DefinitionTab } from "@/features/probe/definition-tab";
 import { ChecksTable } from "@/features/shared/checks-table";
 import { datasetCardOf } from "@/lib/format";
-import type { MetricValue, ProbeDefinition } from "@aqven/shared";
+import type {
+	Attempt,
+	MetricValue,
+	ProbeDefinition,
+	Step,
+} from "@aqven/shared";
 import React, { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MetricStructure } from "./run-screen";
+import {
+	MetricStructure,
+	resolveLiveAttempt,
+	resolveLiveStep,
+	sameStepIdentity,
+} from "./run-screen";
 
 Object.assign(globalThis, { React });
 
@@ -284,4 +294,96 @@ test("MetricStructure and DefinitionTab expose descriptions, progressive-disclos
 	assert.match(defHtml, /validShare/);
 	assert.match(defHtml, /Share of documents passing validation/);
 	assert.match(defHtml, /aria-label="formula: validDocs \/ totalDocs"/);
+});
+
+test("resolveLiveStep, sameStepIdentity, and resolveLiveAttempt track live refresh snapshots without stale object identity", () => {
+	const initialRunningStep: Step = {
+		id: "extract",
+		pattern: "agent",
+		status: "running",
+		purpose: "Extract records",
+		llm: true,
+		durationMs: 200,
+		costUsd: 0,
+		attempts: [
+			{
+				id: "att-1",
+				n: 1,
+				status: "ok",
+				model: "provider/model-a",
+				costUsd: 0.001,
+				durationMs: 180,
+				tokensIn: 100,
+				tokensOut: 10,
+				finishReason: "stop",
+				promptJson: null,
+				rawJson: null,
+				parsedJson: null,
+				modelMessages: null,
+			},
+		],
+		inputJson: {
+			__blob: {
+				href: "/api/runs/r-1/steps/extract/io?row=row-101",
+				sizeBytes: 512,
+				field: "inputJson",
+			},
+		},
+		outputJson: null,
+	};
+
+	const refreshedOtherExecution: Step = {
+		...initialRunningStep,
+		status: "error",
+		inputJson: {
+			__blob: {
+				href: "/api/runs/r-1/steps/extract/io?row=row-099",
+				sizeBytes: 512,
+				field: "inputJson",
+			},
+		},
+	};
+
+	const refreshedTargetStep: Step = {
+		...initialRunningStep,
+		status: "success",
+		durationMs: 940,
+		costUsd: 0.004,
+		attempts: [
+			{
+				...(initialRunningStep.attempts[0] as Attempt),
+				tokensOut: 250,
+				durationMs: 910,
+			},
+		],
+		outputJson: {
+			__blob: {
+				href: "/api/runs/r-1/steps/extract/io?row=row-101",
+				sizeBytes: 4096,
+				field: "outputJson",
+			},
+		},
+	};
+
+	const resolved = resolveLiveStep(
+		[refreshedOtherExecution, refreshedTargetStep],
+		initialRunningStep,
+	);
+	assert.equal(resolved, refreshedTargetStep);
+	assert.equal(sameStepIdentity(initialRunningStep, refreshedTargetStep), true);
+	assert.equal(
+		sameStepIdentity(initialRunningStep, refreshedOtherExecution),
+		false,
+	);
+
+	const liveAttempt = resolveLiveAttempt(
+		resolved?.attempts ?? [],
+		initialRunningStep.attempts[0] ?? null,
+	);
+	assert.equal(liveAttempt?.tokensOut, 250);
+	assert.equal(liveAttempt?.durationMs, 910);
+
+	// Fallback when target step is absent from steps list
+	assert.equal(resolveLiveStep([], initialRunningStep), initialRunningStep);
+	assert.equal(resolveLiveStep([refreshedTargetStep], null), null);
 });

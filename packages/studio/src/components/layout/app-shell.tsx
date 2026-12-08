@@ -1,6 +1,12 @@
-import { Tip } from "@/components/core";
+import { TONE_TEXT, Tip } from "@/components/core";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useApiMode } from "@/lib/api";
+import { refreshAll } from "@/lib/api";
+import {
+	type UsePulseStatusResult,
+	formatPulseActivitySummary,
+	hasActivePulseWork,
+	usePulseStatus,
+} from "@/lib/pulse";
 import { cn } from "@/lib/utils";
 /**
  * AppShell — real application navigation (NOT the mockup screen tabs).
@@ -11,11 +17,13 @@ import { cn } from "@/lib/utils";
  */
 import { Suspense } from "react";
 import { NavLink, Outlet } from "react-router-dom";
+import { HitlNotificationsDropdown } from "./hitl-notifications-dropdown";
 import { ProbeValidationDropdown } from "./probe-validation-dropdown";
 
 const NAV = [
 	{ to: "/", label: "Overview", end: true },
 	{ to: "/probes", label: "Probes", end: false },
+	{ to: "/pipelines", label: "Pipelines", end: false },
 	{ to: "/datasets", label: "Datasets", end: false },
 ];
 
@@ -63,11 +71,14 @@ export function AppShell() {
 					</nav>
 					<fieldset className="m-0 ml-auto flex min-w-0 items-center gap-2 rounded-md border border-border bg-card/40 px-2 py-1">
 						<legend className="sr-only">
-							Connection and definition validation
+							Connection, definition validation, and human-in-the-loop and
+							provider batch notifications
 						</legend>
 						<ApiModeBadge />
 						<span aria-hidden className="h-3 w-px bg-border" />
 						<ProbeValidationDropdown />
+						<span aria-hidden className="h-3 w-px bg-border" />
+						<HitlNotificationsDropdown />
 					</fieldset>
 				</div>
 			</header>
@@ -80,34 +91,105 @@ export function AppShell() {
 	);
 }
 
-/** Subtle adapter-mode badge: live API (auto-refresh) vs fixtures fallback. */
+function describePulseTip(pulse: UsePulseStatusResult): string {
+	if (pulse.connection === "mocks") {
+		return "Fixtures mode — the runtime API is unavailable or VITE_STUDIO_MOCKS=1.";
+	}
+	if (pulse.connection === "connecting") {
+		return "Detecting the runtime API…";
+	}
+	if (pulse.connection === "reconnecting") {
+		const detail = pulse.error ? ` (${pulse.error})` : "";
+		return `Runtime API is temporarily unreachable${detail}. Studio will auto-sync on reconnect — click to retry now.`;
+	}
+	const active = pulse.active;
+	if (active && hasActivePulseWork(active)) {
+		const details: string[] = [];
+		if (active.runningPipelines > 0) {
+			details.push(
+				`${active.runningPipelines} running ${active.runningPipelines === 1 ? "pipeline" : "pipelines"}`,
+			);
+		}
+		if (active.waitingBatchPipelines > 0) {
+			details.push(
+				`${active.waitingBatchPipelines} waiting-batch ${active.waitingBatchPipelines === 1 ? "pipeline" : "pipelines"}`,
+			);
+		}
+		if (active.runningRuns > 0) {
+			details.push(
+				`${active.runningRuns} active ${active.runningRuns === 1 ? "run" : "runs"}`,
+			);
+		}
+		if (active.activeBatches > 0) {
+			details.push(
+				`${active.activeBatches} active provider ${active.activeBatches === 1 ? "batch" : "batches"}`,
+			);
+		}
+		return `Connected to the runtime JSON API (${details.join(", ")}) — data refreshes live without a page reload.`;
+	}
+	return "Connected to the runtime JSON API — data refreshes live without a page reload.";
+}
+
+/** Honest runtime connection + global live activity badge (backed by PulseMonitor). */
 function ApiModeBadge() {
-	const mode = useApiMode();
+	const pulse = usePulseStatus();
+	const tip = describePulseTip(pulse);
+
+	if (pulse.connection === "reconnecting") {
+		return (
+			<Tip content={tip}>
+				<button
+					type="button"
+					onClick={() => {
+						pulse.checkNow();
+						refreshAll();
+					}}
+					aria-live="polite"
+					aria-label="Runtime API temporarily unreachable — click to retry"
+					className={cn(
+						"inline-flex cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-[11px] whitespace-nowrap outline-none transition-colors hover:underline focus-visible:ring-2 focus-visible:ring-ring",
+						TONE_TEXT.warning,
+					)}
+				>
+					<span
+						aria-hidden
+						className="size-1.5 animate-pulse rounded-full bg-warning"
+					/>
+					reconnecting…
+				</button>
+			</Tip>
+		);
+	}
+
+	const activityLabel =
+		pulse.connection === "live"
+			? formatPulseActivitySummary(pulse.active)
+			: null;
 	const label =
-		mode === "live"
-			? "live API"
-			: mode === "mocks"
+		pulse.connection === "live"
+			? (activityLabel ?? "live API")
+			: pulse.connection === "mocks"
 				? "mock data"
 				: "connecting…";
-	const tip =
-		mode === "live"
-			? "Connected to the runtime JSON API — data refreshes live without a page reload."
-			: mode === "mocks"
-				? "Fixtures mode — the runtime API is unavailable or VITE_STUDIO_MOCKS=1."
-				: "Detecting the runtime API…";
+
 	return (
 		<Tip content={tip}>
 			<span
 				aria-live="polite"
-				className="inline-flex cursor-help items-center gap-1.5 text-[11px] whitespace-nowrap text-secondary-foreground"
+				className={cn(
+					"inline-flex cursor-help items-center gap-1.5 text-[11px] whitespace-nowrap",
+					activityLabel != null
+						? "font-medium text-foreground"
+						: "text-secondary-foreground",
+				)}
 			>
 				<span
 					aria-hidden
 					className={cn(
 						"size-1.5 rounded-full",
-						mode === "live"
-							? "bg-success"
-							: mode === "mocks"
+						pulse.connection === "live"
+							? cn("bg-success", activityLabel != null && "animate-pulse")
+							: pulse.connection === "mocks"
 								? "bg-muted-foreground"
 								: "animate-pulse bg-info",
 					)}

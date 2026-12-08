@@ -7,6 +7,7 @@ import {
 	StatusBadge,
 } from "@/components/core";
 import { Button } from "@/components/ui/button";
+import { resolveRunBadgeTarget } from "@/features/shared/hitl-workbench";
 import { useRun } from "@/lib/api";
 import {
 	datasetCardOf,
@@ -51,6 +52,34 @@ export function MatrixGroupTag({ matrixId }: { matrixId: string | null }) {
 	);
 }
 
+export function PipelineGroupTag({
+	pipelineRunId,
+	itemLabel,
+}: {
+	pipelineRunId: string;
+	itemLabel?: string | null;
+}) {
+	const shortId = pipelineRunId.slice(0, 8);
+	return (
+		<Link
+			to={`/pipeline-runs/${encodeURIComponent(pipelineRunId)}`}
+			title={`Pipeline run ${pipelineRunId}${itemLabel ? ` · ${itemLabel}` : ""}`}
+			className="inline-flex max-w-64 items-center gap-1 rounded-md border border-border bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-accent underline-offset-3 hover:underline"
+		>
+			pipeline
+			<span className="font-mono text-[10px] text-secondary-foreground">
+				{shortId}
+			</span>
+			{itemLabel && (
+				<span className="truncate text-[10px] text-muted-foreground">
+					· {itemLabel}
+				</span>
+			)}
+			<ArrowRight aria-hidden className="size-3 shrink-0" />
+		</Link>
+	);
+}
+
 function Kpi({
 	label,
 	value,
@@ -83,18 +112,34 @@ export function RunCard({
 				>
 					{run.shortId}
 				</Link>
-				<StatusBadge domain="run" value={run.status} size="xs" />
+				{(() => {
+					const badge = resolveRunBadgeTarget(run);
+					return (
+						<StatusBadge domain={badge.domain} value={badge.value} size="xs" />
+					);
+				})()}
 				<StatusBadge domain="runKind" value={run.kind} size="xs" soft />
 				<Link
-					to={`/probes/${run.probeId}`}
+					to={
+						run.pipelineId
+							? `/pipelines/${encodeURIComponent(run.pipelineId)}`
+							: `/probes/${encodeURIComponent(run.probeId)}`
+					}
 					className="text-xs text-secondary-foreground underline-offset-3 hover:text-foreground hover:underline"
 				>
-					{run.probeId}
+					{run.pipelineId ?? run.probeId}
 				</Link>
 				<span className="text-[11px] text-muted-foreground">
 					{fmtDateTime(run.startedAt)}
 				</span>
-				<MatrixGroupTag matrixId={run.matrixId} />
+				{run.pipelineRunId ? (
+					<PipelineGroupTag
+						pipelineRunId={run.pipelineRunId}
+						itemLabel={run.itemLabel ?? run.itemKey}
+					/>
+				) : (
+					<MatrixGroupTag matrixId={run.matrixId} />
+				)}
 				<span className="flex-1" />
 				<Button size="xs" variant="outline" onClick={() => onDetails(run)}>
 					Details <ArrowRight aria-hidden />
@@ -156,12 +201,32 @@ export function RunCardDrawer({
 			{detail && (
 				<>
 					<div className="flex flex-wrap items-center gap-2">
-						<StatusBadge domain="run" value={detail.status} />
+						{(() => {
+							const badge = resolveRunBadgeTarget(detail);
+							return <StatusBadge domain={badge.domain} value={badge.value} />;
+						})()}
 						<StatusBadge domain="runKind" value={detail.kind} size="xs" soft />
 						<KeyValue>
-							Probe:{" "}
-							<b className="font-mono text-foreground">{detail.probeId}</b>
+							{detail.pipeline ? "Pipeline:" : "Probe:"}{" "}
+							<Link
+								to={
+									detail.pipeline
+										? `/pipelines/${encodeURIComponent(detail.pipeline.pipelineId)}`
+										: `/probes/${encodeURIComponent(detail.probeId)}`
+								}
+								className="font-mono font-semibold text-accent underline-offset-3 hover:underline"
+							>
+								{detail.pipeline ? detail.pipeline.pipelineId : detail.probeId}
+							</Link>
 						</KeyValue>
+						{detail.pipeline && (
+							<KeyValue>
+								Item:{" "}
+								<b className="text-foreground">
+									{detail.pipeline.itemLabel ?? detail.pipeline.itemKey}
+								</b>
+							</KeyValue>
+						)}
 						<KeyValue>
 							Started:{" "}
 							<b className="text-foreground">{fmtDateTime(detail.startedAt)}</b>

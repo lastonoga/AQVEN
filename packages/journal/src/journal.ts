@@ -1,5 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { contentHash, stableStringify } from "@aqven/core";
+import type {
+	AttemptStatus,
+	CheckStatus,
+	DefinitionKind,
+	PipelineExecutionMode,
+	PipelineNodeKind,
+	PipelineRunStatus,
+	PipelineStageStatus,
+	RunKind,
+	RunStatus,
+	StageCheckPolicy,
+	StepStatus,
+} from "@aqven/db";
 import type { Client } from "@libsql/client";
 import {
 	type MediaBlobWriter,
@@ -14,10 +27,30 @@ import {
 } from "./compare";
 import { GoldenStore } from "./golden";
 
-export type RunStatus = "running" | "evaluating" | "done" | "error" | "aborted";
-export type RunKind = "smoke" | "full";
-export type AttemptStatus = "running" | "ok" | "error" | "retried";
-export type StepStatus = "running" | "success" | "error" | "skipped";
+export type {
+	AttemptStatus,
+	DefinitionKind,
+	PipelineExecutionMode,
+	PipelineNodeKind,
+	PipelineRunStatus,
+	PipelineStageStatus,
+	RunKind,
+	RunStatus,
+	StageCheckPolicy,
+	StepStatus,
+};
+
+export interface RunSuspensionSnapshot {
+	stepId?: string;
+	stageId?: string;
+	reason?: string;
+	reasonCode?: string;
+	suspendData?: unknown;
+	availableActions?: string[];
+	suspendedAt: string;
+	childExecutionId?: string;
+	childWorkflowId?: string;
+}
 
 export interface StartRunInput {
 	probeHash: string;
@@ -28,8 +61,48 @@ export interface StartRunInput {
 	resolvedPolicy: unknown;
 	modelRequested?: string;
 	matrixId?: string;
+	pipelineRunId?: string;
+	pipelineId?: string;
+	itemKey?: string;
+	itemLabel?: string;
 	variant?: Record<string, unknown>;
 	gitSha?: string;
+}
+
+export interface StartPipelineRunInput {
+	pipelineRunId?: string;
+	pipelineHash: string;
+	pipelineId: string;
+	kind: RunKind;
+	datasetRef: string;
+	mode: PipelineExecutionMode;
+	onCheckFail: StageCheckPolicy;
+	concurrency: number;
+	itemsTotal: number;
+	parentPipelineRunId?: string;
+	gitSha?: string;
+}
+
+export interface StartPipelineStageInput {
+	pipelineRunId: string;
+	runId: string;
+	itemKey: string;
+	stageId: string;
+	nodeKind: PipelineNodeKind;
+	probeId?: string;
+}
+
+export interface FinishPipelineStageInput extends StartPipelineStageInput {
+	status: Exclude<PipelineStageStatus, "running">;
+	checks?: Array<{ name: string; status: CheckStatus; details?: unknown }>;
+	metrics?: Record<string, unknown>;
+	suspend?: RunSuspensionSnapshot | null;
+	outputSummary?: unknown;
+	error?: string | null;
+	durationMs?: number;
+	inputTokens?: number;
+	outputTokens?: number;
+	costUsd?: number;
 }
 
 export interface StartAttemptInput {
@@ -203,7 +276,7 @@ export class Journal {
 
 	async registerDefinition(definition: {
 		hash: string;
-		kind: "probe" | "agent";
+		kind: DefinitionKind;
 		id: string;
 		version: string;
 		content: unknown;
@@ -240,8 +313,9 @@ export class Journal {
 		await this.client.batch([
 			{
 				sql: `INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref,
-				        input_hash, matrix_id, variant_json, model_requested, resolved_policy_json, git_sha)
-				      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+				        input_hash, matrix_id, pipeline_run_id, pipeline_id, item_key, item_label,
+				        variant_json, model_requested, resolved_policy_json, git_sha)
+				      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				args: [
 					runId,
 					input.probeHash,
@@ -250,6 +324,10 @@ export class Journal {
 					input.datasetRef,
 					contentHash(storedInput),
 					input.matrixId ?? null,
+					input.pipelineRunId ?? null,
+					input.pipelineId ?? null,
+					input.itemKey ?? null,
+					input.itemLabel ?? null,
 					input.variant ? stableStringify(input.variant) : null,
 					input.modelRequested ?? null,
 					stableStringify(input.resolvedPolicy),
@@ -264,6 +342,13 @@ export class Journal {
 		await this.emit(runId, "run_started", {
 			probeId: input.probeId,
 			kind: input.kind,
+			...(input.pipelineRunId
+				? {
+						pipelineRunId: input.pipelineRunId,
+						pipelineId: input.pipelineId,
+						itemKey: input.itemKey,
+					}
+				: {}),
 		});
 		return runId;
 	}
@@ -276,13 +361,58 @@ export class Journal {
 		await this.emit(runId, "run_status", { status });
 	}
 
+	async suspendRun(
+		runId: string,
+		suspension: Omit<RunSuspensionSnapshot, "suspendedAt"> & {
+			suspendedAt?: string;
+		},
+		options: { stats?: unknown } = {},
+	): Promise<RunSuspensionSnapshot> {
+		const snapshot: RunSuspensionSnapshot = {
+			...suspension,
+			suspendedAt: suspension.suspendedAt ?? nowIso(),
+		};
+		await this.client.execute({
+			sql: `UPDATE runs
+			      SET status = 'suspended',
+			          suspend_json = ?,
+			          stats_json = COALESCE(?, stats_json),
+			          finished_at = NULL
+			      WHERE run_id = ?`,
+			args: [
+				stableStringify(snapshot),
+				options.stats ? stableStringify(options.stats) : null,
+				runId,
+			],
+		});
+		await this.emit(runId, "run_suspended", snapshot);
+		return snapshot;
+	}
+
+	async markRunResumed(runId: string, resumeData?: unknown): Promise<void> {
+		await this.client.execute({
+			sql: `UPDATE runs
+			      SET status = 'running',
+			          suspend_json = NULL,
+			          error = NULL,
+			          finished_at = NULL
+			      WHERE run_id = ?`,
+			args: [runId],
+		});
+		await this.emit(runId, "run_resumed", {
+			resumedAt: nowIso(),
+			resumeData,
+		});
+	}
+
 	async finishRun(
 		runId: string,
-		status: Exclude<RunStatus, "running" | "evaluating">,
+		status: Exclude<RunStatus, "running" | "evaluating" | "suspended">,
 		options: { stats?: unknown; error?: string } = {},
 	): Promise<void> {
 		await this.client.execute({
-			sql: `UPDATE runs SET status = ?, stats_json = ?, error = ?, finished_at = ?
+			sql: `UPDATE runs
+			      SET status = ?, suspend_json = NULL, stats_json = ?, error = ?, finished_at = ?
 			      WHERE run_id = ?`,
 			args: [
 				status,
@@ -293,6 +423,135 @@ export class Journal {
 			],
 		});
 		await this.emit(runId, "run_finished", { status, error: options.error });
+	}
+
+	// ---------- pipeline campaigns & stage results ----------
+
+	async startPipelineRun(input: StartPipelineRunInput): Promise<string> {
+		const pipelineRunId = input.pipelineRunId ?? randomUUID();
+		await this.client.execute({
+			sql: `INSERT INTO pipeline_runs (
+			        pipeline_run_id, pipeline_hash, pipeline_id, kind, status,
+			        dataset_ref, mode, on_check_fail, concurrency, items_total,
+			        parent_pipeline_run_id, git_sha
+			      )
+			      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+			args: [
+				pipelineRunId,
+				input.pipelineHash,
+				input.pipelineId,
+				input.kind,
+				input.datasetRef,
+				input.mode,
+				input.onCheckFail,
+				input.concurrency,
+				input.itemsTotal,
+				input.parentPipelineRunId ?? null,
+				input.gitSha ?? null,
+			],
+		});
+		return pipelineRunId;
+	}
+
+	async updatePipelineRunStatus(
+		pipelineRunId: string,
+		status: PipelineRunStatus,
+		options: {
+			stats?: unknown;
+			error?: string | null;
+			finished?: boolean;
+		} = {},
+	): Promise<void> {
+		const isTerminal =
+			options.finished ??
+			(status === "done" || status === "error" || status === "aborted");
+		await this.client.execute({
+			sql: `UPDATE pipeline_runs
+			      SET status = ?,
+			          stats_json = COALESCE(?, stats_json),
+			          error = ?,
+			          finished_at = ?
+			      WHERE pipeline_run_id = ?`,
+			args: [
+				status,
+				options.stats === undefined ? null : stableStringify(options.stats),
+				options.error ?? null,
+				isTerminal ? nowIso() : null,
+				pipelineRunId,
+			],
+		});
+	}
+
+	async startPipelineStage(input: StartPipelineStageInput): Promise<void> {
+		await this.client.execute({
+			sql: `INSERT INTO pipeline_stage_results (
+			        pipeline_run_id, run_id, item_key, stage_id, node_kind,
+			        probe_id, status, started_at, finished_at
+			      )
+			      VALUES (?, ?, ?, ?, ?, ?, 'running', ?, NULL)
+			      ON CONFLICT(run_id, stage_id) DO UPDATE SET
+			        status = 'running',
+			        suspend_json = NULL,
+			        error = NULL,
+			        finished_at = NULL`,
+			args: [
+				input.pipelineRunId,
+				input.runId,
+				input.itemKey,
+				input.stageId,
+				input.nodeKind,
+				input.probeId ?? null,
+				nowIso(),
+			],
+		});
+	}
+
+	async finishPipelineStage(input: FinishPipelineStageInput): Promise<void> {
+		const storedSummary =
+			input.outputSummary === undefined
+				? undefined
+				: await this.offloadMedia(input.outputSummary);
+		await this.client.execute({
+			sql: `INSERT INTO pipeline_stage_results (
+			        pipeline_run_id, run_id, item_key, stage_id, node_kind,
+			        probe_id, status, checks_json, metrics_json, suspend_json,
+			        output_summary_json, error, duration_ms, input_tokens,
+			        output_tokens, cost_usd, started_at, finished_at
+			      )
+			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			      ON CONFLICT(run_id, stage_id) DO UPDATE SET
+			        status = excluded.status,
+			        checks_json = COALESCE(excluded.checks_json, pipeline_stage_results.checks_json),
+			        metrics_json = COALESCE(excluded.metrics_json, pipeline_stage_results.metrics_json),
+			        suspend_json = excluded.suspend_json,
+			        output_summary_json = COALESCE(excluded.output_summary_json, pipeline_stage_results.output_summary_json),
+			        error = excluded.error,
+			        duration_ms = COALESCE(excluded.duration_ms, pipeline_stage_results.duration_ms),
+			        input_tokens = COALESCE(excluded.input_tokens, pipeline_stage_results.input_tokens),
+			        output_tokens = COALESCE(excluded.output_tokens, pipeline_stage_results.output_tokens),
+			        cost_usd = COALESCE(excluded.cost_usd, pipeline_stage_results.cost_usd),
+			        finished_at = excluded.finished_at`,
+			args: [
+				input.pipelineRunId,
+				input.runId,
+				input.itemKey,
+				input.stageId,
+				input.nodeKind,
+				input.probeId ?? null,
+				input.status,
+				input.checks === undefined ? null : stableStringify(input.checks),
+				input.metrics === undefined ? null : stableStringify(input.metrics),
+				input.suspend ? stableStringify(input.suspend) : null,
+				storedSummary === undefined ? null : stableStringify(storedSummary),
+				input.error ?? null,
+				input.durationMs ?? null,
+				input.inputTokens ?? null,
+				input.outputTokens ?? null,
+				input.costUsd ?? null,
+				nowIso(),
+				input.status === "suspended" ? null : nowIso(),
+			],
+		});
 	}
 
 	async findDoneSmokeRun(
@@ -683,7 +942,7 @@ export class Journal {
 	): Promise<void> {
 		const previous = await this.client.execute({
 			sql: `SELECT run_id FROM runs
-			      WHERE probe_id = ? AND status = 'done' AND run_id != ?
+			      WHERE probe_id = ? AND pipeline_run_id IS NULL AND status = 'done' AND run_id != ?
 			      ORDER BY started_at DESC LIMIT 1`,
 			args: [probeId, runId],
 		});
@@ -815,7 +1074,7 @@ export class Journal {
 	> {
 		const result = await this.client.execute({
 			sql: `SELECT run_id, kind, status, probe_hash, model_requested, started_at
-			      FROM runs WHERE probe_id = ? ORDER BY started_at DESC LIMIT ?`,
+			      FROM runs WHERE probe_id = ? AND pipeline_run_id IS NULL ORDER BY started_at DESC LIMIT ?`,
 			args: [probeId, limit],
 		});
 		return result.rows.map((row) => ({

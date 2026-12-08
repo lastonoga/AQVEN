@@ -10,13 +10,20 @@
  */
 import {
 	ATTEMPT_STATUSES,
+	BATCH_ITEM_STATUSES,
+	BATCH_JOB_STATUSES,
 	CHECK_STATUSES,
 	DEFINITION_KINDS,
 	GOLDEN_SET_STATUSES,
 	NOTE_KINDS,
+	PIPELINE_EXECUTION_MODES,
+	PIPELINE_NODE_KINDS,
+	PIPELINE_RUN_STATUSES,
+	PIPELINE_STAGE_STATUSES,
 	REPORT_KINDS,
 	RUN_KINDS,
 	RUN_STATUSES,
+	STAGE_CHECK_POLICIES,
 	STEP_STATUSES,
 	VERDICTS,
 	checkIn,
@@ -82,6 +89,110 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
 );
 `;
 
+export const PIPELINE_DDL = `
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+  pipeline_run_id        TEXT PRIMARY KEY,
+  pipeline_hash          TEXT NOT NULL REFERENCES definitions(hash),
+  pipeline_id            TEXT NOT NULL,
+  kind                   TEXT NOT NULL ${checkIn("kind", RUN_KINDS)},
+  status                 TEXT NOT NULL ${checkIn("status", PIPELINE_RUN_STATUSES)},
+  dataset_ref            TEXT NOT NULL,
+  mode                   TEXT NOT NULL ${checkIn("mode", PIPELINE_EXECUTION_MODES)},
+  on_check_fail          TEXT NOT NULL ${checkIn("on_check_fail", STAGE_CHECK_POLICIES)},
+  concurrency            INTEGER NOT NULL,
+  items_total            INTEGER NOT NULL,
+  parent_pipeline_run_id TEXT,
+  stats_json             TEXT,
+  error                  TEXT,
+  git_sha                TEXT,
+  started_at             TEXT NOT NULL DEFAULT (${TS}),
+  finished_at            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status ON pipeline_runs(status, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS pipeline_stage_results (
+  pipeline_run_id     TEXT NOT NULL REFERENCES pipeline_runs(pipeline_run_id),
+  run_id              TEXT NOT NULL REFERENCES runs(run_id),
+  item_key            TEXT NOT NULL,
+  stage_id            TEXT NOT NULL,
+  node_kind           TEXT NOT NULL ${checkIn("node_kind", PIPELINE_NODE_KINDS)},
+  probe_id            TEXT,
+  status              TEXT NOT NULL ${checkIn("status", PIPELINE_STAGE_STATUSES)},
+  checks_json         TEXT,
+  metrics_json        TEXT,
+  suspend_json        TEXT,
+  output_summary_json TEXT,
+  error               TEXT,
+  duration_ms         INTEGER,
+  input_tokens        INTEGER,
+  output_tokens       INTEGER,
+  cost_usd            REAL,
+  started_at          TEXT NOT NULL DEFAULT (${TS}),
+  finished_at         TEXT,
+  PRIMARY KEY (run_id, stage_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_stage_results_campaign ON pipeline_stage_results(pipeline_run_id, stage_id);
+`;
+
+export const BATCH_DDL = `
+CREATE TABLE IF NOT EXISTS batch_jobs (
+  batch_job_id        TEXT PRIMARY KEY,
+  pipeline_run_id     TEXT NOT NULL REFERENCES pipeline_runs(pipeline_run_id),
+  pipeline_id         TEXT NOT NULL,
+  stage_id            TEXT NOT NULL,
+  wave_index          INTEGER NOT NULL DEFAULT 1,
+  transport_id        TEXT NOT NULL,
+  external_batch_id   TEXT,
+  endpoint            TEXT NOT NULL,
+  model_requested     TEXT NOT NULL,
+  batch_model_id      TEXT NOT NULL,
+  provider_pin        TEXT,
+  status              TEXT NOT NULL ${checkIn("status", BATCH_JOB_STATUSES)},
+  total_requests      INTEGER NOT NULL,
+  completed_requests  INTEGER NOT NULL DEFAULT 0,
+  failed_requests     INTEGER NOT NULL DEFAULT 0,
+  media_items_count   INTEGER NOT NULL DEFAULT 0,
+  payload_bytes       INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd  REAL,
+  actual_cost_usd     REAL,
+  error               TEXT,
+  metadata_json       TEXT,
+  created_at          TEXT NOT NULL DEFAULT (${TS}),
+  submitted_at        TEXT,
+  last_polled_at      TEXT,
+  completed_at        TEXT,
+  expires_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_batch_jobs_pipeline ON batch_jobs(pipeline_run_id, stage_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_batch_jobs_status ON batch_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_batch_jobs_external ON batch_jobs(transport_id, external_batch_id);
+
+CREATE TABLE IF NOT EXISTS batch_job_items (
+  batch_job_id        TEXT NOT NULL REFERENCES batch_jobs(batch_job_id),
+  custom_id           TEXT NOT NULL,
+  pipeline_run_id     TEXT NOT NULL REFERENCES pipeline_runs(pipeline_run_id),
+  run_id              TEXT NOT NULL REFERENCES runs(run_id),
+  item_key            TEXT NOT NULL,
+  stage_id            TEXT NOT NULL,
+  request_hash        TEXT NOT NULL,
+  agent_name          TEXT,
+  model_requested     TEXT NOT NULL,
+  has_media           INTEGER NOT NULL DEFAULT 0,
+  status              TEXT NOT NULL ${checkIn("status", BATCH_ITEM_STATUSES)},
+  request_json        TEXT NOT NULL,
+  response_json       TEXT,
+  usage_json          TEXT,
+  error_code          TEXT,
+  error_message       TEXT,
+  created_at          TEXT NOT NULL DEFAULT (${TS}),
+  completed_at        TEXT,
+  PRIMARY KEY (batch_job_id, custom_id)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_job_items_lookup ON batch_job_items(run_id, stage_id, request_hash);
+CREATE INDEX IF NOT EXISTS idx_batch_job_items_campaign ON batch_job_items(pipeline_run_id, stage_id, status);
+`;
+
 export const PLATFORM_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -100,28 +211,33 @@ CREATE TABLE IF NOT EXISTS definitions (
 CREATE INDEX IF NOT EXISTS idx_definitions_id ON definitions(id);
 
 CREATE TABLE IF NOT EXISTS runs (
-  run_id               TEXT PRIMARY KEY,
-  probe_hash           TEXT NOT NULL REFERENCES definitions(hash),
-  probe_id             TEXT NOT NULL,
-  kind                 TEXT NOT NULL ${checkIn("kind", RUN_KINDS)},
-  status               TEXT NOT NULL ${checkIn("status", RUN_STATUSES)},
-  dataset_ref          TEXT NOT NULL,
-  input_hash           TEXT NOT NULL,
-  matrix_id            TEXT,
-  variant_json         TEXT,
-  model_requested      TEXT,
-  resolved_policy_json TEXT NOT NULL,
-  stats_json           TEXT,
-  error                TEXT,
-  git_sha              TEXT,
+  run_id                TEXT PRIMARY KEY,
+  probe_hash            TEXT NOT NULL REFERENCES definitions(hash),
+  probe_id              TEXT NOT NULL,
+  kind                  TEXT NOT NULL ${checkIn("kind", RUN_KINDS)},
+  status                TEXT NOT NULL ${checkIn("status", RUN_STATUSES)},
+  dataset_ref           TEXT NOT NULL,
+  input_hash            TEXT NOT NULL,
+  matrix_id             TEXT,
+  pipeline_run_id       TEXT,
+  pipeline_id           TEXT,
+  item_key              TEXT,
+  item_label            TEXT,
+  suspend_json          TEXT,
+  variant_json          TEXT,
+  model_requested       TEXT,
+  resolved_policy_json  TEXT NOT NULL,
+  stats_json            TEXT,
+  error                 TEXT,
+  git_sha               TEXT,
   workflow_execution_id TEXT,
-  resumed_from         TEXT,
-  replay_from_step     TEXT,
-  restart_claim_pid    INTEGER,
-  restart_claimed_at   TEXT,
-  restart_claim_token  TEXT,
-  started_at           TEXT NOT NULL DEFAULT (${TS}),
-  finished_at          TEXT
+  resumed_from          TEXT,
+  replay_from_step      TEXT,
+  restart_claim_pid     INTEGER,
+  restart_claimed_at    TEXT,
+  restart_claim_token   TEXT,
+  started_at            TEXT NOT NULL DEFAULT (${TS}),
+  finished_at           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_probe ON runs(probe_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_matrix ON runs(matrix_id);
@@ -259,4 +375,10 @@ ${STABILITY_REPORTS_DDL}
 
 -- Owner smoke acceptance (§8.5): the launch gate entity.
 ${ACCEPTANCE_DDL}
+
+-- First-class pipelines & stage metrics/checks.
+${PIPELINE_DDL}
+
+-- Durable provider batch jobs & content-addressed batch items.
+${BATCH_DDL}
 `;

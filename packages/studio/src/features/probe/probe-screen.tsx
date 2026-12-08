@@ -395,30 +395,36 @@ export default function ProbeScreen() {
 				]}
 			/>
 
-			{/* Config drawers (R38) — mock never launches */}
-			<RunConfigDrawer
-				probeId={p.id}
-				kind="smoke"
-				probeModel={p.model}
-				open={cfg === "smoke"}
-				onOpenChange={(o) => !o && setCfg(null)}
-				onSwitchToMatrix={() => setCfg("matrix")}
-			/>
-			<RunConfigDrawer
-				probeId={p.id}
-				kind="full"
-				probeModel={p.model}
-				open={cfg === "full"}
-				onOpenChange={(o) => !o && setCfg(null)}
-				onSwitchToMatrix={() => setCfg("matrix")}
-			/>
-			<MatrixConfigDrawer
-				probeId={p.id}
-				probeModel={p.model}
-				existingMatrixId={latestRun?.matrixId}
-				open={cfg === "matrix"}
-				onOpenChange={(o) => !o && setCfg(null)}
-			/>
+			{/* Config drawers (R38) — lazy-mounted when opened; mock never launches */}
+			{cfg === "smoke" && (
+				<RunConfigDrawer
+					probeId={p.id}
+					kind="smoke"
+					probeModel={p.model}
+					open
+					onOpenChange={(o) => !o && setCfg(null)}
+					onSwitchToMatrix={() => setCfg("matrix")}
+				/>
+			)}
+			{cfg === "full" && (
+				<RunConfigDrawer
+					probeId={p.id}
+					kind="full"
+					probeModel={p.model}
+					open
+					onOpenChange={(o) => !o && setCfg(null)}
+					onSwitchToMatrix={() => setCfg("matrix")}
+				/>
+			)}
+			{cfg === "matrix" && (
+				<MatrixConfigDrawer
+					probeId={p.id}
+					probeModel={p.model}
+					existingMatrixId={latestRun?.matrixId}
+					open
+					onOpenChange={(o) => !o && setCfg(null)}
+				/>
+			)}
 
 			{/* Blind spots = missing reference items (data, not literals) */}
 			<Drawer

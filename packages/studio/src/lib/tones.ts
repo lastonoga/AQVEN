@@ -14,6 +14,9 @@
  */
 import {
 	ATTEMPT_STATUSES,
+	BATCH_JOB_STATUSES,
+	BATCH_STAGE_MODES,
+	type BatchJobStatus,
 	CHECK_STATUSES,
 	GOLDEN_SET_STATUSES,
 	ISSUE_KINDS,
@@ -22,6 +25,8 @@ import {
 	METRIC_POLARITIES,
 	NOTE_KINDS,
 	PARTITION_REPORT_STATUSES,
+	PIPELINE_RUN_STATUSES,
+	PIPELINE_STAGE_STATUSES,
 	RUN_KINDS,
 	RUN_STATUSES,
 	STABILITY_REPORT_STATES,
@@ -36,6 +41,10 @@ export type StatusDomain =
 	| "run"
 	| "runKind"
 	| "step"
+	| "pipelineRun"
+	| "pipelineStage"
+	| "batchJob"
+	| "batchStageMode"
 	| "attempt"
 	| "check"
 	| "report"
@@ -79,6 +88,12 @@ const RUN_STATUS: Record<(typeof RUN_STATUSES)[number], StatusMeta> = {
 	done: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "Done" },
 	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
 	aborted: { tone: "error", glyph: "×", icon: "Ban", label: "Aborted" },
+	suspended: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "Suspended",
+	},
 };
 
 const RUN_KIND: Record<(typeof RUN_KINDS)[number], StatusMeta> = {
@@ -107,7 +122,204 @@ const STEP_STATUS: Record<(typeof STEP_STATUSES)[number], StatusMeta> = {
 	},
 	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
 	skipped: { tone: "neutral", glyph: "–", icon: "Minus", label: "Skipped" },
+	suspended: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "Suspended",
+	},
 };
+
+const PIPELINE_RUN_STATUS: Record<
+	(typeof PIPELINE_RUN_STATUSES)[number],
+	StatusMeta
+> = {
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Running",
+	},
+	waiting_batch: {
+		tone: "info",
+		glyph: "◷",
+		icon: "Layers",
+		live: true,
+		label: "Waiting batch",
+		tip: "Awaiting asynchronous provider batch completion",
+	},
+	suspended: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "Suspended (HITL)",
+	},
+	done: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "Done" },
+	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
+	aborted: { tone: "error", glyph: "×", icon: "Ban", label: "Aborted" },
+};
+
+const PIPELINE_STAGE_STATUS: Record<
+	(typeof PIPELINE_STAGE_STATUSES)[number],
+	StatusMeta
+> = {
+	running: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Running",
+	},
+	waiting_batch: {
+		tone: "info",
+		glyph: "◷",
+		icon: "Layers",
+		live: true,
+		label: "Waiting batch",
+		tip: "Stage queued in asynchronous provider batch",
+	},
+	suspended: {
+		tone: "warning",
+		glyph: "⏸",
+		icon: "PauseCircle",
+		label: "Suspended",
+	},
+	done: { tone: "success", glyph: "✓", icon: "CircleCheck", label: "Done" },
+	blocked: {
+		tone: "error",
+		glyph: "⊘",
+		icon: "Ban",
+		label: "Blocked",
+	},
+	skipped: { tone: "neutral", glyph: "–", icon: "Minus", label: "Skipped" },
+	error: { tone: "error", glyph: "×", icon: "CircleX", label: "Error" },
+};
+
+const BATCH_JOB_STATUS: Record<
+	(typeof BATCH_JOB_STATUSES)[number],
+	StatusMeta
+> = {
+	collecting: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Collecting",
+	},
+	submitting: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Submitting",
+	},
+	validating: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Validating",
+	},
+	in_progress: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "In progress",
+	},
+	finalizing: {
+		tone: "info",
+		glyph: "●",
+		icon: "LoaderCircle",
+		live: true,
+		label: "Finalizing",
+	},
+	completed: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "Completed",
+	},
+	failed: {
+		tone: "error",
+		glyph: "×",
+		icon: "CircleX",
+		label: "Failed",
+	},
+	expired: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "Expired",
+	},
+	cancelled: {
+		tone: "neutral",
+		glyph: "⊘",
+		icon: "Ban",
+		label: "Cancelled",
+	},
+};
+
+const BATCH_STAGE_MODE: Record<(typeof BATCH_STAGE_MODES)[number], StatusMeta> =
+	{
+		batch: {
+			tone: "success",
+			glyph: "▦",
+			icon: "Layers",
+			label: "Batch",
+			tip: "Eligible for asynchronous provider batch execution",
+		},
+		sync_tools: {
+			tone: "info",
+			glyph: "⚙",
+			icon: "Wrench",
+			label: "Sync (tools)",
+			tip: "Uses interactive tool calls; automatically routed synchronously",
+		},
+		sync_disabled: {
+			tone: "neutral",
+			glyph: "–",
+			icon: "Minus",
+			label: "Sync (disabled)",
+			tip: "Batching explicitly disabled for this route or stage",
+		},
+		sync_unsupported_media: {
+			tone: "warning",
+			glyph: "!",
+			icon: "TriangleAlert",
+			label: "Sync (media fallback)",
+			tip: "Contains media fields unsupported by batch transport without stager; falls back to sync",
+		},
+		sync_no_transport: {
+			tone: "warning",
+			glyph: "○",
+			icon: "CircleDashed",
+			label: "Sync (no transport)",
+			tip: "No batch transport configured or supported for this model",
+		},
+		non_llm_step: {
+			tone: "neutral",
+			glyph: "–",
+			icon: "Minus",
+			label: "Non-LLM step",
+			tip: "Deterministic transform step (zero LLM requests)",
+		},
+	};
+
+export const TERMINAL_BATCH_STATUSES: ReadonlySet<BatchJobStatus> =
+	new Set<BatchJobStatus>(["completed", "failed", "expired", "cancelled"]);
+
+export const ACTIVE_BATCH_STATUSES: ReadonlySet<BatchJobStatus> =
+	new Set<BatchJobStatus>(
+		BATCH_JOB_STATUSES.filter((s) => !TERMINAL_BATCH_STATUSES.has(s)),
+	);
+
+export function isActiveBatchStatus(status: string): status is BatchJobStatus {
+	return (
+		isOneOf(BATCH_JOB_STATUSES, status) && ACTIVE_BATCH_STATUSES.has(status)
+	);
+}
 
 const ATTEMPT_STATUS: Record<(typeof ATTEMPT_STATUSES)[number], StatusMeta> = {
 	running: {
@@ -244,6 +456,10 @@ export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	run: RUN_STATUS,
 	runKind: RUN_KIND,
 	step: STEP_STATUS,
+	pipelineRun: PIPELINE_RUN_STATUS,
+	pipelineStage: PIPELINE_STAGE_STATUS,
+	batchJob: BATCH_JOB_STATUS,
+	batchStageMode: BATCH_STAGE_MODE,
 	attempt: ATTEMPT_STATUS,
 	check: CHECK_STATUS,
 	report: REPORT_STATE,
@@ -260,6 +476,10 @@ export const DOMAIN_ENUMS: Record<StatusDomain, readonly string[]> = {
 	run: RUN_STATUSES,
 	runKind: RUN_KINDS,
 	step: STEP_STATUSES,
+	pipelineRun: PIPELINE_RUN_STATUSES,
+	pipelineStage: PIPELINE_STAGE_STATUSES,
+	batchJob: BATCH_JOB_STATUSES,
+	batchStageMode: BATCH_STAGE_MODES,
 	attempt: ATTEMPT_STATUSES,
 	check: CHECK_STATUSES,
 	report: STABILITY_REPORT_STATES,

@@ -7,7 +7,7 @@ for (const script of ["scripts/api-dev.sh", "scripts/ui-dev.sh"]) {
 		assert.equal(existsSync(script), true, `${script} must exist`);
 		const body = readFileSync(script, "utf8");
 		assert.match(body, /watch', '--env-file=\.env/);
-		assert.match(body, /start_new_session=True/);
+		assert.match(body, /start_new_session=True|os\.setsid\(\)/);
 		assert.match(body, /PIDFILE=/);
 		assert.match(body, /ui\.log|api\.log/);
 		assert.doesNotMatch(body, /pkill/);

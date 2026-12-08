@@ -4,4 +4,9 @@ export {
 	createPlatformReadDb,
 } from "./journal-client";
 export * from "./enums";
-export { PLATFORM_DDL, PLATFORM_SCHEMA_VERSION } from "./schema";
+export {
+	BATCH_DDL,
+	PIPELINE_DDL,
+	PLATFORM_DDL,
+	PLATFORM_SCHEMA_VERSION,
+} from "./schema";

@@ -13,7 +13,7 @@ export interface StepJournal {
 	}): Promise<string>;
 	finishStep(
 		stepRowId: string,
-		status: "success" | "error" | "skipped",
+		status: "success" | "error" | "skipped" | "suspended",
 		options?: { output?: unknown; error?: string },
 	): Promise<void>;
 	/** Optional event stream (run_events) — best-effort extras like allowed sets. */
@@ -37,6 +37,17 @@ export interface Scope {
 	 * patterns/step.ts journaled() so agent hooks can link attempts to their
 	 * step (owner §8.7: attempts.step_row_id was NULL, LLM calls orphaned). */
 	stepRowId?: string;
+	/**
+	 * Pull-based backpressure gate invoked before `andForEach` / `batch`
+	 * materializes per-item payloads (`map`, `ModelMessage[]`, media buffers),
+	 * preventing hundreds of queued buffers from promoting into V8 Old Space.
+	 */
+	waitForBackpressure?: () => Promise<void>;
+	/**
+	 * Bounded in-flight item window derived from `aqven.config.ts` (replaces
+	 * hardcoded 64-way `andForEach` fan-out when step concurrency is omitted).
+	 */
+	maxInFlightWindow?: number;
 }
 
 const storage = new AsyncLocalStorage<Scope>();

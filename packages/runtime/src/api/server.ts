@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { createWorkerRecomputeExecutor } from "../recompute-executor";
 import { closeApiContext, createApiContext } from "./context";
+import { startBackgroundBatchPoller } from "./pulse";
 import { createApiApp } from "./routes";
 
 export const DEFAULT_API_PORT = 4174;
@@ -117,9 +118,12 @@ export async function startApiServer(options?: {
 			);
 		}
 	}
+
+	const batchPoller = startBackgroundBatchPoller(ctx, { label: "[api]" });
 	return {
 		port: boundPort,
 		close: () => {
+			batchPoller.stop();
 			server.closeAllConnections?.();
 			server.close();
 			closeApiContext(ctx);

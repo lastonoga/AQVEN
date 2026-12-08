@@ -1,11 +1,11 @@
 ---
 name: aqven-evaluate
-description: Designs and interprets AQVEN evaluations, metrics, coverage invariants, Golden comparisons, and repeated-run stability matrices (pass@1, pass^m, gap, flaky items, fieldStability, partition ARI/F1, runOnlyLinked). Use whenever writing probe.evaluate or probe.stability, reading CLI/MCP run or matrix reports, comparing two runs or variants, or managing datasets and Golden benchmarks.
+description: Designs and interprets AQVEN evaluations, metrics, coverage invariants, Golden comparisons, repeated-run stability matrices (pass@1, pass^m, gap, flaky items, fieldStability, partition ARI/F1, runOnlyLinked), and multi-stage definePipeline campaign rollups. Use whenever writing probe.evaluate, pipeline.evaluate, or probe.stability, reading CLI/MCP run, pipeline, or matrix reports, comparing two runs or variants, or managing datasets and Golden benchmarks.
 ---
 
-# Evaluation, Metric Semantics, Coverage & Stability (`aqven-evaluate`)
+# Evaluation, Metric Semantics, Coverage, Stability & Pipeline Rollups (`aqven-evaluate`)
 
-Assume zero prior context: this skill explains **what every AQVEN metric means, how it is computed, how metrics interact, and how to decide whether a change actually improved the probe**.
+Assume zero prior context: this skill explains **what every AQVEN metric means, how it is computed, how metrics interact, and how to decide whether a change actually improved the probe or pipeline**.
 
 ## MUST
 
@@ -33,7 +33,7 @@ Assume zero prior context: this skill explains **what every AQVEN metric means, 
 | **3. Keyed Subset Coverage** (`check.coverage({ expect, cover })` or `check.setCover` `superset`) | Every key in `expect(ctx)` appears at least once in `cover(item)` (`details.uncovered = []`). | **Target: `100%` of expected keys**, when duplicates are allowed (unlike `mode: "bijection"`). |
 | **4. Source Citation Rate** (`cited / input`) | Unique input item/record IDs referenced in output / total inputs. | **NOT a 100% target!** Many real inputs contain zero target entities. Forcing `cited/input -> 100%` causes hallucinations. Only verify uncited inputs were *processed* (`attempt.prompt`), not silently dropped. |
 
-### Built-In `@aqven/runtime` Evaluate Helpers (`probe.ts`)
+### Built-In `@aqven/runtime` Evaluate Helpers (`probe.ts` & `pipeline.ts`)
 
 Import `{ check, metric }` from `@aqven/runtime` rather than hand-rolling `pass()`/`fail()` loops:
 
@@ -135,14 +135,14 @@ Always read the **3 layers in order**:
 - **`fieldStability[]` (`{ field, type, mean, majorityAgreement?, goldenPassRate? }`):** isolates *which field* flips!
   - Example: `category.mean = 0.99`, `label.mean = 0.54` -> classification is rock-solid; only wording varies!
 - **Preventing Embedding Numeric Blindness & Alias Misses (`@aqven/matching`):**
-  - Raw embeddings score `"Item 1"` vs `"Item 2"` (or `"Plan A"` vs `"Plan B"`) at `0.97` cosine! Use `identifierSafeEmbeddingMatcher({ threshold: 0.85 })` (composite `identifierStemExtractor -> embeddingMatcher` + `identifiersExtractor -> exactSetMatcher` AND-veto) and `aliasField({ primary, aliases, matcher?, nullish? })` for `[primary, ...aliases]` best-pair matching:
+  - Raw embeddings score `"Item 1"` vs `"Item 2"` (or `"Plan A"` vs `"Plan B"`) at `0.97` cosine! Use `identifierSafeEmbeddingMatcher({ threshold: 0.85 })` and `aliasField({ primary, aliases, matcher?, nullish? })` for `[primary, ...aliases]` best-pair matching:
     ```ts
     label: identifierSafeEmbeddingMatcher({ threshold: 0.85 }),
     entityName: aliasField({ primary: (x) => x.name, aliases: (x) => x.aliases, nullish: "skip" }),
     ```
 - **Progressive Field Scoping & Stage-by-Stage Attribution:**
-  - On multi-field outputs, lock and optimize **primary entity identity** (plus equivalent surface forms via `aliasField`) first; re-enable secondary attributes (categories, links, numeric fields) only after identity recall/precision are solid so attribute noise does not mask identity progress.
-  - On multi-stage matrices (`extract -> merge -> critic` or `divergent -> converge -> critic`), measure recall/precision **before and after each stage** to pinpoint whether losses come from upstream recall, bucket/shard sizing, or critic self-preference bias — and run deterministic EDA on structural input features (length, evidence count, cluster size) vs `present/m` before inventing new rules.
+  - On multi-field outputs, lock and optimize **primary entity identity** (plus equivalent surface forms via `aliasField`) first; re-enable secondary attributes only after identity recall/precision are solid.
+  - On multi-stage matrices (`extract -> merge -> critic` or `divergent -> converge -> critic`), measure recall/precision **before and after each stage** to pinpoint whether losses come from upstream recall, bucket/shard sizing, or critic self-preference bias — and run deterministic EDA on structural input features vs `present/m` before inventing new rules.
 
 ---
 
@@ -157,11 +157,11 @@ Before claiming Variant B beat Baseline A (use MCP `aqven_run_compare({ runA, ru
    - **2-Strike Seesaw Stop Rule:** If 2 consecutive threshold, clustering, or local heuristic tweaks flip between `matched ↑ / runOnlyClusters ↑` and `matched ↓ / runOnlyClusters ↓` without lifting `F1` or reducing `metric.redundancy`, **stop tuning that parameter** — overlapping vector/model separability is the root cause; run a 12-pair `ROC-AUC` embedder/model micro-benchmark (`aqven-models`).
    - `matched ↑` AND `runOnlyClusters <=` AND `checks` green AND `cost/latency` within budget -> **Valid improvement.**
 3. **Check Critic / Loop Repeatness (on `andCriticLoop` probes):**
-   - Inspect loop iterations (`#1`, `#2`, `#3`): track `meanRepairIterations` and `exit.outcome` (`"approved"` vs `"stalled"` / `"exhausted"`). If the critic repeats the same complaint across turns (`repeatness` / overloop) or oscillates `keep <-> drop`, more iterations will not help — align critic instructions with schema invariants or add repeat-critique stopping in `shouldStop`.
+   - Inspect loop iterations (`#1`, `#2`, `#3`): track `meanRepairIterations` and `exit.outcome` (`"approved"` vs `"stalled"` / `"exhausted"`). If the critic repeats the same complaint across turns (`repeatness` / overloop) or oscillates `keep <-> drop`, align critic instructions with schema invariants or add repeat-critique stopping in `shouldStop`.
 4. **Choose Repeat Count ($m$) & Equal-Budget Baselines:**
    - Exploration / screening (`--matrix` on dev slice): `m = 1` to `3` repeats.
    - Confirming a subtle prompt/quantization change or production gate: `m = 8` to `12` repeats (typically `-n 10`). An accuracy gain only counts if `pass^m` (and `ARI`) did not regress!
-   - **Equal-budget fairness:** A multi-call workflow (`andDivergent`, `andCriticLoop`, split pipeline) can beat a single call simply because it spent `3x` more tokens. Compare multi-call designs against an equal-budget control (or explicit cost-per-correct-item target) before crediting the architecture.
+   - **Equal-budget fairness:** Compare multi-call designs (`andDivergent`, `andCriticLoop`, split pipeline) against an equal-budget control (or explicit cost-per-correct-item target) before crediting the architecture.
 
 ---
 
@@ -177,5 +177,22 @@ Before claiming Variant B beat Baseline A (use MCP `aqven_run_compare({ runA, ru
 ### Testing by Node Archetype & Calibrating Judges
 - **Extractor:** deterministic ID/span conservation + bipartite Golden recall/precision (`runOnlyLinked` + `failedFields`).
 - **Classifier / Router:** per-class confusion pairs + OOD/`cannot_tell` handling + downstream route accuracy.
-- **Critic / LLM-as-a-Judge:** a judge is itself a model with **position bias**, **verbosity bias**, and **self-preference bias**:
-  - Require `rationale` *before* `verdict`, prefer cross-family judges over self-judging, and test the critic itself against **planted defects** (recall) + **clean negative controls** (false-alarm rate). Human inter-rater agreement is the ceiling: if humans disagree on labels, fix the rubric definition before tuning models.
+- **Critic / LLM-as-a-Judge:** require `rationale` *before* `verdict`, prefer cross-family judges over self-judging, and test the critic against **planted defects** (recall) + **clean negative controls** (false-alarm rate).
+
+---
+
+## 6. Pipeline Campaign Evaluation (`definePipeline`)
+
+When proven probes are composed into a multi-item campaign via `definePipeline` (`pipelines/<name>/pipeline.ts`), AQVEN evaluates quality at **two levels automatically** without duplicating `check.*` / `metric.*` code:
+
+1. **Per-Stage Probe Rollups (`pipeline_stage_results` -> `stages[]`):**
+   - Every `chain.andProbe(...)` stage runs its probe's declared `probe.evaluate` (`checks` + `metrics`) isolated to that stage's attempt telemetry slice (`attempts`, `inputTokens`, `outputTokens`, `costUsd`, `durationMs`) and aggregates across all campaign items:
+     - **Stage Funnel Counts:** per-stage item outcomes (`done`, `blocked`, `suspended`, `skipped` when `when(...) === false`, `error`, `running`), token/cost totals, and duration quantiles.
+     - **Stage `checks[]` Rollup:** `passed`, `failed`, and `skipped` item counts per check, plus exact **`failedItems: [{ itemKey, runId, message? }]`** pointers — directly driving stage `onCheckFail` (`"block" | "suspend" | "continue"`).
+     - **Stage `metrics[]` Quantiles & Outliers:** extracts each metric's headline numeric value across items and computes **`{ min, p50, mean, max }`** quantiles alongside **`minItem` / `maxItem` (`{ itemKey, runId, value }`)** outlier pointers and each item's primary stage headline metric.
+2. **End-to-End Campaign Evaluation (`pipeline.evaluate`):**
+   - Optional `evaluate: ({ check, metric }) => ({ checks, metrics })` on `definePipeline` runs on each item's final assembled pipeline output to enforce cross-stage ID/evidence conservation and end-to-end business invariants (persisted on the item's `runs` row).
+3. **How to Read & Act on Campaign Rollups (Identical Across Sync & `--batch`):**
+   - Stage `checks[]`, `metrics[]` quantiles, `onCheckFail` gates, `pipeline.evaluate`, and journaled attempt telemetry (`actualCostUsd` / discounted batch token costs) hydrate and roll up identically whether a campaign runs synchronously (`LlmQueue`) or via `--batch` / `--batch-detach` (while active waves are in flight, items show `waiting_batch` and batch-level `estimatedCostUsd` / `actualCostUsd` appear via `aqven_batches_list`).
+   - Inspect via MCP **`aqven_pipeline_run_get({ pipelineRunId, status?, limit?, offset? })`** or Studio's **Pipeline Run -> Stage Funnel & Stage Metrics** views.
+   - Spot the first stage where `checks[].failed > 0` or `p50` / `max` noise metrics spike, grab the worst outlier's `runId` from `failedItems` or `maxItem`, and inspect its exact trace with `aqven_run_conclude({ runId })` — never guess from aggregate campaign completion counts alone.

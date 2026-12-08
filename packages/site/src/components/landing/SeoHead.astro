@@ -70,4 +70,16 @@ const structuredData = jsonLd === undefined ? null : serializeJsonLd(jsonLd);
   ) {
     document.documentElement.classList.add("dark");
   }
+  document.addEventListener("click", function (event) {
+    var btn = event.target && event.target.closest ? event.target.closest("[data-copy-command]") : null;
+    if (!btn) return;
+    var cmd = btn.getAttribute("data-copy-command");
+    if (!cmd || !navigator.clipboard) return;
+    navigator.clipboard.writeText(cmd).then(function () {
+      btn.setAttribute("data-copied", "true");
+      setTimeout(function () {
+        btn.removeAttribute("data-copied");
+      }, 1800);
+    });
+  });
 </script>

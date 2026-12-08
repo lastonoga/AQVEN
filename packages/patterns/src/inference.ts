@@ -7,7 +7,20 @@ import type {
 	AllowedVariableValue,
 	ExtractVariableNames,
 	InputGuardrail,
+	MCPConfiguration,
 	OutputGuardrail,
+	PrepareStep,
+	ProviderTool,
+	StopWhen,
+	SubAgentConfig,
+	SupervisorConfig,
+	Tool,
+	ToolRoutingConfig,
+	Toolkit,
+	VercelTool,
+	Workspace,
+	WorkspaceConfig,
+	WorkspaceToolkitOptions,
 } from "@voltagent/core";
 import { createPrompt } from "@voltagent/core";
 import type { ModelMessage, UIMessage } from "ai";
@@ -28,12 +41,121 @@ import {
 import { exactlyCovers } from "./refine";
 import type { ResolveContext, ResolveValidator } from "./validators";
 
+/** Any VoltAgent tool, AI SDK tool, provider tool, or toolkit accepted by agents and inferences. */
+// biome-ignore lint/suspicious/noExplicitAny: matches VoltAgent's heterogeneous Tool<any, any> collection contract
+export type ToolLike = Tool<any, any> | Toolkit | ProviderTool | VercelTool;
+
+/** Dynamic tool resolver compatible with VoltAgent's DynamicValue. */
+export type DynamicToolsFn = (
+	// biome-ignore lint/suspicious/noExplicitAny: matches VoltAgent DynamicValue callback parameter
+	options: any,
+) =>
+	| readonly ToolLike[]
+	| ToolLike[]
+	| Promise<readonly ToolLike[] | ToolLike[]>;
+
+/** MCP tool provider (VoltAgent `MCPConfiguration` or any compatible `{ getTools() }` object). */
+export type McpToolSource =
+	| MCPConfiguration
+	| {
+			getTools: () => Promise<readonly unknown[]> | Promise<unknown[]>;
+	  };
+
+/** Declarative or pre-materialized subagent entry accepted on `PlatformAgentConfig.subAgents`. */
+export type DeclarativeSubAgentEntry =
+	| DefinedAgent
+	| PlatformAgentConfig
+	| Agent
+	| SubAgentConfig
+	| {
+			agent: DefinedAgent | PlatformAgentConfig | Agent;
+			method?:
+				| "generateText"
+				| "streamText"
+				| "generateObject"
+				| "streamObject";
+			schema?: unknown;
+			options?: Record<string, unknown>;
+	  };
+
+/** Non-enumerable symbol key used by `@aqven/runtime` to attach resolved agent metadata. */
+export const AQVEN_AGENT_META_KEY = Symbol.for("aqven.agent.meta");
+
+export interface AqvenAgentMeta {
+	configuredMaxSteps?: number;
+	effectiveMaxSteps?: number;
+	hasToolsOrSubAgents: boolean;
+	hasCustomStopWhen: boolean;
+	baseTools?: readonly ToolLike[];
+}
+
+/**
+ * Normalize AI SDK v6 provider-defined server tools (`{ type: "provider", id: "openrouter.web_search" }`)
+ * that omit `.name` so VoltAgent's `BaseToolManager` registers them in `providerTools`
+ * instead of silently dropping them.
+ */
+function normalizeToolItem(item: ToolLike): ToolLike {
+	if (!item || typeof item !== "object") return item;
+	const rec = item as {
+		type?: unknown;
+		id?: unknown;
+		name?: unknown;
+	};
+	if (
+		rec.type === "provider" &&
+		typeof rec.id === "string" &&
+		rec.id.length > 0 &&
+		(typeof rec.name !== "string" || rec.name.length === 0)
+	) {
+		const sepIdx = Math.max(rec.id.lastIndexOf("."), rec.id.lastIndexOf(":"));
+		const derivedName = sepIdx >= 0 ? rec.id.slice(sepIdx + 1) : rec.id;
+		return Object.assign({}, item, {
+			name: derivedName || rec.id,
+		}) as ToolLike;
+	}
+	return item;
+}
+
+/** Deduplicate tools/toolkits by `(kind, name)` where later entries override earlier ones. */
+export function deduplicateTools(items: readonly ToolLike[]): ToolLike[] {
+	const indexByKey = new Map<string, number>();
+	const result: ToolLike[] = [];
+	for (const rawItem of items) {
+		const item = normalizeToolItem(rawItem);
+		if (item && typeof item === "object") {
+			const rec = item as { name?: unknown; tools?: unknown };
+			if (typeof rec.name === "string" && rec.name.length > 0) {
+				const kind = Array.isArray(rec.tools) ? "toolkit" : "tool";
+				const key = `${kind}:${rec.name}`;
+				const existingIdx = indexByKey.get(key);
+				if (existingIdx !== undefined) {
+					result[existingIdx] = item;
+					continue;
+				}
+				indexByKey.set(key, result.length);
+			}
+		}
+		result.push(item);
+	}
+	return result;
+}
+
+/** Per-model entry in a VoltAgent model fallback list (`PlatformAgentConfig.model`). */
+export interface PlatformModelFallbackEntry {
+	id?: string;
+	model: AgentModelValue;
+	maxRetries?: number;
+	enabled?: boolean;
+	/** Per-candidate provider routing options overriding agent-level `providerOptions` when this fallback model executes. */
+	providerOptions?: Record<string, unknown>;
+}
+
 /** Agent configuration (created by the runtime factory when declarative). */
 export interface PlatformAgentConfig {
 	name: string;
 	instructions: string;
-	/** Model router ID ("provider/model"), LanguageModel, or VoltAgent fallback list. */
-	model: AgentModelValue | object;
+	/** AI SDK `LanguageModel` instance, VoltAgent fallback list, or model router ID ("provider/model"). */
+	model: AgentModelValue | readonly PlatformModelFallbackEntry[] | object;
 	/** Default provider options merged into every generateText call. */
 	providerOptions?: Record<string, unknown>;
 	/** Default per-call options (temperature, maxTokens, …). */
@@ -50,7 +172,18 @@ export interface PlatformAgentConfig {
 	attemptTimeoutMs?: number;
 	hooks?: AgentHooks | Record<string, unknown>;
 	inputGuardrails?: InputGuardrail[];
-	outputGuardrails?: OutputGuardrail<unknown>[];
+	// biome-ignore lint/suspicious/noExplicitAny: allows typed OutputGuardrail<T> entries in arrays
+	outputGuardrails?: OutputGuardrail<any>[];
+	tools?: readonly ToolLike[] | DynamicToolsFn;
+	toolkits?: readonly Toolkit[];
+	subAgents?: readonly DeclarativeSubAgentEntry[];
+	supervisorConfig?: SupervisorConfig;
+	toolRouting?: ToolRoutingConfig | false;
+	workspace?: Workspace | WorkspaceConfig | false;
+	workspaceToolkits?: WorkspaceToolkitOptions | false;
+	mcp?: McpToolSource;
+	stopWhen?: StopWhen;
+	prepareStep?: PrepareStep;
 	temperature?: number;
 	maxOutputTokens?: number;
 	maxSteps?: number;
@@ -129,6 +262,22 @@ export function defineAgent(config: PlatformAgentConfig): DefinedAgent {
 		...(config.hooks !== undefined
 			? { hooks: { ...(config.hooks as Record<string, unknown>) } }
 			: {}),
+		...(Array.isArray(config.tools) ? { tools: [...config.tools] } : {}),
+		...(config.toolkits !== undefined
+			? { toolkits: [...config.toolkits] }
+			: {}),
+		...(config.subAgents !== undefined
+			? { subAgents: [...config.subAgents] }
+			: {}),
+		...(config.inputGuardrails !== undefined
+			? { inputGuardrails: [...config.inputGuardrails] }
+			: {}),
+		...(config.outputGuardrails !== undefined
+			? { outputGuardrails: [...config.outputGuardrails] }
+			: {}),
+		...(config.supervisorConfig !== undefined
+			? { supervisorConfig: { ...config.supervisorConfig } }
+			: {}),
 	};
 	Object.defineProperty(cloned, "with", {
 		value: (overrides: Partial<PlatformAgentConfig>): DefinedAgent => {
@@ -147,10 +296,16 @@ export function defineAgent(config: PlatformAgentConfig): DefinedAgent {
 				overrides.hooks as Record<string, unknown> | undefined,
 				"hooks" in overrides,
 			);
+			const supervisorConfig = mergeOptionalRecord(
+				cloned.supervisorConfig as Record<string, unknown> | undefined,
+				overrides.supervisorConfig as Record<string, unknown> | undefined,
+				"supervisorConfig" in overrides,
+			) as SupervisorConfig | undefined;
 			const {
 				providerOptions: _prevProvider,
 				callDefaults: _prevCall,
 				hooks: _prevHooks,
+				supervisorConfig: _prevSupervisor,
 				...rest
 			} = {
 				...cloned,
@@ -161,6 +316,7 @@ export function defineAgent(config: PlatformAgentConfig): DefinedAgent {
 				...(providerOptions !== undefined ? { providerOptions } : {}),
 				...(callDefaults !== undefined ? { callDefaults } : {}),
 				...(hooks !== undefined ? { hooks } : {}),
+				...(supervisorConfig !== undefined ? { supervisorConfig } : {}),
 			};
 			return defineAgent(next);
 		},
@@ -195,8 +351,33 @@ export interface AgentFactoryContext {
  * 2) Manual: defineInference(config) with an already-created agent instance.
  */
 
+/** Per-call VoltAgent / AI SDK generation options forwarded through `defineInference`. */
+export interface InferenceCallOptions extends Record<string, unknown> {
+	maxSteps?: number;
+	tools?: readonly ToolLike[];
+	toolRouting?: ToolRoutingConfig | false;
+	hooks?: AgentHooks;
+	inputGuardrails?: InputGuardrail[];
+	// biome-ignore lint/suspicious/noExplicitAny: allows typed OutputGuardrail<T> entries in arrays
+	outputGuardrails?: OutputGuardrail<any>[];
+	stopWhen?: StopWhen;
+	prepareStep?: PrepareStep;
+	toolChoice?: unknown;
+	providerOptions?: Record<string, unknown>;
+}
+
+/** Per-inference tools: static array or sync/async input-dependent factory. */
+export type InferenceToolsSpec<I> =
+	| readonly ToolLike[]
+	| ((
+			input: I,
+	  ) =>
+			| readonly ToolLike[]
+			| ToolLike[]
+			| Promise<readonly ToolLike[] | ToolLike[]>);
+
 export interface InferenceRunOptions {
-	callOptions?: Record<string, unknown>;
+	callOptions?: InferenceCallOptions;
 	/** Prompt override for this call — used by repair loops (feedback turn). */
 	promptOverride?: string;
 	/** Explicit extra system instructions merged into this call's system message. */
@@ -254,7 +435,10 @@ export interface InferenceDefinition<I, O> {
 	output: z.ZodType<O> | ((input: I) => z.ZodType<O>);
 	allowedSets?: AllowedSetSelectors<I>;
 	validators?: Array<ResolveValidator<O>>;
-	callOptions?: Record<string, unknown>;
+	tools?: InferenceToolsSpec<I>;
+	mcp?: McpToolSource;
+	maxSteps?: number;
+	callOptions?: InferenceCallOptions;
 	run: (input: I, options?: InferenceRunOptions) => Promise<O>;
 	runDetailed: (
 		input: I,
@@ -472,7 +656,13 @@ export interface InferenceSpec<I, O> {
 	validators?: Array<ResolveValidator<O>>;
 	/** Typed validation callback run against parsed output + input. */
 	validate?: ValidateFn<I, O>;
-	callOptions?: Record<string, unknown>;
+	/** Static tools or sync/async input-scoped tool factory resolved at execution time. */
+	tools?: InferenceToolsSpec<I>;
+	/** MCP tool provider resolved at execution time (never during dry-build / probe validate). */
+	mcp?: McpToolSource;
+	/** Maximum tool-loop steps for this inference (overrides agent default). */
+	maxSteps?: number;
+	callOptions?: InferenceCallOptions;
 	/** Inference-level repair for schema_validation/parse failures (default: 2 rounds). */
 	repair?: { maxRounds?: number };
 	/** Clean retry budget for truncated outputs (finishReason: "length"), without repair feedback (default: 1, or 0 when agent disables retries). */
@@ -1585,8 +1775,12 @@ type DeclarativeInferenceBase<I, O, Template extends string = string> = {
 	allowedSets?: AllowedSetSelectors<I>;
 	validators?: Array<ResolveValidator<O>>;
 	validate?: ValidateFn<I, O>;
-	callOptions?: Record<string, unknown>;
+	tools?: InferenceToolsSpec<I>;
+	mcp?: McpToolSource;
+	maxSteps?: number;
+	callOptions?: InferenceCallOptions;
 	repair?: { maxRounds?: number };
+	retry?: { truncated?: number };
 	maxRounds?: number;
 } & (
 	| { output: InferenceOutputSpec<I, O>; schema?: never }
@@ -1688,9 +1882,13 @@ function createDeclaredInference<I, O>(
 			? { validators: baseSpec.validators }
 			: {}),
 		...(baseSpec.validate !== undefined ? { validate: baseSpec.validate } : {}),
+		...(baseSpec.tools !== undefined ? { tools: baseSpec.tools } : {}),
+		...(baseSpec.mcp !== undefined ? { mcp: baseSpec.mcp } : {}),
+		...(baseSpec.maxSteps !== undefined ? { maxSteps: baseSpec.maxSteps } : {}),
 		...(baseSpec.callOptions !== undefined
 			? { callOptions: baseSpec.callOptions }
 			: {}),
+		...(baseSpec.retry !== undefined ? { retry: baseSpec.retry } : {}),
 		...(effectiveRepair !== undefined ? { repair: effectiveRepair } : {}),
 		with: withFn,
 		withOverrides: withFn,
@@ -1829,35 +2027,180 @@ export function defineInference<I, O>(
 		}
 		const systemExtra =
 			options?.system ?? (options?.systemPrompt ? fullPrompt : undefined);
+		const agentMeta = (
+			agent as unknown as Record<symbol, AqvenAgentMeta | undefined>
+		)[AQVEN_AGENT_META_KEY];
+		const mcpTools = spec.mcp
+			? ((await spec.mcp.getTools()) as readonly ToolLike[])
+			: undefined;
+		const resolvedSpecTools =
+			typeof spec.tools === "function" ? await spec.tools(input) : spec.tools;
+		const callOptionTools =
+			options?.callOptions?.tools ?? spec.callOptions?.tools;
+		const hasInferenceOrCallTools =
+			(mcpTools !== undefined && mcpTools.length > 0) ||
+			(resolvedSpecTools !== undefined && resolvedSpecTools.length > 0) ||
+			(callOptionTools !== undefined && callOptionTools.length > 0);
+		const mergedTools = hasInferenceOrCallTools
+			? deduplicateTools([
+					...(agentMeta?.baseTools ?? []),
+					...(mcpTools ?? []),
+					...(resolvedSpecTools ?? []),
+					...(callOptionTools ?? []),
+				])
+			: undefined;
+		const agentInstanceLike = agent as unknown as {
+			getTools?: () => unknown[];
+			getSubAgents?: () => unknown[];
+			dynamicTools?: unknown;
+			calculateMaxSteps?: () => number;
+			maxSteps?: number;
+			stopWhen?: unknown;
+		};
+		const agentHasToolsOrSubAgents =
+			Boolean(agentMeta?.hasToolsOrSubAgents) ||
+			Boolean(agentInstanceLike.dynamicTools) ||
+			(typeof agentInstanceLike.getTools === "function" &&
+				agentInstanceLike.getTools().length > 0) ||
+			(typeof agentInstanceLike.getSubAgents === "function" &&
+				agentInstanceLike.getSubAgents().length > 0);
+		const toolsOrSubAgentsActive =
+			agentHasToolsOrSubAgents ||
+			Boolean(mergedTools && mergedTools.length > 0);
+
+		const explicitCallMaxSteps =
+			options?.callOptions?.maxSteps ??
+			spec.maxSteps ??
+			spec.callOptions?.maxSteps;
+		const hasCustomStopWhen =
+			(options?.callOptions?.stopWhen ??
+				spec.callOptions?.stopWhen ??
+				(agentMeta?.hasCustomStopWhen ? true : undefined) ??
+				agentInstanceLike.stopWhen) !== undefined;
+		const agentMaxSteps =
+			agentMeta?.configuredMaxSteps ??
+			(!isAgentInstance(resolvedAgent)
+				? (resolvedAgent as PlatformAgentConfig).maxSteps
+				: undefined) ??
+			(!hasCustomStopWhen
+				? (agentMeta?.effectiveMaxSteps ??
+					(typeof agentInstanceLike.calculateMaxSteps === "function"
+						? agentInstanceLike.calculateMaxSteps()
+						: agentInstanceLike.maxSteps))
+				: undefined);
+		const effectiveMaxSteps = explicitCallMaxSteps ?? agentMaxSteps;
+
+		const userCallPrepareStep = (options?.callOptions?.prepareStep ??
+			spec.callOptions?.prepareStep) as PrepareStep | undefined;
+		let latestToolLoopMessages: ModelMessage[] | undefined;
+		const guardedPrepareStep: PrepareStep | undefined = toolsOrSubAgentsActive
+			? async (stepArgs) => {
+					if (
+						stepArgs.stepNumber >= 1 &&
+						Array.isArray(stepArgs.messages) &&
+						stepArgs.messages.length > 0
+					) {
+						latestToolLoopMessages = [
+							...(stepArgs.messages as unknown as ModelMessage[]),
+						];
+					}
+					const userRes = userCallPrepareStep
+						? await userCallPrepareStep(stepArgs)
+						: undefined;
+					if (
+						typeof effectiveMaxSteps === "number" &&
+						Number.isFinite(effectiveMaxSteps) &&
+						effectiveMaxSteps >= 2 &&
+						stepArgs.stepNumber >= effectiveMaxSteps - 1
+					) {
+						return {
+							...(userRes ?? {}),
+							toolChoice: userRes?.toolChoice ?? "none",
+						};
+					}
+					return userRes;
+				}
+			: userCallPrepareStep;
+
 		let previousRawOutput: string | undefined;
+		let forceFinalSchemaTurn = false;
 		for (;;) {
 			let result: GenerationResultLike | undefined;
 			try {
+				if (!forceFinalSchemaTurn) {
+					latestToolLoopMessages = undefined;
+				}
 				result = (await agent.generateText(roundMessages ?? roundPrompt, {
 					...spec.callOptions,
 					...options?.callOptions,
+					...(mergedTools !== undefined ? { tools: mergedTools } : {}),
+					...(forceFinalSchemaTurn
+						? { maxSteps: 1, toolChoice: "none" }
+						: explicitCallMaxSteps !== undefined
+							? { maxSteps: explicitCallMaxSteps }
+							: {}),
+					...(guardedPrepareStep !== undefined && !forceFinalSchemaTurn
+						? { prepareStep: guardedPrepareStep }
+						: {}),
 					...(systemExtra !== undefined ? { system: systemExtra } : {}),
 					output: Output.object({ schema: providerOutputSchema as never }),
 				} as never)) as GenerationResultLike;
+				forceFinalSchemaTurn = false;
 				previousRawOutput = rawOutputOfResult(result) ?? previousRawOutput;
-				roundUsages.push(result.totalUsage ?? result.usage);
+				const roundUsage = result.totalUsage ?? result.usage;
+				roundUsages.push(roundUsage);
 				const output = schemaWithValidators.parse(result.output) as O;
 				return {
 					output,
 					usage:
 						repairRound > 0 || truncatedRound > 0
 							? sumRoundUsages(roundUsages)
-							: result.usage,
+							: roundUsage,
 					response: result.response,
 					providerMetadata: result.providerMetadata,
 				};
 			} catch (error) {
 				if (result === undefined) {
-					const errorUsage = isRecord(error) ? error.usage : undefined;
+					const errorUsage = isRecord(error)
+						? (error.totalUsage ??
+							error.usage ??
+							(isRecord(error.metadata) ? error.metadata.usage : undefined))
+						: undefined;
 					if (errorUsage !== undefined) roundUsages.push(errorUsage);
 					previousRawOutput = rawOutputOfError(error) ?? previousRawOutput;
 				}
 				const classified = classifyError(error);
+				// When tools executed across 1+ steps (where responseFormat json_schema
+				// is deferred so guided decoding does not suppress <tool_call> tokens)
+				// and the model concluded its tool loop in prose/fenced text instead of
+				// strict JSON, run one zero-tool structured formatting turn over the
+				// accumulated tool conversation without burning a repair round.
+				if (
+					toolsOrSubAgentsActive &&
+					!forceFinalSchemaTurn &&
+					latestToolLoopMessages !== undefined &&
+					classified.class === "parse"
+				) {
+					const finalizedHistory: ModelMessage[] = [
+						...latestToolLoopMessages,
+						...(previousRawOutput && previousRawOutput.trim().length > 0
+							? [
+									{
+										role: "assistant" as const,
+										content: previousRawOutput,
+									},
+								]
+							: []),
+						{
+							role: "user" as const,
+							content:
+								"Tool execution is complete. Return only the final JSON object strictly matching the required output schema.",
+						},
+					];
+					roundMessages = finalizedHistory;
+					forceFinalSchemaTurn = true;
+					continue;
+				}
 				if (classified.class === "truncated") {
 					if (truncatedRound >= maxTruncatedRetries) {
 						throw error;
@@ -1976,6 +2319,9 @@ export function defineInference<I, O>(
 		...(effectiveValidators.length > 0
 			? { validators: effectiveValidators }
 			: {}),
+		...(spec.tools !== undefined ? { tools: spec.tools } : {}),
+		...(spec.mcp !== undefined ? { mcp: spec.mcp } : {}),
+		...(spec.maxSteps !== undefined ? { maxSteps: spec.maxSteps } : {}),
 		callOptions: spec.callOptions,
 		runDetailed,
 		run: async (input, options) => (await runDetailed(input, options)).output,

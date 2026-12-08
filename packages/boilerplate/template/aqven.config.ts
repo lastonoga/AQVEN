@@ -3,12 +3,8 @@ import { defineAqvenConfig } from "@aqven/runtime";
  * Project-level platform config: provider limits, shared embedding adapter,
  * and workflow config parameters.
  */
-import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { AiSdkEmbeddingAdapter } from "@voltagent/core";
-
-const openrouter = createOpenRouter({
-	apiKey: process.env.OPENROUTER_API_KEY,
-});
+import { openrouter } from "./agents/providers";
 
 export default defineAqvenConfig({
 	providers: {

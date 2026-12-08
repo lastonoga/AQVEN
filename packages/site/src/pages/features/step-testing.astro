@@ -1,0 +1,116 @@
+---
+import "../../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Footer2 } from "@/components/footer2";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import { CodeShowcase } from "@/components/landing/code-showcase";
+import {
+	STEP_TESTING_BREADCRUMBS,
+	STEP_TESTING_CODE_TABS,
+	StepTestingCompare,
+	StepTestingGuarantees,
+	StepTestingHero,
+} from "@/components/landing/features-data";
+import {
+	AUTH,
+	FEATURE_PATHS,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE = "Test Small AI Steps First & Re-Check Saved Runs for $0 | AQVEN";
+const DESCRIPTION =
+	"Catch skipped records, invented IDs, and flipping LLM answers on 3 examples. Add new quality checks and re-score saved outputs for $0.00.";
+
+const release = await latestRelease;
+
+const siteUrl = new URL("/", Astro.site).href;
+const pageUrl = new URL(FEATURE_PATHS.stepTesting, siteUrl).href;
+const breadcrumbId = `${pageUrl}#breadcrumb`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "WebPage",
+			"@id": pageUrl,
+			url: pageUrl,
+			name: TITLE,
+			description: DESCRIPTION,
+			inLanguage: "en",
+			isPartOf: {
+				"@type": "WebSite",
+				"@id": `${siteUrl}#website`,
+				name: "AQVEN",
+				url: siteUrl,
+			},
+			breadcrumb: { "@id": breadcrumbId },
+		},
+		{
+			"@id": breadcrumbId,
+			...buildBreadcrumbJsonLd(siteUrl, STEP_TESTING_BREADCRUMBS),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en" class="motion-safe:scroll-smooth">
+	<head>
+		<SeoHead
+			title={TITLE}
+			description={DESCRIPTION}
+			path={FEATURE_PATHS.stepTesting}
+			jsonLd={jsonLd}
+		/>
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+		<main>
+			<Breadcrumb items={STEP_TESTING_BREADCRUMBS} />
+			<StepTestingHero />
+			<StepTestingCompare />
+			<StepTestingGuarantees />
+
+			<CodeShowcase
+				client:load
+				heading="Lock every input ID in TypeScript and recheck for $0.00"
+				description="Tie output IDs directly to the live input records, then add new checks anytime and re-evaluate saved runs locally without calling a model."
+				tabs={STEP_TESTING_CODE_TABS}
+			/>
+
+			<Cta10
+				heading="Next step: inspect every answer visually in your browser."
+				description="See how local Studio turns prompts, PDFs, photos, and multi-run consistency into clear visual views on localhost."
+				buttons={{
+					primary: {
+						text: "Next: Inspect Visually in Browser",
+						url: FEATURE_PATHS.visualStudio,
+					},
+					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
+</html>

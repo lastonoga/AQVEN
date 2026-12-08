@@ -1,4 +1,5 @@
 import {
+	type BatchJobStatus,
 	RUN_STATUSES,
 	type ReportKind,
 	type RunKind,
@@ -9,15 +10,31 @@ import type {
 	AcceptSmokeInput,
 	AcceptanceRecordView,
 	AcceptanceView,
+	ApiPulseSnapshot,
+	BatchJobSummary,
+	BatchNotificationsSummary,
+	BatchRetryRequest,
+	BatchRetryResult,
+	BatchSyncRequest,
+	BatchSyncResult,
 	CompareResult,
 	DatasetDetail,
 	DatasetSummary,
 	GoldenBinding,
 	GoldenSetData,
+	HitlNotificationsSummary,
+	HitlResumeRequest,
+	HitlResumeResult,
 	LaunchResult,
 	MatrixConfigOptions,
 	OverviewData,
 	Paginated,
+	PipelineBatchReadinessReport,
+	PipelineDetail,
+	PipelineRetryRequest,
+	PipelineRetryResult,
+	PipelineRunDetail,
+	PipelineSummary,
 	ProbeDetail,
 	ProbeVersion,
 	RunActionName,
@@ -40,8 +57,9 @@ import type {
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-	LivePoller,
+	LiveQueryRegistry,
 	type LiveSnapshot,
+	type SharedLivePoller,
 	compareLive,
 	datasetLive,
 	initialSnapshot,
@@ -51,6 +69,7 @@ import {
 	runDetailLive,
 	runSummariesLive,
 } from "./live";
+import { isActiveBatchStatus, statusMeta } from "./tones";
 
 /* ---------- scenario unions (dev ?scenario= state variants) ---------- */
 
@@ -124,6 +143,7 @@ export type OverviewQuery = { page?: number; perPage?: number };
 
 /** StudioApi — contract implemented by the runtime JSON endpoints and mock fallback. */
 export interface StudioApi {
+	getPulse(): Promise<ApiPulseSnapshot>;
 	getOverview(query?: OverviewQuery): Promise<OverviewData>;
 	getProbe(id: string, scenario?: ProbeScenario): Promise<ProbeDetail | null>;
 	listProbeRuns(
@@ -177,6 +197,41 @@ export interface StudioApi {
 		action: RunActionName,
 		body?: { restart?: boolean; stepId?: string },
 	): Promise<{ runId: string; action: string }>;
+	listPipelines(): Promise<PipelineSummary[]>;
+	getPipeline(id: string): Promise<PipelineDetail | null>;
+	getPipelineRun(id: string): Promise<PipelineRunDetail | null>;
+	getHitlNotifications(): Promise<HitlNotificationsSummary>;
+	resumePipelineHitl(
+		pipelineRunId: string,
+		body: HitlResumeRequest,
+	): Promise<HitlResumeResult>;
+	resumeRunHitl(
+		runId: string,
+		body: HitlResumeRequest,
+	): Promise<HitlResumeResult>;
+	retryPipelineRun?(
+		pipelineRunId: string,
+		body?: PipelineRetryRequest,
+	): Promise<PipelineRetryResult>;
+	listBatches?(query?: {
+		pipelineRunId?: string;
+		status?: BatchJobStatus;
+		activeOnly?: boolean;
+	}): Promise<BatchJobSummary[]>;
+	getBatchNotifications?(): Promise<BatchNotificationsSummary>;
+	getPipelineBatchReadiness?(
+		pipelineId: string,
+	): Promise<PipelineBatchReadinessReport | null>;
+	syncBatches?(body?: BatchSyncRequest): Promise<BatchSyncResult>;
+	cancelBatch?(batchJobId: string): Promise<{
+		batchJobId: string;
+		status: BatchJobStatus;
+		batch: BatchJobSummary | null;
+	}>;
+	retryBatch?(
+		batchJobId: string,
+		body?: BatchRetryRequest,
+	): Promise<BatchRetryResult>;
 }
 
 /* ---------- HTTP adapter ---------- */
@@ -239,6 +294,34 @@ async function apiPost<T>(path: string, body: unknown): Promise<T> {
 	return (await response.json()) as T;
 }
 
+let cachedPulseEtag: string | null = null;
+let cachedPulseSnapshot: ApiPulseSnapshot | null = null;
+
+export function resetPulseCacheForTests(): void {
+	cachedPulseEtag = null;
+	cachedPulseSnapshot = null;
+}
+
+async function apiGetPulse(): Promise<ApiPulseSnapshot> {
+	const headers: Record<string, string> = { Accept: "application/json" };
+	if (cachedPulseEtag && cachedPulseSnapshot) {
+		headers["If-None-Match"] = cachedPulseEtag;
+	}
+	const response = await fetch(apiUrl("/api/pulse"), {
+		headers,
+		cache: "no-store",
+	});
+	if (response.status === 304 && cachedPulseSnapshot) {
+		return cachedPulseSnapshot;
+	}
+	if (!response.ok) throw await apiError(response, "/api/pulse");
+	const snapshot = (await response.json()) as ApiPulseSnapshot;
+	const etag = response.headers.get("ETag") ?? response.headers.get("etag");
+	cachedPulseEtag = etag;
+	cachedPulseSnapshot = snapshot;
+	return snapshot;
+}
+
 async function liveAcceptanceFor(probeId: string): Promise<{
 	datasetRef: string;
 	probeHash: string;
@@ -271,6 +354,7 @@ function smokeGateOf(view: AcceptanceView): RunConfigOptions["smokeGate"] {
 }
 
 export const httpApi: StudioApi = {
+	getPulse: () => apiGetPulse(),
 	getOverview: (query) =>
 		apiGet<OverviewData>("/api/overview", {
 			page: query?.page,
@@ -377,6 +461,55 @@ export const httpApi: StudioApi = {
 			`/api/runs/${encodeURIComponent(runId)}/${action}`,
 			body ?? {},
 		),
+	listPipelines: () => apiGet<PipelineSummary[]>("/api/pipelines"),
+	getPipeline: (id) =>
+		apiGetNullable<PipelineDetail>(`/api/pipelines/${encodeURIComponent(id)}`),
+	getPipelineRun: (id) =>
+		apiGetNullable<PipelineRunDetail>(
+			`/api/pipeline-runs/${encodeURIComponent(id)}`,
+		),
+	getHitlNotifications: () =>
+		apiGet<HitlNotificationsSummary>("/api/hitl/notifications"),
+	resumePipelineHitl: (pipelineRunId, body) =>
+		apiPost<HitlResumeResult>(
+			`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/hitl/resume`,
+			body,
+		),
+	resumeRunHitl: (runId, body) =>
+		apiPost<HitlResumeResult>(
+			`/api/runs/${encodeURIComponent(runId)}/hitl/resume`,
+			body,
+		),
+	retryPipelineRun: (pipelineRunId, body) =>
+		apiPost<PipelineRetryResult>(
+			`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/retry`,
+			body ?? {},
+		),
+	listBatches: (query) =>
+		apiGet<BatchJobSummary[]>("/api/batches", {
+			pipelineRunId: query?.pipelineRunId,
+			status: query?.status,
+			activeOnly: query?.activeOnly ? "1" : undefined,
+		}),
+	getBatchNotifications: () =>
+		apiGet<BatchNotificationsSummary>("/api/batches/notifications"),
+	getPipelineBatchReadiness: (pipelineId) =>
+		apiGetNullable<PipelineBatchReadinessReport>(
+			`/api/pipelines/${encodeURIComponent(pipelineId)}/batch-readiness`,
+		),
+	syncBatches: (body) =>
+		apiPost<BatchSyncResult>("/api/batches/sync", body ?? {}),
+	cancelBatch: (batchJobId) =>
+		apiPost<{
+			batchJobId: string;
+			status: BatchJobStatus;
+			batch: BatchJobSummary | null;
+		}>(`/api/batches/${encodeURIComponent(batchJobId)}/cancel`, {}),
+	retryBatch: (batchJobId, body) =>
+		apiPost<BatchRetryResult>(
+			`/api/batches/${encodeURIComponent(batchJobId)}/retry`,
+			body ?? {},
+		),
 };
 
 /* ---------- adapter resolution (lazy mock import) ---------- */
@@ -394,6 +527,13 @@ function setMode(mode: ApiMode): void {
 
 export function getApiMode(): ApiMode {
 	return apiMode;
+}
+
+export function subscribeApiMode(listener: () => void): () => void {
+	modeSubscribers.add(listener);
+	return () => {
+		modeSubscribers.delete(listener);
+	};
 }
 
 async function loadMockApi(): Promise<StudioApi> {
@@ -533,52 +673,73 @@ export type AsyncState<T> = LiveSnapshot<T> & {
 	reload: () => void;
 };
 
-const refreshSubscribers = new Set<() => void>();
+export type UseLiveDataOptions = {
+	fastMs?: number;
+	slowMs?: number;
+	silenceMs?: number;
+};
+
+const liveQueryRegistry = new LiveQueryRegistry();
+
+export function resetLiveQueryRegistryForTests(): void {
+	liveQueryRegistry.reset();
+	resetPulseCacheForTests();
+}
 
 export function refreshAll(): void {
-	for (const sub of refreshSubscribers) sub();
+	liveQueryRegistry.refreshAll();
+}
+
+export function invalidateQueries(keys: readonly string[]): void {
+	liveQueryRegistry.invalidateQueries(keys);
 }
 
 function useLiveData<T>(
 	loader: () => Promise<T>,
 	deps: readonly unknown[],
 	isLive: (data: T) => boolean,
+	options?: UseLiveDataOptions,
 ): AsyncState<T> {
-	const [snap, setSnap] = useState<LiveSnapshot<T>>(initialSnapshot<T>);
+	const depsKey = JSON.stringify(deps);
+	const keyFamily = typeof deps[0] === "string" ? deps[0] : "";
+	const [snap, setSnap] = useState<LiveSnapshot<T>>(
+		() => liveQueryRegistry.peekSnapshot<T>(depsKey) ?? initialSnapshot<T>(),
+	);
 	const loaderRef = useRef(loader);
 	loaderRef.current = loader;
 	const isLiveRef = useRef(isLive);
 	isLiveRef.current = isLive;
-	const pollerRef = useRef<LivePoller<T> | null>(null);
-	const depsKey = JSON.stringify(deps);
+	const optionsRef = useRef(options);
+	optionsRef.current = options;
+	const entryRef = useRef<SharedLivePoller<T> | null>(null);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: depsKey is the intentional entity/query key — a change resets the poller; loader/isLive are read through refs so every poll uses the latest closure.
 	useEffect(() => {
-		const poller = new LivePoller<T>({
-			load: () => loaderRef.current(),
-			isLive: (data) => isLiveRef.current(data),
-			onChange: setSnap,
-			hidden: () => document.hidden,
-		});
-		pollerRef.current = poller;
-		poller.start();
-		const onFocus = () => {
-			if (!document.hidden) poller.refresh();
-		};
-		window.addEventListener("focus", onFocus);
-		document.addEventListener("visibilitychange", onFocus);
-		const onBusRefresh = () => poller.refresh();
-		refreshSubscribers.add(onBusRefresh);
+		const { entry, unsubscribe } = liveQueryRegistry.subscribe<T>(
+			depsKey,
+			keyFamily,
+			{
+				load: () => loaderRef.current(),
+				isLive: (data) => isLiveRef.current(data),
+				get silenceMs() {
+					return optionsRef.current?.silenceMs;
+				},
+				get fastMs() {
+					return optionsRef.current?.fastMs;
+				},
+				get slowMs() {
+					return optionsRef.current?.slowMs;
+				},
+				onChange: setSnap,
+			},
+		);
+		entryRef.current = entry;
 		return () => {
-			poller.dispose();
-			pollerRef.current = null;
-			window.removeEventListener("focus", onFocus);
-			document.removeEventListener("visibilitychange", onFocus);
-			refreshSubscribers.delete(onBusRefresh);
+			entryRef.current = null;
+			unsubscribe();
 		};
-	}, [depsKey]);
+	}, [depsKey, keyFamily]);
 
-	const reload = useCallback(() => pollerRef.current?.refresh(true), []);
+	const reload = useCallback(() => entryRef.current?.refresh(true), []);
 	return { ...snap, reload };
 }
 
@@ -987,4 +1148,414 @@ export function useRunAction(): {
 		[],
 	);
 	return { pending, error, act };
+}
+
+export function usePipelines(): AsyncState<PipelineSummary[]> {
+	return useLiveData(
+		() => resolveApi().then((api) => api.listPipelines()),
+		["pipelines"],
+		(list) =>
+			list.some(
+				(p) =>
+					p.latestRun != null &&
+					statusMeta("pipelineRun", p.latestRun.status).live === true,
+			),
+	);
+}
+
+export function usePipeline(id: string): AsyncState<PipelineDetail | null> {
+	return useLiveData(
+		() =>
+			id
+				? resolveApi().then((api) => api.getPipeline(id))
+				: Promise.resolve(null),
+		["pipeline", id],
+		(p) =>
+			Boolean(
+				p?.runs.some((r) => statusMeta("pipelineRun", r.status).live === true),
+			),
+	);
+}
+
+export function usePipelineRun(
+	id: string,
+	options?: UseLiveDataOptions,
+): AsyncState<PipelineRunDetail | null> {
+	return useLiveData(
+		() =>
+			id
+				? resolveApi().then((api) => api.getPipelineRun(id))
+				: Promise.resolve(null),
+		["pipelineRun", id],
+		(r) =>
+			r != null &&
+			(statusMeta("pipelineRun", r.status).live === true ||
+				Boolean(r.batches?.some((b) => isActiveBatchStatus(b.status)))),
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+}
+
+export function useBatches(
+	query?: {
+		pipelineRunId?: string;
+		status?: BatchJobStatus;
+		activeOnly?: boolean;
+	},
+	options?: UseLiveDataOptions,
+): AsyncState<BatchJobSummary[]> {
+	const pipelineRunId = query?.pipelineRunId ?? "";
+	const status = query?.status ?? "";
+	const activeOnly = query?.activeOnly ?? false;
+	return useLiveData(
+		() =>
+			resolveApi().then((api) =>
+				api.listBatches
+					? api.listBatches({
+							...(pipelineRunId ? { pipelineRunId } : {}),
+							...(query?.status ? { status: query.status } : {}),
+							...(activeOnly ? { activeOnly: true } : {}),
+						})
+					: Promise.resolve([]),
+			),
+		["batches", pipelineRunId, status, activeOnly],
+		(list) => list.some((b) => isActiveBatchStatus(b.status)),
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+}
+
+export function usePipelineBatchReadiness(
+	pipelineId: string,
+): AsyncState<PipelineBatchReadinessReport | null> {
+	return useLiveData(
+		() =>
+			pipelineId
+				? resolveApi().then((api) =>
+						api.getPipelineBatchReadiness
+							? api.getPipelineBatchReadiness(pipelineId)
+							: Promise.resolve(null),
+					)
+				: Promise.resolve(null),
+		["pipelineBatchReadiness", pipelineId],
+		() => false,
+	);
+}
+
+export function useBatchNotifications(
+	options?: UseLiveDataOptions,
+): AsyncState<BatchNotificationsSummary> {
+	const state = useLiveData<BatchNotificationsSummary>(
+		() =>
+			resolveApi().then((api) =>
+				api.getBatchNotifications
+					? api.getBatchNotifications()
+					: Promise.resolve({ totalActive: 0, items: [] }),
+			),
+		["batchNotifications"],
+		(summary) =>
+			summary.totalActive > 0 ||
+			summary.items.some((b) => isActiveBatchStatus(b.status)),
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+
+	const prevSnapshotsRef = useRef<Map<
+		string,
+		{
+			status: BatchJobStatus;
+			completedRequests: number;
+			failedRequests: number;
+		}
+	> | null>(null);
+
+	useEffect(() => {
+		const data = state.data;
+		if (!data) return;
+		const nextMap = new Map<
+			string,
+			{
+				status: BatchJobStatus;
+				completedRequests: number;
+				failedRequests: number;
+			}
+		>();
+		for (const item of data.items) {
+			nextMap.set(item.batchJobId, {
+				status: item.status,
+				completedRequests: item.completedRequests,
+				failedRequests: item.failedRequests,
+			});
+		}
+
+		const prevMap = prevSnapshotsRef.current;
+		prevSnapshotsRef.current = nextMap;
+		if (!prevMap) return;
+
+		let shouldInvalidate = false;
+		for (const [batchJobId, next] of nextMap.entries()) {
+			const prev = prevMap.get(batchJobId);
+			if (
+				!prev ||
+				prev.status !== next.status ||
+				prev.completedRequests !== next.completedRequests ||
+				prev.failedRequests !== next.failedRequests
+			) {
+				shouldInvalidate = true;
+				break;
+			}
+		}
+		if (!shouldInvalidate) {
+			for (const [batchJobId, prev] of prevMap.entries()) {
+				if (!nextMap.has(batchJobId) && isActiveBatchStatus(prev.status)) {
+					shouldInvalidate = true;
+					break;
+				}
+			}
+		}
+
+		if (shouldInvalidate) {
+			invalidateQueries([
+				"pipelines",
+				"pipeline",
+				"pipelineRun",
+				"batches",
+				"overview",
+			]);
+		}
+	}, [state.data]);
+
+	return state;
+}
+
+export function useSyncBatches(): {
+	pending: boolean;
+	error: Error | null;
+	lastResult: BatchSyncResult | null;
+	syncBatches: (body?: BatchSyncRequest) => Promise<BatchSyncResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const [lastResult, setLastResult] = useState<BatchSyncResult | null>(null);
+
+	const syncBatches = useCallback(async (body?: BatchSyncRequest) => {
+		setPending(true);
+		setError(null);
+		try {
+			const api = await resolveApi();
+			if (!api.syncBatches) {
+				throw new Error(
+					"Mock mode — batch sync requires the live API (no remote batches are polled in mocks).",
+				);
+			}
+			const res = await api.syncBatches(body);
+			setLastResult(res);
+			refreshAll();
+			return res;
+		} catch (err) {
+			setError(err instanceof Error ? err : new Error(String(err)));
+			return null;
+		} finally {
+			setPending(false);
+		}
+	}, []);
+
+	return { pending, error, lastResult, syncBatches };
+}
+
+export function useCancelBatch(): {
+	pending: boolean;
+	cancellingId: string | null;
+	error: Error | null;
+	cancelBatch: (batchJobId: string) => Promise<boolean>;
+} {
+	const [pending, setPending] = useState(false);
+	const [cancellingId, setCancellingId] = useState<string | null>(null);
+	const [error, setError] = useState<Error | null>(null);
+
+	const cancelBatch = useCallback(async (batchJobId: string) => {
+		setPending(true);
+		setCancellingId(batchJobId);
+		setError(null);
+		try {
+			const api = await resolveApi();
+			if (!api.cancelBatch) {
+				throw new Error(
+					"Mock mode — batch cancellation requires the live API.",
+				);
+			}
+			await api.cancelBatch(batchJobId);
+			refreshAll();
+			return true;
+		} catch (err) {
+			setError(err instanceof Error ? err : new Error(String(err)));
+			return false;
+		} finally {
+			setPending(false);
+			setCancellingId(null);
+		}
+	}, []);
+
+	return { pending, cancellingId, error, cancelBatch };
+}
+
+export function useRetryBatch(): {
+	pending: boolean;
+	retryingId: string | null;
+	error: Error | null;
+	clearError: () => void;
+	retryBatch: (
+		batchJobId: string,
+		body?: BatchRetryRequest,
+	) => Promise<BatchRetryResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [retryingId, setRetryingId] = useState<string | null>(null);
+	const [error, setError] = useState<Error | null>(null);
+	const clearError = useCallback(() => setError(null), []);
+
+	const retryBatch = useCallback(
+		async (batchJobId: string, body?: BatchRetryRequest) => {
+			setPending(true);
+			setRetryingId(batchJobId);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.retryBatch) {
+					throw new Error("Mock mode — batch retry requires the live API.");
+				}
+				const res = await api.retryBatch(batchJobId, body);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+				setRetryingId(null);
+			}
+		},
+		[],
+	);
+
+	return { pending, retryingId, error, clearError, retryBatch };
+}
+
+export function useHitlNotifications(
+	options?: UseLiveDataOptions,
+): AsyncState<HitlNotificationsSummary> {
+	return useLiveData(
+		() => resolveApi().then((api) => api.getHitlNotifications()),
+		["hitlNotifications"],
+		() => false,
+		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
+	);
+}
+
+export function useHitlResume(): {
+	pending: boolean;
+	error: Error | null;
+	resumeCampaign: (
+		pipelineRunId: string,
+		body: HitlResumeRequest,
+	) => Promise<HitlResumeResult | null>;
+	resumeSingleRun: (
+		runId: string,
+		body: HitlResumeRequest,
+	) => Promise<HitlResumeResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+
+	const resumeCampaign = useCallback(
+		async (pipelineRunId: string, body: HitlResumeRequest) => {
+			setPending(true);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				const res = await api.resumePipelineHitl(pipelineRunId, body);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+
+	const resumeSingleRun = useCallback(
+		async (runId: string, body: HitlResumeRequest) => {
+			setPending(true);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				const res = await api.resumeRunHitl(runId, body);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+
+	return { pending, error, resumeCampaign, resumeSingleRun };
+}
+
+export function usePipelineRetry(): {
+	pending: boolean;
+	error: Error | null;
+	isHashMismatchError: boolean;
+	clearError: () => void;
+	retryCampaign: (
+		pipelineRunId: string,
+		body?: PipelineRetryRequest,
+	) => Promise<PipelineRetryResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const [isHashMismatchError, setIsHashMismatchError] = useState(false);
+
+	const clearError = useCallback(() => {
+		setError(null);
+		setIsHashMismatchError(false);
+	}, []);
+
+	const retryCampaign = useCallback(
+		async (pipelineRunId: string, body?: PipelineRetryRequest) => {
+			setPending(true);
+			setError(null);
+			setIsHashMismatchError(false);
+			try {
+				const api = await resolveApi();
+				if (!api.retryPipelineRun) {
+					throw new Error(
+						"Mock mode — pipeline retry requires the live API (no workflow is retried in mocks).",
+					);
+				}
+				const res = await api.retryPipelineRun(pipelineRunId, body);
+				refreshAll();
+				return res;
+			} catch (err) {
+				const normalized = err instanceof Error ? err : new Error(String(err));
+				setError(normalized);
+				if (
+					normalized.message.includes("API 409") &&
+					(normalized.message.includes("pipeline_hash mismatch") ||
+						normalized.message.includes("probe_hash mismatch"))
+				) {
+					setIsHashMismatchError(true);
+				}
+				return null;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+
+	return { pending, error, isHashMismatchError, clearError, retryCampaign };
 }

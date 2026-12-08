@@ -1,0 +1,114 @@
+---
+import "../../styles/landing.css";
+import { Cta10 } from "@/components/cta10";
+import { Footer2 } from "@/components/footer2";
+import SeoHead from "@/components/landing/SeoHead.astro";
+import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import { CodeShowcase } from "@/components/landing/code-showcase";
+import {
+	BATCH_PROCESSING_BREADCRUMBS,
+	BATCH_PROCESSING_CODE_TABS,
+	BatchProcessingBenefits,
+	BatchProcessingCompare,
+	BatchProcessingHero,
+} from "@/components/landing/features-data";
+import {
+	AUTH,
+	FEATURE_PATHS,
+	FOOTER_COPYRIGHT,
+	FOOTER_DESCRIPTION,
+	FOOTER_LEGAL,
+	FOOTER_LOGO,
+	FOOTER_SECTIONS,
+	LOGO,
+	MENU,
+	QUICKSTART,
+	REPO,
+} from "@/components/landing/site-nav";
+import { Navbar1 } from "@/components/navbar1";
+import { latestRelease } from "@/lib/latest-release";
+
+const TITLE = "Cut High-Volume AI Batch Costs by Up to 50% | AQVEN";
+const DESCRIPTION =
+	"Run multi-step TypeScript AI workflows through official OpenAI, Anthropic, Gemini, and OpenRouter Batch APIs for up to 50% lower token costs, with automatic bad-file isolation.";
+
+const release = await latestRelease;
+
+const siteUrl = new URL("/", Astro.site).href;
+const pageUrl = new URL(FEATURE_PATHS.batchProcessing, siteUrl).href;
+const breadcrumbId = `${pageUrl}#breadcrumb`;
+
+const jsonLd = {
+	"@context": "https://schema.org",
+	"@graph": [
+		{
+			"@type": "WebPage",
+			"@id": pageUrl,
+			url: pageUrl,
+			name: TITLE,
+			description: DESCRIPTION,
+			inLanguage: "en",
+			isPartOf: {
+				"@type": "WebSite",
+				"@id": `${siteUrl}#website`,
+				name: "AQVEN",
+				url: siteUrl,
+			},
+			breadcrumb: { "@id": breadcrumbId },
+		},
+		{
+			"@id": breadcrumbId,
+			...buildBreadcrumbJsonLd(siteUrl, BATCH_PROCESSING_BREADCRUMBS),
+		},
+	],
+};
+---
+
+<!doctype html>
+<html lang="en" class="motion-safe:scroll-smooth">
+	<head>
+		<SeoHead
+			title={TITLE}
+			description={DESCRIPTION}
+			path={FEATURE_PATHS.batchProcessing}
+			jsonLd={jsonLd}
+		/>
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+
+		<main>
+			<Breadcrumb items={BATCH_PROCESSING_BREADCRUMBS} />
+			<BatchProcessingHero />
+			<BatchProcessingCompare />
+			<BatchProcessingBenefits />
+
+			<CodeShowcase
+				client:load
+				heading="Configure batch routing once. Dry-run for $0.00."
+				description="Test batch serialization and disconnect recovery offline for $0.00, then dispatch detached background waves with one CLI flag."
+				tabs={BATCH_PROCESSING_CODE_TABS}
+			/>
+
+			<Cta10
+				heading="Ready to build your first workflow?"
+				description="Create a project in two minutes, test your first step on 3 items, and scale when your numbers hold up."
+				buttons={{
+					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+					secondary: { text: "View on GitHub", url: REPO },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
+</html>

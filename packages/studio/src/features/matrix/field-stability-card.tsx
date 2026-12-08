@@ -83,7 +83,7 @@ function CardTip({
 				<TooltipContent
 					side="top"
 					sideOffset={6}
-					className="max-w-[320px] border border-input bg-popover px-2.5 py-1.5 text-left text-xs leading-relaxed text-popover-foreground shadow-lg [&>svg]:hidden"
+					className="max-w-[320px] px-2.5 py-1.5 text-left text-xs leading-relaxed"
 				>
 					{content}
 				</TooltipContent>

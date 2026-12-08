@@ -184,11 +184,12 @@ async function rowBytes(client: Client, id: string): Promise<number> {
 		        SELECT input AS value FROM voltagent_memory_workflow_states WHERE id = ?
 		        UNION ALL SELECT context FROM voltagent_memory_workflow_states WHERE id = ?
 		        UNION ALL SELECT workflow_state FROM voltagent_memory_workflow_states WHERE id = ?
+		        UNION ALL SELECT suspension FROM voltagent_memory_workflow_states WHERE id = ?
 		        UNION ALL SELECT events FROM voltagent_memory_workflow_states WHERE id = ?
 		        UNION ALL SELECT output FROM voltagent_memory_workflow_states WHERE id = ?
 		        UNION ALL SELECT metadata FROM voltagent_memory_workflow_states WHERE id = ?
 		      )`,
-		args: [id, id, id, id, id, id],
+		args: [id, id, id, id, id, id, id],
 	});
 	return Number(row.rows[0]?.bytes ?? 0);
 }
@@ -652,4 +653,139 @@ test("RC3 & RC6: write path avoids eager resolveCache/inlineJson bloat, getExecu
 	adapter.releaseExecution(runId);
 	assert.equal(internals.runs.has(runId), false);
 	client.close();
+});
+
+test("multi-wave suspended checkpoints compact suspension, event.metadata.suspension, and workflowState.completedStages + shrink oversized legacy rows", async () => {
+	const dbUrl = tempDbUrl();
+	const client = await createPlatformDb(dbUrl);
+	const input = big("wave-input", 48);
+	const { journal, runId } = await seedRun(client, input);
+
+	const step1: StepFixture = {
+		id: "site.collect",
+		input: big("collect-in", 48),
+		output: big("collect-out", 64),
+	};
+	const step2: StepFixture = {
+		id: "zone.extract-batched",
+		input: step1.output,
+		output: big("extract-out", 48),
+	};
+	const step3: StepFixture = {
+		id: "zone.prepare",
+		input: step2.output,
+		output: big("prepare-out", 48),
+	};
+	for (const s of [step1, step2, step3]) {
+		await seedStep(journal, runId, s.id, s.input, s.output);
+	}
+
+	const base = makeState(runId, input, [step1, step2, step3], "suspended");
+	const completedStages = {
+		"site.collect": { skipped: false, output: step1.output },
+		"zone.extract-batched": { skipped: false, output: step2.output },
+		"zone.prepare": { skipped: false, output: step3.output },
+	};
+	const checkpointSnapshot = {
+		...(base.metadata?.[RESTART_CHECKPOINT_KEY] as Record<string, unknown>),
+		workflowState: { completedStages },
+	};
+	const suspensionMetadata = {
+		suspendedAt: "2026-12-08T10:00:00.000Z",
+		reason: "waiting_batch",
+		stepIndex: 2,
+		lastEventSequence: 5,
+		checkpoint: checkpointSnapshot,
+		suspendData: {
+			reasonCode: "waiting_batch",
+			stageId: "zone.prepare",
+			waveIndex: 2,
+			largeContext: big("suspend-ctx", 16),
+		},
+	};
+	const suspendedEvents = [
+		...(base.events ?? []),
+		{
+			id: `ev-susp-1-${runId}`,
+			type: "workflow-suspended",
+			name: "zone.extract-batched",
+			from: "zone.extract-batched",
+			input: step1.output,
+			status: "suspended",
+			timestamp: "2026-12-08T09:50:00.000Z",
+			stepIndex: 1,
+			metadata: {
+				reason: "waiting_batch",
+				suspendData: suspensionMetadata.suspendData,
+				suspension: suspensionMetadata,
+			},
+		},
+		{
+			id: `ev-susp-2-${runId}`,
+			type: "workflow-suspended",
+			name: "zone.prepare",
+			from: "zone.prepare",
+			input: step2.output,
+			status: "suspended",
+			timestamp: "2026-12-08T10:00:00.000Z",
+			stepIndex: 2,
+			metadata: {
+				reason: "waiting_batch",
+				suspendData: suspensionMetadata.suspendData,
+				suspension: suspensionMetadata,
+			},
+		},
+	];
+	const suspendedState: WorkflowStateEntry = {
+		...base,
+		workflowState: { completedStages },
+		suspension:
+			suspensionMetadata as unknown as WorkflowStateEntry["suspension"],
+		events: suspendedEvents as unknown as WorkflowStateEntry["events"],
+		metadata: {
+			[RESTART_CHECKPOINT_KEY]: checkpointSnapshot,
+		},
+	};
+
+	// 1. Write via raw legacy adapter to simulate an oversized pre-fix row (>1 MB),
+	//    then prove compactExecutionStateIfOversized shrinks it <24 KB with 100% fidelity!
+	const legacy = new LibSQLMemoryAdapter({ url: dbUrl });
+	await legacy.setWorkflowState(runId, suspendedState);
+	const rawOversizedBytes = await rowBytes(client, runId);
+	assert.ok(
+		rawOversizedBytes > 1_000_000,
+		`expected uncompacted multi-wave row >1MB, got ${rawOversizedBytes}B`,
+	);
+
+	const adapter = new PlatformMemoryAdapter({
+		url: dbUrl,
+		journalClient: client,
+	});
+	const shrunk = await adapter.compactExecutionStateIfOversized(runId, 64_000);
+	assert.equal(shrunk, true);
+	const shrunkBytes = await rowBytes(client, runId);
+	assert.ok(
+		shrunkBytes < 24_000,
+		`expected compacted multi-wave row <24KB, got ${shrunkBytes}B`,
+	);
+	assert.equal(
+		await adapter.compactExecutionStateIfOversized(runId, 64_000),
+		false,
+		"already-compact row is skipped without re-hydrating",
+	);
+
+	const coldClient = await createPlatformDb(dbUrl);
+	try {
+		const coldReader = new PlatformMemoryAdapter({
+			url: dbUrl,
+			journalClient: coldClient,
+		});
+		const restored = await coldReader.getWorkflowState(runId);
+		await assertFidelity(restored, suspendedState);
+		await coldReader.close();
+	} finally {
+		coldClient.close();
+		await adapter.close();
+		client.close();
+	}
 });

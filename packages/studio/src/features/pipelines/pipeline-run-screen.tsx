@@ -1,0 +1,1854 @@
+import {
+	Card,
+	type Column,
+	DataTable,
+	Drawer,
+	EntityHeader,
+	FilterChips,
+	Meter,
+	Pagination,
+	SearchInput,
+	Section,
+	StateBlock,
+	StatusBadge,
+	TONE_BADGE_SOFT,
+	TONE_TEXT,
+	Tabs,
+	Tip,
+	ToneAlert,
+	Toolbar,
+	ToolbarSpacer,
+} from "@/components/core";
+import { ScreenSkeleton } from "@/components/layout/app-shell";
+import {
+	compactExternalBatchId,
+	computeBatchProgress,
+	formatBatchElapsed,
+	formatBytesCompact,
+} from "@/components/layout/batch-notifications-dropdown";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { CfgCheck, CfgRow, CfgSelect } from "@/features/config/cfg";
+import {
+	HitlReviewWorkbench,
+	RETRY_WITH_NOTE_ACTION,
+	humanizeHitlAction,
+	isRunWaitingOnBatch,
+	resolveRunBadgeTarget,
+} from "@/features/shared/hitl-workbench";
+import {
+	FormulaDisclosureBadge,
+	evaluateTargetTone,
+	formatMetricScalar,
+} from "@/features/shared/metric-helpers";
+import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
+import {
+	useApiMode,
+	useCancelBatch,
+	useHitlResume,
+	usePipelineRetry,
+	usePipelineRun,
+	useRetryBatch,
+	useSyncBatches,
+} from "@/lib/api";
+import {
+	datasetCardOf,
+	fmtDateTime,
+	fmtDuration,
+	fmtNumber,
+	fmtRelativeTime,
+	fmtUsd,
+} from "@/lib/format";
+import { isActiveBatchStatus, statusMeta } from "@/lib/tones";
+import { cn } from "@/lib/utils";
+import { BATCH_JOB_STATUSES, RUN_STATUSES } from "@aqven/db/enums";
+import type {
+	BatchJobSummary,
+	PipelineGraphNodeDto,
+	PipelineItemRow,
+	PipelineStageMetricRollup,
+	PipelineStageRollup,
+} from "@aqven/shared";
+import {
+	ArrowRight,
+	Ban,
+	LoaderCircle,
+	RefreshCw,
+	RotateCw,
+	TriangleAlert,
+} from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+
+const TABS = ["hitl", "stages", "batches", "items"] as const;
+const ITEMS_PER_PAGE = 20;
+
+export function summarizeRunBatches(batches: readonly BatchJobSummary[]): {
+	totalBatches: number;
+	activeBatches: BatchJobSummary[];
+	totalRequests: number;
+	completedRequests: number;
+	failedRequests: number;
+	pct: number;
+	settledPct: number;
+	activeWaves: number[];
+	activeStages: string[];
+} {
+	const activeBatches = batches.filter((b) => isActiveBatchStatus(b.status));
+	const scope = activeBatches.length > 0 ? activeBatches : batches;
+	let totalRequests = 0;
+	let completedRequests = 0;
+	let failedRequests = 0;
+	for (const b of scope) {
+		totalRequests += Math.max(0, b.totalRequests);
+		completedRequests += Math.max(0, b.completedRequests);
+		failedRequests += Math.max(0, b.failedRequests);
+	}
+	const progress = computeBatchProgress({
+		totalRequests,
+		completedRequests,
+		failedRequests,
+	});
+	const activeWaves = [...new Set(activeBatches.map((b) => b.waveIndex))].sort(
+		(a, b) => a - b,
+	);
+	const activeStages = [...new Set(activeBatches.map((b) => b.stageId))];
+	return {
+		totalBatches: batches.length,
+		activeBatches,
+		totalRequests: progress.total,
+		completedRequests: progress.completed,
+		failedRequests: progress.failed,
+		pct: progress.pct,
+		settledPct: progress.settledPct,
+		activeWaves,
+		activeStages,
+	};
+}
+
+function compactTokenCount(n: number): string {
+	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+	if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+	return fmtNumber(n);
+}
+
+function StageStatCell({
+	label,
+	value,
+	sub,
+	tip,
+}: {
+	label: string;
+	value: ReactNode;
+	sub?: ReactNode;
+	tip?: string;
+}) {
+	const box = (
+		<div className="min-w-0 rounded-md border border-border bg-secondary/30 px-3 py-2">
+			<div className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+				{label}
+			</div>
+			<div className="mt-0.5 truncate text-xs font-semibold tabular-nums">
+				{value}
+			</div>
+			{sub && (
+				<div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+					{sub}
+				</div>
+			)}
+		</div>
+	);
+	return tip ? <Tip content={tip}>{box}</Tip> : box;
+}
+
+function dominantStageStatus(st: PipelineStageRollup): string {
+	if (st.counts.running > 0) return "running";
+	if ((st.counts.waitingBatch ?? 0) > 0) return "waiting_batch";
+	if (st.counts.suspended > 0) return "suspended";
+	if (st.counts.error > 0) return "error";
+	if (st.counts.blocked > 0) return "blocked";
+	if (st.counts.done > 0) return "done";
+	if (st.counts.skipped > 0) return "skipped";
+	return "pending";
+}
+
+function OutlierLink({
+	item,
+}: {
+	item?: { itemKey: string; runId: string };
+}) {
+	if (!item) return null;
+	return (
+		<Tip content={`${item.itemKey} (run ${item.runId})`}>
+			<Link
+				to={`/runs/${encodeURIComponent(item.runId)}`}
+				className="mt-0.5 block max-w-36 truncate font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+			>
+				{item.itemKey}
+			</Link>
+		</Tip>
+	);
+}
+
+function StageRollupCard({
+	st,
+	nodeContract,
+	singleRun,
+}: {
+	st: PipelineStageRollup;
+	nodeContract?: PipelineGraphNodeDto;
+	singleRun?: PipelineItemRow;
+}) {
+	const contractMetricsByName = new Map(
+		(nodeContract?.metrics ?? []).map((cm) => [cm.name, cm]),
+	);
+	const status = dominantStageStatus(st);
+	const evaluated =
+		st.counts.done +
+		(st.counts.waitingBatch ?? 0) +
+		st.counts.suspended +
+		st.counts.blocked +
+		st.counts.error +
+		st.counts.skipped +
+		st.counts.running;
+	const checksPassed = st.checks.filter((c) => c.failed === 0).length;
+
+	const funnelExtras = [
+		st.counts.running > 0 ? `${st.counts.running} running` : null,
+		(st.counts.waitingBatch ?? 0) > 0
+			? `${st.counts.waitingBatch} waiting batch`
+			: null,
+		st.counts.suspended > 0 ? `${st.counts.suspended} HITL` : null,
+		st.counts.blocked > 0 ? `${st.counts.blocked} blocked` : null,
+		st.counts.error > 0 ? `${st.counts.error} error` : null,
+		st.counts.skipped > 0 ? `${st.counts.skipped} skipped` : null,
+	]
+		.filter(Boolean)
+		.join(" · ");
+
+	const durationSub = st.durationMs
+		? st.durationMs.min === st.durationMs.max
+			? `mean ${fmtDuration(st.durationMs.mean)}`
+			: `${fmtDuration(st.durationMs.min)} .. ${fmtDuration(st.durationMs.max)}`
+		: undefined;
+
+	const metricColumns: Column<PipelineStageMetricRollup>[] = [
+		{
+			key: "name",
+			label: "Metric",
+			render: (m) => {
+				const cm = contractMetricsByName.get(m.name);
+				return (
+					<div className="min-w-44 max-w-md">
+						<div className="flex flex-wrap items-center gap-1.5">
+							<span className="font-mono text-xs font-semibold">{m.label}</span>
+							{m.primary && (
+								<Badge
+									variant="outline"
+									className={cn("h-4 px-1.5 text-[10px]", TONE_BADGE_SOFT.info)}
+								>
+									primary
+								</Badge>
+							)}
+							{cm?.formula && (
+								<FormulaDisclosureBadge expression={cm.formula} />
+							)}
+						</div>
+						{cm?.desc && (
+							<div className="line-clamp-1 text-[11px] text-muted-foreground">
+								{cm.desc}
+							</div>
+						)}
+					</div>
+				);
+			},
+		},
+		{
+			key: "count",
+			label: "Items",
+			num: true,
+			render: (m) => (
+				<span className="text-xs text-secondary-foreground tabular-nums">
+					{m.count}
+				</span>
+			),
+		},
+		{
+			key: "min",
+			label: "Min",
+			num: true,
+			render: (m) => (
+				<div className="flex flex-col items-end">
+					<span className="text-xs tabular-nums">
+						{formatMetricScalar(m.min, m.unit)}
+					</span>
+					<OutlierLink item={m.minItem} />
+				</div>
+			),
+		},
+		{
+			key: "p50",
+			label: "P50",
+			num: true,
+			render: (m) => (
+				<span className="text-xs font-semibold tabular-nums">
+					{formatMetricScalar(m.p50, m.unit)}
+				</span>
+			),
+		},
+		{
+			key: "mean",
+			label: "Mean",
+			num: true,
+			render: (m) => {
+				const tone = evaluateTargetTone(m.mean, m.target, m.polarity);
+				return (
+					<span
+						className={cn(
+							"text-xs tabular-nums",
+							tone === "error" && cn("font-semibold", TONE_TEXT.error),
+							tone === "success" && m.target !== undefined && TONE_TEXT.success,
+						)}
+					>
+						{formatMetricScalar(m.mean, m.unit)}
+					</span>
+				);
+			},
+		},
+		{
+			key: "max",
+			label: "Max",
+			num: true,
+			render: (m) => (
+				<div className="flex flex-col items-end">
+					<span className="text-xs tabular-nums">
+						{formatMetricScalar(m.max, m.unit)}
+					</span>
+					<OutlierLink item={m.maxItem} />
+				</div>
+			),
+		},
+	];
+
+	return (
+		<Card className="gap-3">
+			{/* Header: deduplicated stage title + status + clean probe action */}
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div className="flex min-w-0 flex-wrap items-center gap-2">
+					<span className="font-mono text-sm font-semibold">{st.label}</span>
+					{st.stageId !== st.label && (
+						<span className="font-mono text-xs text-muted-foreground">
+							({st.stageId})
+						</span>
+					)}
+					<StatusBadge domain="pipelineStage" value={status} size="xs" />
+					<Badge
+						variant="outline"
+						className={cn(
+							"h-4 px-1.5 font-mono text-[10px]",
+							st.kind === "probe"
+								? TONE_BADGE_SOFT.info
+								: TONE_BADGE_SOFT.neutral,
+						)}
+					>
+						{st.kind}
+					</Badge>
+				</div>
+
+				<div className="flex flex-wrap items-center gap-1.5">
+					{singleRun && (
+						<Button size="xs" variant="outline" asChild>
+							<Link to={`/runs/${encodeURIComponent(singleRun.runId)}`}>
+								Open run ({singleRun.shortRunId}) <ArrowRight aria-hidden />
+							</Link>
+						</Button>
+					)}
+					{st.probeId && (
+						<Button size="xs" variant="outline" asChild>
+							<Link to={`/probes/${encodeURIComponent(st.probeId)}`}>
+								{st.probeId === st.label ? "Open probe" : `Probe ${st.probeId}`}{" "}
+								<ArrowRight aria-hidden />
+							</Link>
+						</Button>
+					)}
+				</div>
+			</div>
+
+			{/* Structured 5-card KPI grid (never jams into one overflowing text line) */}
+			<div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+				<StageStatCell
+					label="Items"
+					value={`${st.counts.done}/${evaluated} done`}
+					sub={funnelExtras || "all succeeded"}
+					tip={funnelExtras || `${st.counts.done} of ${evaluated} done`}
+				/>
+				<StageStatCell
+					label="Checks"
+					value={
+						st.checks.length > 0
+							? `${checksPassed}/${st.checks.length} clean`
+							: "—"
+					}
+					sub={
+						st.checks.some((c) => c.failed > 0)
+							? `${st.checks.filter((c) => c.failed > 0).length} check(s) with failures`
+							: st.checks.length > 0
+								? "100% pass rate"
+								: "no stage checks"
+					}
+				/>
+				<StageStatCell
+					label="Duration (p50)"
+					value={st.durationMs ? fmtDuration(st.durationMs.p50) : "—"}
+					sub={durationSub}
+				/>
+				<StageStatCell
+					label="Tokens"
+					value={
+						st.tokensIn + st.tokensOut > 0
+							? `${compactTokenCount(st.tokensIn)} in / ${compactTokenCount(st.tokensOut)} out`
+							: "—"
+					}
+					tip={`${fmtNumber(st.tokensIn)} input tokens / ${fmtNumber(st.tokensOut)} output tokens`}
+				/>
+				<StageStatCell label="Cost" value={fmtUsd(st.costUsd, 4)} />
+			</div>
+
+			{/* Stage Metrics Table */}
+			{st.metrics.length > 0 && (
+				<DataTable
+					columns={metricColumns}
+					rows={st.metrics}
+					rowKey={(m) => m.name}
+					size="sm"
+				/>
+			)}
+
+			{/* Stage Checks Grid (structured cards/badges with clean wrap & truncation) */}
+			{st.checks.length > 0 && (
+				<div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 xl:grid-cols-3">
+					{st.checks.map((c) => (
+						<div
+							key={c.name}
+							className={cn(
+								"flex min-w-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs",
+								c.failed > 0
+									? "border-destructive/50 bg-destructive/10"
+									: "border-border bg-secondary/20",
+							)}
+						>
+							<Tip content={c.desc ?? c.name}>
+								<span className="truncate font-mono text-[11px] font-medium">
+									{c.name}
+								</span>
+							</Tip>
+							<div className="flex shrink-0 items-center gap-1.5 tabular-nums">
+								<span
+									className={cn(
+										"text-[11px] font-semibold",
+										c.failed > 0 ? TONE_TEXT.error : TONE_TEXT.success,
+									)}
+								>
+									{c.passed}/{c.total}
+								</span>
+								{c.failedItems.slice(0, 2).map((fi) => (
+									<Link
+										key={fi.runId}
+										to={`/runs/${encodeURIComponent(fi.runId)}`}
+										className="max-w-24 truncate font-mono text-[10px] text-accent underline"
+										title={fi.message ?? fi.itemKey}
+									>
+										{fi.itemKey}
+									</Link>
+								))}
+								{c.failedItems.length > 2 && (
+									<span className="text-[10px] text-muted-foreground">
+										+{c.failedItems.length - 2}
+									</span>
+								)}
+							</div>
+						</div>
+					))}
+				</div>
+			)}
+		</Card>
+	);
+}
+
+export default function PipelineRunScreen() {
+	const { id = "" } = useParams();
+	const [searchParams, setSearchParams] = useSearchParams();
+	const highlightedItemKey = searchParams.get("item");
+	const retryItemParam = searchParams.get("retryItem");
+	const run = usePipelineRun(id);
+	const mode = useApiMode();
+	const hitl = useHitlResume();
+	const retry = usePipelineRetry();
+	const sync = useSyncBatches();
+	const cancel = useCancelBatch();
+	const batchRetry = useRetryBatch();
+	const [batchRetryTarget, setBatchRetryTarget] =
+		useState<BatchJobSummary | null>(null);
+	const [batchRetryProviderPin, setBatchRetryProviderPin] =
+		useState<string>("");
+
+	const data = run.data;
+	const defaultTab =
+		data && data.counts.suspended > 0
+			? "hitl"
+			: data && data.status === "waiting_batch"
+				? "batches"
+				: "stages";
+	const [tab, setTab] = useTabParam(TABS, defaultTab);
+	const [selectedStageId, setSelectedStageId] = useState<string | null>(null);
+	const [statusFilter, setStatusFilter] = useState<string | null>(null);
+	const [batchStatusFilter, setBatchStatusFilter] = useState<string | null>(
+		null,
+	);
+	const [searchQuery, setSearchQuery] = useState<string>("");
+	const [itemsPage, setItemsPage] = useState(1);
+	const [retryDrawerOpen, setRetryDrawerOpen] = useState(false);
+	const [retryTargetKeys, setRetryTargetKeys] = useState<string[] | null>(null);
+	const [retryStageId, setRetryStageId] = useState<string>("__failed__");
+	const [forceDangerAck, setForceDangerAck] = useState(false);
+	const [nowMs, setNowMs] = useState(() => Date.now());
+	const isLiveElapsed = Boolean(
+		data &&
+			data.finishedAt === null &&
+			statusMeta("pipelineRun", data.status).live,
+	);
+
+	useEffect(() => {
+		if (!isLiveElapsed) return;
+		setNowMs(Date.now());
+		const timer = setInterval(() => {
+			setNowMs(Date.now());
+		}, 1_000);
+		return () => clearInterval(timer);
+	}, [isLiveElapsed]);
+
+	useEffect(() => {
+		if (!retryItemParam || !data) return;
+		setRetryTargetKeys([retryItemParam]);
+		setRetryStageId("__failed__");
+		setForceDangerAck(false);
+		retry.clearError();
+		setRetryDrawerOpen(true);
+		const next = new URLSearchParams(searchParams);
+		next.delete("retryItem");
+		setSearchParams(next, { replace: true });
+	}, [retryItemParam, data, retry.clearError, searchParams, setSearchParams]);
+
+	const filteredItems = useMemo(() => {
+		if (!data) return [];
+		const q = searchQuery.trim().toLowerCase();
+		return data.items.filter((item) => {
+			if (statusFilter && item.status !== statusFilter) return false;
+			if (selectedStageId && item.currentStageId !== selectedStageId) {
+				if (!(selectedStageId in item.stageHeadlines)) return false;
+			}
+			if (
+				q &&
+				!item.itemKey.toLowerCase().includes(q) &&
+				!item.itemLabel.toLowerCase().includes(q) &&
+				!item.runId.toLowerCase().includes(q)
+			) {
+				return false;
+			}
+			return true;
+		});
+	}, [data, statusFilter, selectedStageId, searchQuery]);
+
+	if (run.loading) return <ScreenSkeleton />;
+	if (run.error) return <ScreenError error={run.error} reload={run.reload} />;
+	if (!data) {
+		return (
+			<NotFound
+				what="Pipeline Run"
+				to="/pipelines"
+				toLabel="Back to Pipelines"
+			/>
+		);
+	}
+
+	const displayedStages = selectedStageId
+		? data.stages.filter((s) => s.stageId === selectedStageId)
+		: data.stages;
+
+	const pagedItems = filteredItems.slice(
+		(itemsPage - 1) * ITEMS_PER_PAGE,
+		itemsPage * ITEMS_PER_PAGE,
+	);
+
+	const observedItemStatuses = RUN_STATUSES.filter((st) =>
+		data.items.some((item) => item.status === st),
+	);
+
+	const retryableItems = data.items.filter(
+		(item) => statusMeta("run", item.status).tone === "error",
+	);
+	const canRetryCampaign =
+		data.status !== "running" &&
+		data.status !== "waiting_batch" &&
+		(retryableItems.length > 0 ||
+			data.counts.error > 0 ||
+			data.counts.blocked > 0 ||
+			data.counts.aborted > 0);
+
+	const batches = data.batches ?? [];
+	const batchRollup = summarizeRunBatches(batches);
+	const retryableFailedBatches = batches.filter((b) => b.canRetry === true);
+
+	const defaultRetryProviderFor = (b: BatchJobSummary): string => {
+		const candidates = b.candidateProviders ?? [];
+		const currentPin = (b.providerPin ?? "").toLowerCase();
+		return (
+			candidates.find((c) => c.toLowerCase() !== currentPin) ??
+			candidates[0] ??
+			""
+		);
+	};
+
+	const openBatchRetryDrawer = (b: BatchJobSummary) => {
+		batchRetry.clearError?.();
+		setBatchRetryTarget(b);
+		setBatchRetryProviderPin(defaultRetryProviderFor(b));
+	};
+
+	const submitBatchRetry = async (fallbackToSync: boolean) => {
+		if (!batchRetryTarget) return;
+		const chosenPin = batchRetryProviderPin.trim();
+		const res = await batchRetry.retryBatch(batchRetryTarget.batchJobId, {
+			...(fallbackToSync
+				? { fallbackToSync: true, resumeWaitingPipelines: true }
+				: { providerPin: chosenPin.length > 0 ? chosenPin : null }),
+		});
+		if (res) {
+			setBatchRetryTarget(null);
+			run.reload();
+		}
+	};
+	const showBatchesTab =
+		data.status === "waiting_batch" || batches.length > 0 || tab === "batches";
+	const observedBatchStatuses = BATCH_JOB_STATUSES.filter((st) =>
+		batches.some((b) => b.status === st),
+	);
+	const filteredBatches = batchStatusFilter
+		? batches.filter((b) => b.status === batchStatusFilter)
+		: batches;
+	const requiresForceDanger = Boolean(
+		(data.livePipelineHash && data.livePipelineHash !== data.pipelineHash) ||
+			data.hashMismatch ||
+			retry.isHashMismatchError,
+	);
+
+	const openRetryDrawer = (targetKeys: string[] | null) => {
+		setRetryTargetKeys(targetKeys);
+		setRetryStageId("__failed__");
+		setForceDangerAck(false);
+		retry.clearError();
+		setRetryDrawerOpen(true);
+	};
+
+	const submitRetry = async () => {
+		if (requiresForceDanger && !forceDangerAck) return;
+		const res = await retry.retryCampaign(data.id, {
+			...(retryStageId !== "__failed__" ? { stageId: retryStageId } : {}),
+			...(retryTargetKeys && retryTargetKeys.length > 0
+				? { itemKeys: retryTargetKeys }
+				: {}),
+			...(requiresForceDanger ? { forceDanger: true } : {}),
+		});
+		if (res) {
+			setRetryDrawerOpen(false);
+			run.reload();
+		}
+	};
+
+	const failedBatchStages = [
+		...new Set(retryableFailedBatches.map((b) => b.stageId)),
+	];
+	const hitlStages = [...new Set(data.hitlGroups.map((g) => g.stageId))];
+
+	const stateBlock =
+		retryableFailedBatches.length > 0 ? (
+			<ToneAlert
+				tone="error"
+				icon={TriangleAlert}
+				title={`Provider batch failed — ${retryableFailedBatches.length} ${retryableFailedBatches.length === 1 ? "batch requires" : "batches require"} action`}
+				actions={
+					tab !== "batches" ? (
+						<Button
+							size="xs"
+							variant="outline"
+							onClick={() => setTab("batches")}
+						>
+							Review in Batches ({retryableFailedBatches.length})
+						</Button>
+					) : undefined
+				}
+			>
+				Stage {failedBatchStages.join(", ")} parked in batch mode. Switch
+				provider or retry directly in the Batches table.
+			</ToneAlert>
+		) : data.counts.suspended > 0 ? (
+			<ToneAlert
+				tone="warning"
+				icon={TriangleAlert}
+				title={`Human-in-the-loop required — ${data.counts.suspended} ${data.counts.suspended === 1 ? "item" : "items"} paused`}
+				actions={
+					tab !== "hitl" ? (
+						<Button size="xs" variant="outline" onClick={() => setTab("hitl")}>
+							Review HITL ({data.counts.suspended})
+						</Button>
+					) : undefined
+				}
+			>
+				{hitlStages.length > 0
+					? `Stage ${hitlStages.join(", ")} awaiting operator decision.`
+					: "Paused items awaiting operator decision."}
+			</ToneAlert>
+		) : data.status === "running" ? (
+			<StateBlock
+				kind="running"
+				pct={
+					data.itemsTotal > 0
+						? Math.round((data.counts.done / data.itemsTotal) * 100)
+						: null
+				}
+				partial={`${data.counts.done}/${data.itemsTotal} item(s) completed — stage rollups refresh live`}
+			/>
+		) : data.status === "waiting_batch" ? (
+			<StateBlock
+				kind="running"
+				title="Waiting on Provider Batch"
+				pct={batchRollup.totalRequests > 0 ? batchRollup.settledPct : null}
+				partial={[
+					batchRollup.activeWaves.length > 0
+						? `Wave #${batchRollup.activeWaves.join(", #")}`
+						: null,
+					batchRollup.activeStages.length > 0
+						? `Stage ${batchRollup.activeStages.join(", ")}`
+						: null,
+					`${batchRollup.completedRequests}/${batchRollup.totalRequests} requests completed (${batchRollup.pct}%)`,
+					batchRollup.failedRequests > 0
+						? `${batchRollup.failedRequests} failed`
+						: null,
+				]
+					.filter(Boolean)
+					.join(" · ")}
+				reason={sync.error?.message}
+				actions={
+					<>
+						<Button
+							size="xs"
+							disabled={sync.pending || mode === "mocks"}
+							onClick={() => {
+								void sync
+									.syncBatches({
+										pipelineRunId: data.id,
+										resumeWaitingPipelines: true,
+									})
+									.then(() => run.reload());
+							}}
+						>
+							{sync.pending ? (
+								<LoaderCircle aria-hidden className="size-3 animate-spin" />
+							) : (
+								<RefreshCw aria-hidden className="size-3" />
+							)}
+							{sync.pending ? "Polling & syncing…" : "Poll & Sync Now"}
+						</Button>
+						{tab !== "batches" && (
+							<Button
+								size="xs"
+								variant="outline"
+								onClick={() => setTab("batches")}
+							>
+								Open Batches ({batches.length})
+							</Button>
+						)}
+					</>
+				}
+			/>
+		) : null;
+
+	const batchColumns: Column<BatchJobSummary>[] = [
+		{
+			key: "waveStage",
+			label: "Wave & Stage",
+			render: (b) => (
+				<div className="min-w-36 max-w-xs space-y-0.5">
+					<div className="flex flex-wrap items-center gap-1.5">
+						<Badge
+							variant="outline"
+							className={cn(
+								"h-4 px-1.5 font-mono text-[10px] tabular-nums",
+								TONE_BADGE_SOFT.info,
+							)}
+						>
+							Wave #{b.waveIndex}
+						</Badge>
+						<span className="font-mono text-xs font-semibold">{b.stageId}</span>
+					</div>
+					<Tip content={`Batch ID: ${b.batchJobId}`}>
+						<div className="truncate font-mono text-[10px] text-muted-foreground">
+							{b.shortBatchJobId}
+						</div>
+					</Tip>
+					{b.error && (
+						<div
+							className={cn(
+								"whitespace-normal break-words text-[11px] leading-snug",
+								b.canRetry === false
+									? "text-muted-foreground"
+									: TONE_TEXT.error,
+							)}
+						>
+							{b.error}
+						</div>
+					)}
+				</div>
+			),
+		},
+		{
+			key: "status",
+			label: "Status",
+			render: (b) => {
+				const isSupersededFailure =
+					(b.status === "failed" ||
+						b.status === "expired" ||
+						b.status === "cancelled") &&
+					b.canRetry === false;
+				return (
+					<div className="space-y-0.5 whitespace-nowrap">
+						<StatusBadge domain="batchJob" value={b.status} size="xs" />
+						{b.canRetry === true && (
+							<div className={cn("font-mono text-[10px]", TONE_TEXT.error)}>
+								action required
+							</div>
+						)}
+						{isSupersededFailure && (
+							<Tip content="Stage already advanced via replacement batch job or sync fallback — no action needed.">
+								<div className="font-mono text-[10px] text-muted-foreground">
+									superseded
+								</div>
+							</Tip>
+						)}
+					</div>
+				);
+			},
+		},
+		{
+			key: "model",
+			label: "Model & Transport",
+			render: (b) => {
+				const primaryModel = b.batchModelId || b.modelRequested || "—";
+				const isSuffixOnlyAlias =
+					Boolean(b.modelRequested) &&
+					b.batchModelId === `${b.modelRequested}:batch`;
+				const modelLabel =
+					b.modelRequested &&
+					b.batchModelId &&
+					b.modelRequested !== b.batchModelId &&
+					!isSuffixOnlyAlias
+						? `${b.modelRequested} → ${b.batchModelId}`
+						: primaryModel;
+				const compactExt = compactExternalBatchId(b.externalBatchId);
+				return (
+					<div className="min-w-40 max-w-[272px] space-y-0.5">
+						<Tip
+							content={`Requested: ${b.modelRequested || "—"} · Batch: ${b.batchModelId || "—"} (${b.endpoint || "/v1/batches"})`}
+						>
+							<div className="truncate font-mono text-xs">{modelLabel}</div>
+						</Tip>
+						<div className="flex flex-wrap items-center gap-1">
+							<Badge
+								variant="outline"
+								className={cn(
+									"h-4 px-1.5 font-mono text-[10px]",
+									TONE_BADGE_SOFT.neutral,
+								)}
+							>
+								{b.transportId}
+							</Badge>
+							{b.providerPin && b.providerPin !== b.transportId && (
+								<Badge
+									variant="outline"
+									className={cn(
+										"h-4 px-1.5 font-mono text-[10px]",
+										TONE_BADGE_SOFT.neutral,
+									)}
+								>
+									pin:{b.providerPin}
+								</Badge>
+							)}
+							{compactExt && b.externalBatchId && (
+								<Tip content={`External ID: ${b.externalBatchId}`}>
+									<span className="max-w-40 truncate font-mono text-[10px] text-muted-foreground">
+										{compactExt}
+									</span>
+								</Tip>
+							)}
+						</div>
+					</div>
+				);
+			},
+		},
+		{
+			key: "progress",
+			label: "Progress",
+			render: (b) => {
+				const p = computeBatchProgress(b);
+				const tone = statusMeta("batchJob", b.status).tone;
+				return (
+					<div className="min-w-28 max-w-44">
+						<div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+							<span className="font-mono font-semibold">
+								{p.completed}/{p.total}
+							</span>
+							<span className="font-mono text-[11px] text-secondary-foreground">
+								{p.pct}%
+							</span>
+						</div>
+						<Meter
+							value={p.total > 0 ? p.settled : null}
+							max={Math.max(1, p.total)}
+							tone={tone}
+							className="mt-1 h-1.5"
+							label={`${p.completed} completed of ${p.total} requests`}
+						/>
+						{p.failed > 0 && (
+							<div
+								className={cn("mt-0.5 font-mono text-[10px]", TONE_TEXT.error)}
+							>
+								{p.failed} failed
+							</div>
+						)}
+					</div>
+				);
+			},
+		},
+		{
+			key: "payload",
+			label: "Payload",
+			num: true,
+			render: (b) => (
+				<div className="space-y-0.5 whitespace-nowrap text-right tabular-nums">
+					<div className="font-mono text-xs">
+						{formatBytesCompact(b.payloadBytes)}
+					</div>
+					{b.mediaItemsCount > 0 && (
+						<div className="text-[10px] text-muted-foreground">
+							{b.mediaItemsCount} {b.mediaItemsCount === 1 ? "media" : "media"}
+						</div>
+					)}
+				</div>
+			),
+		},
+		{
+			key: "cost",
+			label: "Cost",
+			num: true,
+			render: (b) => {
+				const hasActual = b.actualCostUsd != null;
+				const hasEst = b.estimatedCostUsd != null;
+				const box = (
+					<div className="space-y-0.5 whitespace-nowrap text-right tabular-nums">
+						<div className="text-xs font-medium">
+							{hasActual
+								? fmtUsd(b.actualCostUsd, 4)
+								: hasEst
+									? `~${fmtUsd(b.estimatedCostUsd, 4)}`
+									: "—"}
+						</div>
+						{!hasActual && hasEst && (
+							<div className="text-[10px] text-muted-foreground">est.</div>
+						)}
+					</div>
+				);
+				return hasActual && hasEst ? (
+					<Tip
+						content={`Actual: ${fmtUsd(b.actualCostUsd, 4)} · Estimated: ${fmtUsd(b.estimatedCostUsd, 4)}`}
+					>
+						{box}
+					</Tip>
+				) : (
+					box
+				);
+			},
+		},
+		{
+			key: "timestamps",
+			label: "Timing",
+			render: (b) => {
+				const anchorIso = b.completedAt ?? b.submittedAt ?? b.createdAt;
+				const elapsed = formatBatchElapsed(
+					b.submittedAt ?? b.createdAt,
+					b.completedAt,
+					nowMs,
+				);
+				const tipLines = [
+					`Created: ${fmtDateTime(b.createdAt)}`,
+					b.submittedAt ? `Submitted: ${fmtDateTime(b.submittedAt)}` : null,
+					b.lastPolledAt ? `Last polled: ${fmtDateTime(b.lastPolledAt)}` : null,
+					b.completedAt ? `Completed: ${fmtDateTime(b.completedAt)}` : null,
+					b.expiresAt ? `Expires: ${fmtDateTime(b.expiresAt)}` : null,
+				]
+					.filter(Boolean)
+					.join(" · ");
+				return (
+					<Tip content={tipLines}>
+						<div className="space-y-0.5 whitespace-nowrap text-[11px] text-secondary-foreground tabular-nums">
+							<div>{fmtRelativeTime(anchorIso, nowMs)}</div>
+							<div className="text-[10px] text-muted-foreground">
+								{b.completedAt && elapsed
+									? `took ${elapsed}`
+									: elapsed
+										? `elapsed ${elapsed}`
+										: "queued"}
+							</div>
+						</div>
+					</Tip>
+				);
+			},
+		},
+		{
+			key: "actions",
+			label: "Action",
+			num: true,
+			render: (b) =>
+				isActiveBatchStatus(b.status) ? (
+					<Button
+						size="xs"
+						variant="outline"
+						disabled={cancel.pending || mode === "mocks"}
+						onClick={() => {
+							void cancel.cancelBatch(b.batchJobId).then(() => run.reload());
+						}}
+					>
+						{cancel.cancellingId === b.batchJobId ? (
+							<LoaderCircle aria-hidden className="size-3 animate-spin" />
+						) : (
+							<Ban aria-hidden className="size-3" />
+						)}
+						Cancel
+					</Button>
+				) : b.canRetry ? (
+					<Button
+						size="xs"
+						variant="outline"
+						disabled={batchRetry.pending || mode === "mocks"}
+						onClick={() => openBatchRetryDrawer(b)}
+					>
+						{batchRetry.retryingId === b.batchJobId ? (
+							<LoaderCircle aria-hidden className="size-3 animate-spin" />
+						) : (
+							<RotateCw aria-hidden className="size-3" />
+						)}
+						Retry…
+					</Button>
+				) : (
+					<span className="text-xs text-muted-foreground">—</span>
+				),
+		},
+	];
+
+	const itemColumns: Column<PipelineItemRow>[] = [
+		{
+			key: "item",
+			label: "Item",
+			render: (item) => (
+				<div className="min-w-44 max-w-xs">
+					<Tip content={item.itemLabel}>
+						<div className="truncate text-xs font-medium">{item.itemLabel}</div>
+					</Tip>
+					{item.itemKey !== item.itemLabel && (
+						<Tip content={item.itemKey}>
+							<div className="truncate font-mono text-[10px] text-muted-foreground">
+								{item.itemKey}
+							</div>
+						</Tip>
+					)}
+				</div>
+			),
+		},
+		{
+			key: "status",
+			label: "Status",
+			render: (item) => {
+				const badge = resolveRunBadgeTarget(item);
+				return (
+					<StatusBadge domain={badge.domain} value={badge.value} size="xs" />
+				);
+			},
+		},
+		{
+			key: "progress",
+			label: "Stage progress",
+			render: (item) => (
+				<div className="min-w-44 max-w-sm">
+					<div className="flex flex-wrap items-center gap-1.5">
+						<span className="text-xs font-semibold tabular-nums">
+							{item.stagesCompleted}/{item.stagesTotal}
+						</span>
+						{item.currentStageId && (
+							<span className="truncate font-mono text-[11px] text-secondary-foreground">
+								{item.currentStageId}
+							</span>
+						)}
+						{item.currentStageStatus && item.currentStageStatus !== "done" && (
+							<StatusBadge
+								domain="pipelineStage"
+								value={item.currentStageStatus}
+								size="xs"
+								soft
+							/>
+						)}
+					</div>
+					{item.suspension?.reason && !isRunWaitingOnBatch(item) && (
+						<Tip content={item.suspension.reason}>
+							<div
+								className={cn("mt-0.5 truncate text-[11px]", TONE_TEXT.warning)}
+							>
+								{item.suspension.reason}
+							</div>
+						</Tip>
+					)}
+					{item.error && (
+						<Tip content={item.error}>
+							<div
+								className={cn("mt-0.5 truncate text-[11px]", TONE_TEXT.error)}
+							>
+								{item.error}
+							</div>
+						</Tip>
+					)}
+				</div>
+			),
+		},
+		{
+			key: "headlines",
+			label: "Stage headlines",
+			render: (item) => {
+				const entries = Object.entries(item.stageHeadlines);
+				if (entries.length === 0) {
+					return <span className="text-xs text-muted-foreground">—</span>;
+				}
+				const shown = entries.slice(0, 4);
+				const extra = entries.length - shown.length;
+				return (
+					<div className="flex max-w-md flex-wrap gap-1">
+						{shown.map(([sid, h]) => (
+							<Tip key={sid} content={`${sid} (${h.label}): ${h.value ?? "—"}`}>
+								<Badge
+									variant="outline"
+									className={cn(
+										"h-5 max-w-44 truncate px-1.5 font-mono text-[10px] tabular-nums",
+										TONE_BADGE_SOFT.neutral,
+									)}
+								>
+									{sid}: {h.value ?? "—"}
+								</Badge>
+							</Tip>
+						))}
+						{extra > 0 && (
+							<Tip
+								content={entries
+									.slice(4)
+									.map(([sid, h]) => `${sid}: ${h.value ?? "—"}`)
+									.join(" · ")}
+							>
+								<Badge
+									variant="outline"
+									className={cn(
+										"h-5 px-1.5 font-mono text-[10px]",
+										TONE_BADGE_SOFT.neutral,
+									)}
+								>
+									+{extra}
+								</Badge>
+							</Tip>
+						)}
+					</div>
+				);
+			},
+		},
+		{
+			key: "cost",
+			label: "Cost",
+			num: true,
+			render: (item) => (
+				<span className="text-xs tabular-nums">{fmtUsd(item.costUsd, 4)}</span>
+			),
+		},
+		{
+			key: "duration",
+			label: "Duration",
+			num: true,
+			render: (item) => (
+				<span className="text-xs text-secondary-foreground tabular-nums">
+					{fmtDuration(item.durationMs)}
+				</span>
+			),
+		},
+		{
+			key: "trace",
+			label: "Trace",
+			num: true,
+			render: (item) => (
+				<div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+					{item.status === "suspended" &&
+						!isRunWaitingOnBatch(item) &&
+						(item.suspension?.availableActions ?? []).map((act) => (
+							<Button
+								key={act}
+								size="xs"
+								variant="outline"
+								disabled={hitl.pending || mode === "mocks"}
+								onClick={() => {
+									if (act === RETRY_WITH_NOTE_ACTION) {
+										const next = new URLSearchParams(searchParams);
+										next.set("tab", "hitl");
+										next.set("item", item.itemKey);
+										setSearchParams(next);
+										return;
+									}
+									void hitl
+										.resumeCampaign(data.id, {
+											itemKeys: [item.itemKey],
+											action: act,
+											resumeData: { action: act },
+										})
+										.then(() => run.reload());
+								}}
+							>
+								{humanizeHitlAction(act)}
+							</Button>
+						))}
+					{statusMeta("run", item.status).tone === "error" &&
+						data.status !== "running" && (
+							<Button
+								size="xs"
+								variant="outline"
+								disabled={retry.pending || mode === "mocks"}
+								onClick={() => openRetryDrawer([item.itemKey])}
+							>
+								<RotateCw aria-hidden className="size-3" /> Retry
+							</Button>
+						)}
+					<Button size="xs" variant="outline" asChild>
+						<Link to={`/runs/${encodeURIComponent(item.runId)}`}>
+							{item.shortRunId} <ArrowRight aria-hidden />
+						</Link>
+					</Button>
+				</div>
+			),
+		},
+	];
+
+	return (
+		<div className="space-y-[var(--sp-5)]">
+			<EntityHeader
+				breadcrumb={[
+					{ label: "Overview", to: "/" },
+					{ label: "Pipelines", to: "/pipelines" },
+					{
+						label: data.pipelineId,
+						to: `/pipelines/${encodeURIComponent(data.pipelineId)}`,
+					},
+					{ label: data.shortId },
+				]}
+				title={`${data.pipelineId} · ${data.shortId}`}
+				uuid={data.id}
+				status={data.status}
+				statusDomain="pipelineRun"
+				kind={data.kind}
+				compactMeta
+				meta={[
+					{
+						label: "Pipeline",
+						value: (
+							<Link
+								to={`/pipelines/${encodeURIComponent(data.pipelineId)}`}
+								className="font-mono text-accent underline-offset-3 hover:underline"
+							>
+								{data.pipelineId}
+							</Link>
+						),
+					},
+					{ label: "Mode", value: data.mode, mono: true },
+					{ label: "Check fail", value: data.onCheckFail, mono: true },
+					{ label: "Started", value: fmtDateTime(data.startedAt) },
+				]}
+				dataset={datasetCardOf({
+					ref: data.datasetRef,
+					label: data.datasetLabel,
+				})}
+				kpis={[
+					{
+						label: "Items done",
+						value: `${data.counts.done}/${data.itemsTotal}`,
+						secondary:
+							(data.counts.waitingBatch ?? 0) > 0
+								? `${data.counts.waitingBatch} waiting on batch`
+								: data.counts.running > 0
+									? `${data.counts.running} currently running`
+									: "completed items",
+					},
+					{
+						label: "Suspended (HITL)",
+						value: data.counts.suspended,
+						secondary:
+							data.hitlGroups.length > 0
+								? `${data.hitlGroups.length} review group(s) awaiting decision`
+								: "no items awaiting human review",
+					},
+					{
+						label: "Blocked / Error",
+						value: `${data.counts.blocked} / ${data.counts.error}`,
+						secondary: "halted by check gate or runtime error",
+					},
+					{
+						label: "Total cost",
+						termKey: "cost",
+						value: fmtUsd(data.costUsd, 4),
+						secondary: (() => {
+							const startedMs = Date.parse(data.startedAt);
+							const effectiveDurationMs =
+								isLiveElapsed && Number.isFinite(startedMs)
+									? Math.max(data.durationMs, nowMs - startedMs)
+									: data.durationMs;
+							return `duration ${fmtDuration(effectiveDurationMs)}`;
+						})(),
+					},
+				]}
+				stateBlock={stateBlock}
+				live={run}
+				primaryAction={
+					<>
+						{canRetryCampaign && (
+							<Button
+								size="sm"
+								disabled={retry.pending || mode === "mocks"}
+								onClick={() => openRetryDrawer(null)}
+							>
+								{retry.pending ? (
+									<LoaderCircle aria-hidden className="size-3.5 animate-spin" />
+								) : (
+									<RotateCw aria-hidden className="size-3.5" />
+								)}
+								{retry.pending
+									? "Retrying items…"
+									: `Retry failed items (${retryableItems.length || data.counts.error + data.counts.aborted || data.counts.blocked})`}
+							</Button>
+						)}
+						{data.items.length === 1 && data.items[0] && (
+							<Button size="sm" variant="outline" asChild>
+								<Link to={`/runs/${encodeURIComponent(data.items[0].runId)}`}>
+									Open run ({data.items[0].shortRunId}){" "}
+									<ArrowRight aria-hidden />
+								</Link>
+							</Button>
+						)}
+						<Button size="sm" variant="outline" asChild>
+							<Link
+								to={`/pipelines/${encodeURIComponent(data.pipelineId)}?tab=definition`}
+							>
+								View definition
+							</Link>
+						</Button>
+					</>
+				}
+			/>
+
+			<Tabs
+				value={tab}
+				onChange={setTab}
+				items={[
+					{
+						id: "hitl",
+						label: "Human-in-the-loop",
+						count: data.counts.suspended,
+						content: (
+							<HitlReviewWorkbench
+								pipelineRunId={data.id}
+								items={data.items}
+								hitlGroups={data.hitlGroups}
+								highlightedItemKey={highlightedItemKey}
+								disabled={hitl.pending || mode === "mocks"}
+								error={hitl.error}
+								onResumeCampaign={hitl.resumeCampaign}
+								onResumeSingleRun={hitl.resumeSingleRun}
+								onReload={() => run.reload()}
+							/>
+						),
+					},
+					{
+						id: "stages",
+						label: "Stage metrics & checks",
+						count: displayedStages.length,
+						content: (
+							<div className="space-y-[var(--sp-4)]">
+								<Toolbar>
+									<FilterChips
+										groups={[
+											{
+												id: "stage",
+												label: "Stage",
+												single: true,
+												items: data.stages.map((st) => ({
+													id: st.stageId,
+													label: st.stageId,
+													count: st.counts.done,
+												})),
+											},
+										]}
+										value={{
+											stage: selectedStageId ? [selectedStageId] : [],
+										}}
+										onChange={(next) => {
+											setSelectedStageId(next.stage?.[0] ?? null);
+											setItemsPage(1);
+										}}
+									/>
+								</Toolbar>
+								<div className="space-y-3">
+									{displayedStages.map((st) => (
+										<StageRollupCard
+											key={st.stageId}
+											st={st}
+											nodeContract={data.graph.nodes.find(
+												(n) => n.id === st.stageId,
+											)}
+											singleRun={
+												data.items.length === 1 ? data.items[0] : undefined
+											}
+										/>
+									))}
+								</div>
+							</div>
+						),
+					},
+					...(showBatchesTab
+						? [
+								{
+									id: "batches" as const,
+									label: "Batches",
+									count: batches.length,
+									content: (
+										<div className="space-y-[var(--sp-4)]">
+											<Toolbar>
+												{observedBatchStatuses.length > 0 && (
+													<FilterChips
+														groups={[
+															{
+																id: "batchStatus",
+																label: "Status",
+																single: true,
+																items: observedBatchStatuses.map((st) => ({
+																	id: st,
+																	label: statusMeta("batchJob", st).label,
+																	count: batches.filter((b) => b.status === st)
+																		.length,
+																})),
+															},
+														]}
+														value={{
+															batchStatus: batchStatusFilter
+																? [batchStatusFilter]
+																: [],
+														}}
+														onChange={(next) => {
+															setBatchStatusFilter(
+																next.batchStatus?.[0] ?? null,
+															);
+														}}
+													/>
+												)}
+												<ToolbarSpacer />
+												<Button
+													size="xs"
+													variant="outline"
+													disabled={sync.pending || mode === "mocks"}
+													onClick={() => {
+														void sync
+															.syncBatches({
+																pipelineRunId: data.id,
+																resumeWaitingPipelines: true,
+															})
+															.then(() => run.reload());
+													}}
+												>
+													{sync.pending ? (
+														<LoaderCircle
+															aria-hidden
+															className="size-3 animate-spin"
+														/>
+													) : (
+														<RefreshCw aria-hidden className="size-3" />
+													)}
+													Poll & Sync Now
+												</Button>
+											</Toolbar>
+
+											{(sync.error || cancel.error) && (
+												<ToneAlert tone="error" title="Batch action error">
+													{(sync.error ?? cancel.error)?.message}
+												</ToneAlert>
+											)}
+
+											{filteredBatches.length === 0 ? (
+												<StateBlock
+													kind="empty"
+													title="No provider batch jobs recorded yet"
+													hint="Batch jobs appear here as waves of eligible pipeline stage requests are submitted to asynchronous batch transports."
+												/>
+											) : (
+												<Section
+													title={`Provider batch jobs (${filteredBatches.length})`}
+													subtitle="wave submissions, transport routing, request progress, media payload telemetry, and remote cost"
+												>
+													<DataTable
+														columns={batchColumns}
+														rows={filteredBatches}
+														rowKey={(b) => b.batchJobId}
+														total={batches.length}
+													/>
+												</Section>
+											)}
+										</div>
+									),
+								},
+							]
+						: []),
+					{
+						id: "items",
+						label: "Items",
+						count: filteredItems.length,
+						content: (
+							<div className="space-y-[var(--sp-4)]">
+								<Toolbar>
+									<FilterChips
+										groups={[
+											{
+												id: "status",
+												label: "Status",
+												single: true,
+												items: observedItemStatuses.map((st) => ({
+													id: st,
+													label: st,
+													count: data.items.filter((i) => i.status === st)
+														.length,
+												})),
+											},
+										]}
+										value={{ status: statusFilter ? [statusFilter] : [] }}
+										onChange={(next) => {
+											setStatusFilter(next.status?.[0] ?? null);
+											setItemsPage(1);
+										}}
+									/>
+									<ToolbarSpacer />
+									<SearchInput
+										value={searchQuery}
+										onChange={(v) => {
+											setSearchQuery(v);
+											setItemsPage(1);
+										}}
+										placeholder="Filter item key, name, or run id…"
+									/>
+								</Toolbar>
+
+								<DataTable
+									columns={itemColumns}
+									rows={pagedItems}
+									rowKey={(item) => item.runId}
+									total={data.items.length}
+								/>
+
+								<Pagination
+									page={itemsPage}
+									perPage={ITEMS_PER_PAGE}
+									total={filteredItems.length}
+									onPage={setItemsPage}
+								/>
+							</div>
+						),
+					},
+				]}
+			/>
+
+			<Drawer
+				open={retryDrawerOpen}
+				onOpenChange={setRetryDrawerOpen}
+				title="Retry pipeline items in place"
+				description="Replays failed or blocked stages from durable checkpoints without re-paying completed upstream or parallel sibling stages."
+				className="sm:max-w-lg"
+				footer={
+					<div className="flex items-center justify-end gap-2">
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={retry.pending}
+							onClick={() => setRetryDrawerOpen(false)}
+						>
+							Cancel
+						</Button>
+						<Button
+							size="sm"
+							disabled={
+								retry.pending ||
+								mode === "mocks" ||
+								(requiresForceDanger && !forceDangerAck)
+							}
+							onClick={() => void submitRetry()}
+						>
+							{retry.pending ? (
+								<LoaderCircle aria-hidden className="size-3.5 animate-spin" />
+							) : (
+								<RotateCw aria-hidden className="size-3.5" />
+							)}
+							{retry.pending
+								? "Retrying…"
+								: requiresForceDanger
+									? "Retry with --force-danger"
+									: "Retry in place"}
+						</Button>
+					</div>
+				}
+			>
+				<div className="space-y-4 p-4.5">
+					<CfgRow
+						label="Target items"
+						hint="Completed stages stay cached at $0; only failed/evicted stages and their downstream dependents execute."
+					>
+						<div className="rounded-md border border-border bg-secondary/30 px-3 py-2 text-xs">
+							{retryTargetKeys && retryTargetKeys.length > 0 ? (
+								<span className="font-mono font-medium">
+									{retryTargetKeys.join(", ")}
+								</span>
+							) : (
+								<span>
+									All failed / aborted items ({retryableItems.length})
+								</span>
+							)}
+						</div>
+					</CfgRow>
+
+					<CfgRow
+						label="Replay stage"
+						hint="Default retries each item from its failed/blocked checkpoint(s). Selecting a stage evicts that stage and all downstream stages."
+					>
+						<CfgSelect
+							value={retryStageId}
+							onChange={setRetryStageId}
+							ariaLabel="Replay stage"
+							options={[
+								{
+									value: "__failed__",
+									label: "Failed / blocked checkpoints only (default)",
+								},
+								...data.stages.map((st) => ({
+									value: st.stageId,
+									label:
+										st.label !== st.stageId
+											? `${st.stageId} (${st.label})`
+											: st.stageId,
+								})),
+							]}
+						/>
+					</CfgRow>
+
+					{requiresForceDanger && (
+						<ToneAlert
+							tone="warning"
+							title="Pipeline or child probe code changed (--force-danger required)"
+						>
+							<div className="space-y-2.5 text-xs">
+								<p>
+									The live pipeline definition hash differs from the hash
+									recorded when this campaign started. Replaying across a code
+									change is safe only when upstream checkpoint output schemas
+									remain compatible.
+								</p>
+								<div className="rounded border border-border/70 bg-background/60 px-2.5 py-1.5 font-mono text-[11px]">
+									<div>stored: {data.pipelineHash.slice(0, 16)}</div>
+									{data.livePipelineHash && (
+										<div>live: {data.livePipelineHash.slice(0, 16)}</div>
+									)}
+								</div>
+								<CfgCheck
+									id="pipeline-retry-force-danger"
+									checked={forceDangerAck}
+									onChange={setForceDangerAck}
+									label="I confirm upstream checkpoint schemas are compatible (--force-danger)"
+								/>
+							</div>
+						</ToneAlert>
+					)}
+
+					{retry.error && !retry.isHashMismatchError && (
+						<ToneAlert tone="error" title="Pipeline retry failed">
+							{retry.error.message}
+						</ToneAlert>
+					)}
+				</div>
+			</Drawer>
+
+			<Drawer
+				open={batchRetryTarget !== null}
+				onOpenChange={(open) => {
+					if (!open) setBatchRetryTarget(null);
+				}}
+				title="Retry provider batch"
+				description="Resubmits saved requests of this parked batch job to another batch provider (keeping 100% batch mode), or optionally falls back this wave to the real-time sync queue."
+				className="sm:max-w-lg"
+				footer={
+					<div className="flex flex-wrap items-center justify-between gap-2">
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={batchRetry.pending || mode === "mocks"}
+							onClick={() => void submitBatchRetry(true)}
+						>
+							Fallback wave to sync
+						</Button>
+						<div className="flex items-center gap-2">
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={batchRetry.pending}
+								onClick={() => setBatchRetryTarget(null)}
+							>
+								Cancel
+							</Button>
+							<Button
+								size="sm"
+								disabled={batchRetry.pending || mode === "mocks"}
+								onClick={() => void submitBatchRetry(false)}
+							>
+								{batchRetry.pending ? (
+									<LoaderCircle aria-hidden className="size-3.5 animate-spin" />
+								) : (
+									<RotateCw aria-hidden className="size-3.5" />
+								)}
+								{batchRetry.pending
+									? "Submitting batch…"
+									: batchRetryProviderPin.trim()
+										? `Retry on ${batchRetryProviderPin.trim()}`
+										: "Retry batch (auto)"}
+							</Button>
+						</div>
+					</div>
+				}
+			>
+				{batchRetryTarget && (
+					<div className="space-y-4 p-4.5">
+						<CfgRow label="Parked batch">
+							<div className="space-y-1.5 rounded-md border border-border bg-secondary/30 px-3 py-2 text-xs">
+								<div className="flex flex-wrap items-center gap-1.5">
+									<Badge
+										variant="outline"
+										className={cn(
+											"h-4 px-1.5 font-mono text-[10px]",
+											TONE_BADGE_SOFT.info,
+										)}
+									>
+										Wave #{batchRetryTarget.waveIndex}
+									</Badge>
+									<span className="font-mono font-semibold">
+										{batchRetryTarget.stageId}
+									</span>
+									<span className="font-mono text-[11px] text-muted-foreground">
+										({batchRetryTarget.totalRequests} requests ·{" "}
+										{batchRetryTarget.shortBatchJobId})
+									</span>
+								</div>
+								<div className="font-mono text-[11px] text-secondary-foreground">
+									{batchRetryTarget.modelRequested}
+									{batchRetryTarget.providerPin
+										? ` · failed pin:${batchRetryTarget.providerPin}`
+										: ""}
+								</div>
+								{batchRetryTarget.error && (
+									<div
+										className={cn(
+											"pt-0.5 text-xs break-words",
+											TONE_TEXT.error,
+										)}
+									>
+										{batchRetryTarget.error}
+									</div>
+								)}
+							</div>
+						</CfgRow>
+
+						<CfgRow
+							label="Target batch provider"
+							hint="Select a healthy batch provider from aqven.config.ts or enter any provider slug (leave empty for unpinned auto-routing)."
+						>
+							<div className="space-y-2">
+								{(batchRetryTarget.candidateProviders ?? []).length > 0 && (
+									<div className="flex flex-wrap items-center gap-1.5">
+										{(batchRetryTarget.candidateProviders ?? []).map((cand) => {
+											const active = batchRetryProviderPin.trim() === cand;
+											const isFailedPin =
+												(batchRetryTarget.providerPin ?? "").toLowerCase() ===
+												cand.toLowerCase();
+											return (
+												<button
+													key={cand}
+													type="button"
+													onClick={() => setBatchRetryProviderPin(cand)}
+													className={cn(
+														"inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition-colors",
+														active
+															? "border-accent bg-accent/15 text-foreground"
+															: "border-border bg-secondary/40 text-secondary-foreground hover:text-foreground",
+													)}
+												>
+													<span>{cand}</span>
+													{isFailedPin && (
+														<span className="text-[10px] text-muted-foreground">
+															(failed)
+														</span>
+													)}
+												</button>
+											);
+										})}
+										<button
+											type="button"
+											onClick={() => setBatchRetryProviderPin("")}
+											className={cn(
+												"inline-flex cursor-pointer items-center rounded border px-2 py-1 font-mono text-[11px] transition-colors",
+												batchRetryProviderPin.trim() === ""
+													? "border-accent bg-accent/15 text-foreground"
+													: "border-border bg-secondary/40 text-secondary-foreground hover:text-foreground",
+											)}
+										>
+											auto (unpinned)
+										</button>
+									</div>
+								)}
+								<Input
+									value={batchRetryProviderPin}
+									onChange={(e) => setBatchRetryProviderPin(e.target.value)}
+									placeholder="Provider slug (e.g. morph/fp8, sail-research/fp4, openai)"
+									className="font-mono text-xs"
+								/>
+							</div>
+						</CfgRow>
+
+						{batchRetry.error && (
+							<ToneAlert tone="error" title="Batch retry failed">
+								{batchRetry.error.message}
+							</ToneAlert>
+						)}
+					</div>
+				)}
+			</Drawer>
+		</div>
+	);
+}

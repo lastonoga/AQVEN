@@ -16,6 +16,7 @@ import {
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { resolveRunBadgeTarget } from "@/features/shared/hitl-workbench";
 import { NotFound, ScreenError } from "@/features/shared/screen";
 import { useDataset } from "@/lib/api";
 import { datasetCardOf, fmtDateTime } from "@/lib/format";
@@ -80,7 +81,12 @@ export default function DatasetScreen() {
 		{
 			key: "status",
 			label: "Status",
-			render: (r) => <StatusBadge domain="run" value={r.status} size="xs" />,
+			render: (r) => {
+				const badge = resolveRunBadgeTarget(r);
+				return (
+					<StatusBadge domain={badge.domain} value={badge.value} size="xs" />
+				);
+			},
 		},
 	];
 

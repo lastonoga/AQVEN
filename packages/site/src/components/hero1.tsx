@@ -1,6 +1,7 @@
 import { cn } from "cn";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 
+import { CliCommand } from "@/components/landing/cli-command";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -9,23 +10,23 @@ interface Image {
 	alt: string;
 	srcDark?: string;
 }
-interface Button {
+interface HeroButtonLink {
 	text: string;
 	url: string;
 	icon?: React.ReactNode;
 }
 interface Buttons {
-	primary?: Button;
-	secondary?: Button;
+	primary?: HeroButtonLink;
+	secondary?: HeroButtonLink;
 }
-interface Badge {
+interface HeroBadgeConfig {
 	text: string;
 	announcement?: string;
 	url?: string;
 }
 
 interface HeroBasicProps {
-	badge?: Badge;
+	badge?: HeroBadgeConfig;
 	heading: string;
 	description: string;
 	command?: string;
@@ -80,23 +81,28 @@ const Hero1 = (props: Props) => {
 	};
 
 	return (
-		<section className={cn("py-32", className)}>
-			<div className="container mx-auto px-6">
-				<div className="grid items-center gap-6 lg:grid-cols-2 lg:gap-12">
+		<section className={cn("py-14 lg:py-20", className)}>
+			<div className="container mx-auto max-w-6xl px-6">
+				<div className="grid items-center gap-8 lg:grid-cols-2 lg:gap-12">
 					<div className="flex flex-col items-center gap-5 text-center lg:items-start lg:text-left">
-						{badge && (
-							<Badge variant="outline">
-								{badge.text}
-								<ArrowUpRight className="size-4" />
-							</Badge>
-						)}
-						<h1 className="max-w-xl text-4xl font-semibold tracking-tight text-pretty md:text-5xl lg:max-w-3xl lg:text-6xl">
+						{badge &&
+							(badge.url ? (
+								<Badge variant="outline" asChild>
+									<a href={badge.url}>
+										{badge.text}
+										<ArrowUpRight className="size-3.5" aria-hidden="true" />
+									</a>
+								</Badge>
+							) : (
+								<Badge variant="outline">{badge.text}</Badge>
+							))}
+						<h1 className="max-w-xl text-3xl leading-[1.12] font-semibold tracking-tight text-balance md:text-4xl lg:text-5xl">
 							{heading}
 						</h1>
-						<p className="max-w-5xl text-balance text-muted-foreground lg:text-xl">
+						<p className="max-w-xl text-base leading-relaxed text-pretty text-muted-foreground lg:text-lg">
 							{description}
 						</p>
-						<div className="flex w-full flex-col justify-center gap-2 sm:flex-row lg:justify-start">
+						<div className="flex w-full flex-col justify-center gap-2.5 sm:flex-row lg:justify-start">
 							{buttons?.primary && (
 								<Button asChild size="lg" className="w-full sm:w-auto">
 									<a href={buttons.primary.url}>
@@ -116,11 +122,7 @@ const Hero1 = (props: Props) => {
 								</Button>
 							)}
 						</div>
-						{command && (
-							<code className="w-full max-w-md rounded-md border border-border bg-card px-4 py-3 text-left font-mono text-sm text-card-foreground">
-								{command}
-							</code>
-						)}
+						{command && <CliCommand command={command} />}
 					</div>
 					{visual ? (
 						visual

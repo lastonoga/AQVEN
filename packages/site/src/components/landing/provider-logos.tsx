@@ -38,29 +38,33 @@ export const PROVIDER_LOGOS: ProviderLogo[] = [
 ];
 
 export const Providers = () => (
-	<div className="border-y border-border bg-background-subtle py-10">
+	<div className="border-y border-border bg-background py-10">
 		<div className="container mx-auto px-6">
-			<p className="mb-8 text-center text-sm text-muted-foreground">
-				Bring your own key. Works with these and the rest of the{" "}
+			<p className="mb-7 text-center text-sm text-muted-foreground">
+				Bring your own API keys. Works with these providers and any{" "}
 				<a
-					href="/reference/provider-catalog/"
-					className="underline underline-offset-4"
+					href="/core/agents-prompts-inferences/"
+					className="font-medium text-foreground underline underline-offset-4 transition-colors hover:text-brand"
 				>
-					provider catalog
+					Vercel AI SDK model or local endpoint
 				</a>
 				.
 			</p>
-			<div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-6 sm:gap-x-12">
+			<div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-4 sm:gap-x-10">
 				{PROVIDER_LOGOS.map((logo) => (
-					<svg
+					<div
 						key={logo.name}
-						viewBox={logo.viewBox}
-						className="size-7 shrink-0 fill-current text-muted-foreground"
-						role="img"
+						className="inline-flex items-center gap-2.5 text-sm font-medium text-muted-foreground"
 					>
-						<title>{logo.name}</title>
-						<path d={logo.path} />
-					</svg>
+						<svg
+							viewBox={logo.viewBox}
+							className="size-5 shrink-0 fill-current text-foreground/75"
+							aria-hidden="true"
+						>
+							<path d={logo.path} />
+						</svg>
+						<span>{logo.name}</span>
+					</div>
 				))}
 			</div>
 		</div>

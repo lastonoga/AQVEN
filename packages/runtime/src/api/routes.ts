@@ -8,14 +8,34 @@
  * Enum filters validate against @aqven/db domains; unknown values are
  * a 400, never silently dropped.
  */
-import { RUN_KINDS, RUN_STATUSES, isOneOf } from "@aqven/db";
+import {
+	BATCH_JOB_STATUSES,
+	type BatchJobStatus,
+	RUN_KINDS,
+	RUN_STATUSES,
+	isOneOf,
+} from "@aqven/db";
 import type {
+	ApiPulseSnapshot,
+	BatchJobSummary,
+	BatchNotificationsSummary,
+	BatchSyncRequest,
+	BatchSyncResult,
 	CompareResult,
 	DatasetDetail,
 	DatasetSummary,
 	GoldenBinding,
+	HitlNotificationsSummary,
+	HitlResumeRequest,
 	OverviewData,
 	Paginated,
+	PipelineBatchReadinessReport,
+	PipelineDetail,
+	PipelineRetryRequest,
+	PipelineRetryResult,
+	PipelineRunDetail,
+	PipelineRunListItem,
+	PipelineSummary,
 	ProbeDefinition,
 	ProbeDetail,
 	ProbeVersion,
@@ -24,12 +44,21 @@ import type {
 	RunSummary,
 	StabilityReport,
 } from "@aqven/shared";
+import type { Client } from "@libsql/client";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { RecomputeExecutor } from "../recompute-executor";
 import { acceptanceOf, recordAcceptanceViaApi } from "./acceptance";
+import {
+	batchNotificationsOf,
+	cancelBatchViaApi,
+	listBatchJobsOf,
+	pipelineBatchReadinessOf,
+	retryBatchViaApi,
+	syncBatchesViaApi,
+} from "./batches";
 import { compareOf } from "./compare";
-import { probeOf } from "./context";
+import { probeOf, runnableDefinitionsOf } from "./context";
 import type { ApiContext } from "./context";
 import { runControlStatuses, settleOrphanedRuns } from "./control";
 import { datasetCatalog, datasetDetailOf, filterDatasets } from "./datasets";
@@ -37,16 +66,35 @@ import { probeDefinitionOf } from "./definition";
 import { goldenBindingOf } from "./golden";
 import { goldenSetOf } from "./golden-set";
 import {
+	type RunHeader,
 	type RunRecord,
 	loadRunIndex,
+	loadSingleRunRecord,
 	paginate,
 	resolveCoverageThreshold,
+	resolveRunHeader,
+	toRunRecordHeaderShell,
 	toRunSummary,
 } from "./journal";
 import { launchRunViaApi, launchStabilizeViaApi } from "./launch";
 import { stabilityReportOf } from "./matrix";
 import { mountMediaRoutes } from "./media";
+import {
+	hitlNotificationsOf,
+	pipelineDetailOf,
+	pipelineRunDetailOf,
+	pipelineRunsOf,
+	pipelineSummariesOf,
+	resumePipelineHitlViaApi,
+	resumeSingleRunHitlViaApi,
+	retryPipelineRunViaApi,
+} from "./pipelines";
 import { probeDetailOf, probeSummariesOf, probeVersionsOf } from "./probes";
+import {
+	isAllowedStudioOrigin,
+	matchesIfNoneMatch,
+	readApiPulse,
+} from "./pulse";
 import { recomputeReportViaApi } from "./recompute";
 import {
 	type RunAction,
@@ -113,6 +161,21 @@ function resolveRun(index: RunRecord[], id: string): RunRecord {
 		throw new ApiError(
 			400,
 			`Run prefix "${id}" is ambiguous (${matches.length} matches)`,
+		);
+	}
+	throw new ApiError(404, `Run "${id}" not found`);
+}
+
+async function resolveRunHeaderOrThrow(
+	client: Client,
+	id: string,
+): Promise<RunHeader> {
+	const resolved = await resolveRunHeader(client, id);
+	if (resolved.kind === "found") return resolved.run;
+	if (resolved.kind === "ambiguous") {
+		throw new ApiError(
+			400,
+			`Run prefix "${id}" is ambiguous (${resolved.matches} matches)`,
 		);
 	}
 	throw new ApiError(404, `Run "${id}" not found`);
@@ -196,7 +259,12 @@ function filterRuns(
 		out = out.filter(
 			(run) =>
 				run.id.toLowerCase().includes(q) ||
-				run.id.slice(0, 8).toLowerCase().includes(q),
+				run.id.slice(0, 8).toLowerCase().includes(q) ||
+				run.probeId.toLowerCase().includes(q) ||
+				(run.pipelineId?.toLowerCase().includes(q) ?? false) ||
+				(run.pipelineRunId?.toLowerCase().includes(q) ?? false) ||
+				(run.itemKey?.toLowerCase().includes(q) ?? false) ||
+				(run.itemLabel?.toLowerCase().includes(q) ?? false),
 		);
 	}
 	if (filters.regressionsOnly) {
@@ -249,11 +317,11 @@ export function createApiApp(
 ): Hono {
 	const app = new Hono();
 	const recomputeExecutor = options?.recomputeExecutor;
-	const origins = studioOrigins();
 	app.use(
 		"/api/*",
 		cors({
-			origin: (origin) => (origins.includes(origin) ? origin : null),
+			origin: (origin) =>
+				origin && isAllowedStudioOrigin(origin) ? origin : null,
 			// POST: acceptance (§8.5) + recompute (gap #13) write paths only.
 			allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
 			allowHeaders: ["Content-Type", "Range", "If-None-Match"],
@@ -287,9 +355,128 @@ export function createApiApp(
 			probeDir: ctx.probeDir,
 			probes: [...ctx.probes.keys()].sort(),
 			probeErrors: ctx.probeErrors,
+			pipelines: [...(ctx.pipelines?.keys() ?? [])].sort(),
+			pipelineErrors: ctx.pipelineErrors ?? [],
 			dbUrl: ctx.dbUrl,
 		}),
 	);
+
+	app.get("/api/pulse", async (c) => {
+		const { snapshot, etag } = await readApiPulse(ctx);
+		c.header("ETag", etag);
+		c.header("Cache-Control", "no-cache");
+		if (matchesIfNoneMatch(c.req.header("if-none-match"), etag)) {
+			return c.body(null, 304);
+		}
+		return c.json(snapshot satisfies ApiPulseSnapshot);
+	});
+
+	app.get("/api/pipelines", async (c) => {
+		const summaries = await pipelineSummariesOf(ctx);
+		return c.json(summaries satisfies PipelineSummary[]);
+	});
+
+	app.get("/api/pipelines/:id", async (c) => {
+		const detail = await pipelineDetailOf(ctx, c.req.param("id"));
+		if (!detail) {
+			throw new ApiError(404, `Pipeline "${c.req.param("id")}" not found`);
+		}
+		return c.json(detail satisfies PipelineDetail);
+	});
+
+	app.get("/api/pipelines/:id/batch-readiness", async (c) => {
+		const report = await pipelineBatchReadinessOf(ctx, c.req.param("id"));
+		if (!report) {
+			throw new ApiError(404, `Pipeline "${c.req.param("id")}" not found`);
+		}
+		return c.json(report satisfies PipelineBatchReadinessReport);
+	});
+
+	app.get("/api/batches", async (c) => {
+		const url = new URL(c.req.url);
+		const pipelineRunId = url.searchParams.get("pipelineRunId") ?? undefined;
+		const statusRaw = url.searchParams.get("status") ?? undefined;
+		let status: BatchJobStatus | undefined;
+		if (statusRaw !== undefined) {
+			if (!isOneOf(BATCH_JOB_STATUSES, statusRaw)) {
+				throw new ApiError(
+					400,
+					`Unknown batch job status "${statusRaw}" (domain: ${BATCH_JOB_STATUSES.join(", ")})`,
+				);
+			}
+			status = statusRaw;
+		}
+		const activeOnly = ["1", "true"].includes(
+			(url.searchParams.get("activeOnly") ?? "").toLowerCase(),
+		);
+		const jobs = await listBatchJobsOf(ctx.client, {
+			pipelineRunId,
+			status,
+			activeOnly,
+			batchConfig: ctx.config?.batch,
+		});
+		return c.json(jobs satisfies BatchJobSummary[]);
+	});
+
+	app.get("/api/batches/notifications", async (c) => {
+		const summary = await batchNotificationsOf(ctx);
+		return c.json(summary satisfies BatchNotificationsSummary);
+	});
+
+	app.post("/api/batches/sync", async (c) => {
+		const body = (await c.req.json().catch(() => ({}))) as BatchSyncRequest;
+		const res = await syncBatchesViaApi(ctx, body ?? {});
+		return c.json(res satisfies BatchSyncResult);
+	});
+
+	app.post("/api/batches/:id/cancel", async (c) => {
+		const res = await cancelBatchViaApi(ctx, c.req.param("id"));
+		return c.json(res);
+	});
+
+	app.post("/api/batches/:id/retry", async (c) => {
+		const body = await c.req.json().catch(() => ({}));
+		const res = await retryBatchViaApi(ctx, c.req.param("id"), body ?? {});
+		return c.json(res);
+	});
+
+	app.get("/api/pipeline-runs", async (c) => {
+		const url = new URL(c.req.url);
+		const pipelineId = url.searchParams.get("pipelineId") ?? undefined;
+		const runs = await pipelineRunsOf(ctx, pipelineId);
+		return c.json(runs satisfies PipelineRunListItem[]);
+	});
+
+	app.get("/api/pipeline-runs/:id", async (c) => {
+		const detail = await pipelineRunDetailOf(ctx, c.req.param("id"));
+		if (!detail) {
+			throw new ApiError(404, `Pipeline run "${c.req.param("id")}" not found`);
+		}
+		return c.json(detail satisfies PipelineRunDetail);
+	});
+
+	app.get("/api/hitl/notifications", async (c) => {
+		const summary = await hitlNotificationsOf(ctx);
+		return c.json(summary satisfies HitlNotificationsSummary);
+	});
+
+	app.post("/api/pipeline-runs/:id/hitl/resume", async (c) => {
+		const body = (await c.req.json().catch(() => ({}))) as HitlResumeRequest;
+		const res = await resumePipelineHitlViaApi(ctx, c.req.param("id"), body);
+		return c.json(res);
+	});
+
+	app.post("/api/pipeline-runs/:id/retry", async (c) => {
+		const body = (await c.req.json().catch(() => ({}))) as PipelineRetryRequest;
+		const res = await retryPipelineRunViaApi(ctx, c.req.param("id"), body);
+		return c.json(res satisfies PipelineRetryResult);
+	});
+
+	app.post("/api/runs/:id/hitl/resume", async (c) => {
+		const body = (await c.req.json().catch(() => ({}))) as HitlResumeRequest;
+		const res = await resumeSingleRunHitlViaApi(ctx, c.req.param("id"), body);
+		return c.json(res);
+	});
 
 	app.get("/api/overview", async (c) => {
 		const url = new URL(c.req.url);
@@ -304,10 +491,12 @@ export function createApiApp(
 			5,
 			"datasetsLimit",
 		);
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const probes = await probeSummariesOf(ctx, index);
+		const defs = runnableDefinitionsOf(ctx);
+		const fullIndex = await loadRunIndex(ctx.client, defs);
+		const probeIndex = fullIndex.filter((r) => !r.pipelineRunId);
+		const probes = await probeSummariesOf(ctx, probeIndex);
 		const filters = runFilters(url);
-		const runs = filterRuns(ctx, index, filters);
+		const runs = filterRuns(ctx, fullIndex, filters);
 		const datasets = await datasetCatalog(ctx.client);
 		const overview: OverviewData = {
 			attention: {
@@ -328,7 +517,9 @@ export function createApiApp(
 	});
 
 	app.get("/api/probes/:id", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
+		const defs = runnableDefinitionsOf(ctx);
+		const fullIndex = await loadRunIndex(ctx.client, defs);
+		const index = fullIndex.filter((r) => r.pipelineRunId === null);
 		const detail = await probeDetailOf(ctx, c.req.param("id"), index);
 		if (!detail)
 			throw new ApiError(404, `Probe "${c.req.param("id")}" not found`);
@@ -344,8 +535,11 @@ export function createApiApp(
 			"perPage",
 		);
 		const probeId = c.req.param("id");
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const probeRuns = index.filter((run) => run.probeId === probeId);
+		const defs = runnableDefinitionsOf(ctx);
+		const fullIndex = await loadRunIndex(ctx.client, defs);
+		const probeRuns = fullIndex.filter(
+			(run) => run.probeId === probeId && run.pipelineRunId === null,
+		);
 		if (probeRuns.length === 0 && !ctx.probes.has(probeId)) {
 			throw new ApiError(404, `Probe "${probeId}" not found`);
 		}
@@ -508,22 +702,28 @@ export function createApiApp(
 	});
 
 	app.get("/api/runs/:id", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const record = resolveRun(index, c.req.param("id"));
-		const detail = await runDetailOf(ctx, record, index);
+		const header = await resolveRunHeaderOrThrow(ctx.client, c.req.param("id"));
+		const record = await loadSingleRunRecord(
+			ctx.client,
+			header.id,
+			runnableDefinitionsOf(ctx),
+		);
+		if (!record)
+			throw new ApiError(404, `Run "${c.req.param("id")}" not found`);
+		const detail = await runDetailOf(ctx, record);
 		return c.json(detail satisfies RunDetail);
 	});
 
 	// Lazy large-body endpoints (perf, owner @583): RunDetail carries {__blob}
 	// markers; the full step IO / attempt bodies / result / input load here on
-	// demand. Reads never launch runs and never call the embedder.
+	// demand. Reads never launch runs, never call the embedder, and resolve the
+	// run header directly by primary key / prefix without scanning loadRunIndex.
 	app.get("/api/runs/:id/steps/:stepId/io", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const record = resolveRun(index, c.req.param("id"));
+		const header = await resolveRunHeaderOrThrow(ctx.client, c.req.param("id"));
 		const url = new URL(c.req.url);
 		const body = await stepIoOf(
 			ctx,
-			record,
+			toRunRecordHeaderShell(header),
 			c.req.param("stepId"),
 			url.searchParams.get("row") ?? undefined,
 		);
@@ -531,37 +731,37 @@ export function createApiApp(
 	});
 
 	app.get("/api/runs/:id/attempts/:attemptId/io", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const record = resolveRun(index, c.req.param("id"));
-		const body = await attemptIoOf(ctx, record, c.req.param("attemptId"));
+		const header = await resolveRunHeaderOrThrow(ctx.client, c.req.param("id"));
+		const body = await attemptIoOf(
+			ctx,
+			toRunRecordHeaderShell(header),
+			c.req.param("attemptId"),
+		);
 		return c.json(body);
 	});
 
 	app.get("/api/runs/:id/result", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const record = resolveRun(index, c.req.param("id"));
-		return c.json(await runResultOf(ctx, record));
+		const header = await resolveRunHeaderOrThrow(ctx.client, c.req.param("id"));
+		return c.json(await runResultOf(ctx, toRunRecordHeaderShell(header)));
 	});
 
 	app.get("/api/runs/:id/input", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const record = resolveRun(index, c.req.param("id"));
-		return c.json(await runInputOf(ctx, record));
+		const header = await resolveRunHeaderOrThrow(ctx.client, c.req.param("id"));
+		return c.json(await runInputOf(ctx, toRunRecordHeaderShell(header)));
 	});
 
 	app.get("/api/runs/:id/golden", async (c) => {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const record = resolveRun(index, c.req.param("id"));
+		const header = await resolveRunHeaderOrThrow(ctx.client, c.req.param("id"));
 		const view = await readRunGoldenView(
 			ctx,
-			record.id,
-			record.probeId,
-			record.status,
+			header.id,
+			header.probeId,
+			header.status,
 		);
 		if (view.kind === "not_computed") {
 			throw new ApiError(
 				404,
-				`run_golden report not computed for ${record.id}`,
+				`run_golden report not computed for ${header.id}`,
 				{
 					state: "not_computed",
 				},
@@ -597,7 +797,7 @@ export function createApiApp(
 		const b = url.searchParams.get("b");
 		if (!a || !b)
 			throw new ApiError(400, "compare requires ?a=<run-id>&b=<run-id>");
-		const index = await loadRunIndex(ctx.client, ctx.probes);
+		const index = await loadRunIndex(ctx.client, runnableDefinitionsOf(ctx));
 		const result = await compareOf(ctx, a, b, index);
 		if (!result) throw new ApiError(404, `Run "${a}" or "${b}" not found`);
 		return c.json(result satisfies CompareResult);
@@ -673,8 +873,7 @@ export function createApiApp(
 	app.get("/api/datasets/*", async (c) => {
 		const ref = decodeURIComponent(c.req.path.slice("/api/datasets/".length));
 		if (!ref) throw new ApiError(400, "dataset ref is required");
-		const index = await loadRunIndex(ctx.client, ctx.probes);
-		const detail = await datasetDetailOf(ctx.client, ref, index);
+		const detail = await datasetDetailOf(ctx.client, ref);
 		if (!detail) throw new ApiError(404, `Dataset "${ref}" not found`);
 		return c.json(detail satisfies DatasetDetail);
 	});

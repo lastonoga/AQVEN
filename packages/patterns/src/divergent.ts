@@ -312,6 +312,7 @@ export function buildDivergent<TData>(
 			id: `${config.id}-${writerId}`,
 			// Private instrumentFuncStep extra: prevents an outer item from leaking.
 			scopeItemKey: writerId,
+			__graphInference: writer.inference,
 			execute: async ({ data }): Promise<WriterOutcome> => {
 				const groupInput = index === 0 ? { groupInput: data } : {};
 				try {

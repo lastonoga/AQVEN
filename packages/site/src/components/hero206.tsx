@@ -9,6 +9,7 @@ import {
 	Share,
 } from "lucide-react";
 
+import { CliCommand } from "@/components/landing/cli-command";
 import {
 	ScreenshotPlaceholder,
 	type ScreenshotPlaceholderProps,
@@ -66,33 +67,33 @@ const BrowserMockup = ({
 }) => (
 	<div
 		className={cn(
-			"relative w-full overflow-hidden rounded-xl border md:rounded-2xl lg:rounded-3xl",
+			"relative w-full overflow-hidden rounded-xl border border-zinc-800 bg-[#0b0c10] text-zinc-200 md:rounded-2xl",
 			className,
 		)}
 	>
-		<div className="flex items-center justify-between gap-6 bg-muted px-4 py-3 md:gap-10 md:px-8 md:py-4 lg:gap-25">
+		<div className="flex items-center justify-between gap-6 border-b border-zinc-800/90 bg-[#14161c] px-4 py-2.5 md:gap-10 md:px-6 md:py-3 lg:gap-20">
 			<div className="flex items-center gap-2">
-				<div className="size-2.5 rounded-full bg-red-500 md:size-3" />
-				<div className="size-2.5 rounded-full bg-yellow-500 md:size-3" />
-				<div className="size-2.5 rounded-full bg-green-500 md:size-3" />
-				<div className="ml-6 hidden items-center gap-2 opacity-40 lg:flex">
-					<ChevronLeft className="size-5" />
-					<ChevronRight className="size-5" />
+				<div className="size-2.5 rounded-full bg-red-500/90 md:size-3" />
+				<div className="size-2.5 rounded-full bg-amber-400/90 md:size-3" />
+				<div className="size-2.5 rounded-full bg-emerald-500/90 md:size-3" />
+				<div className="ml-4 hidden items-center gap-1.5 text-zinc-500 lg:flex">
+					<ChevronLeft className="size-4" />
+					<ChevronRight className="size-4" />
 				</div>
 			</div>
-			<div className="flex w-full items-center justify-center">
-				<p className="relative hidden w-full rounded-full bg-background px-4 py-1 text-center font-mono text-sm tracking-tight text-muted-foreground md:block">
+			<div className="flex w-full max-w-xl items-center justify-center">
+				<p className="relative hidden w-full rounded-md border border-zinc-800 bg-[#0d0e13] px-4 py-1 text-center font-mono text-xs tracking-tight text-zinc-400 md:block">
 					{url}
-					<RotateCw className="absolute top-2 right-3 size-3.5" />
+					<RotateCw className="absolute top-1.5 right-3 size-3 text-zinc-500" />
 				</p>
 			</div>
-			<div className="flex items-center gap-4 opacity-40">
-				<Share className="size-4" />
-				<Plus className="size-4" />
-				<Copy className="size-4" />
+			<div className="flex items-center gap-3.5 text-zinc-500">
+				<Share className="size-3.5" />
+				<Plus className="size-3.5" />
+				<Copy className="size-3.5" />
 			</div>
 		</div>
-		<div className="relative w-full before:pointer-events-none before:absolute before:inset-x-0 before:top-0 before:z-10 before:h-16 before:bg-linear-to-b before:from-black/6 before:to-transparent md:before:h-20">
+		<div className="relative w-full">
 			{image ? (
 				<picture className="block">
 					{image.sources.map((source) => (
@@ -147,16 +148,16 @@ const Hero206 = ({
 			aria-hidden="true"
 			className="pointer-events-none absolute inset-x-0 top-0 z-0 h-48 bg-linear-to-b from-background from-35% to-transparent md:h-56"
 		/>
-		<div className="relative z-10 container mx-auto px-6 pt-20 pb-16 lg:pt-28">
+		<div className="relative z-10 container mx-auto px-6 pt-10 pb-14 lg:pt-14 lg:pb-20">
 			<header className="mx-auto flex max-w-4xl flex-col items-center gap-5 text-center">
 				{badge && <Badge variant="outline">{badge}</Badge>}
 				<h1 className="text-4xl font-semibold tracking-tight text-balance text-foreground md:text-5xl lg:text-6xl">
 					{heading}
 				</h1>
-				<p className="mx-auto max-w-3xl text-balance text-muted-foreground lg:text-xl">
+				<p className="mx-auto max-w-3xl text-balance text-muted-foreground lg:text-lg">
 					{description}
 				</p>
-				<div className="flex w-full flex-col justify-center gap-2 sm:flex-row">
+				<div className="flex w-full flex-col justify-center gap-2.5 sm:flex-row">
 					{buttons?.primary && (
 						<Button asChild size="lg" className="w-full sm:w-auto">
 							<a href={buttons.primary.url}>
@@ -176,22 +177,14 @@ const Hero206 = ({
 						</Button>
 					)}
 				</div>
-				{command && (
-					<code className="w-full max-w-md rounded-md border border-border bg-card px-4 py-3 text-left font-mono text-sm text-card-foreground">
-						{command}
-					</code>
-				)}
+				{command && <CliCommand command={command} />}
 			</header>
-			<div className="relative mt-14 lg:mt-16">
+			<div className="relative mx-auto mt-10 max-w-6xl lg:mt-12">
 				<BrowserMockup
-					className="shadow-[0_-20px_48px_-16px_rgba(0,0,0,0.1)]"
+					className="shadow-[0_24px_60px_-15px_rgba(0,0,0,0.22)]"
 					url={mockupUrl}
 					image={image}
 					placeholder={placeholder}
-				/>
-				<div
-					aria-hidden="true"
-					className="pointer-events-none absolute inset-x-0 bottom-0 h-1/4 bg-linear-to-t from-background to-transparent"
 				/>
 			</div>
 		</div>

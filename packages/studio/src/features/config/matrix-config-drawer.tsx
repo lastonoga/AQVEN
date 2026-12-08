@@ -12,15 +12,15 @@ import type { MatrixConfigOptions } from "@aqven/shared";
 import { ArrowRight, Rocket } from "lucide-react";
 /**
  * MatrixConfigDrawer — CLI `aqven stabilize` options as a form (R38).
- * dataset / repeats 2..100 (default 10, ICC 8–16) / concurrency / retry /
- * model / variant overrides; matrixId auto-gen preview; owner acceptance
- * gate (Launch disabled until accepted). The mock NEVER launches.
+ * dataset / repeats 2..100 (default 10, ICC 8–16) / retry /
+ * model / variant overrides; concurrency governed by aqven.config.ts;
+ * matrixId auto-gen preview; owner acceptance gate (Launch disabled until
+ * accepted). The mock NEVER launches.
  */
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
 	AcceptanceGateAlert,
-	CONCURRENCY_OPTIONS,
 	CfgInput,
 	CfgRow,
 	CfgSelect,
@@ -48,9 +48,6 @@ export function MatrixConfigDrawer({
 
 	const [datasetRef, setDatasetRef] = useState("");
 	const [repeats, setRepeats] = useState("10");
-	const [parallelReps, setParallelReps] = useState("1");
-	const [concurrency, setConcurrency] = useState("safe");
-	const [manualN, setManualN] = useState("4");
 	const [retry, setRetry] = useState("standard");
 	const [model, setModel] = useState("");
 	const [variantText, setVariantText] = useState("");
@@ -59,13 +56,6 @@ export function MatrixConfigDrawer({
 		if (!opts) return;
 		setDatasetRef(opts.datasetRef);
 		setRepeats(String(opts.repeats));
-		setParallelReps(String(opts.parallelReps ?? 1));
-		setConcurrency(
-			opts.concurrency.startsWith("manual:") ? "manual" : opts.concurrency,
-		);
-		setManualN(
-			opts.concurrency.startsWith("manual:") ? opts.concurrency.slice(7) : "4",
-		);
 		setRetry(opts.retry);
 		setModel(opts.modelOverride ?? "");
 		setVariantText(
@@ -80,12 +70,6 @@ export function MatrixConfigDrawer({
 	const variant = parseVariant(variantText);
 	const repsNum = Number(repeats);
 	const repsValid = Number.isInteger(repsNum) && repsNum >= 2 && repsNum <= 100;
-	const parallelNum = Number(parallelReps);
-	const parallelValid =
-		Number.isInteger(parallelNum) && parallelNum >= 1 && parallelNum <= 10;
-	const manualValid =
-		concurrency !== "manual" ||
-		(Number.isInteger(Number(manualN)) && Number(manualN) >= 1);
 	const accepted = opts?.ownerAcceptance.accepted ?? false;
 	const {
 		pending: launchPending,
@@ -100,8 +84,6 @@ export function MatrixConfigDrawer({
 		!opts ||
 		!accepted ||
 		!repsValid ||
-		!parallelValid ||
-		!manualValid ||
 		!!variant.error ||
 		mockNeverLaunches ||
 		launchPending;
@@ -111,24 +93,14 @@ export function MatrixConfigDrawer({
 			? "Mock mode — the mock never launches a stability matrix (project rule); use the live API."
 			: !repsValid
 				? "Repeats must be an integer 2..100."
-				: !parallelValid
-					? "Parallel reps must be an integer 1..10."
-					: !manualValid
-						? "Manual concurrency must be a positive integer."
-						: variant.error
-							? variant.error
-							: undefined;
+				: variant.error
+					? variant.error
+					: undefined;
 	const doLaunch = () => {
 		if (!opts || launchDisabled) return;
 		const config: MatrixConfigOptions = {
 			datasetRef,
 			repeats: repsNum,
-			// K=1 omits the field → the launch body stays byte-identical to
-			// the sequential form (owner @101).
-			...(parallelNum > 1 ? { parallelReps: parallelNum } : {}),
-			concurrency: (concurrency === "manual"
-				? `manual:${Number(manualN)}`
-				: concurrency) as MatrixConfigOptions["concurrency"],
 			retry: retry as MatrixConfigOptions["retry"],
 			...(model.trim() ? { modelOverride: model.trim() } : {}),
 			...(variant.variant ? { variantOverrides: variant.variant } : {}),
@@ -239,41 +211,12 @@ export function MatrixConfigDrawer({
 							/>
 						</CfgRow>
 						<CfgRow
-							label="Parallel reps (K)"
-							hint="CLI --parallel-reps: integer 1..10, default 1 = sequential; bounded 429-aware adaptive pool in one process"
-						>
-							<CfgInput
-								type="number"
-								min={1}
-								max={10}
-								value={parallelReps}
-								onChange={(e) => setParallelReps(e.target.value)}
-								aria-label="Parallel reps"
-								className="w-24"
-							/>
-						</CfgRow>
-						<CfgRow
 							label="Concurrency"
-							hint="CLI --concurrency: max | safe | sequential | manual:N"
+							hint="providers, defaultLimit, and workflows.maxInFlight"
 						>
-							<div className="flex gap-2">
-								<CfgSelect
-									ariaLabel="Concurrency"
-									value={concurrency}
-									onChange={setConcurrency}
-									options={CONCURRENCY_OPTIONS}
-								/>
-								{concurrency === "manual" && (
-									<CfgInput
-										type="number"
-										min={1}
-										value={manualN}
-										onChange={(e) => setManualN(e.target.value)}
-										aria-label="Manual concurrency N"
-										className="w-20"
-									/>
-								)}
-							</div>
+							<KeyValue className="text-muted-foreground">
+								Governed by aqven.config.ts
+							</KeyValue>
 						</CfgRow>
 						<CfgRow
 							label="Retry"

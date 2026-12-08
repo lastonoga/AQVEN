@@ -22,6 +22,7 @@ import path from "node:path";
 import { hasDeferredMatcher } from "@aqven/matching";
 import type { Freshness } from "@aqven/shared";
 import { projectEmbedderOf } from "../config";
+import { isProbeIgnoredSourceDir, isProbeRuntimeSourceFile } from "../registry";
 import { resolveCompareRules, resolveFieldRule } from "../stability";
 import type { StabilitySpec } from "../stability";
 import type { ApiContext } from "./context";
@@ -53,8 +54,11 @@ async function newestSourceMtime(dir: string): Promise<number> {
 	const walk = async (current: string): Promise<void> => {
 		for (const entry of await readdir(current, { withFileTypes: true })) {
 			const full = path.join(current, entry.name);
-			if (entry.isDirectory()) await walk(full);
-			else if (entry.name.endsWith(".ts")) {
+			if (entry.isDirectory()) {
+				if (!isProbeIgnoredSourceDir(entry.name)) {
+					await walk(full);
+				}
+			} else if (isProbeRuntimeSourceFile(entry.name)) {
 				const info = await stat(full);
 				if (info.mtimeMs > newest) newest = info.mtimeMs;
 			}

@@ -1,14 +1,21 @@
 @aqven/* — LLM guide (single-file library documentation)
 
-This single file is sufficient to author, validate, and iterate probes on AQVEN. Read it fully before writing your first probe.
+This single file is sufficient to author, validate, iterate probes, and orchestrate multi-probe pipelines on AQVEN. Read it fully before writing your first probe or pipeline.
 
 =====================================================================
 1. WHAT THIS IS
 =====================================================================
 
-A platform for iterative LLM-probe development on top of VoltAgent 2.11.1. A
-probe is a workflow (VoltAgent chain) + inferences (declarative LLM calls) +
-evaluation (checks/metrics) + optional stability/golden comparison. The
+A platform for iterative LLM-probe development and verified multi-probe pipeline
+orchestration on top of VoltAgent 2.11.1. A **Probe** is a pure `Input -> Output`
+workflow (VoltAgent chain) + inferences (declarative LLM calls) + evaluation
+(checks/metrics) + optional stability/golden comparison. A **Pipeline**
+(`definePipeline`, `pipelines/<name>/pipeline.ts`) connects verified probes into
+a typed stage DAG across `1..N` dataset items with per-stage evaluation gates
+(`onCheckFail: "block" | "suspend" | "continue"`), zero-token Human-in-the-Loop
+(HITL) suspension/resume, provider-agnostic **Asynchronous Batch Inference**
+(`--batch` / `--batch-detach`, `waiting_batch` detached waves, ~50% batch token
+discounts), campaign rollups, and in-place checkpoint retries. The
 platform journals every step and every LLM attempt (prompt, model_messages,
 raw/parsed output, observed model & provider, provider-reported cost, retries,
 fallbacks) and drives the loop: change → run → conclusion → change.
@@ -16,46 +23,73 @@ fallbacks) and drives the loop: change → run → conclusion → change.
 Invariants:
 - Schema is the single source of truth: types are derived (z.infer), never
   hand-written.
-- Smoke gate: a full run unlocks only after a done smoke with the same
-  probe_hash and dataset.
+- Smoke gate: a full probe or pipeline run unlocks only after a done smoke with
+  the same `probe_hash` / `pipeline_hash` and dataset.
 - Append-only journal (.aqven/platform.db) + files as source of truth
   (.aqven/runs/<probe>/<runId>.input.json|result.json and .steps/*.json).
-- probe_hash = contentHash of all .ts files in the probe folder — any edit
-  to a prompt/schema is a new version.
+- `probe_hash` / `pipeline_hash` = deterministic `contentHash` of all runtime
+  `.ts` files in the probe/pipeline folder (plus referenced child probe hashes
+  for pipelines) — any edit to a prompt/schema/stage is a new version.
 
 =====================================================================
 2. PACKAGES (scope @aqven/*)
 =====================================================================
 
 - @aqven/core — ALS scope (withScope/currentScope), concurrency/retry
-  policies, classifyError / PlatformError, contentHash, stableStringify.
-- @aqven/shared — shared wire/DTO contracts (StepRetryTraceEntry, etc.).
+  policies, classifyError / PlatformError taxonomy (incl. ContentBlockedError,
+  ContextLengthExceededError, InvalidRequestError, CDN/Undici resiliency),
+  contentHash, stableStringify.
+- @aqven/shared — shared wire/DTO contracts (StepRetryTraceEntry, PipelineDetail,
+  PipelineRunDetail, PipelineBatchReadinessReport, BatchJobSummary,
+  BatchNotificationsSummary, BatchSyncRequest, BatchSyncResult,
+  BatchRetryRequest, BatchRetryResult, HitlNotificationsSummary, etc.).
 - @aqven/matching — composable FieldMatcher / FieldExtractor algebra
   (including identifierSafeEmbeddingMatcher, aliasField, surfaceFormsOf),
   prepared embeddings (AiSdkEmbeddingAdapter / EmbeddingAdapterLike), and
   mergeItems / buildMergeResult / mergeComponents / pickRepresentatives used
   by andMerge and runtime stability.
-- @aqven/db — LibSQL client + platform schema (.aqven/platform.db).
+- @aqven/db — LibSQL client + platform schema (.aqven/platform.db, including
+  pipeline_runs, pipeline_stage_results, batch_jobs, batch_job_items) + canonical
+  status/policy/verdict enums (PIPELINE_RUN_STATUSES incl. "waiting_batch",
+  BATCH_JOB_STATUSES, BATCH_ITEM_STATUSES, BATCH_STAGE_MODES).
 - @aqven/journal — Journal (append-only) + content-addressed .aqven/blobs
   media offload, createJournalHooks (including onFallback → llm_fallback),
-  golden store, compare, iteration notes.
-- @aqven/patterns — defineAgent, definePrompt, defineInference,
-  defineWorkflow, createWorkflowChain (andAgent, andForEach, andDivergent,
-  andMerge, andCriticLoop, andWorkflow, andTap, andMap, andGuardrail),
+  pipeline campaign & stage journaling, golden store, compare, iteration notes.
+- @aqven/patterns — defineAgent (provider-agnostic AI SDK LanguageModelV3,
+  heterogeneous fallback arrays, AI SDK v6 ProviderTool normalization),
+  definePrompt, defineInference, defineWorkflow, createWorkflowChain (andAgent,
+  andForEach, andDivergent, andMerge, andCriticLoop, andWorkflow, andTap,
+  andMap, andGuardrail), createPullBackpressureGate, createStepSuspendController,
   promptedEnum, allowedField, withCompleteness, exactCover, exactCoverCheck,
   mediaPath/mediaUrl/mediaBase64/contentText/withContent/buildInterleavedMediaMessages,
   validateMergeGraph/resolveMergeGraph/packMergeShards/selectCrossShardGroups/
   uniqueByKey/pickMostFrequent/parseHhMmToMinute/formatMinuteToHhMm/validateScheduleSlots,
   applyPartition, validators, dataset helpers (DatasetRef.only).
-- @aqven/runtime — defineProbe, check.* (coverage, setCover, everyItem,
-  cardinality, uniqueBy, foreignKey, functionalDependency, attempts),
-  metric.* (errorRate, scalar, ratio, distribution, funnel, stats/summaryStats),
-  evaluateProbe, pass/fail/skip, exactCoverCheck, defineAqvenConfig,
-  createProbeRuntime, validateProbeDefinition, runProbeSelfTest,
-  stability/lifecycle, CLI, MCP stdio server (incl. aqven_matrix_content), UI.
+- @aqven/runtime — defineProbe, definePipeline (PipelineChainBuilder: .andProbe,
+  .andAll, .andPipeline, .andThen; runPipeline, resumePipelineHitl,
+  retryPipelineRun, syncPipelineBatches, selfTestPipeline, selfTestPipelineBatch,
+  validatePipelineDefinition, validatePipelineBatchReadiness, inspectZodMediaFields,
+  evaluateMediaFieldOnTransport), provider-agnostic Async Batch Inference
+  (BatchTransport, AqvenBatchConfig, createHttpBatchTransport,
+  createMockBatchTransport, createSelftestMockBatchTransport,
+  candidateProvidersForModel, hasUnrecoveredFailedBatchItems, retryFailedBatchJob),
+  operator-guided HITL re-execution (withOperatorGuidance,
+  injectOperatorGuidanceIntoModelMessages), check.*
+  (coverage, setCover, everyItem, cardinality, uniqueBy, foreignKey,
+  functionalDependency, implication, groundedQuote, attempts), metric.*
+  (errorRate, scalar, ratio, distribution, funnel, stats/summaryStats,
+  violationRate, redundancy, fieldEcho, fillRate, verbosity, degeneration,
+  categoryEntropy, quoteGrounding, retryRate), evaluateProbe, pass/fail/skip,
+  exactCoverCheck, defineAqvenConfig, LlmQueue (p-queue strategies: auto | max | fixed),
+  serializeModelSpec, resolveProviderRouteKey, createProbeRuntime,
+  validateProbeDefinition, runProbeSelfTest, stability/lifecycle, CLI (incl.
+  `aqven batch list|sync|retry|cancel`), MCP stdio server (incl. pipeline, batch & matrix tools),
+  Studio UI + JSON REST API.
 
-Provider configuration (e.g. pinOpenRouter) lives at PROJECT level
-(agents/providers.ts or src/probes/_shared/providers.ts), NOT in the library.
+Provider instantiation & sub-provider pinning helpers (e.g. `createOpenRouter`,
+`createOpenAI`, `createAnthropic`, `createGoogleGenerativeAI`, `pinOpenRouter`)
+live at PROJECT level (`agents/providers.ts` or `src/probes/_shared/providers.ts`),
+NOT hardcoded in the library.
 
 =====================================================================
 3. PROBE ANATOMY (folder probes/<name>/)
@@ -104,20 +138,34 @@ export const resultSchema = z.object({
   labelThreshold: z.number(),
 });
 
-// agents/index.ts — defineAgent + .with()
+// agents/index.ts — provider-agnostic AI SDK LanguageModelV3 + fallback chains + .with()
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { defineAgent } from "@aqven/patterns";
-import { pinOpenRouter } from "./providers"; // project helper, NOT library
+
+const google = createGoogleGenerativeAI({ apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY });
+const openrouter = createOpenRouter({ apiKey: process.env.OPENROUTER_API_KEY });
 
 export const exampleAgent = defineAgent({
   name: "example",
-  model: "deepseek/deepseek-v4.1-flash-1017", // accepts ModelRouterModelId or VoltAgent fallback array
+  // Accepts any AI SDK LanguageModelV3 instance, heterogeneous PlatformModelFallbackEntry[], or router string:
+  model: [
+    {
+      model: google("gemini-2.5-flash"),
+    },
+    {
+      model: openrouter.chat("qwen/qwen3-vl-30b-a3b-instruct"),
+      providerOptions: { openrouter: { provider: { only: ["deepinfra/fp8"] } } },
+    },
+  ],
   instructions: "Classify each item. Structured output only.",
-  providerOptions: pinOpenRouter("deepinfra/fp8"),
   callDefaults: { temperature: 0 },
 });
-export const exampleStrictAgent = exampleAgent.with({
-  name: "example-strict",
-  providerOptions: pinOpenRouter("deepinfra/fp8", { reasoningEffort: "low" }),
+export const exampleGroundedAgent = exampleAgent.with({
+  name: "example-grounded",
+  // AI SDK v6 server-side ProviderTool support (normalized automatically for VoltAgent):
+  tools: [openrouter.tools.webSearch({ maxResults: 5 })],
+  maxSteps: 3,
 });
 
 // prompt.ts — ExtractVariableNames<Template> verifies {{var}} keys at compile time
@@ -145,7 +193,7 @@ export const classifyItems = defineInference({
         : [],
     ),
 });
-export const classifyItemsStrict = classifyItems.with({ agent: exampleStrictAgent });
+export const classifyItemsGrounded = classifyItems.with({ agent: exampleGroundedAgent });
 
 3.2 Workflow (defineWorkflow — canonical form, PURE input, typed config)
 
@@ -255,13 +303,55 @@ surfaces only.
 4. CASES & API REFERENCE
 =====================================================================
 
-4.1 Agents & Prompts (@aqven/patterns)
+4.1 Agents, Provider-Agnostic Models, Fallback Chains & ProviderTools (@aqven/patterns)
 
 - `defineAgent(config: PlatformAgentConfig): DefinedAgent` — immutable config
-  with `.with(overrides)` shallow/record-merged cloning (`providerOptions`,
-  `callDefaults`, `hooks`). Supports VoltAgent `AgentModelValue` (router model
-  IDs or fallback model arrays), `inputGuardrails`, `outputGuardrails`,
-  `attemptTimeoutMs` (default 300_000ms), `retryPolicy`, `maxRetries`.
+  with `.with(overrides)` deep-record-merged cloning (`providerOptions`,
+  `callDefaults`, `hooks`, `supervisorConfig`).
+  - **100% Provider-Agnostic `model`**: `model` is NOT limited to OpenRouter
+    string IDs. Pass any AI SDK `LanguageModelV3` instance directly
+    (`@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google`, `@ai-sdk/mistral`,
+    `@openrouter/ai-sdk-provider`, local OpenAI-compatible engines, etc.), a
+    VoltAgent `"provider/model"` router string, or a **heterogeneous fallback
+    chain** (`readonly PlatformModelFallbackEntry[]`):
+    ```ts
+    export const documentVisionAgent = defineAgent({
+      name: "document-vision",
+      instructions: "Extract structured fields from each scanned page.",
+      model: [
+        {
+          id: "primary-vlm",
+          model: google("gemini-2.5-flash"),
+          providerOptions: { google: { thinkingConfig: { thinkingBudget: 0 } } },
+        },
+        {
+          id: "fallback-open-vlm",
+          model: openrouter.chat("qwen/qwen3-vl-30b-a3b-instruct"),
+          providerOptions: { openrouter: { provider: { only: ["deepinfra/fp8"] } } },
+        },
+      ],
+      callDefaults: { temperature: 0 },
+    });
+    ```
+    Per-candidate `entry.providerOptions` are isolated so the primary provider's
+    namespace never leaks onto fallback providers; per-call `providerOptions`
+    merge cleanly on top. `serializeModelSpec` projects `LanguageModelV3`
+    (`{ provider, modelId, settings }`) and fallback chains into secret-free
+    JSON for `probe_hash` and `definitions`, while `$0` `aqven probe test` /
+    `aqven pipeline test` intercepts live `LanguageModelV3` objects automatically.
+  - **AI SDK v6 Server-Side `ProviderTool`s & Tooling**: `tools` on both
+    `defineAgent` and `defineInference` accepts VoltAgent `Tool` / `Toolkit`,
+    standard AI SDK tools, dynamic `(input) => ToolLike[]` factories, `mcp`, and
+    AI SDK v6 server-side `ProviderTool`s (e.g. `openrouter.tools.webSearch(...)`,
+    `openai.tools.webSearchPreview(...)`, `anthropic.tools.webSearch_20250305(...)`).
+    `deduplicateTools` normalizes `{ type: "provider", id: "vendor.tool_name" }`
+    objects that omit `.name` so VoltAgent's tool manager never drops them, and
+    the runtime automatically suppresses guided JSON-schema `responseFormat`
+    while tools are active (`toolChoice !== "none"`) so open-weight
+    vLLM/SGLang/XGrammar engines never mask `<tool_call>` tokens.
+  - Supports `inputGuardrails`, `outputGuardrails`, `subAgents`, `toolkits`,
+    `attemptTimeoutMs` (default `1_800_000` ms), `retryPolicy`, `maxRetries`,
+    `maxSteps`, `stopWhen`, and `prepareStep`.
 - `definePrompt({ template, vars, variables? }): PromptBundle<I, Template>` —
   uses VoltAgent `createPrompt` and `ExtractVariableNames<Template>` so
   placeholder keys are checked at compile time. `collectPromptVariables(tpl)`
@@ -494,17 +584,50 @@ plain `{ checks, metrics, artifacts? }` object to `defineProbe`. Optional
     - `metric.retryRate(options?)` — `retriedAttempts / totalAttempts` from the run journal.
 - `$0` evaluation recompute on settled runs: `aqven run <id> --recompute`, `aqven evaluate recompute [--probe <id> | --all]`, `aqven stability recompute <matrix-id>`, or Studio's **Recompute** button.
 
-4.8 Step I/O > 256KB & Error Registry
+4.8 Step I/O > 256KB & Unified Platform Error Registry (`@aqven/core`)
 
 - Step `input`/`output` > 256KB writes FULL JSON atomically to
   `.aqven/runs/<probe>/<runId>.steps/<stepRowId>.<input|output>.json`; DB keeps
-  a `{ truncated, sizeBytes, head, file }` marker.
+  a `{ truncated, sizeBytes, head, file }` marker (transparently hydrated on
+  `aqven step`, MCP `aqven_step_content`, Studio lazy I/O, and `pipeline retry`).
 - Unified error registry (`classifyError` / `PlatformError` from `@aqven/core`):
-  `rate_limited`, `provider_unavailable`, `upstream_error`, `timeout`, `network`,
-  `abort`, `schema_validation`, `parse`, `unknown`. `Attempt` DTO exposes
-  `error.code = errorDetails.class ?? "error"` and `providerObserved`.
+  every raw provider/gateway/stream error is classified into a typed
+  `PlatformError` subclass with `isRetryable` wired directly to VoltAgent's
+  fallback loop (`Attempt` DTO exposes `error.code` and `providerObserved`):
+  - **Immediate fallback (`retryable: false`) — zero wasted same-model retries, immediate `llm_fallback`:**
+    - `content_blocked` (`ContentBlockedError`): upstream safety, moderation, or
+      policy block (`PROHIBITED_CONTENT`, `IMAGE_SAFETY`, `content_filter`,
+      `ResponsibleAIPolicyViolation`), detected even when wrapped inside generic
+      `400`/`422`/`502` gateway envelopes → immediately falls back to the next
+      model in `defineAgent({ model: [...] })`.
+    - `context_length_exceeded` (`ContextLengthExceededError`): HTTP `413` or
+      prompt/context window overflow → immediately falls back to a larger-window
+      fallback candidate.
+    - `invalid_request` (`InvalidRequestError`): deterministic `401`/`402`/`403`/`404`/`422`
+      auth, quota/credits, or unsupported-modality rejections.
+    - `abort` (`AbortRunError`): intentional cancellation (`AbortError`) — never
+      retries and never triggers fallback.
+  - **Platform-retried (`retryable: true`) — overrides spurious upstream `isRetryable: false` flags:**
+    - `rate_limited` (`RateLimitedError`): HTTP `429`, `RESOURCE_EXHAUSTED`,
+      quota windows, and Cloudflare WAF `Error 1015` (replayed head-of-line at
+      `priority: 1` after `Retry-After` / reset headers).
+    - `upstream_error` (`UpstreamServerError`): `5xx`, Cloudflare/CDN `520–530`,
+      `529 overloaded_error` / `engine_overloaded`, and Envoy
+      `upstream connect error or disconnect/reset before headers`.
+    - `provider_unavailable` (`ProviderUnavailableError`): `"No allowed providers"`,
+      `"No endpoints found"`, `"model_not_ready"`.
+    - `timeout` (`AttemptTimeoutError`): per-attempt timeout (`attemptTimeoutMs`),
+      `408`, Cloudflare `524`, `UND_ERR_*_TIMEOUT`, `DEADLINE_EXCEEDED`.
+    - `network` (`NetworkError`): socket/DNS/TLS/HTTP2 and Node/Undici stream
+      transport drops (`terminated`, `other side closed`, `UND_ERR_SOCKET`,
+      `ERR_HTTP2_GOAWAY_SESSION`, `ECONNRESET`), including HTTP 200 SSE
+      mid-stream disconnects.
+    - `truncated` (`OutputTruncatedError`): `finishReason === "length"` before
+      JSON completion.
+    - `schema_validation` (`SchemaValidationError`), `parse` (`OutputParseError`),
+      and `unknown` (`UnknownPlatformError`).
 
-4.9 Project Config (`aqven.config.ts`) & LLM Queue / Retries
+4.9 Project Config (`aqven.config.ts`), Unified `p-queue` `LlmQueue` & Backpressure
 
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { AiSdkEmbeddingAdapter } from "@voltagent/core";
@@ -515,12 +638,32 @@ const openrouter = createOpenRouter({ apiKey: process.env.OPENROUTER_API_KEY });
 export default defineAqvenConfig({
   providers: {
     "deepinfra/fp8": {
-      capacity: 8,
+      strategy: "auto",         // "auto" (AIMD + header pause) | "max" (window-saturating) | "fixed"
+      initialCapacity: 4,
+      maxCapacity: 12,
       ratePerMinute: 240,
-      models: { "deepseek/deepseek-v4.1-flash-1017": { capacity: 4 } },
+      maxQuotaWaitMs: 30 * 60_000,
+      models: {
+        "qwen/qwen3-vl-30b-a3b-instruct": { strategy: "fixed", capacity: 6 },
+      },
+    },
+    google: {
+      strategy: "max",
+      maxCapacity: 16,
+      ratePerMinute: 600,
     },
   },
-  defaultLimit: { capacity: 4 },
+  defaultLimit: { strategy: "auto", initialCapacity: 4, maxCapacity: 16 },
+  workflows: { maxInFlight: 16 }, // bounds concurrent in-memory item workflows
+  // Optional provider-agnostic Asynchronous Batch Inference for Pipelines (see §4.13):
+  batch: {
+    defaultTransport: "openrouter",
+    onUnsupportedMedia: "fallback_sync", // "fallback_sync" (default) | "error"
+    onBatchFail: "park",                 // "park" (default: stay in batch mode) | "fallback_sync"
+    waveMaxItems: 256,
+    pollIntervalMs: 15_000,
+    maxConcurrentBatches: 8,
+  },
   resources: {
     embedder: new AiSdkEmbeddingAdapter(
       openrouter.textEmbeddingModel("qwen/qwen3-embedding-8b"),
@@ -533,16 +676,58 @@ export default defineAqvenConfig({
   hooks: [], // appended after built-in platform.stability
 });
 
-- `LlmQueue`: process-wide FIFO per route (`provider+model → provider → defaultLimit`)
-  plus circuit breaker (opens after N transient failures, cools down, half-open probe).
-- Platform-owned retries: Agent runs with `maxRetries: 0`; model wrapper retries
-  retryable error classes (`Retry-After` respected) and journals `llm_retry`
-  (with `stepRowId`). VoltAgent `onFallback` journals `llm_fallback` (with `stepRowId`).
+- **Unified `p-queue` `LlmQueue` & Cascading Route Resolution**:
+  - `resolveProviderRouteKey` derives each call's route key (`provider|model`)
+    provider-agnostically: sub-provider pin on `model.settings` → sub-provider
+    pin in `providerOptions` → `LanguageModelV3.provider` (matching full ID or
+    vendor prefix like `google`) → `<provider>/<model>` prefix. Project
+    embedders are automatically wrapped via `wrapEmbedderWithQueue`.
+  - Specificity cascade (`resolveRouteLimit`): `provider+model → provider → defaultLimit → fallback`.
+    Inner capacity overrides never inherit stale outer bounds, while orthogonal
+    knobs (`ratePerMinute`, `maxQuotaWaitMs`, `increaseEvery`) cascade cleanly.
+  - Three concurrency strategies (`RouteStrategy`):
+    - `"auto"` (default when `initialCapacity`/`maxCapacity` set): AIMD flow
+      control (`+1` concurrency every `increaseEvery` [default 8] clean calls up
+      to `maxCapacity`; debounced `×0.7` decrease at most once per `429` cooldown
+      epoch with soft-ceiling recovery) + proactive route pause when rate-limit
+      headers (`x-ratelimit-remaining-requests`, `anthropic-ratelimit-requests-remaining`,
+      `x-ratelimit-remaining`) drop to `0`.
+    - `"max"`: immediately runs at `maxCapacity` (with optional `PQueue` strict
+      `ratePerMinute` window), pauses the route until reset on `429` without
+      shrinking concurrency, and replays `429` calls head-of-line (`priority: 1`).
+    - `"fixed"` (default when only `capacity` is specified): fixed `capacity` cap.
+  - Separate 5xx fault circuit breaker opens after consecutive transient upstream
+    faults (`provider_unavailable`, `upstream_error`, `timeout`, `network`),
+    cools down, and admits a single half-open health probe.
+- **V8 GC & Pull-Based Memory Backpressure**:
+  - `workflows.maxInFlight` (default derived from provider capacities, clamped to
+    `DEFAULT_WORKFLOW_MAX_IN_FLIGHT_CEILING = 16`) bounds concurrent in-memory
+    item workflows across pipeline campaigns and `stabilize` pools.
+  - `createPullBackpressureGate` + `llmQueue.waitForBackpressure()` serializes
+    `andForEach` item admission when routes are saturated or paused, keeping
+    waiting items as unmapped references instead of allocating large multimodal
+    `ModelMessage[]` buffers ahead of the queue. Settled item and child-stage
+    executions call `releaseExecution` immediately so V8 GC reclaims memory
+    continuously over thousand-item campaigns.
+- **Platform-owned retries & fallbacks**: VoltAgent `Agent` runs with internal
+  `maxRetries: 0`; AQVEN's model wrapper owns all retries, respects
+  `Retry-After` / `x-ratelimit-reset*`, and journals every retry (`llm_retry`
+  with `stepRowId`) and model fallback (`llm_fallback` via `onFallback`).
 
-4.10 Resume, Stability & Lifecycle
+4.10 Checkpoint Resume (`--force-danger`), Stability & Lifecycle
 
-- `aqven resume <run-id> [--step <id>]`: durable VoltAgent `timeTravel` from a
-  top-level historical step (`--restart` recovers crashed running/aborted runs via DB lease).
+- `aqven resume <run-id> [--step <step-id>] [--restart] [--force-danger]`:
+  - Replays a run from any top-level historical step checkpoint via durable
+    VoltAgent `timeTravel` (`--restart` recovers crashed `running`/`evaluating`/`aborted`
+    runs via DB lease).
+  - **Hash safety guard (`--force-danger`)**: by default, `aqven resume` refuses
+    replay if `probe_hash` changed since the source run. After fixing a
+    downstream prompt, model, or validator while upstream checkpoint schemas
+    remain compatible, pass `--force-danger` to replay across the hash change
+    without re-paying completed upstream steps (audited via a
+    `resume_force_danger` journal event and `variant.forceDanger = true`).
+  - When the target run is in `status === "suspended"`, `aqven resume <run-id> --action <name> [--resume-data '<json>']`
+    performs a zero-token HITL resume instead (see §4.12).
 - `aqven stabilize <id> --dataset <p> [-n 10]`: runs N repetitions under one
   `matrix_id`; `matrixCompleted` triggers built-in `platform.stability` hook to
   persist matrix report (`report_kind="matrix"`); `runCompleted` persists
@@ -568,6 +753,489 @@ export default defineAqvenConfig({
   - Embedder precedence: `probe.stability.embedder ?? aqvenConfig.resources?.embedder`.
 - Fingerprint v2 pins `matchingImplementationHash` from `@aqven/matching`.
 
+4.11 First-Class Pipelines (`definePipeline`, `pipelines/<name>/pipeline.ts`)
+
+Why `definePipeline` vs intra-probe `chain.andWorkflow`:
+- Use `chain.andWorkflow` inside a single probe when composing internal reusable
+  sub-workflows that share one monolithic `probe.evaluate`.
+- Use **`definePipeline`** (`@aqven/runtime`, auto-discovered from
+  `pipelines/<name>/pipeline.ts` exporting `export const pipeline = definePipeline(...)`)
+  to connect independently verified probes into a **multi-stage production DAG
+  across `1..N` dataset items**:
+  1. Every probe stage automatically runs and persists its own `probe.evaluate`
+     (`checks` + `metrics`, tokens, duration, cost) in `pipeline_stage_results`.
+  2. Stage-level `onCheckFail` (`"block" | "suspend" | "continue"`) halts bad
+     outputs or suspends them for Human-in-the-Loop review *before* downstream
+     stages spend tokens on corrupted intermediate data.
+  3. Campaign-level rollups aggregate per-stage item funnels (`done`, `suspended`,
+     `blocked`, `skipped`, `error`), check pass/fail counts with failing item
+     links, and metric quantiles (`min`, `p50`, `mean`, `max`) across all items.
+  4. `aqven pipeline retry` retries failed/targeted stages **in place** from
+     durable stage checkpoints without re-running healthy upstream or sibling
+     `andAll` branches.
+
+Copy-paste-ready pipeline (`pipelines/document-ingest/pipeline.ts`):
+
+import { readFile } from "node:fs/promises";
+import { definePipeline } from "@aqven/runtime";
+import { z } from "zod";
+import { probe as extractPagesProbe } from "../../probes/extract-pages/probe";
+import { probe as classifyClausesProbe } from "../../probes/classify-clauses/probe";
+import { probe as extractEntitiesProbe } from "../../probes/extract-entities/probe";
+import { probe as synthesizeSummaryProbe } from "../../probes/synthesize-summary/probe";
+
+const documentItemSchema = z.object({
+  docId: z.string(),
+  title: z.string(),
+  pages: z.array(z.object({ pageNumber: z.number().int(), text: z.string() })),
+});
+
+export const pipeline = definePipeline({
+  id: "document.ingest",
+  name: "Document Ingest & Clause Synthesis",
+  version: 1,
+  description: "Extract pages, run parallel clause & entity probes, and synthesize a verified dossier.",
+  input: documentItemSchema,
+  // Multi-item campaign loader (use prepareInput instead for single-item pipelines):
+  prepareItems: async ({ datasetPath, only }) => {
+    const raw = JSON.parse(await readFile(datasetPath, "utf8")) as {
+      documents: Array<z.infer<typeof documentItemSchema>>;
+    };
+    const docs = only ? raw.documents.filter((d) => only.includes(d.docId)) : raw.documents;
+    return docs.map((doc) => ({
+      key: doc.docId,
+      label: doc.title,
+      input: doc,
+    }));
+  },
+  execution: {
+    mode: "settle",          // "settle" (default: isolate item failures/suspensions) | "fail_fast" | "auto"
+    onCheckFail: "block",    // default stage check policy: "block" | "suspend" | "continue"
+    haltOnSuspend: false,    // when true, stop launching new items once any item suspends
+    batch: false,            // false (default sync) | true | "auto" | "detach" (overridable via --batch / --batch-detach)
+  },
+  build: ({ chain }) =>
+    chain
+      // 1. Sequential probe stage (`adapt` is optional when Current extends ProbeInputType<P>)
+      .andProbe(extractPagesProbe, {
+        id: "extract-pages",
+        onCheckFail: "block",
+      })
+      // 2. Concurrent DAG branches (`steps["parallel-analysis"]` -> `{ clauses, entities }`)
+      .andAll({
+        id: "parallel-analysis",
+        branches: {
+          clauses: (sub) =>
+            sub.andProbe(classifyClausesProbe, {
+              id: "classify-clauses",
+              onCheckFail: "suspend", // pause item for human review if clause checks fail
+              adapt: ({ data }) => ({ sections: data.sections }),
+            }),
+          entities: (sub) =>
+            sub.andProbe(extractEntitiesProbe, {
+              id: "extract-entities",
+              when: ({ data }) => data.sections.length > 0, // conditional stage -> Output | null
+              adapt: ({ data }) => ({ sections: data.sections }),
+            }),
+        },
+      })
+      // 3. Deterministic TypeScript glue / projection stage (node kind: "step")
+      .andThen({
+        id: "assemble-payload",
+        execute: ({ data, initialInput }) => ({
+          docId: initialInput.docId,
+          clauses: data.clauses.records,
+          entities: data.entities?.entities ?? [],
+        }),
+      })
+      // 4. Downstream probe stage consuming adapted payload (`.andPipeline(subPipeline, ...)` also supported)
+      .andProbe(synthesizeSummaryProbe, {
+        id: "synthesize-summary",
+      }),
+});
+
+Pipeline DAG combinators (`PipelineChainBuilder`, every callback receives `{ data, initialInput, steps }`):
+- `.andProbe(probe, { id?, name?, onCheckFail?, batch?, adapt?, when? })` — `adapt` is
+  compile-time optional when `TCurrent` is assignable to `ProbeInputType<P>` and
+  compile-time required otherwise. Supplying `when` marks the graph edge
+  `conditional: true` and widens the stage output type to `ProbeResultType<P> | null`
+  (`status: "skipped"` when `false`). Pass `batch: false` to keep latency-sensitive
+  or interactive stages on the synchronous `LlmQueue` even when the campaign runs
+  with `--batch` (see §4.13).
+- `.andAll({ id, name?, branches: { [key]: (sub) => ... } })` — executes
+  multi-stage sub-chains concurrently per item, returning `{ [key]: BranchOutput }`
+  while sharing durable `completedStages`.
+- `.andPipeline(subPipeline, { id?, name?, onCheckFail?, adapt?, when? })` —
+  embeds a nested `PipelineDefinition` with namespaced `<parentId>/<childStageId>`
+  stage IDs and inherited `onCheckFail` policy.
+- `.andThen({ id, name?, execute })` — deterministic TypeScript transform stage
+  (journaled in `pipeline_stage_results` with `nodeKind: "step"`).
+
+Pipeline validation, `$0` selftest, execution & in-place retry:
+- `$0` static validation (`0` LLM calls):
+  `npm run aqven -- pipeline validate <pipeline-id>` (or MCP `aqven_pipeline_validate`)
+  Checks `PIPELINE_EMPTY_ID`, `PIPELINE_NO_STAGES`, `PIPELINE_INVALID_MODE`,
+  `PIPELINE_INVALID_CHECK_POLICY`, `PIPELINE_DUPLICATE_STAGE_ID`,
+  `PIPELINE_STAGE_MISSING_WORKFLOW`, `PIPELINE_STAGE_NO_EVALUATE`, and
+  `PIPELINE_EMPTY_AND_ALL`.
+- `$0` mock DAG selftest (`0` paid tokens, isolated temp DB):
+  `npm run aqven -- pipeline test <pipeline-id> --dataset <path> [--limit 2] [--auto-action continue]`
+  Executes the entire connected multi-probe DAG against deterministic schema-driven
+  mock models and embedders (`--auto-action` exercises `mode: "auto"` HITL
+  auto-resume paths end to end).
+- Live smoke & full campaign runs (smoke-gated on `pipeline_hash + dataset_ref`):
+  `npm run aqven -- pipeline run <pipeline-id> --dataset <path> --smoke 3`
+  `npm run aqven -- pipeline run <pipeline-id> --dataset <path> --full [--mode settle|fail_fast|auto] [--on-check-fail block|continue|suspend] [--only k1,k2]`
+  Subset re-run into a new campaign from a prior run:
+  `npm run aqven -- pipeline run <pipeline-id> --dataset <path> --from-run <pipeline-run-id> [--stage <stage-id>] [--reason <code>] [--status error|blocked|suspended]`
+- **In-place stage-checkpoint retry (`aqven pipeline retry`)**:
+  `npm run aqven -- pipeline retry <pipeline-run-id> [--stage <stage-id>] [--items k1,k2] [--model <id>] [--force-danger] [--json]`
+  Retries failed/aborted items (or `done` items when both `--stage` and `--items`
+  are specified) **in place inside the existing `pipeline_run`**:
+  - Hydrates all completed upstream stages and healthy sibling `andAll` branches
+    from durable checkpoints / step outputs (including `> 256KB` offloaded step
+    files) — zero wasted tokens on stages that already succeeded.
+  - Evicts only the failed/targeted stage and its transitive downstream DAG
+    dependents, then recomputes campaign rollups on completion.
+  - Enforces `pipeline_hash` / `probe_hash` parity by default; pass
+    `--force-danger` after fixing a downstream stage's prompt/schema/code when
+    upstream checkpoint outputs remain schema-compatible.
+  - In **AQVEN Studio**, the collapsible **Step Tree** automatically deduplicates
+    superseded retry steps/attempts so retried runs stay clean and readable while
+    preserving full attempt history.
+
+4.12 Human-in-the-Loop (HITL) Suspension & Governance
+
+Pipelines and probes support **durable, zero-token suspension**: execution parks
+cleanly in SQLite (`status = "suspended"`, `0` active workers/timers/tokens) and
+resumes later — even in a new process — from the exact stage or nested step.
+
+Two ways to suspend:
+1. **Declarative stage check gate (`onCheckFail: "suspend"`)**:
+   Set `onCheckFail: "suspend"` on `definePipeline({ execution })` or on an
+   individual `.andProbe(probe, { onCheckFail: "suspend" })`. When any check in
+   `probe.evaluate` fails, AQVEN persists the stage output, failed check
+   details, metrics, and cost in durable `pendingCheckFailures` and suspends the
+   item with `reasonCode: "stage_check_failed"` and
+   `availableActions: ["retry_with_note", "continue", "block"]`:
+   - Resuming with `action: "retry_with_note"` (`resumeData: { action: "retry_with_note", note: "..." }`,
+     Studio button **Continue with comment**) re-runs the stage immediately on live
+     `LlmQueue` (bypassing async `--batch` queues) while injecting the prior pause
+     reason, failed check details, and operator note into `modelMessages` (zero probe
+     schema edits required) and re-evaluates `probe.evaluate`.
+   - Resuming with `action: "continue"` (or `{ proceed: true }`) accepts the
+     already-computed stage output for **`$0` and `0` LLM calls** and advances
+     downstream stages immediately.
+   - Resuming with `action: "block"` (or `"skip_item"` / `"abort_item"`) marks
+     the stage `"blocked"` (`StageBlockedError`) without affecting healthy items.
+2. **Step-initiated suspension inside a probe workflow (`suspend(...)`)**:
+   Inside any `chain.andThen` step, call VoltAgent's `suspend(reason, suspendData)`
+   with structured governance metadata (backed by AQVEN's leak-free
+   `createStepSuspendController()`):
+   ```ts
+   chain.andThen({
+     id: "verify-threshold",
+     execute: async ({ data, resumeData, suspend }) => {
+       if (resumeData !== undefined) {
+         const decision = resumeData as { action?: string; overrideCategory?: string };
+         if (decision.action === "override" && decision.overrideCategory) {
+           return { ...data, category: decision.overrideCategory };
+         }
+         return data;
+       }
+       if (data.confidence < 0.7) {
+         return await suspend("Low confidence classification requires reviewer sign-off", {
+           reasonCode: "low_confidence",
+           availableActions: ["approve", "override", "skip_item"],
+           candidate: data,
+         });
+       }
+       return data;
+     },
+   })
+   ```
+   When nested inside a pipeline stage, AQVEN records `childWorkflowId` +
+   `childExecutionId` so resuming delivers `resumeData` directly into the
+   suspended inner probe step, and universal pipeline actions `"skip_item"` /
+   `"abort_item"` halt the item cleanly at that stage.
+
+Managing pending HITL decisions across Studio UI, CLI, MCP & REST API:
+- **AQVEN Studio UI**:
+  - **Header Notifications Bell**: live badge count of all pending suspended
+    items across pipeline campaigns and standalone probe runs, with one-click
+    jump to the suspended run or workbench.
+  - **`Human-in-the-loop` Workbench Tab** (on Pipeline Run detail): groups
+    suspended items by `(stageId, reasonCode)` for 1-click **bulk group actions**
+    (e.g. approve/continue or skip all 40 items in a bucket at once) or
+    per-item inspection and custom JSON `resumeData` submission.
+- **CLI**:
+  - Bulk or filtered pipeline HITL resume:
+    `npm run aqven -- pipeline resume <pipeline-run-id> --action continue [--stage <stage-id>] [--reason <reason-code>] [--items k1,k2]`
+    `npm run aqven -- pipeline resume <pipeline-run-id> --resume-data '{"action":"override","overrideCategory":"archive"}' --items doc-42`
+  - Single suspended run / item resume:
+    `npm run aqven -- resume <run-id> --action continue`
+    `npm run aqven -- resume <run-id> --resume-data '{"action":"approve"}'`
+- **MCP (`aqven mcp`)**:
+  - `aqven_pipeline_run_get` (`{ pipelineRunId, status?: "suspended", limit?, offset? }`)
+    returns `hitlGroups` (grouped by `stageId` + `reasonCode` with `count`,
+    `availableActions`, and `sampleItems` carrying `suspendData`) plus paginated
+    item rows.
+- **JSON REST API** (`aqven studio` / `aqven api`):
+  - `GET  /api/pipelines` — list discovered & historical pipelines with stage DAGs and latest campaign summary.
+  - `GET  /api/pipelines/:id` — pipeline definition detail, stage contracts, and campaign run list.
+  - `GET  /api/pipeline-runs[?pipelineId=<id>]` — list pipeline campaign runs with live status counts and cost.
+  - `GET  /api/pipeline-runs/:id` — full campaign detail: stage DAG, per-stage funnels, metric quantiles (`min`/`p50`/`mean`/`max`), check rollups, `hitlGroups`, `hashMismatch`, and item rows.
+  - `GET  /api/hitl/notifications` — `{ totalPending, items }` across all suspended pipeline items and standalone probe runs.
+  - `POST /api/pipeline-runs/:id/hitl/resume` — bulk or filtered HITL resume (`{ action?, resumeData?, stageId?, reasonCode?, itemKeys? }`).
+  - `POST /api/runs/:id/hitl/resume` — resume a single suspended run (`{ action?, resumeData? }`); `POST /api/runs/:id/resume` handles checkpoint run-control actions.
+  - `POST /api/pipeline-runs/:id/retry` — in-place stage-checkpoint retry (`{ stageId?, itemKeys?, forceDanger? }`; returns `409 PIPELINE_HASH_MISMATCH` if code changed without `forceDanger: true`).
+
+4.13 Asynchronous Batch Inference for Pipelines (`--batch` / `--batch-detach`)
+
+For large multi-item campaigns (hundreds to tens of thousands of records),
+AQVEN Pipelines can coalesce eligible LLM calls across items into asynchronous
+provider batch jobs — capturing ~50% batch API token discounts and bypassing
+live synchronous RPM/TPM rate ceilings while preserving identical schemas,
+`promptedEnum`s, `allowedSets`, `probe.evaluate` stage gates, HITL suspensions,
+and step/attempt journaling.
+
+1. **Provider-Agnostic `BatchTransport` & `BatchTransportCapabilities` (`@aqven/runtime`)**:
+   - Zero vendor lock-in: any batch backend (OpenRouter `/api/v1/batches`, OpenAI
+     Files + Batches, Anthropic Message Batches, Google Gemini / Vertex Batch,
+     Together `/v1/batches`, Alibaba DashScope, or local/custom engines)
+     implements `BatchTransport`:
+     - `id: string` — persisted in `batch_jobs.transport_id`.
+     - `capabilities: BatchTransportCapabilities`:
+       - `structuredOutputs: boolean` — JSON Schema `response_format` / structured outputs support.
+       - `embeddings: boolean` — `/v1/embeddings` batch support.
+       - Modality & delivery flags:
+         `imageUrls`, `inlineBase64Images`,
+         `fileUrls`, `inlineBase64Files` (PDFs/documents),
+         `videoUrls`, `inlineVideo`,
+         `audioUrls`, `inlineAudio`.
+       - Chunking budgets: `maxRequestsPerBatch: number`, `maxBytesPerBatch: number`,
+         and optional `maxMediaItemsPerBatch?: number` (guards provider media-screening timeouts).
+     - Lifecycle hooks: `submitBatch(input) -> BatchSubmitOutput`,
+       `getBatchStatus(externalBatchId, opts?) -> BatchStatusOutput`,
+       `getBatchResults(externalBatchId, opts?) -> readonly BatchResultItem[]`,
+       optional `cancelBatch?(externalBatchId, opts?)`,
+       optional `supportsModel?(modelId, providerPin?)`, and
+       optional `resolveBatchModelId?(modelId, providerPin?)`.
+   - Built-in transports exported from `@aqven/runtime`:
+     - `createHttpBatchTransport({ id?, baseUrl, apiKey?, headers?, capabilities, supportsModel?, resolveBatchModelId?, buildProviderField?, fetch? })` —
+       zero-dependency REST `/v1/batches` client using `serializeOrderedBatchSubmitBody`
+       (guarantees metadata keys precede `requests` for streaming parsers),
+       automatic cursor pagination on `/batches/:id/results` (with inline `GET /batches/:id` fallback),
+       `normalizeRawBatchResultRow`, and `extractOffendingCustomId`.
+     - `createMockBatchTransport(options?)` — configurable in-memory batch transport
+       (50% discounted cost modeling, `pollsBeforeComplete`, `sharedStore` for
+       cross-process restart tests, `shouldBlockRequest` poison-pill simulation,
+       and `generateResponse`).
+     - `createSelftestMockBatchTransport(options?)` — `$0` deterministic multi-poll
+       (`validating -> in_progress -> completed`) schema-sampling transport powering
+       `aqven pipeline test --batch`.
+
+2. **`aqven.config.ts` `batch` Configuration (`AqvenBatchConfig`)**:
+   ```ts
+   import { createHttpBatchTransport, defineAqvenConfig } from "@aqven/runtime";
+
+   const openrouterBatch = createHttpBatchTransport({
+     id: "openrouter",
+     baseUrl: "https://openrouter.ai/api/v1",
+     apiKey: () => process.env.OPENROUTER_API_KEY,
+     capabilities: {
+       structuredOutputs: true,
+       embeddings: false,
+       imageUrls: true,
+       inlineBase64Images: false, // requires https:// URLs via stageMedia or mediaUrl()
+       fileUrls: true,
+       inlineBase64Files: false,
+       videoUrls: true,
+       inlineVideo: false,
+       audioUrls: false,
+       inlineAudio: false,
+       maxRequestsPerBatch: 5_000,
+       maxBytesPerBatch: 100 * 1024 * 1024,
+       maxMediaItemsPerBatch: 300,
+     },
+   });
+
+   export default defineAqvenConfig({
+     batch: {
+       transports: { openrouter: openrouterBatch },
+       defaultTransport: "openrouter",
+       // Presigned https:// blob staging (SHA-256 deduplicated per wave from .aqven/blobs)
+       // so 10,000 images or PDFs never blow up JSONL base64 payload limits:
+       stageMedia: async ({ bytes, mediaType, sha256, filename }) => {
+         return await uploadToPresignedStorage({
+           key: `aqven-batch/${sha256}`,
+           bytes,
+           contentType: mediaType,
+           filename,
+           ttlSeconds: 48 * 3600,
+         });
+       },
+       onUnsupportedMedia: "fallback_sync", // "fallback_sync" (default) | "error"
+       onBatchFail: "park",                 // "park" (default: stay in batch mode) | "fallback_sync"
+       pollIntervalMs: 15_000,              // status poll cadence (default: 15_000 ms)
+       maxConcurrentBatches: 8,             // max remote batch jobs in flight (default: 8)
+       waveMaxItems: 256,                   // max items opened per collection wave (default: 256)
+       maxRequestsPerBatch: 5_000,          // optional workspace cap overriding transport cap
+       maxBytesPerBatch: 100 * 1024 * 1024, // optional workspace byte cap per batch job
+       maxMediaItemsPerBatch: 300,          // optional workspace media-part cap (default: 300)
+       callbackUrl: process.env.BATCH_WEBHOOK_URL,
+       routes: {
+         // Match order: "provider|model" -> "model" -> "provider" -> "*"
+         "morph/fp8|deepseek/deepseek-v4.1-flash-1017": {
+           enabled: true,
+           transport: "openrouter",
+           batchModelId: "deepseek/deepseek-v4.1-flash-1017",
+           providerPin: "morph/fp8",
+           fallbackProviderPins: ["sail-research/fp4", "ambient/fp4"], // batch-to-batch failover
+         },
+         "anthropic|claude-sonnet-4-5": { enabled: false }, // keep on sync LlmQueue
+       },
+     },
+   });
+   ```
+
+3. **Stage-Level Opt-Out & Hybrid Sync/Batch Execution**:
+   - Opt out any individual stage via `chain.andProbe(probe, { batch: false })`
+     (`mode: "sync_disabled"`).
+   - Pipelines seamlessly mix batch stages and synchronous `LlmQueue` stages in
+     the same DAG:
+     - Tool-calling stages (`tools`, AI SDK v6 `ProviderTool`s, `toolkits`, `mcp`,
+       `subAgents` -> `hasTools: true`) automatically run synchronously (`mode: "sync_tools"`).
+     - Stages matching `batch.routes[key].enabled === false` or lacking an eligible
+       transport route run synchronously (`mode: "sync_no_transport"`).
+     - Stages with transport-incompatible media automatically fall back to the
+       sync `LlmQueue` when `onUnsupportedMedia: "fallback_sync"` (the default,
+       `mode: "sync_unsupported_media"`), or fail pre-flight/submission loudly
+       when `onUnsupportedMedia: "error"`.
+     - Deterministic `.andThen` stages run locally with zero queue overhead (`mode: "non_llm_step"`).
+
+4. **`$0` Pre-Flight Readiness & `$0` Mock Batch Selftest**:
+   - **Static Batch Readiness Pre-Flight (`$0`, `0` network calls)**:
+     `npm run aqven -- pipeline validate <pipeline-id> --batch [--json]`
+     (MCP: `aqven_pipeline_validate` `{ pipelineId, checkBatch: true }` -> `batchReadiness`;
+     REST: `GET /api/pipelines/:id/batch-readiness`; SDK: `validatePipelineBatchReadiness(pipeline, config)`).
+     - Walks every stage's Zod v4 / JSON Schema 2020-12 inputs via
+       `inspectZodMediaFields` (`mediaUrl`, `mediaPath`, `mediaBase64`,
+       `withContent`, `contentMediaType`, `x-content`, ignoring text-only
+       `contentText`), evaluates each field against the resolved transport's
+       capabilities and `batch.stageMedia` (`evaluateMediaFieldOnTransport`),
+       assigns every stage a `BatchStageMode`
+       (`"batch" | "sync_tools" | "sync_disabled" | "sync_unsupported_media" | "sync_no_transport" | "non_llm_step"`),
+       and emits structured `batch-*` diagnostics:
+       - Errors: `batch-not-configured`, `batch-unknown-default-transport`,
+         `batch-no-transport`, `batch-unknown-route-transport`,
+         `batch-structured-outputs-unsupported`, `batch-unsupported-model`,
+         `batch-unsupported-media` (when `onUnsupportedMedia: "error"`).
+       - Warnings: `batch-media-sync-fallback` (when `onUnsupportedMedia: "fallback_sync"`),
+         `batch-route-disabled` (error under `onUnsupportedMedia: "error"`),
+         `batch-untyped-custom-messages` (custom `inference.messages` builder
+         without Zod media annotations).
+   - **`$0` End-to-End Mock Batch & Disconnect Recovery Selftest**:
+     `npm run aqven -- pipeline test <pipeline-id> --dataset <path> --batch [--simulate-disconnect] [--limit 2] [--auto-action continue]`
+     (SDK: `selfTestPipelineBatch(pipeline, options)`).
+     - Runs pre-flight readiness, then executes the full pipeline DAG in an
+       isolated temporary SQLite DB against `$0` 2-poll mock batch transports
+       (`createSelftestMockBatchTransport`), verifying wave collection,
+       `batch_jobs` / `batch_job_items` persistence, hydration, and stage checks.
+     - Adding `--simulate-disconnect` submits the wave in detached mode
+       (`status === "waiting_batch"`), tears down the runner as if the CLI
+       disconnected, and drives `syncPipelineBatches` across polls until the
+       campaign resumes and settles at `"done"`.
+
+5. **Wave Execution, Detached Mode (`waiting_batch`) & Poison-Pill Quarantine**:
+   - **Wave collection & chunking**: AQVEN opens up to `waveMaxItems` items per
+     wave, intercepts eligible `andAgent`, `andForEach`, `andDivergent`, and
+     `andCriticLoop` calls via `BatchWaveCollector` (`BatchPendingSignal`),
+     chunks requests by `(maxRequestsPerBatch, maxBytesPerBatch, maxMediaItemsPerBatch)`,
+     and records durable rows in SQLite `batch_jobs` (`BATCH_JOB_STATUSES`:
+     `collecting`, `submitting`, `validating`, `in_progress`, `finalizing`,
+     `completed`, `failed`, `expired`, `cancelled`) and `batch_job_items`
+     (`BATCH_ITEM_STATUSES`: `pending`, `submitted`, `completed`, `failed`,
+     `quarantined`, `cancelled`).
+   - **Attached (`--batch`) vs Detached (`--batch-detach`)**:
+     - `aqven pipeline run <id> --dataset <path> --full --batch`: submits each
+       wave and polls every `pollIntervalMs` until completion. Safe against laptop
+       sleep or SSH/CLI disconnects — remote batch IDs and request hashes are
+       already persisted in SQLite (`waiting_batch`) and can be resumed via
+       `aqven batch sync`.
+     - `aqven pipeline run <id> --dataset <path> --full --batch-detach`: submits
+       the active wave, transitions `pipeline_runs.status` (and pending stages)
+       to `"waiting_batch"`, and **exits `0` immediately** (`0` idle CPU/RAM for
+       multi-hour overnight provider queues). Subsequent `aqven batch sync`
+       calls (or Studio's **Sync now** action) poll remote jobs, hydrate
+       completed responses into journaled `steps`/`attempts`, advance downstream
+       DAG waves, and settle campaign rollups.
+   - **Provider Failover (`fallbackProviderPins`), `onBatchFail: "park"` & Poison-Pill Quarantine**:
+     - **Automatic batch-to-batch provider failover**: if an upstream provider rejects
+       batch submission/intake with `0` completed requests, AQVEN attributes the error
+       (`[provider=<name>] ...`) and automatically resubmits the wave **in batch mode**
+       to the next untried provider in `routes[key].fallbackProviderPins`.
+     - **`onBatchFail: "park"` (default) vs `"fallback_sync"`**: once configured
+       `fallbackProviderPins` are exhausted, `"park"` keeps the wave in `waiting_batch`
+       (`canRetry: true`, `0` silent full-price sync calls) so you can switch providers
+       live via `aqven batch retry <id> --provider <slug>` or Studio's **`Retry…` Drawer**
+       (using provider-independent `request_hash = contentHash({ modelRequested, body })`
+       so cross-provider retries hydrate at `$0`, while older failed rows become
+       `superseded` / `canRetry: false`). Set `onBatchFail: "fallback_sync"` to fall
+       back automatically onto live `LlmQueue`.
+     - **Poison-Pill `offendingCustomId` quarantine**: if a provider fails a batch
+       during validation/content screening because of 1 prohibited item
+       (`BatchStatusOutput.offendingCustomId` or `extractOffendingCustomId`), AQVEN
+       marks **only** that item `"quarantined"` (`error_code = "content_blocked"`),
+       automatically resubmits the remaining `N - 1` clean items in a fresh batch job,
+       and routes the quarantined item through synchronous `LlmQueue` fallback
+       (`defineAgent({ model: [...] })`) on resume.
+     - **Interactive round bypass**: Round-2 `validate()` schema/graph repair calls
+       and operator-guided HITL `retry_with_note` re-runs automatically bypass
+       `BatchWaveCollector` onto live `LlmQueue`.
+   - **Batch Operations Across CLI, MCP, REST & Studio**:
+     - **CLI** (all accept full IDs or unique short prefixes):
+       - `npm run aqven -- batch list [--pipeline-run <id>] [--active] [--json]`
+       - `npm run aqven -- batch sync [--pipeline-run <id>] [--batch <batch-job-id>] [--no-resume] [--json]`
+       - `npm run aqven -- batch retry <batch-job-id> [--provider <slug>|--auto-provider|--fallback-sync] [--json]`
+       - `npm run aqven -- batch cancel <batch-job-id> [--json]`
+     - **MCP (`aqven mcp`)**:
+       - `aqven_batches_list` (`{ pipelineRunId?, status?, activeOnly? }`)
+       - `aqven_batch_sync` (`{ pipelineRunId?, batchJobId?, resumeWaitingPipelines? }`)
+     - **JSON REST API**:
+       - `GET  /api/pipelines/:id/batch-readiness` — static `PipelineBatchReadinessReport`.
+       - `GET  /api/batches[?pipelineRunId=<id>&status=<st>&activeOnly=1]` — list `BatchJobSummary[]` (with `canRetry` and `candidateProviders`).
+       - `GET  /api/batches/notifications` — `{ totalActive, items }` (active jobs + up to 25 terminal jobs from the past 24h).
+       - `POST /api/batches/sync` — `{ pipelineRunId?, batchJobId?, resumeWaitingPipelines? }` -> `BatchSyncResult`.
+       - `POST /api/batches/:id/retry` — `{ providerPin?, transportId?, fallbackToSync?, resumeWaitingPipelines? }` -> `BatchRetryResult`.
+       - `POST /api/batches/:id/cancel` — cancel a remote + local batch job (`409` if already terminal).
+     - **AQVEN Studio UI**:
+       - **Unified Header `Notifications` Bell**: combines pending HITL decisions,
+         active batch progress meters, and 24h batch updates (highlighting only
+         `canRetry: true` failures as urgent; `superseded` failures stay neutral).
+       - **Pipeline `Batch readiness` & Run `Batches` Tabs**: compact single-line
+         problem banner above tabs, `Batches` table with `action required` vs
+         `superseded` status sub-labels, and per-row **`Retry…` -> `Retry provider batch` Drawer**
+         for live provider switching or targeted sync fallback.
+
+6. **Economic ROI & User-Confirmation Protocol (Mandatory for Coding Agents & Teams)**:
+   - **NEVER use `--batch` or `--batch-detach` on `--smoke` runs or low-spend runs
+     (`~$1–$5` total synchronous cost)**: ~50% batch token savings on a `$2` run
+     is only `~$1` (or pennies on a smoke run) and is never worth trading
+     minutes of interactive feedback for up to 24 hours of async batch queue latency.
+   - **Extrapolate from `--smoke` & ask the user before high-spend runs**:
+     After an accepted `--smoke` run, extrapolate full synchronous cost:
+     `estimatedSyncUsd = (smokeCostUsd / smokeItems) * totalItems`.
+     When estimated full spend is substantial (e.g., `$20–$100+`, saving `$10–$50+`,
+     or when hundreds/thousands of items would hit tight synchronous RPM/TPM ceilings),
+     present **both** execution options to the user and ask for explicit confirmation
+     before launching:
+     - **Option A — Synchronous (`pipeline run --full`)**: `~$X` estimated spend,
+       immediate live streaming progress and completion in minutes.
+     - **Option B — Asynchronous Batch (`pipeline run --full --batch` or `--batch-detach`)**:
+       `~$X/2` estimated spend (saving `~$S`), zero live RPM bottleneck, async
+       provider queue turnaround (minutes to 24h, resumable anytime via `aqven batch sync`).
+
 =====================================================================
 5. CLI & VALIDATION (all commands)
 =====================================================================
@@ -577,6 +1245,23 @@ npm run aqven -- <command>          # ← the -- is required
 aqven probes
 aqven probe validate <id>           # static + workflow dry-build checks (0 LLM calls)
 aqven probe test <id> --dataset <p> [--limit N] [--chaos N] [--keep-db]
+aqven pipelines                     # list discovered multi-probe pipelines, stage counts & policies
+aqven pipeline validate <id> [--batch] [--json]
+                                    # $0 static stage DAG, probe contract & optional --batch readiness check
+aqven pipeline test <id> --dataset <p> [--limit N] [--auto-action <action>] [--batch] [--simulate-disconnect]
+                                    # $0 mock DAG selftest (+ multi-poll mock batch & disconnect recovery)
+aqven pipeline run <id> --dataset <p> [--smoke N|--full] [--batch|--batch-detach]
+              [--mode settle|fail_fast|auto] [--on-check-fail block|continue|suspend]
+              [--only k1,k2] [--model <m>] [--force]
+              [--from-run <pipeline-run-id> [--stage <id>] [--reason <code>] [--status <st>]]
+aqven pipeline resume <pipeline-run-id> --action <name> [--resume-data <json>]
+              [--stage <id>] [--reason <code>] [--items k1,k2]
+aqven pipeline retry <pipeline-run-id> [--stage <stage-id>] [--items k1,k2]
+              [--model <m>] [--force-danger] [--json]
+aqven batch list [--pipeline-run <id>] [--active] [--json]
+aqven batch sync [--pipeline-run <id>] [--batch <batch-job-id>] [--no-resume] [--json]
+aqven batch retry <batch-job-id> [--provider <slug>|--auto-provider|--fallback-sync] [--json]
+aqven batch cancel <batch-job-id> [--json]
 aqven run <id> --dataset <p> [--smoke N|--full] [--model <m>]
               [--concurrency max|safe|sequential|manual:N] [--retry standard|aggressive|none]
               [--matrix <id>] [--variant k=v,..] [--force]
@@ -600,7 +1285,7 @@ aqven db prune-checkpoints [--older-than Nd] [--dry-run]
 aqven matrices [--probe <id>] [--limit N] [--json]
 aqven matrix <id> [--runs] [--infra] [--report] [--items] [--json]
 aqven run finalize <id> --orphaned --reason "…" [--yes] [--json]
-aqven resume <run-id> [--step <id>|--restart]
+aqven resume <run-id> [--action <name>] [--resume-data <json>] [--step <id>|--restart] [--force-danger]
 aqven stabilize <id> --dataset <p> [-n 10]
 aqven history <probe-id>
 aqven conclude <run-id>
@@ -661,7 +1346,13 @@ Read & analytics tools (all return `{ schemaVersion: 1, data, page }`; summary c
 - `aqven_matrix_content`: `{ matrixId, part?: "full" | "report" | "goldenReport" | "items" | "betweenValues", encoding?, jsonPath?, byteOffset?, maxBytes? }` — bounded byte-range reads of stored matrix stability reports.
 - `aqven_history`: `{ probeId, limit?, offset? }` — probe iteration chain with metrics, check pass/fail counts, Golden totals, and notes.
 - `aqven_probe_validate`: `{ probeId, checkGoldenSet? }` — runs `validateProbeDefinition` with loaded `AqvenConfig`.
+- `aqven_pipelines_list`: `{}` — list discovered & persisted multi-probe Pipelines, stage DAG topologies, `mode` / `onCheckFail` policies, and latest campaign run summary.
+- `aqven_pipeline_get`: `{ pipelineId }` — inspect a Pipeline definition, connected stage DAG contracts, and recent campaign runs.
+- `aqven_pipeline_run_get`: `{ pipelineRunId, status?, limit?, offset? }` — inspect a Pipeline campaign run: per-stage item funnel, per-stage `probe.evaluate` metric quantiles (`min`, `p50`, `mean`, `max`), stage check pass rates, HITL `hitlGroups` by `(stageId, reasonCode)` with `availableActions`, and paginated item runs.
+- `aqven_pipeline_validate`: `{ pipelineId, checkBatch? }` — `$0` static validation of a Pipeline definition (stage DAG uniqueness, child probe workflow contracts, execution mode, and `onCheckFail` policies), plus optional `batchReadiness` (`PipelineBatchReadinessReport`: Zod media field compatibility, per-stage `BatchStageMode`, and `batch-*` diagnostics) when `checkBatch: true`.
+- `aqven_batches_list`: `{ pipelineRunId?, status?, activeOnly? }` — list durable provider batch jobs across pipeline campaigns with wave index, status, request progress, media counts, payload bytes, and estimated/actual cost telemetry.
 Append-only & write-gated tools:
+- `aqven_batch_sync`: `{ pipelineRunId?, batchJobId?, resumeWaitingPipelines? }` — poll remote provider batch jobs, hydrate completed/failed results (including poison-pill `offendingCustomId` quarantine & clean-chunk resubmission) into the journal, and resume `waiting_batch` pipeline runs (default `resumeWaitingPipelines: true`).
 - `aqven_note_add`: `{ runId, text, kind?: "human" | "auto" }` — append an iteration note/hypothesis directly to a run in the journal (non-destructive).
 - `aqven_run_finalize_orphaned` (only when `--enable-finalize` is passed; uses form elicitation): `{ runId, orphaned: true, reason, apply? }` (dry-run by default).
 
@@ -710,7 +1401,7 @@ Runs on a deterministic mock model in a temp DB and verifies:
   across `@aqven/runtime` and probe code.
 - zod v4: `.meta()` lives in `z.core.globalRegistry.get(schema)` (handled by `allowedField`).
 - CLI: the double dash is required (`npm run aqven -- <cmd>`).
-- Observed != requested model → pin provider via `pinOpenRouter` (project helper).
+- Observed != requested sub-provider on an aggregator → pin sub-provider routing via `providerOptions` (or `model.settings` on the AI SDK `LanguageModelV3` instance).
 - Journaled prompt != template file: `defineInference` appends input format,
   `promptedEnum`s, and `allowedSets`. Always inspect the journaled prompt/messages.
 - Schema first (`z.infer`), `promptedEnum` for enum domains, `exactCover`/`exactCoverCheck`

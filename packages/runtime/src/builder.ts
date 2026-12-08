@@ -112,7 +112,7 @@ function isEvaluateComponentsObject(
 	);
 }
 
-function resolveProbeEvaluate<TResult, TInput>(
+export function resolveProbeEvaluate<TResult, TInput>(
 	evaluate: NonNullable<
 		DeclarativeProbeConfig<{ id?: string }, TInput, TResult>["evaluate"]
 	>,
@@ -236,7 +236,7 @@ export function defineProbe<
 		WorkflowResultOf<W>,
 		TItem
 	>,
-): ProbeDefinition {
+): ProbeDefinition<WorkflowInputOf<W>, WorkflowResultOf<W>> {
 	const { evaluate, golden, id, ...rest } = config;
 	const resolvedId = id ?? config.workflow?.id;
 	if (!resolvedId) {
@@ -264,5 +264,5 @@ export function defineProbe<
 			: {
 					evaluate: resolveProbeEvaluate(evaluate),
 				}),
-	} as unknown as ProbeDefinition;
+	} as unknown as ProbeDefinition<WorkflowInputOf<W>, WorkflowResultOf<W>>;
 }

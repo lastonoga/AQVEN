@@ -1,20 +1,17 @@
-import {
-	type ConcurrencyPolicy,
-	currentScope,
-	resolveConcurrencyLimit,
-	withScope,
-} from "@aqven/core";
+import { type ConcurrencyPolicy, currentScope, withScope } from "@aqven/core";
 import type { MergeResult } from "@aqven/matching";
 import {
 	Agent as VoltAgent,
 	type Workflow,
 	type WorkflowConfig,
+	WorkflowRegistry,
+	createSuspendController,
 	andAgent as voltAndAgent,
+	andForEach as voltAndForEach,
 	andGuardrail as voltAndGuardrail,
 	andMap as voltAndMap,
 	andTap as voltAndTap,
 	andThen as voltAndThen,
-	andWorkflow as voltAndWorkflow,
 	createWorkflowChain as voltCreateWorkflowChain,
 } from "@voltagent/core";
 import type { Output as AiOutput } from "ai";
@@ -58,7 +55,15 @@ import {
 	type MergeRuntimeResources,
 	buildMerge,
 } from "./merge";
-import { type CollectItemResult, journaled } from "./step";
+import {
+	type CollectItemResult,
+	PULL_GATED_SYMBOL,
+	createPullBackpressureGate,
+	createStepSuspendController,
+	isWorkflowControlSignal,
+	journaled,
+	resolveForEachConcurrency,
+} from "./step";
 
 /**
  * Instrumented createWorkflowChain: same VoltAgent syntax, platform
@@ -1355,6 +1360,8 @@ function defaultItemKey(item: unknown, index: number): string {
 interface ChainRuntimeState {
 	firstStepId?: string;
 	stepResultAliases: Map<string, string>;
+	workflowSuspendSchema?: z.ZodTypeAny;
+	workflowResumeSchema?: z.ZodTypeAny;
 }
 
 function enrichStepContext<T extends { data: unknown }>(
@@ -1491,6 +1498,12 @@ function materializeSubWorkflow(
 			name: defined.name ?? subId,
 			input: defined.input ?? z.any(),
 			result: defined.result ?? z.any(),
+			...(defined.suspendSchema !== undefined
+				? { suspendSchema: defined.suspendSchema }
+				: {}),
+			...(defined.resumeSchema !== undefined
+				? { resumeSchema: defined.resumeSchema }
+				: {}),
 		},
 		effectiveResources,
 	);
@@ -1523,6 +1536,102 @@ function resolveSubWorkflow(
 	return workflowOrDefined as Workflow<z.ZodTypeAny, z.ZodTypeAny>;
 }
 
+function createDurableSubWorkflowStep(
+	subWorkflow: Workflow<z.ZodTypeAny, z.ZodTypeAny>,
+	stepId?: string,
+	itemKeySuffix?: () => string | undefined,
+): Record<string, unknown> {
+	const resolvedId = stepId ?? subWorkflow.id;
+	return {
+		type: "workflow",
+		workflow: subWorkflow,
+		id: resolvedId,
+		name: subWorkflow.name,
+		purpose: subWorkflow.purpose,
+		execute: async (rawContext: Record<string, unknown>) => {
+			const registry = WorkflowRegistry.getInstance();
+			if (!registry.getWorkflow(subWorkflow.id)) {
+				(
+					subWorkflow as unknown as {
+						createSuspendController?: typeof createStepSuspendController;
+					}
+				).createSuspendController = createStepSuspendController;
+				registry.registerWorkflow(subWorkflow as never);
+			}
+			const state = isPlainRecord(rawContext.state) ? rawContext.state : {};
+			const parentExecutionId =
+				typeof state.executionId === "string" && state.executionId.length > 0
+					? state.executionId
+					: (currentScope()?.runId ?? "exec");
+			const suffix = itemKeySuffix?.();
+			const childExecutionId = suffix
+				? `${parentExecutionId}::sub::${resolvedId}::${suffix}`
+				: `${parentExecutionId}::sub::${resolvedId}`;
+			const memory = (
+				subWorkflow as unknown as {
+					memory?: {
+						getWorkflowState?: (
+							id: string,
+						) => Promise<{ status?: string } | null>;
+					};
+				}
+			).memory;
+			const existingChildState =
+				rawContext.resumeData !== undefined && memory?.getWorkflowState
+					? await memory.getWorkflowState(childExecutionId)
+					: null;
+			const outcome =
+				rawContext.resumeData !== undefined &&
+				existingChildState?.status === "suspended"
+					? await registry.resumeSuspendedWorkflow(
+							subWorkflow.id,
+							childExecutionId,
+							rawContext.resumeData,
+						)
+					: await subWorkflow.run(rawContext.data, {
+							active: state.active as number | undefined,
+							executionId: childExecutionId,
+							checkpointInterval: 1,
+							suspendController: createStepSuspendController(),
+							conversationId: state.conversationId as string | undefined,
+							userId: state.userId as string | undefined,
+							context: state.context as
+								| Map<string | symbol, unknown>
+								| undefined,
+						} as never);
+			if (!outcome) {
+				throw new Error(`Sub-workflow "${subWorkflow.id}" produced no outcome`);
+			}
+			if (outcome.status === "suspended") {
+				const suspendFn = rawContext.suspend as
+					| ((reason?: string, suspendData?: unknown) => Promise<never>)
+					| undefined;
+				if (!suspendFn) {
+					throw new Error("WORKFLOW_SUSPENDED");
+				}
+				return await suspendFn(
+					outcome.suspension?.reason ?? `Stage "${resolvedId}" suspended`,
+					outcome.suspension?.suspendData,
+				);
+			}
+			if (
+				outcome.status === "error" ||
+				String(outcome.status) === "failed" ||
+				outcome.error
+			) {
+				throw outcome.error instanceof Error
+					? outcome.error
+					: new Error(
+							String(
+								outcome.error ?? `Sub-workflow "${subWorkflow.id}" failed`,
+							),
+						);
+			}
+			return outcome.result;
+		},
+	};
+}
+
 function chainSteps(target: unknown): Record<string, unknown>[] {
 	return (target as { steps: Record<string, unknown>[] }).steps;
 }
@@ -1552,6 +1661,48 @@ function wrapNativeStep(
 	};
 }
 
+function applyHitlSchemaValidation<
+	TContext extends {
+		data: unknown;
+		resumeData?: unknown;
+		suspend?: (reason?: string, suspendData?: unknown) => Promise<never>;
+	},
+>(
+	context: TContext,
+	stepSuspendSchema: z.ZodTypeAny | undefined,
+	stepResumeSchema: z.ZodTypeAny | undefined,
+): TContext {
+	let validatedContext = context;
+	if (
+		context.resumeData !== undefined &&
+		stepResumeSchema &&
+		typeof stepResumeSchema.parse === "function"
+	) {
+		validatedContext = {
+			...validatedContext,
+			resumeData: stepResumeSchema.parse(context.resumeData),
+		};
+	}
+	if (
+		typeof context.suspend === "function" &&
+		stepSuspendSchema &&
+		typeof stepSuspendSchema.parse === "function"
+	) {
+		const rawSuspend = context.suspend;
+		validatedContext = {
+			...validatedContext,
+			suspend: (reason?: string, suspendData?: unknown) =>
+				rawSuspend(
+					reason,
+					suspendData === undefined
+						? undefined
+						: stepSuspendSchema.parse(suspendData),
+				),
+		};
+	}
+	return validatedContext;
+}
+
 function instrumentFuncStep(
 	config: Record<string, unknown> & StepExtras,
 	chainState: ChainRuntimeState,
@@ -1567,13 +1718,26 @@ function instrumentFuncStep(
 	const id = String(rest.id ?? "step");
 	if (chainState.firstStepId === undefined) chainState.firstStepId = id;
 	const resolvedStepType = stepType ?? "func";
+	const stepSuspendSchema = (rest.suspendSchema ??
+		chainState.workflowSuspendSchema) as z.ZodTypeAny | undefined;
+	const stepResumeSchema = (rest.resumeSchema ??
+		chainState.workflowResumeSchema) as z.ZodTypeAny | undefined;
 	return {
 		...rest,
 		platformGraph: isPlainRecord(rest.platformGraph)
 			? { pattern: pattern ?? "task", ...rest.platformGraph }
 			: { pattern: pattern ?? "task" },
-		execute: async (context: { data: unknown }) => {
-			const enriched = enrichStepContext(context, chainState);
+		execute: async (context: {
+			data: unknown;
+			resumeData?: unknown;
+			suspend?: (reason?: string, suspendData?: unknown) => Promise<never>;
+		}) => {
+			const validatedContext = applyHitlSchemaValidation(
+				context,
+				stepSuspendSchema,
+				stepResumeSchema,
+			);
+			const enriched = enrichStepContext(validatedContext, chainState);
 			return withScope(
 				{
 					stage: id,
@@ -1589,6 +1753,7 @@ function instrumentFuncStep(
 							const output = await execute(enriched as never);
 							return { itemKey: id, status: "ok", output };
 						} catch (error) {
+							if (isWorkflowControlSignal(error)) throw error;
 							return {
 								itemKey: id,
 								status: "error",
@@ -1616,17 +1781,31 @@ interface PackedItem {
 	__data: unknown;
 }
 
+function resolveExplicitStepConcurrency(
+	config: Record<string, unknown>,
+): number | ConcurrencyPolicy | undefined {
+	if (config.kind === "foreach") {
+		return config.concurrency !== config.__implicitConcurrency
+			? (config.concurrency as number | ConcurrencyPolicy | undefined)
+			: (config.explicitConcurrency as number | ConcurrencyPolicy | undefined);
+	}
+	return config.concurrency as number | ConcurrencyPolicy | undefined;
+}
+
 function instrumentForEach(
 	config: Record<string, unknown> & ForEachExtras,
 	chainState: ChainRuntimeState,
 	resources?: MergeRuntimeResources,
 ): Record<string, unknown> {
+	const explicitConcurrency = resolveExplicitStepConcurrency(config);
 	const {
 		step: rawStep,
 		workflow: rawWorkflow,
 		map,
 		items,
-		concurrency,
+		concurrency: _rawConcurrency,
+		explicitConcurrency: _explicit,
+		__implicitConcurrency: _implicit,
 		itemKey,
 		containment,
 		pattern,
@@ -1639,57 +1818,85 @@ function instrumentForEach(
 		map?: (context: never, item: never, index: number) => unknown;
 		items?: (context: never) => unknown;
 		concurrency?: number | ConcurrencyPolicy;
+		explicitConcurrency?: number | ConcurrencyPolicy;
+		__implicitConcurrency?: number;
 		itemKey?: (item: unknown, index: number) => string;
 		containment?: "collect" | "fail";
 		pattern?: string;
 	} & Record<string, unknown>;
+	const id = String(rest.id ?? "foreach");
+	if (chainState.firstStepId === undefined) chainState.firstStepId = id;
 	const step: Record<string, unknown> & {
 		execute?: (context: never) => unknown;
 	} =
 		rawStep ??
-		(voltAndWorkflow(
-			resolveSubWorkflow(rawWorkflow, resources) as never,
+		(createDurableSubWorkflowStep(
+			resolveSubWorkflow(rawWorkflow, resources),
+			id,
+			() => currentScope()?.itemKey,
 		) as unknown as Record<string, unknown> & {
 			execute?: (context: never) => unknown;
 		});
-	const id = String(rest.id ?? "foreach");
-	if (chainState.firstStepId === undefined) chainState.firstStepId = id;
-	const limit =
-		typeof concurrency === "number"
-			? concurrency
-			: resolveConcurrencyLimit(
-					concurrency ?? currentScope()?.policy.concurrency ?? "max",
-				);
+	const limit = resolveForEachConcurrency(explicitConcurrency);
 	const keyOf = itemKey ?? defaultItemKey;
 	const innerExecute = step.execute ?? (step as never);
+	const waitPullGate = createPullBackpressureGate();
+
+	const stepSuspendSchema = (step.suspendSchema ??
+		rest.suspendSchema ??
+		chainState.workflowSuspendSchema) as z.ZodTypeAny | undefined;
+	const stepResumeSchema = (step.resumeSchema ??
+		rest.resumeSchema ??
+		chainState.workflowResumeSchema) as z.ZodTypeAny | undefined;
 
 	const wrappedInner = {
 		...step,
 		type: step.type ?? "func",
-		execute: async (context: { data: PackedItem }) => {
+		execute: async (context: {
+			data: PackedItem;
+			resumeData?: unknown;
+			suspend?: (reason?: string, suspendData?: unknown) => Promise<never>;
+		}) => {
 			const packed = context.data;
-			const key = keyOf(packed.__item, packed.__index);
-			const enriched = enrichStepContext(
-				{ ...context, data: packed.__data },
-				chainState,
+			const itemData = packed.__data;
+			const rawItem = packed.__item;
+			const itemIndex = packed.__index;
+			packed.__data = undefined;
+			packed.__item = undefined;
+			const key = keyOf(rawItem, itemIndex);
+			const validatedContext = applyHitlSchemaValidation(
+				{ ...context, data: itemData },
+				stepSuspendSchema,
+				stepResumeSchema,
 			);
-			return withScope({ stage: id, itemKey: key, input: packed.__item }, () =>
-				journaled(`${id}[${key}]`, "foreach-item", packed.__item, async () => {
-					const runInner = () =>
-						(innerExecute as (context: unknown) => unknown)(enriched);
-					if (containment !== "collect") return runInner();
-					try {
-						const output = await runInner();
-						return { itemKey: key, status: "ok", output };
-					} catch (error) {
-						return {
-							itemKey: key,
-							status: "error",
-							error: errorMessage(error),
-						};
-					}
-				}),
-			);
+			const enriched = enrichStepContext(validatedContext, chainState);
+			try {
+				return await withScope(
+					{ stage: id, itemKey: key, input: rawItem },
+					() =>
+						journaled(`${id}[${key}]`, "foreach-item", rawItem, async () => {
+							const runInner = () =>
+								(innerExecute as (context: unknown) => unknown)(enriched);
+							if (containment !== "collect") return await runInner();
+							try {
+								const output = await runInner();
+								return { itemKey: key, status: "ok", output };
+							} catch (error) {
+								if (isWorkflowControlSignal(error)) throw error;
+								return {
+									itemKey: key,
+									status: "error",
+									error: errorMessage(error),
+								};
+							}
+						}),
+				);
+			} finally {
+				packed.__data = undefined;
+				packed.__item = undefined;
+				(validatedContext as { data?: unknown }).data = undefined;
+				(enriched as { data?: unknown }).data = undefined;
+			}
 		},
 	};
 
@@ -1711,20 +1918,33 @@ function instrumentForEach(
 					context: { data: unknown },
 					item: unknown,
 					index: number,
-				): Promise<PackedItem> => ({
-					__item: item,
-					__index: index,
-					__data: await (map as (c: unknown, i: unknown, n: number) => unknown)(
-						enrichStepContext(context, chainState),
-						item,
-						index,
-					),
-				})
-			: (context: unknown, item: unknown, index: number): PackedItem => ({
-					__item: item,
-					__index: index,
-					__data: item,
-				}),
+				): Promise<PackedItem> => {
+					await waitPullGate();
+					const enrichedMapCtx = enrichStepContext(
+						context,
+						chainState,
+					) as Record<string | symbol, unknown>;
+					enrichedMapCtx[PULL_GATED_SYMBOL] = true;
+					return {
+						__item: item,
+						__index: index,
+						__data: await (
+							map as (c: unknown, i: unknown, n: number) => unknown
+						)(enrichedMapCtx, item, index),
+					};
+				}
+			: async (
+					_context: unknown,
+					item: unknown,
+					index: number,
+				): Promise<PackedItem> => {
+					await waitPullGate();
+					return {
+						__item: item,
+						__index: index,
+						__data: item,
+					};
+				},
 		step: normalizedStep,
 	};
 }
@@ -1908,6 +2128,8 @@ export function createWorkflowChain<
 	const chain = voltCreateWorkflowChain(config);
 	const chainState: ChainRuntimeState = {
 		stepResultAliases: new Map(),
+		workflowSuspendSchema: config.suspendSchema,
+		workflowResumeSchema: config.resumeSchema,
 	};
 	return new Proxy(chain, {
 		get(target, prop, receiver) {
@@ -2089,9 +2311,7 @@ export function createWorkflowChain<
 						resources,
 						options,
 					);
-					const nativeStep = voltAndWorkflow(
-						resolved as never,
-					) as unknown as Record<string, unknown>;
+					const nativeStep = createDurableSubWorkflowStep(resolved);
 					chainSteps(target).push(
 						wrapNativeStep(nativeStep, "workflow", chainState, {
 							pattern: "workflow",
@@ -2102,9 +2322,36 @@ export function createWorkflowChain<
 			}
 			if (prop === "andForEach") {
 				return (stepConfig: Record<string, unknown>) => {
-					target.andForEach(
-						instrumentForEach(stepConfig, chainState, resources) as never,
+					const explicitConcurrency =
+						resolveExplicitStepConcurrency(stepConfig);
+					const instrumented = instrumentForEach(
+						stepConfig,
+						chainState,
+						resources,
 					);
+					target.andForEach(instrumented as never);
+					const steps = chainSteps(target);
+					const nativeStep = steps[steps.length - 1];
+					if (nativeStep && typeof nativeStep.execute === "function") {
+						const buildTimeLimit = instrumented.concurrency as number;
+						const baseExecute = nativeStep.execute as (
+							ctx: unknown,
+						) => Promise<unknown>;
+						nativeStep.execute = async (ctx: unknown) => {
+							const runtimeLimit =
+								resolveForEachConcurrency(explicitConcurrency);
+							if (runtimeLimit === buildTimeLimit) {
+								return baseExecute(ctx);
+							}
+							const dynamicStep = voltAndForEach({
+								...instrumented,
+								concurrency: runtimeLimit,
+							} as never) as unknown as {
+								execute: (c: unknown) => Promise<unknown>;
+							};
+							return dynamicStep.execute(ctx);
+						};
+					}
 					return receiver;
 				};
 			}
@@ -2170,9 +2417,32 @@ export function createWorkflowChain<
 						stepConfig.id,
 						`${stepConfig.id}-result`,
 					);
-					const normalized = steps.map((step) =>
-						voltAndThen(instrumentFuncStep(step, chainState) as never),
-					);
+					const normalized = steps.map((step) => {
+						const { __graphInference, ...cleanStep } = step as Record<
+							string,
+							unknown
+						> & {
+							execute: (ctx: never) => unknown;
+							__graphInference?: InferenceDefinition<unknown, unknown>;
+						};
+						const enrichedStep = __graphInference
+							? {
+									...cleanStep,
+									platformGraph: {
+										pattern: "agent",
+										llm: true,
+										inference: summarizeInferenceForGraph(__graphInference),
+									},
+								}
+							: cleanStep;
+						const instrumented = instrumentFuncStep(enrichedStep, chainState);
+						const native = voltAndThen(
+							instrumented as never,
+						) as unknown as Record<string, unknown>;
+						return instrumented.platformGraph
+							? { ...native, platformGraph: instrumented.platformGraph }
+							: native;
+					});
 					target.andAll({
 						id: stepConfig.id,
 						retries: 0,
@@ -2200,9 +2470,64 @@ export function createWorkflowChain<
 					const { initial, loop, finalize } = buildCriticLoop(
 						stepConfig as never,
 					);
+					const writerInf = isPlainRecord(stepConfig.writer)
+						? (stepConfig.writer.inference as
+								| InferenceDefinition<unknown, unknown>
+								| undefined)
+						: undefined;
+					const criticInf = isPlainRecord(stepConfig.critic)
+						? (stepConfig.critic.inference as
+								| InferenceDefinition<unknown, unknown>
+								| undefined)
+						: undefined;
+					const enrichedInitial =
+						!loop && stepConfig.initialOutput === undefined && writerInf
+							? {
+									...initial,
+									platformGraph: {
+										...(isPlainRecord(initial.platformGraph)
+											? initial.platformGraph
+											: {}),
+										pattern: "agent",
+										llm: true,
+										inference: summarizeInferenceForGraph(writerInf),
+									},
+								}
+							: initial;
+					const enrichedLoop = loop
+						? {
+								...loop,
+								steps: Array.isArray(loop.steps)
+									? (loop.steps as Array<Record<string, unknown>>).map(
+											(inner) => {
+												const inf =
+													inner.id === "critic"
+														? criticInf
+														: inner.id === "writer"
+															? writerInf
+															: undefined;
+												return inf
+													? {
+															...inner,
+															platformGraph: {
+																pattern: "agent",
+																llm: true,
+																inference: summarizeInferenceForGraph(inf),
+															},
+														}
+													: inner;
+											},
+										)
+									: loop.steps,
+							}
+						: undefined;
 					chainState.stepResultAliases.set(id, `${id}-finalize`);
-					target.andThen(instrumentFuncStep(initial, chainState) as never);
-					if (loop) target.andDoUntil(instrumentLoop(loop) as never);
+					target.andThen(
+						instrumentFuncStep(enrichedInitial, chainState) as never,
+					);
+					if (enrichedLoop) {
+						target.andDoUntil(instrumentLoop(enrichedLoop) as never);
+					}
 					target.andThen(instrumentFuncStep(finalize, chainState) as never);
 					return receiver;
 				};
@@ -2211,6 +2536,17 @@ export function createWorkflowChain<
 				return (stepConfig: Record<string, unknown>) => {
 					target[prop](instrumentLoop(stepConfig) as never);
 					return receiver;
+				};
+			}
+			if (prop === "toWorkflow") {
+				return (...args: unknown[]) => {
+					const wf = (
+						target.toWorkflow as (...a: unknown[]) => Record<string, unknown>
+					)(...args);
+					if (wf && typeof wf === "object") {
+						wf.createSuspendController = createStepSuspendController;
+					}
+					return wf;
 				};
 			}
 			const value = Reflect.get(target, prop, receiver);

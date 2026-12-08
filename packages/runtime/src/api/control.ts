@@ -88,7 +88,7 @@ export function entryAlive(entry: RegistryEntry): boolean {
 export function anyCliRunAlive(): boolean {
 	const result = spawnSync(
 		"pgrep",
-		["-f", "cli\\.ts (run|stabilize|resume|replay)"],
+		["-f", "cli\\.ts (run|stabilize|resume|replay|pipeline)"],
 		{ encoding: "utf8" },
 	);
 	if (result.error || result.status === null) return true;

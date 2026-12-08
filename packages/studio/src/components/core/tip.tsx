@@ -33,7 +33,7 @@ export function Tip({
 					side={side}
 					sideOffset={6}
 					className={cn(
-						"max-w-[320px] border border-input bg-popover px-2.5 py-1.5 text-left text-xs leading-relaxed text-popover-foreground shadow-lg [&>svg]:hidden",
+						"max-w-[320px] px-2.5 py-1.5 text-left text-xs leading-relaxed",
 						contentClassName,
 					)}
 				>

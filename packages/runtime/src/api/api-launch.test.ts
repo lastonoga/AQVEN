@@ -17,6 +17,7 @@ import { createPlatformDb, createPlatformReadDb } from "@aqven/db";
 import { Journal } from "@aqven/journal";
 import { journaled, outputItemCount } from "../../../patterns/src/step";
 import type { ProbeDefinition } from "../runtime";
+import type { PlatformInvocation } from "../ui-actions";
 import type { ApiContext } from "./context";
 import {
 	currentProbeHash,
@@ -45,7 +46,8 @@ interface Fixture {
 	root: string;
 	hash: string;
 	spawnCalls: number;
-	stubSpawn: (invocation: unknown) => ChildProcess;
+	invocations: PlatformInvocation[];
+	stubSpawn: (invocation: PlatformInvocation) => ChildProcess;
 	seedSmoke: () => Promise<void>;
 	seedAcceptance: () => Promise<void>;
 	seedDoneRun: (runId: string) => Promise<void>;
@@ -67,6 +69,7 @@ async function fixture(): Promise<Fixture> {
 		root,
 		hash,
 		spawnCalls: 0,
+		invocations: [],
 		stubSpawn: null as never,
 		seedSmoke: async () => {
 			await writer.execute({
@@ -96,8 +99,9 @@ async function fixture(): Promise<Fixture> {
 			writer.close();
 		},
 	};
-	f.stubSpawn = () => {
+	f.stubSpawn = (invocation) => {
 		f.spawnCalls += 1;
+		f.invocations.push(invocation);
 		return { pid: 424242 } as ChildProcess;
 	};
 	const client = await createPlatformReadDb(`file:${dbPath}`);
@@ -135,7 +139,7 @@ function is403(gate: string) {
 
 /* ---------- validation (400, JSON) ---------- */
 
-test("launch validation: dataset required, kind domain, repeats 2..100, concurrency/retry", () => {
+test("launch validation: dataset required, kind domain, repeats 2..100, optional concurrency/parallelReps", () => {
 	assert.throws(() => parseRunConfig({ kind: "full" }), /dataset/);
 	assert.throws(
 		() => parseRunConfig({ dataset: DATASET, kind: "bogus" }),
@@ -144,6 +148,15 @@ test("launch validation: dataset required, kind domain, repeats 2..100, concurre
 	assert.throws(
 		() =>
 			parseRunConfig({ dataset: DATASET, kind: "full", concurrency: "warp" }),
+		/concurrency/,
+	);
+	assert.throws(
+		() =>
+			parseRunConfig({
+				dataset: DATASET,
+				kind: "full",
+				concurrency: "manual:0",
+			}),
 		/concurrency/,
 	);
 	assert.throws(
@@ -158,14 +171,46 @@ test("launch validation: dataset required, kind domain, repeats 2..100, concurre
 		() => parseMatrixConfig({ dataset: DATASET, repeats: 101 }),
 		/2..100/,
 	);
+	assert.throws(
+		() =>
+			parseMatrixConfig({ dataset: DATASET, repeats: 10, parallelReps: 11 }),
+		/parallelReps/,
+	);
+	assert.throws(
+		() =>
+			parseMatrixConfig({
+				dataset: DATASET,
+				repeats: 10,
+				concurrency: "bogus",
+			}),
+		/concurrency/,
+	);
+	const defaultMatrix = parseMatrixConfig({ dataset: DATASET, repeats: 10 });
+	assert.equal(defaultMatrix.repeats, 10);
+	assert.equal(defaultMatrix.concurrency, undefined);
+	assert.equal(defaultMatrix.parallelReps, 1);
+
+	const defaultRun = parseRunConfig({
+		dataset: DATASET,
+		kind: "smoke",
+		smokeLimit: 5,
+	});
+	assert.equal(defaultRun.smokeLimit, 5);
+	assert.equal(defaultRun.concurrency, undefined);
+
 	assert.equal(
-		parseMatrixConfig({ dataset: DATASET, repeats: 10 }).repeats,
-		10,
+		parseRunConfig({ dataset: DATASET, kind: "full", concurrency: "manual:4" })
+			.concurrency,
+		"manual:4",
 	);
 	assert.equal(
-		parseRunConfig({ dataset: DATASET, kind: "smoke", smokeLimit: 5 })
-			.smokeLimit,
-		5,
+		parseMatrixConfig({
+			dataset: DATASET,
+			repeats: 4,
+			concurrency: "safe",
+			parallelReps: 3,
+		}).concurrency,
+		"safe",
 	);
 });
 
@@ -181,7 +226,6 @@ test("full launch: no done smoke → 403 smoke gate, NO spawn", async () => {
 				{
 					dataset: DATASET,
 					kind: "full",
-					concurrency: "max",
 					retry: "standard",
 				},
 				hooks(f),
@@ -206,7 +250,6 @@ test("full launch: done smoke but acceptance PENDING → 403 acceptance gate, NO
 				{
 					dataset: DATASET,
 					kind: "full",
-					concurrency: "max",
 					retry: "standard",
 				},
 				hooks(f),
@@ -230,7 +273,6 @@ test("stabilize: acceptance PENDING → 403 acceptance gate, NO spawn", async ()
 				{
 					dataset: DATASET,
 					repeats: 10,
-					concurrency: "max",
 					retry: "standard",
 				},
 				hooks(f),
@@ -243,7 +285,7 @@ test("stabilize: acceptance PENDING → 403 acceptance gate, NO spawn", async ()
 	}
 });
 
-test("accepted full launch spawns via the stub (no real run) and returns a handle", async () => {
+test("accepted full and stabilize launches omit --concurrency/--parallel-reps by default (config-governed)", async () => {
 	const f = await fixture();
 	try {
 		await f.seedSmoke();
@@ -251,12 +293,41 @@ test("accepted full launch spawns via the stub (no real run) and returns a handl
 		const result = await launchRunViaApi(
 			f.ctx,
 			PROBE_ID,
-			{ dataset: DATASET, kind: "full", concurrency: "max", retry: "standard" },
+			{ dataset: DATASET, kind: "full", retry: "standard" },
 			hooks(f),
 		);
 		assert.equal(f.spawnCalls, 1);
 		assert.equal(result.pid, 424242);
 		assert.ok(result.launchId);
+		assert.equal(f.invocations[0]?.args.includes("--concurrency"), false);
+
+		const matrixResult = await launchStabilizeViaApi(
+			f.ctx,
+			PROBE_ID,
+			{ dataset: DATASET, repeats: 10, retry: "standard" },
+			hooks(f),
+		);
+		assert.equal(f.spawnCalls, 2);
+		assert.equal(matrixResult.pid, 424242);
+		assert.equal(f.invocations[1]?.args.includes("--concurrency"), false);
+		assert.equal(f.invocations[1]?.args.includes("--parallel-reps"), false);
+
+		// Explicit external caller overrides remain supported when passed.
+		await launchStabilizeViaApi(
+			f.ctx,
+			PROBE_ID,
+			{
+				dataset: DATASET,
+				repeats: 6,
+				retry: "standard",
+				concurrency: "safe",
+				parallelReps: 3,
+			},
+			hooks(f),
+		);
+		assert.equal(f.spawnCalls, 3);
+		assert.equal(f.invocations[2]?.args.includes("--concurrency"), true);
+		assert.equal(f.invocations[2]?.args.includes("--parallel-reps"), true);
 	} finally {
 		f.close();
 	}
@@ -272,13 +343,13 @@ test("smoke kind is NOT acceptance-gated (review entry point)", async () => {
 				dataset: DATASET,
 				kind: "smoke",
 				smokeLimit: 2,
-				concurrency: "max",
 				retry: "standard",
 			},
 			hooks(f),
 		);
 		assert.equal(f.spawnCalls, 1);
 		assert.equal(result.pid, 424242);
+		assert.equal(f.invocations[0]?.args.includes("--concurrency"), false);
 	} finally {
 		f.close();
 	}

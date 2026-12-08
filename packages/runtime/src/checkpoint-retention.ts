@@ -4,7 +4,7 @@ import type { Client } from "@libsql/client";
 export const DEFAULT_CHECKPOINT_RETENTION_DAYS = 7;
 export const WORKFLOW_STATES_TABLE = "voltagent_memory_workflow_states";
 
-const ACTIVE_RUN_STATUSES = new Set(["running", "evaluating"]);
+const ACTIVE_RUN_STATUSES = new Set(["running", "evaluating", "suspended"]);
 const TERMINAL_RUN_STATUSES = RUN_STATUSES.filter(
 	(status) => !ACTIVE_RUN_STATUSES.has(status),
 );
@@ -145,7 +145,13 @@ function classifiedStatesSql(): string {
 					ELSE 'eligible'
 				END AS reason
 			FROM ${WORKFLOW_STATES_TABLE} ws
-			LEFT JOIN runs r ON r.workflow_execution_id = ws.id
+			LEFT JOIN runs r ON (
+				r.workflow_execution_id = ws.id
+				OR (
+					INSTR(ws.id, '::') > 0
+					AND r.workflow_execution_id = SUBSTR(ws.id, 1, INSTR(ws.id, '::') - 1)
+				)
+			)
 		)`;
 }
 

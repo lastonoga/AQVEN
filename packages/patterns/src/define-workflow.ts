@@ -64,9 +64,18 @@ export type WorkflowContext<
 	InputSchema extends z.ZodTypeAny = z.ZodUnknown,
 	ResultSchema extends z.ZodTypeAny = z.ZodAny,
 	Config = Record<string, unknown> | undefined,
+	SuspendSchema extends z.ZodTypeAny = z.ZodAny,
+	ResumeSchema extends z.ZodTypeAny = z.ZodAny,
 > = {
-	/** Fresh chain instance per run, preconfigured with id/name/input/result. */
-	chain: ReturnType<typeof createWorkflowChain<InputSchema, ResultSchema>>;
+	/** Fresh chain instance per run, preconfigured with id/name/input/result/suspendSchema/resumeSchema. */
+	chain: ReturnType<
+		typeof createWorkflowChain<
+			InputSchema,
+			ResultSchema,
+			SuspendSchema,
+			ResumeSchema
+		>
+	>;
 	/** Agnostic runtime resources (embedder, persistent vector cache). */
 	resources?: WorkflowResources;
 	/** Resolved project stability/resource config (legacy alias for resources + config). */
@@ -96,11 +105,15 @@ export interface DefinedWorkflow<
 	ResultSchema extends z.ZodTypeAny = z.ZodType,
 	ConfigSchema extends z.ZodTypeAny | undefined = z.ZodTypeAny | undefined,
 	Id extends string = string,
+	SuspendSchema extends z.ZodTypeAny | undefined = z.ZodTypeAny | undefined,
+	ResumeSchema extends z.ZodTypeAny | undefined = z.ZodTypeAny | undefined,
 > {
 	id?: Id;
 	name?: string;
 	input?: InputSchema;
 	result?: ResultSchema;
+	suspendSchema?: SuspendSchema;
+	resumeSchema?: ResumeSchema;
 	config?: ConfigSchema;
 	inferences: Record<string, unknown>;
 	/** Erased registry view; the runtime preconfigures chain from this definition. */
@@ -140,11 +153,15 @@ export function defineWorkflow<
 	ResultSchema extends z.ZodTypeAny = z.ZodAny,
 	ConfigSchema extends z.ZodTypeAny | undefined = undefined,
 	const Id extends string = string,
+	SuspendSchema extends z.ZodTypeAny = z.ZodAny,
+	ResumeSchema extends z.ZodTypeAny = z.ZodAny,
 >(config: {
 	id?: Id;
 	name?: string;
 	input?: InputSchema;
 	result?: ResultSchema;
+	suspendSchema?: SuspendSchema;
+	resumeSchema?: ResumeSchema;
 	config?: ConfigSchema;
 	inferences: Inferences;
 	build: (
@@ -152,7 +169,9 @@ export function defineWorkflow<
 		ctx: WorkflowContext<
 			InputSchema,
 			ResultSchema,
-			ResolvedWorkflowConfig<ConfigSchema>
+			ResolvedWorkflowConfig<ConfigSchema>,
+			SuspendSchema,
+			ResumeSchema
 		>,
 	) => unknown;
 }): DefinedWorkflow<
@@ -160,7 +179,9 @@ export function defineWorkflow<
 	InputSchema,
 	ResultSchema,
 	ConfigSchema,
-	Id
+	Id,
+	SuspendSchema,
+	ResumeSchema
 >;
 export function defineWorkflow<
 	Deps = Record<string, unknown>,
@@ -168,11 +189,15 @@ export function defineWorkflow<
 	ResultSchema extends z.ZodTypeAny = z.ZodAny,
 	ConfigSchema extends z.ZodTypeAny | undefined = undefined,
 	const Id extends string = string,
+	SuspendSchema extends z.ZodTypeAny = z.ZodAny,
+	ResumeSchema extends z.ZodTypeAny = z.ZodAny,
 >(config: {
 	id?: Id;
 	name?: string;
 	input?: InputSchema;
 	result?: ResultSchema;
+	suspendSchema?: SuspendSchema;
+	resumeSchema?: ResumeSchema;
 	config?: ConfigSchema;
 	inferences: Record<string, unknown>;
 	build: (
@@ -180,21 +205,33 @@ export function defineWorkflow<
 		ctx: WorkflowContext<
 			InputSchema,
 			ResultSchema,
-			ResolvedWorkflowConfig<ConfigSchema>
+			ResolvedWorkflowConfig<ConfigSchema>,
+			SuspendSchema,
+			ResumeSchema
 		>,
 	) => unknown;
-}): DefinedWorkflow<Deps, InputSchema, ResultSchema, ConfigSchema, Id>;
+}): DefinedWorkflow<
+	Deps,
+	InputSchema,
+	ResultSchema,
+	ConfigSchema,
+	Id,
+	SuspendSchema,
+	ResumeSchema
+>;
 export function defineWorkflow(config: {
 	id?: string;
 	name?: string;
 	input?: z.ZodTypeAny;
 	result?: z.ZodTypeAny;
+	suspendSchema?: z.ZodTypeAny;
+	resumeSchema?: z.ZodTypeAny;
 	config?: z.ZodTypeAny;
 	inferences: Record<string, unknown>;
 	build: (
 		deps: never,
 		// biome-ignore lint/suspicious/noExplicitAny: erased implementation boundary over typed ConfigSchema overloads
-		ctx: WorkflowContext<any, any, any>,
+		ctx: WorkflowContext<any, any, any, any, any>,
 	) => unknown;
 }): DefinedWorkflow<
 	never,
@@ -208,6 +245,12 @@ export function defineWorkflow(config: {
 		name: config.name,
 		input: config.input,
 		result: config.result,
+		...(config.suspendSchema !== undefined
+			? { suspendSchema: config.suspendSchema }
+			: {}),
+		...(config.resumeSchema !== undefined
+			? { resumeSchema: config.resumeSchema }
+			: {}),
 		...(configSchema !== undefined ? { config: configSchema } : {}),
 		inferences: config.inferences,
 		build: ((deps: never, ctx: ErasedWorkflowContext) => {
@@ -220,7 +263,7 @@ export function defineWorkflow(config: {
 				...(ctx as unknown as WorkflowContext<z.ZodTypeAny, z.ZodTypeAny>),
 				...(resolvedConfig === undefined ? {} : { config: resolvedConfig }),
 				// biome-ignore lint/suspicious/noExplicitAny: erased internal boundary
-			} as WorkflowContext<any, any, any>);
+			} as WorkflowContext<any, any, any, any, any>);
 		}) as DefinedWorkflow<
 			never,
 			z.ZodTypeAny,

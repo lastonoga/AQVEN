@@ -9,11 +9,13 @@ import {
 	AttemptDetails,
 	LlmMessageTrace,
 	StepDetails,
+	StepsTab,
 	StepsTable,
 	buildAttemptColumns,
 	computeStepDepth,
 	formatAttemptErrorTitle,
 	pickLatestAttempt,
+	resolveStepsView,
 } from "./steps-tab";
 
 function renderHtml(node: React.ReactElement): string {
@@ -574,4 +576,853 @@ test("StepDetails and AttemptDetails fall back to No model messages recorded plu
 	assert.ok(!attemptHtml.includes("legacy-prompt"));
 	assert.ok(!attemptHtml.includes("legacy-raw"));
 	assert.ok(!attemptHtml.includes("legacy-parsed"));
+});
+
+test("LlmMessageTrace renders structured cards for tool-call, tool-result, tool-error, reasoning, and OutputCard toolCalls envelope", () => {
+	const html = renderHtml(
+		React.createElement(LlmMessageTrace, {
+			data: [
+				{ role: "user", content: "Check inventory" },
+				{
+					role: "assistant",
+					content: [
+						{ type: "reasoning", text: "Need to query warehouse A and B." },
+						{
+							type: "tool-call",
+							toolCallId: "tc-wh-1",
+							toolName: "query_warehouse",
+							input: { warehouse: "A" },
+						},
+					],
+				},
+				{
+					role: "tool",
+					content: [
+						{
+							type: "tool-result",
+							toolCallId: "tc-wh-1",
+							toolName: "query_warehouse",
+							output: { stock: 42 },
+						},
+						{
+							type: "tool-error",
+							toolCallId: "tc-wh-2",
+							toolName: "query_warehouse",
+							error: "Warehouse B offline",
+						},
+					],
+				},
+			],
+			output: {
+				toolCalls: [
+					{
+						toolCallId: "tc-final",
+						toolName: "emit_alert",
+						input: { level: "warn" },
+					},
+				],
+				toolResults: [
+					{
+						toolCallId: "tc-final",
+						toolName: "emit_alert",
+						output: { sent: true },
+					},
+				],
+			},
+			defaultOpen: true,
+		}),
+	);
+
+	assert.ok(html.includes('data-trace-part="reasoning"'));
+	assert.ok(html.includes("Need to query warehouse A and B."));
+	assert.ok(html.includes('data-trace-part="tool-call"'));
+	assert.ok(html.includes("query_warehouse"));
+	assert.ok(html.includes("tc-wh-1"));
+	assert.ok(html.includes('data-trace-part="tool-result"'));
+	assert.ok(html.includes("42"));
+	assert.ok(html.includes('data-trace-part="tool-error"'));
+	assert.ok(html.includes("Warehouse B offline"));
+	assert.ok(html.includes("1 tool call"));
+	assert.ok(html.includes("emit_alert"));
+	assert.ok(html.includes("tc-final"));
+});
+
+test("buildAttemptColumns, AttemptDetails, StepDetails, and eventText render agentName and Step.toolCalls cleanly", () => {
+	const supAttempt = makeAttempt({
+		id: "att-sup",
+		n: 1,
+		agentName: "lead-supervisor",
+		finishReason: "tool-calls",
+	});
+	const childAttempt = makeAttempt({
+		id: "att-child",
+		n: 2,
+		agentName: "specialist-worker",
+		finishReason: "stop",
+	});
+
+	const tableWithAgents = renderHtml(
+		React.createElement(DataTable<Attempt>, {
+			columns: buildAttemptColumns([supAttempt, childAttempt]),
+			rows: [supAttempt, childAttempt],
+			rowKey: (a) => a.id,
+		}),
+	);
+	assert.ok(tableWithAgents.includes("Agent"));
+	assert.ok(tableWithAgents.includes("lead-supervisor"));
+	assert.ok(tableWithAgents.includes("specialist-worker"));
+
+	const tableWithoutAgents = renderHtml(
+		React.createElement(DataTable<Attempt>, {
+			columns: buildAttemptColumns([makeAttempt({ id: "plain", n: 1 })]),
+			rows: [makeAttempt({ id: "plain", n: 1 })],
+			rowKey: (a) => a.id,
+		}),
+	);
+	assert.ok(!tableWithoutAgents.includes("Agent"));
+
+	const attemptHtml = renderHtml(
+		React.createElement(AttemptDetails, {
+			attempt: childAttempt,
+			attempts: [supAttempt, childAttempt],
+			step: makeStep({ attempts: [supAttempt, childAttempt] }),
+			onPick: () => {},
+		}),
+	);
+	assert.ok(attemptHtml.includes("agent:"));
+	assert.ok(attemptHtml.includes("specialist-worker"));
+
+	const stepWithTools = makeStep({
+		id: "delegate-step",
+		pattern: "agent",
+		llm: true,
+		attempts: [supAttempt, childAttempt],
+		toolCalls: [
+			{
+				toolCallId: "tc-1",
+				toolName: "delegate_task",
+				agentName: "lead-supervisor",
+				status: "ok",
+				durationMs: 185,
+				inputPreview: { targetAgents: ["specialist-worker"] },
+				outputPreview: { ok: true },
+			},
+			{
+				toolCallId: "tc-2",
+				toolName: "fetch_external",
+				agentName: "specialist-worker",
+				status: "error",
+				durationMs: 42,
+				error: "Connection refused",
+			},
+		],
+	});
+	const stepHtml = renderHtml(
+		React.createElement(StepDetails, {
+			step: stepWithTools,
+			onSelectAttempt: () => {},
+		}),
+	);
+	assert.ok(stepHtml.includes("data-step-tool-calls"));
+	assert.ok(stepHtml.includes("Tool calls (2)"));
+	assert.ok(stepHtml.includes("delegate_task"));
+	assert.ok(stepHtml.includes("tc-1"));
+	assert.ok(stepHtml.includes("fetch_external"));
+	assert.ok(stepHtml.includes("Connection refused"));
+
+	assert.equal(
+		eventText("tool_call", {
+			toolName: "search_docs",
+			agentName: "reader",
+			stage: "gather",
+		}),
+		"tool call search_docs (reader, gather)",
+	);
+	assert.equal(
+		eventText("tool_result", {
+			toolName: "search_docs",
+			agentName: "reader",
+			stage: "gather",
+			durationMs: 37,
+		}),
+		"tool result search_docs (reader, gather) in 37ms",
+	);
+	assert.equal(
+		eventText("tool_error", {
+			toolName: "search_docs",
+			stage: "gather",
+			durationMs: 12,
+			error: "timeout",
+		}),
+		"tool error search_docs (gather) in 12ms: timeout",
+	);
+	assert.equal(
+		eventText("subagent_handoff", {
+			sourceAgentName: "supervisor",
+			targetAgentName: "worker",
+			stage: "gather",
+		}),
+		"subagent handoff supervisor -> worker (gather)",
+	);
+	assert.equal(
+		eventText("subagent_handoff_complete", {
+			sourceAgentName: "supervisor",
+			targetAgentName: "worker",
+			stage: "gather",
+		}),
+		"subagent handoff complete supervisor <- worker (gather)",
+	);
+});
+
+function lazyStepBlob(
+	stepId: string,
+	rowId: string,
+	field: "input" | "output",
+) {
+	return {
+		__blob: {
+			href: `/api/runs/run-1/steps/${encodeURIComponent(stepId)}/io?row=${encodeURIComponent(rowId)}`,
+			sizeBytes: 128,
+			field,
+		},
+	};
+}
+
+test("resolveStepsView and StepsTable deduplicate multi-pass in-place retries, preserve checkpoint-restored subtrees, and drop ghost shards when shard count changes", () => {
+	const steps: Step[] = [
+		// Upstream stage ran once
+		makeStep({
+			id: "zone.prepare",
+			pattern: "probe",
+			status: "success",
+			purpose: "zone.prepare",
+		}),
+		makeStep({
+			id: "critic-loop-initial",
+			pattern: "initial-adapt",
+			parentStepId: "zone.prepare",
+			parentStepRowId: "row-zp-1",
+		}),
+		makeStep({
+			id: "critic-loop[1].critic",
+			pattern: "loop-iteration",
+			iteration: 1,
+			parentStepId: "zone.prepare",
+			parentStepRowId: "row-zp-1",
+		}),
+		makeStep({
+			id: "critic-loop[4].writer",
+			pattern: "loop-iteration",
+			iteration: 4,
+			parentStepId: "zone.prepare",
+			parentStepRowId: "row-zp-1",
+		}),
+		makeStep({
+			id: "critic-loop[5].critic",
+			pattern: "loop-iteration",
+			iteration: 5,
+			parentStepId: "zone.prepare",
+			parentStepRowId: "row-zp-1",
+		}),
+		makeStep({
+			id: "critic-loop-finalize",
+			pattern: "func",
+			parentStepId: "zone.prepare",
+			parentStepRowId: "row-zp-1",
+		}),
+
+		// Pass 1 of `enrich` (failed on zone.images and service.prepare; service.extract-batched succeeded with 2 batches)
+		makeStep({
+			id: "enrich",
+			pattern: "func",
+			status: "error",
+			error: "Pass 1 halted at zone.images",
+			inputJson: lazyStepBlob("enrich", "row-enrich-1", "input"),
+		}),
+		makeStep({
+			id: "zone.images",
+			pattern: "probe",
+			status: "error",
+			error: "Blocked on img-batch-002",
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-1",
+			inputJson: lazyStepBlob("zone.images", "row-zi-1", "input"),
+		}),
+		makeStep({
+			id: "classify-batch[img-batch-001]",
+			pattern: "foreach-item",
+			parentStepId: "zone.images",
+			parentStepRowId: "row-zi-1",
+		}),
+		makeStep({
+			id: "classify-batch[img-batch-002]",
+			pattern: "foreach-item",
+			status: "error",
+			parentStepId: "zone.images",
+			parentStepRowId: "row-zi-1",
+		}),
+		makeStep({
+			id: "service.extract-batched",
+			pattern: "probe",
+			status: "success",
+			durationMs: 45000,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-1",
+			inputJson: lazyStepBlob("service.extract-batched", "row-seb-1", "input"),
+		}),
+		makeStep({
+			id: "extract[page-batch-0001]",
+			pattern: "foreach-item",
+			parentStepId: "service.extract-batched",
+			parentStepRowId: "row-seb-1",
+		}),
+		makeStep({
+			id: "extract[page-batch-0002]",
+			pattern: "foreach-item",
+			parentStepId: "service.extract-batched",
+			parentStepRowId: "row-seb-1",
+		}),
+		makeStep({
+			id: "service.prepare",
+			pattern: "probe",
+			status: "error",
+			error: "Pass 1 shard validation failed",
+			durationMs: 55000,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-1",
+			inputJson: lazyStepBlob("service.prepare", "row-sp-1", "input"),
+		}),
+		// Pass 1 had 3 shards (shard-0003 will disappear on Pass 3 when count changes, testing no ghost children!)
+		makeStep({
+			id: "prepare-shards[shard-0001]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-1",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0002]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-1",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0003-ghost]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-1",
+		}),
+
+		// Pass 2 of `enrich`: zone.images succeeds with 3 batches; service.extract-batched restores checkpoint (0 kids); service.prepare fails with 2 shards
+		makeStep({
+			id: "enrich",
+			pattern: "func",
+			status: "error",
+			error: "Pass 2 halted at service.prepare",
+			inputJson: lazyStepBlob("enrich", "row-enrich-2", "input"),
+		}),
+		makeStep({
+			id: "zone.images",
+			pattern: "probe",
+			status: "success",
+			durationMs: 36000,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-2",
+			inputJson: lazyStepBlob("zone.images", "row-zi-2", "input"),
+		}),
+		makeStep({
+			id: "classify-batch[img-batch-001]",
+			pattern: "foreach-item",
+			parentStepId: "zone.images",
+			parentStepRowId: "row-zi-2",
+		}),
+		makeStep({
+			id: "classify-batch[img-batch-002]",
+			pattern: "foreach-item",
+			status: "success",
+			parentStepId: "zone.images",
+			parentStepRowId: "row-zi-2",
+		}),
+		makeStep({
+			id: "classify-batch[img-batch-003]",
+			pattern: "foreach-item",
+			parentStepId: "zone.images",
+			parentStepRowId: "row-zi-2",
+		}),
+		makeStep({
+			id: "service.extract-batched",
+			pattern: "probe",
+			status: "success",
+			durationMs: 25,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-2",
+			inputJson: lazyStepBlob("service.extract-batched", "row-seb-2", "input"),
+		}),
+		makeStep({
+			id: "service.prepare",
+			pattern: "probe",
+			status: "error",
+			error: "Pass 2 conservation failed",
+			durationMs: 48000,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-2",
+			inputJson: lazyStepBlob("service.prepare", "row-sp-2", "input"),
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0001]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-2",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0002]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-2",
+		}),
+
+		// Pass 3 of `enrich`: zone.images & service.extract-batched restore checkpoints (0 kids); service.prepare succeeds with 4 shards
+		makeStep({
+			id: "enrich",
+			pattern: "func",
+			status: "success",
+			durationMs: 34000,
+			inputJson: lazyStepBlob("enrich", "row-enrich-3", "input"),
+		}),
+		makeStep({
+			id: "zone.images",
+			pattern: "probe",
+			status: "success",
+			durationMs: 15,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-3",
+			inputJson: lazyStepBlob("zone.images", "row-zi-3", "input"),
+		}),
+		makeStep({
+			id: "service.extract-batched",
+			pattern: "probe",
+			status: "success",
+			durationMs: 20,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-3",
+			inputJson: lazyStepBlob("service.extract-batched", "row-seb-3", "input"),
+		}),
+		makeStep({
+			id: "service.prepare",
+			pattern: "probe",
+			status: "success",
+			durationMs: 33900,
+			parentStepId: "enrich",
+			parentStepRowId: "row-enrich-3",
+			inputJson: lazyStepBlob("service.prepare", "row-sp-3", "input"),
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0001]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-3",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0002]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-3",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0004-new]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-3",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0005-new]",
+			pattern: "foreach-item",
+			parentStepId: "service.prepare",
+			parentStepRowId: "row-sp-3",
+		}),
+
+		// `assemble-card` retried in place twice
+		makeStep({
+			id: "assemble-card",
+			pattern: "func",
+			status: "success",
+			durationMs: 18,
+			inputJson: lazyStepBlob("assemble-card", "row-ac-1", "input"),
+		}),
+		makeStep({
+			id: "assemble-card",
+			pattern: "func",
+			status: "success",
+			durationMs: 11,
+			inputJson: lazyStepBlob("assemble-card", "row-ac-2", "input"),
+		}),
+	];
+
+	const view = resolveStepsView(steps);
+	assert.equal(view.allRows.length, steps.length);
+	const activeIds = view.activeRows.map((r) => r.step.id);
+
+	// Every active step ID is unique — zero duplicate rows and zero ghost shards from Pass 1!
+	assert.equal(new Set(activeIds).size, activeIds.length);
+	assert.ok(!activeIds.includes("prepare-shards[shard-0003-ghost]"));
+	assert.deepEqual(activeIds, [
+		"zone.prepare",
+		"critic-loop-initial",
+		"critic-loop[1].critic",
+		"critic-loop[4].writer",
+		"critic-loop[5].critic",
+		"critic-loop-finalize",
+		"enrich",
+		"zone.images",
+		"classify-batch[img-batch-001]",
+		"classify-batch[img-batch-002]",
+		"classify-batch[img-batch-003]",
+		"service.extract-batched",
+		"extract[page-batch-0001]",
+		"extract[page-batch-0002]",
+		"service.prepare",
+		"prepare-shards[shard-0001]",
+		"prepare-shards[shard-0002]",
+		"prepare-shards[shard-0004-new]",
+		"prepare-shards[shard-0005-new]",
+		"assemble-card",
+	]);
+	assert.equal(view.supersededRowCount, steps.length - view.activeRows.length);
+
+	// Execution counts and checkpoint provenance are tracked accurately
+	const byId = new Map(view.activeRows.map((r) => [r.step.id, r]));
+	assert.equal(byId.get("enrich")?.executions.length, 3);
+	assert.equal(byId.get("enrich")?.step.status, "success");
+	assert.equal(byId.get("zone.images")?.executions.length, 3);
+	assert.equal(byId.get("zone.images")?.checkpointSource?.executionNumber, 2);
+	assert.equal(
+		byId.get("service.extract-batched")?.checkpointSource?.executionNumber,
+		1,
+	);
+	assert.equal(byId.get("service.prepare")?.executions.length, 3);
+	assert.equal(byId.get("prepare-shards[shard-0001]")?.executions.length, 3);
+	assert.equal(
+		byId.get("prepare-shards[shard-0004-new]")?.executions.length,
+		1,
+	);
+	assert.equal(byId.get("assemble-card")?.executions.length, 2);
+
+	// 0. Every nodeId across active nodes, virtual groups, and nested priorTrees is globally unique (zero React key collisions!)
+	const seenNodeIds = new Set<string>();
+	const assertUniqueNodeIds = (nodes: typeof view.tree) => {
+		for (const n of nodes) {
+			assert.ok(!seenNodeIds.has(n.nodeId), `duplicate nodeId: ${n.nodeId}`);
+			seenNodeIds.add(n.nodeId);
+			assertUniqueNodeIds(n.children);
+			if (n.kind === "step") assertUniqueNodeIds(n.priorTrees);
+			else assertUniqueNodeIds(n.priorGroupTrees);
+		}
+	};
+	assertUniqueNodeIds(view.tree);
+
+	// 1. Default view: ALL active (latest) containers & groups start EXPANDED,
+	//    while ALL older superseded runs start COLLAPSED!
+	const defaultHtml = renderHtml(
+		React.createElement(StepsTable, {
+			steps,
+			onStep: () => {},
+		}),
+	);
+	assert.equal(
+		(defaultHtml.match(/aria-label="Open details"/g) ?? []).length,
+		view.activeRows.length,
+	);
+	assert.ok(defaultHtml.includes('data-step-expand="zone.prepare"'));
+	assert.ok(defaultHtml.includes('data-step-expand="enrich"'));
+	assert.ok(defaultHtml.includes('data-step-expand="zone.images"'));
+	assert.ok(defaultHtml.includes('data-step-expand="service.prepare"'));
+	assert.ok(defaultHtml.includes('data-step-group="critic-loop"'));
+	assert.ok(defaultHtml.includes('data-step-group="classify-batch"'));
+	assert.ok(defaultHtml.includes('data-step-group="prepare-shards"'));
+	assert.ok(defaultHtml.includes("critic-loop[1].critic"));
+	assert.ok(defaultHtml.includes("critic-loop[4].writer"));
+	assert.ok(defaultHtml.includes("critic-loop[5].critic"));
+	// Only retry-boundary stages (`enrich` x3, `assemble-card` x2) show inline older-run toggles;
+	// inherited children show `exec 3/3` without duplicating inline `priorTrees`
+	assert.ok(defaultHtml.includes('data-step-prior-toggle="enrich"'));
+	assert.ok(defaultHtml.includes('data-step-prior-toggle="assemble-card"'));
+	assert.ok(!defaultHtml.includes('data-step-prior-toggle="service.prepare"'));
+	assert.ok(defaultHtml.includes("2 older runs"));
+	assert.ok(defaultHtml.includes("1 older run"));
+	assert.ok(defaultHtml.includes('data-step-exec-badge="3/3"'));
+	assert.ok(defaultHtml.includes('data-step-checkpoint-badge="2"'));
+	assert.ok(defaultHtml.includes('data-step-checkpoint-badge="1"'));
+	assert.ok(!defaultHtml.includes("Pass 1 halted at zone.images"));
+	assert.ok(!defaultHtml.includes("Pass 2 conservation failed"));
+	assert.ok(!defaultHtml.includes("prepare-shards[shard-0003-ghost]"));
+
+	// 2. Collapsing active containers (`Collapse all` / chevron click) collapses sub-trees down to top-level stages
+	const collapsedActiveHtml = renderHtml(
+		React.createElement(StepsTable, {
+			steps,
+			view,
+			treeState: {
+				isExpanded: () => false,
+				toggleExpand: () => {},
+				isPriorExpanded: () => false,
+				togglePrior: () => {},
+			},
+			onStep: () => {},
+		}),
+	);
+	assert.equal(
+		(collapsedActiveHtml.match(/aria-label="Open details"/g) ?? []).length,
+		3,
+		"only top-level stages zone.prepare, enrich, assemble-card remain visible when collapsed",
+	);
+
+	// 3. Expanding older runs inline shows `old #1/3` and `old #2/3` with their own children
+	//    collapsed by default until expanded; expanding all nodes reveals historical `shard-0003-ghost`
+	const priorOpenCollapsedKidsHtml = renderHtml(
+		React.createElement(StepsTable, {
+			steps,
+			view,
+			treeState: {
+				isExpanded: (id) => view.allExpandableIds.has(id),
+				toggleExpand: () => {},
+				isPriorExpanded: () => true,
+				togglePrior: () => {},
+			},
+			onStep: () => {},
+		}),
+	);
+	assert.ok(priorOpenCollapsedKidsHtml.includes("old #1/3"));
+	assert.ok(priorOpenCollapsedKidsHtml.includes("old #2/3"));
+	assert.ok(
+		priorOpenCollapsedKidsHtml.includes("Pass 1 halted at zone.images"),
+	);
+	assert.ok(
+		!priorOpenCollapsedKidsHtml.includes("prepare-shards[shard-0003-ghost]"),
+		"older run's own shard child list stays collapsed until its chevron is clicked",
+	);
+
+	const priorFullyExpandedHtml = renderHtml(
+		React.createElement(StepsTable, {
+			steps,
+			view,
+			treeState: {
+				isExpanded: () => true,
+				toggleExpand: () => {},
+				isPriorExpanded: () => true,
+				togglePrior: () => {},
+			},
+			onStep: () => {},
+		}),
+	);
+	assert.ok(
+		priorFullyExpandedHtml.includes("prepare-shards[shard-0003-ghost]"),
+	);
+	assert.ok(priorFullyExpandedHtml.includes('data-step-superseded="true"'));
+	assert.ok(priorFullyExpandedHtml.includes("data-step-superseded-badge"));
+});
+
+test("standalone virtual-group retries discard trailing ghost items while preserving genuine loop iterations and HITL resumes", () => {
+	// 1. Standalone probe with virtual `prepare-shards` retried from 3 shards down to 2 shards,
+	//    and virtual `critic-loop` retried from 2 iterations down to 1 iteration
+	const standaloneRetrySteps: Step[] = [
+		makeStep({ id: "cluster-candidates", status: "success" }),
+		makeStep({
+			id: "prepare-shards[shard-0001]",
+			pattern: "foreach-item",
+			parentStepId: "prepare-shards",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0002]",
+			pattern: "foreach-item",
+			parentStepId: "prepare-shards",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0003]",
+			pattern: "foreach-item",
+			status: "error",
+			parentStepId: "prepare-shards",
+		}),
+		// In-place retry with fewer shards (2 shards)
+		makeStep({ id: "cluster-candidates", status: "success" }),
+		makeStep({
+			id: "prepare-shards[shard-0001]",
+			pattern: "foreach-item",
+			parentStepId: "prepare-shards",
+		}),
+		makeStep({
+			id: "prepare-shards[shard-0002]",
+			pattern: "foreach-item",
+			parentStepId: "prepare-shards",
+		}),
+		// Critic loop pass 1 failed on iter 2
+		makeStep({ id: "critic-loop-initial", pattern: "initial-adapt" }),
+		makeStep({
+			id: "critic-loop[1].critic",
+			pattern: "loop-iteration",
+			iteration: 1,
+			parentStepId: "critic-loop",
+		}),
+		makeStep({
+			id: "critic-loop[2].writer",
+			pattern: "loop-iteration",
+			iteration: 2,
+			status: "error",
+			parentStepId: "critic-loop",
+		}),
+		// Critic loop retried and passed on iter 1
+		makeStep({ id: "critic-loop-initial", pattern: "initial-adapt" }),
+		makeStep({
+			id: "critic-loop[1].critic",
+			pattern: "loop-iteration",
+			iteration: 1,
+			parentStepId: "critic-loop",
+		}),
+		makeStep({ id: "critic-loop-finalize", pattern: "func" }),
+	];
+
+	const standaloneView = resolveStepsView(standaloneRetrySteps);
+	assert.deepEqual(
+		standaloneView.activeRows.map((r) => r.step.id),
+		[
+			"cluster-candidates",
+			"prepare-shards[shard-0001]",
+			"prepare-shards[shard-0002]",
+			"critic-loop-initial",
+			"critic-loop[1].critic",
+			"critic-loop-finalize",
+		],
+	);
+
+	// 2. Genuine unnumbered `loop-iteration` steps within a single pass are NEVER collapsed
+	const unnumberedLoopSteps: Step[] = [
+		makeStep({ id: "custom-loop", pattern: "loop-iteration" }),
+		makeStep({ id: "custom-loop", pattern: "loop-iteration" }),
+		makeStep({ id: "custom-loop", pattern: "loop-iteration" }),
+	];
+	assert.equal(resolveStepsView(unnumberedLoopSteps).activeRows.length, 3);
+	assert.equal(resolveStepsView(unnumberedLoopSteps).supersededRowCount, 0);
+
+	// 3. HITL suspended -> resumed step preserves prior execution's attempts and toolCalls in history
+	const hitlSteps: Step[] = [
+		makeStep({ id: "site.collect", pattern: "probe", status: "suspended" }),
+		makeStep({
+			id: "collect[item-1]",
+			pattern: "foreach-item",
+			status: "suspended",
+			parentStepId: "site.collect",
+			parentStepRowId: "row-sc-1",
+			attempts: [makeAttempt({ id: "att-pre-hitl", n: 1 })],
+		}),
+		makeStep({ id: "site.collect", pattern: "probe", status: "success" }),
+		makeStep({
+			id: "collect[item-1]",
+			pattern: "foreach-item",
+			status: "success",
+			parentStepId: "site.collect",
+			parentStepRowId: "row-sc-2",
+			attempts: [],
+		}),
+		makeStep({
+			id: "assemble-summary",
+			pattern: "func",
+			status: "success",
+			parentStepId: "site.collect",
+			parentStepRowId: "row-sc-2",
+		}),
+	];
+	const hitlView = resolveStepsView(hitlSteps);
+	assert.deepEqual(
+		hitlView.activeRows.map((r) => `${r.step.id}:${r.step.status}`),
+		[
+			"site.collect:success",
+			"collect[item-1]:success",
+			"assemble-summary:success",
+		],
+	);
+	const collectRow = hitlView.activeRows.find(
+		(r) => r.step.id === "collect[item-1]",
+	);
+	assert.equal(collectRow?.executions.length, 2);
+	assert.equal(collectRow?.executions[0]?.step.status, "suspended");
+	assert.equal(collectRow?.executions[0]?.step.attempts[0]?.id, "att-pre-hitl");
+});
+
+test("StepsTab renders Show prior retries toggle and StepDetails switches between historical and latest executions", () => {
+	const retriedSteps: Step[] = [
+		makeStep({
+			id: "service.prepare",
+			pattern: "probe",
+			status: "error",
+			durationMs: 55000,
+			error: "Historical failure on pass 1",
+			attempts: [
+				makeAttempt({
+					id: "att-pass-1",
+					n: 1,
+					status: "retried",
+					model: "vendor/model-v1",
+				}),
+			],
+		}),
+		makeStep({
+			id: "service.prepare",
+			pattern: "probe",
+			status: "success",
+			durationMs: 32000,
+			attempts: [
+				makeAttempt({
+					id: "att-pass-2",
+					n: 1,
+					status: "ok",
+					model: "vendor/model-v2",
+				}),
+			],
+		}),
+	];
+
+	const tabHtml = renderHtml(
+		React.createElement(StepsTab, { steps: retriedSteps }),
+	);
+	assert.ok(tabHtml.includes("data-steps-retry-bar"));
+	assert.ok(tabHtml.includes("Expand older runs (1)"));
+	assert.ok(tabHtml.includes("1 older row collapsed"));
+
+	// Single-pass leaf run omits retry toolbar completely
+	const cleanTabHtml = renderHtml(
+		React.createElement(StepsTab, {
+			steps: [makeStep({ id: "only-once" })],
+		}),
+	);
+	assert.ok(!cleanTabHtml.includes("data-steps-retry-bar"));
+	assert.ok(!cleanTabHtml.includes("data-steps-toolbar"));
+
+	const view = resolveStepsView(retriedSteps);
+	const row = view.activeRows[0];
+	assert.ok(row);
+
+	// Latest execution (#2) selected by default in StepDetails
+	const latestDetailHtml = renderHtml(
+		React.createElement(StepDetails, {
+			step: row.step,
+			executions: row.executions,
+			onSelectAttempt: () => {},
+		}),
+	);
+	assert.ok(latestDetailHtml.includes('data-step-executions="2"'));
+	assert.ok(latestDetailHtml.includes("Showing #2 of 2 (latest)"));
+	assert.ok(latestDetailHtml.includes("vendor/model-v2"));
+	assert.ok(!latestDetailHtml.includes("Historical failure on pass 1"));
+
+	// Switching to superseded execution #1 shows pass 1's failure cause and attempt
+	const pass1DetailHtml = renderHtml(
+		React.createElement(StepDetails, {
+			step: row.step,
+			executions: row.executions,
+			selectedExecutionNumber: 1,
+			onSelectAttempt: () => {},
+		}),
+	);
+	assert.ok(pass1DetailHtml.includes("Showing #1 of 2 (superseded)"));
+	assert.ok(pass1DetailHtml.includes("Historical failure on pass 1"));
+	assert.ok(pass1DetailHtml.includes("vendor/model-v1"));
+	assert.ok(pass1DetailHtml.includes("Viewing superseded execution #1 of 2"));
 });

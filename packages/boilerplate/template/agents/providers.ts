@@ -1,11 +1,15 @@
 /**
- * Project-level provider & routing helpers (agents/ space).
+ * Project-level AI SDK provider setup (agents/ space).
  *
- * AQVEN works with any AI SDK / VoltAgent provider (direct OpenAI, Anthropic,
- * Google, Vertex/Bedrock, inference hosts, aggregators, or local vLLM/Ollama).
- * Below are optional typed helpers for gateway/aggregator routing (illustrated
- * with OpenRouter's `provider` options) and direct provider reasoning controls.
+ * AQVEN works natively with any AI SDK / VoltAgent `LanguageModel` instance
+ * (`@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google`, `@ai-sdk/deepinfra`,
+ * `@openrouter/ai-sdk-provider`, `@ai-sdk/openai-compatible`, etc.).
+ * Create your shared provider instance(s) once here and export them to
+ * `agents/index.ts` and `aqven.config.ts`.
  */
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+
+export const openrouter = createOpenRouter();
 
 export type OpenRouterQuantization =
 	| "bf16"
@@ -15,9 +19,15 @@ export type OpenRouterQuantization =
 	| "int4"
 	| "unknown";
 
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+export type ReasoningEffort =
+	| "none"
+	| "minimal"
+	| "low"
+	| "medium"
+	| "high"
+	| "xhigh";
 
-export interface PinOpenRouterOptions {
+export interface PinnedOpenRouterModelOptions {
 	reasoningEffort?: ReasoningEffort;
 	quantizations?: readonly OpenRouterQuantization[];
 	dataCollection?: "allow" | "deny";
@@ -25,34 +35,33 @@ export interface PinOpenRouterOptions {
 }
 
 /**
- * Reproducible experiment mode: locks requests to one exact upstream provider
- * (`allow_fallbacks: false`) so `providerObserved` and quantization never drift
- * silently across A/B runs.
+ * Reproducible experiment mode: creates a typed OpenRouter `LanguageModel`
+ * locked to one exact upstream provider (`allow_fallbacks: false`) so
+ * `providerObserved` and quantization never drift silently across A/B runs.
  */
-export function pinOpenRouter(
+export function pinnedOpenRouterModel(
+	modelId: string,
 	providerTag: string,
-	options: PinOpenRouterOptions = {},
+	options: PinnedOpenRouterModelOptions = {},
 ) {
-	return {
-		openrouter: {
-			reasoning: { effort: options.reasoningEffort ?? "none" },
-			provider: {
-				only: [providerTag],
-				allow_fallbacks: false,
-				require_parameters: true,
-				...(options.quantizations
-					? { quantizations: [...options.quantizations] }
-					: {}),
-				...(options.dataCollection
-					? { data_collection: options.dataCollection }
-					: {}),
-				...(options.zdr !== undefined ? { zdr: options.zdr } : {}),
-			},
+	return openrouter.chat(modelId, {
+		reasoning: { effort: options.reasoningEffort ?? "none" },
+		provider: {
+			only: [providerTag],
+			allow_fallbacks: false,
+			require_parameters: true,
+			...(options.quantizations
+				? { quantizations: [...options.quantizations] }
+				: {}),
+			...(options.dataCollection
+				? { data_collection: options.dataCollection }
+				: {}),
+			...(options.zdr !== undefined ? { zdr: options.zdr } : {}),
 		},
-	};
+	});
 }
 
-export interface RouteOpenRouterOptions {
+export interface RoutedOpenRouterModelOptions {
 	order: readonly string[];
 	allowFallbacks?: boolean;
 	quantizations?: readonly OpenRouterQuantization[];
@@ -68,22 +77,23 @@ export interface RouteOpenRouterOptions {
  * on 429/outages, enforces structured-output parameter support, and prevents
  * silent degradation to low-bit (`int4`) backends via `quantizations`.
  */
-export function routeOpenRouter(options: RouteOpenRouterOptions) {
-	return {
-		openrouter: {
-			reasoning: { effort: options.reasoningEffort ?? "none" },
-			provider: {
-				order: [...options.order],
-				allow_fallbacks: options.allowFallbacks ?? true,
-				require_parameters: true,
-				quantizations: options.quantizations
-					? [...options.quantizations]
-					: ["bf16", "fp16", "fp8"],
-				data_collection: options.dataCollection ?? "deny",
-				...(options.zdr !== undefined ? { zdr: options.zdr } : {}),
-				...(options.sort ? { sort: options.sort } : {}),
-				...(options.maxPrice ? { max_price: options.maxPrice } : {}),
-			},
+export function routedOpenRouterModel(
+	modelId: string,
+	options: RoutedOpenRouterModelOptions,
+) {
+	return openrouter.chat(modelId, {
+		reasoning: { effort: options.reasoningEffort ?? "none" },
+		provider: {
+			order: [...options.order],
+			allow_fallbacks: options.allowFallbacks ?? true,
+			require_parameters: true,
+			quantizations: options.quantizations
+				? [...options.quantizations]
+				: ["bf16", "fp16", "fp8"],
+			data_collection: options.dataCollection ?? "deny",
+			...(options.zdr !== undefined ? { zdr: options.zdr } : {}),
+			...(options.sort ? { sort: options.sort } : {}),
+			...(options.maxPrice ? { max_price: options.maxPrice } : {}),
 		},
-	};
+	});
 }

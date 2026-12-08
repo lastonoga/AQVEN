@@ -5,6 +5,10 @@ import { Footer2 } from "@/components/footer2";
 import { Hero1 } from "@/components/hero1";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
+	Breadcrumb,
+	buildBreadcrumbJsonLd,
+} from "@/components/landing/breadcrumb";
+import {
 	RoadmapFeedback,
 	RoadmapHorizons,
 	roadmapHeroVisual,
@@ -25,7 +29,7 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "AQVEN roadmap — Now, next, and later";
+const TITLE = "AQVEN Roadmap: Now, next, and later";
 const DESCRIPTION =
 	"Plain priorities without fake dates: zero-glue pipeline assembly, cost-aware model cascading, prompt cache analytics, and CI regression gates.";
 
@@ -33,6 +37,11 @@ const release = await latestRelease;
 
 const siteUrl = new URL("/", Astro.site).href;
 const pageUrl = new URL(ROADMAP_PATH, siteUrl).href;
+
+const breadcrumbItems = [
+	{ label: "Home", href: "/" },
+	{ label: "Roadmap" },
+] as const;
 
 const jsonLd = {
 	"@context": "https://schema.org",
@@ -42,6 +51,7 @@ const jsonLd = {
 	name: TITLE,
 	description: DESCRIPTION,
 	inLanguage: "en",
+	breadcrumb: buildBreadcrumbJsonLd(siteUrl, breadcrumbItems),
 	isPartOf: {
 		"@type": "WebSite",
 		"@id": `${siteUrl}#website`,
@@ -56,47 +66,49 @@ const jsonLd = {
 };
 
 const startButtons = {
-	primary: { text: "Get started", url: QUICKSTART },
+	primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 	secondary: { text: "GitHub", url: REPO },
 };
 ---
 
 <!doctype html>
 <html lang="en" class="motion-safe:scroll-smooth">
-  <head>
-    <SeoHead title={TITLE} description={DESCRIPTION} path={ROADMAP_PATH} jsonLd={jsonLd} />
-  </head>
-  <body>
-    <Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
+	<head>
+		<SeoHead title={TITLE} description={DESCRIPTION} path={ROADMAP_PATH} jsonLd={jsonLd} />
+	</head>
+	<body>
+		<Navbar1 client:load logo={LOGO} menu={MENU} auth={AUTH} release={release} />
 
-    <main>
-      <Hero1
-        badge={{ text: "Roadmap" }}
-        heading="Reliability proof before token spend."
-        description="Everything on the roadmap makes AI workflows easier to test, cheaper to run, and safer to connect into production. Three plain lists, no fake dates."
-        buttons={startButtons}
-        visual={roadmapHeroVisual}
-      />
+		<main>
+			<Breadcrumb items={breadcrumbItems} />
 
-      <RoadmapHorizons />
-      <RoadmapFeedback />
+			<Hero1
+				badge={{ text: "Roadmap" }}
+				heading="Reliability proof before token spend."
+				description="Everything on the roadmap makes AI workflows easier to test, cheaper to run, and safer to connect into production. Three plain lists, no fake dates."
+				buttons={startButtons}
+				visual={roadmapHeroVisual}
+			/>
 
-      <Cta10
-        heading="Help shape what ships next."
-        description="Try AQVEN on one real AI step and tell us what broke or what you need next on GitHub Discussions."
-        buttons={{
-          primary: { text: "Get started", url: QUICKSTART },
-          secondary: { text: "GitHub Discussions", url: `${REPO}/discussions` },
-        }}
-      />
-    </main>
+			<RoadmapHorizons />
+			<RoadmapFeedback />
 
-    <Footer2
-      logo={FOOTER_LOGO}
-      description={FOOTER_DESCRIPTION}
-      sections={FOOTER_SECTIONS}
-      copyright={FOOTER_COPYRIGHT}
-      legalLinks={FOOTER_LEGAL}
-    />
-  </body>
+			<Cta10
+				heading="Help shape what ships next."
+				description="Try AQVEN on one real AI step and tell us what broke or what you need next on GitHub Discussions."
+				buttons={{
+					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
+					secondary: { text: "GitHub Discussions", url: `${REPO}/discussions` },
+				}}
+			/>
+		</main>
+
+		<Footer2
+			logo={FOOTER_LOGO}
+			description={FOOTER_DESCRIPTION}
+			sections={FOOTER_SECTIONS}
+			copyright={FOOTER_COPYRIGHT}
+			legalLinks={FOOTER_LEGAL}
+		/>
+	</body>
 </html>

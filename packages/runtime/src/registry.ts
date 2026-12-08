@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { contentHash } from "@aqven/core";
 import type { MetricKind, MetricPolarity, MetricTarget } from "@aqven/shared";
+import { serializeAgentConfigForHash } from "./model-spec";
 import type { ProbeDefinition } from "./runtime";
 
 export interface LoadedProbe {
@@ -21,6 +22,36 @@ export interface DiscoveredProbes {
 	 * an error the agent can't see is a probe that "doesn't exist". */
 	errors: ProbeLoadError[];
 }
+
+export function isProbeRuntimeSourceFile(entryName: string): boolean {
+	if (!entryName.endsWith(".ts")) return false;
+	if (
+		entryName.endsWith(".test.ts") ||
+		entryName.endsWith(".spec.ts") ||
+		entryName.endsWith(".d.ts")
+	) {
+		return false;
+	}
+	return true;
+}
+
+export function isProbeIgnoredSourceDir(entryName: string): boolean {
+	return entryName === "__tests__" || entryName === "node_modules";
+}
+
+export async function computeProbeSourceHash(
+	probeDir: string,
+	probe: {
+		inferences?: Record<string, unknown>;
+		workflow?: { inferences?: Record<string, unknown> };
+	},
+): Promise<string> {
+	const sourceHash = await hashFolderSources(probeDir);
+	const agentConfigs = agentConfigsOf(probe);
+	return agentConfigs ? contentHash([sourceHash, agentConfigs]) : sourceHash;
+}
+
+export { readContractMeta as readProbeContractMeta };
 
 function isProbeDefinition(value: unknown): value is ProbeDefinition {
 	if (!value || typeof value !== "object") return false;
@@ -63,11 +94,10 @@ export async function discoverProbes(
 				// Agents live in shared files outside the probe folder — changing a
 				// model previously left the hash unchanged and broke experiment
 				// versioning (incident 2026-11-20).
-				const sourceHash = await hashFolderSources(probeDir);
-				const agentConfigs = agentConfigsOf(module.probe);
-				const combinedHash = agentConfigs
-					? contentHash([sourceHash, agentConfigs])
-					: sourceHash;
+				const combinedHash = await computeProbeSourceHash(
+					probeDir,
+					module.probe,
+				);
 				// Hash-safe checks declaration (owner @580): a checks.json sidecar
 				// carries desc/rule/threshold WITHOUT touching probe.ts — .json is
 				// not hashed by hashFolderSources, so probe_hash stays identical.
@@ -194,7 +224,8 @@ async function readContractMeta(
 	}
 }
 
-/** sha256 over every .ts file in the probe folder (name + content). */
+/** sha256 over every runtime .ts file in the probe folder (name + content),
+ *  excluding unit test files (*.test.ts, *.spec.ts, __tests__/) and ambient .d.ts. */
 async function hashFolderSources(dir: string): Promise<string> {
 	const files: string[] = [];
 	const walk = async (current: string) => {
@@ -202,8 +233,13 @@ async function hashFolderSources(dir: string): Promise<string> {
 			(a, b) => a.name.localeCompare(b.name),
 		)) {
 			const full = path.join(current, entry.name);
-			if (entry.isDirectory()) await walk(full);
-			else if (entry.name.endsWith(".ts")) files.push(full);
+			if (entry.isDirectory()) {
+				if (!isProbeIgnoredSourceDir(entry.name)) {
+					await walk(full);
+				}
+			} else if (isProbeRuntimeSourceFile(entry.name)) {
+				files.push(full);
+			}
 		}
 	};
 	await walk(dir);
@@ -236,7 +272,9 @@ function agentConfigsOf(probe: {
 			typeof agent === "object" &&
 			typeof (agent as { generateText?: unknown }).generateText !== "function"
 		) {
-			configs[key] = agent;
+			configs[key] = serializeAgentConfigForHash(
+				agent as Record<string, unknown>,
+			);
 		}
 	}
 	return Object.keys(configs).length > 0 ? configs : undefined;

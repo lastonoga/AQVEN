@@ -6,14 +6,18 @@ import {
 } from "@/components/landing/screenshot-placeholder";
 import { Button } from "@/components/ui/button";
 import { cn } from "cn";
-import { CornerDownRight } from "lucide-react";
+import { ArrowRight, CornerDownRight } from "lucide-react";
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export interface Process2Step {
 	readonly step: string;
 	readonly title: string;
 	readonly description: string;
+	readonly link?: {
+		readonly text: string;
+		readonly url: string;
+	};
 	readonly visual?: ReactNode;
 	readonly screenshot?: StudioScreenshotProps;
 	readonly placeholder?: ScreenshotPlaceholderProps;
@@ -39,15 +43,37 @@ const Process2 = ({
 	steps,
 }: Process2Props) => {
 	const [active, setActive] = useState(0);
+	const itemRefs = useRef<Array<HTMLLIElement | null>>([]);
 	const current = steps[active] ?? steps[0];
 
+	useEffect(() => {
+		if (typeof IntersectionObserver === "undefined") return;
+		const observer = new IntersectionObserver(
+			(entries) => {
+				for (const entry of entries) {
+					if (!entry.isIntersecting) continue;
+					const idxAttr = (entry.target as HTMLElement).dataset.stepIndex;
+					const idx = idxAttr !== undefined ? Number(idxAttr) : Number.NaN;
+					if (Number.isInteger(idx) && idx >= 0) {
+						setActive(idx);
+					}
+				}
+			},
+			{ rootMargin: "-25% 0px -50% 0px", threshold: 0.1 },
+		);
+		for (const el of itemRefs.current) {
+			if (el) observer.observe(el);
+		}
+		return () => observer.disconnect();
+	}, []);
+
 	return (
-		<section id={id} className={cn("scroll-mt-20 py-24 lg:py-32", className)}>
+		<section id={id} className={cn("scroll-mt-20 py-20 lg:py-28", className)}>
 			<div className="container mx-auto max-w-6xl px-6">
 				<div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:gap-16">
-					<div className="h-fit space-y-6 lg:sticky lg:top-28 lg:col-span-5">
+					<div className="h-fit space-y-6 lg:sticky lg:top-24 lg:col-span-5">
 						<div className="space-y-3">
-							<h2 className="text-4xl font-semibold tracking-tight text-balance text-foreground lg:text-5xl">
+							<h2 className="text-3xl font-semibold tracking-tight text-balance text-foreground md:text-4xl lg:text-5xl">
 								{heading}
 							</h2>
 							<p className="text-base leading-relaxed text-muted-foreground">
@@ -99,29 +125,56 @@ const Process2 = ({
 							return (
 								<li
 									key={step.step}
+									ref={(el) => {
+										itemRefs.current[index] = el;
+									}}
+									data-step-index={index}
 									onMouseEnter={() => setActive(index)}
 									onClick={() => setActive(index)}
-									className={cn(
-										"cursor-pointer py-10 transition-colors first:pt-2 lg:py-14 lg:first:pt-4",
-										isSelected ? "opacity-100" : "opacity-75 hover:opacity-100",
-									)}
+									onKeyDown={(event) => {
+										if (event.key === "Enter" || event.key === " ") {
+											event.preventDefault();
+											setActive(index);
+										}
+									}}
+									className="cursor-pointer py-8 first:pt-2 lg:py-11 lg:first:pt-2"
 								>
-									<div className="flex flex-col gap-6">
+									<div
+										className={cn(
+											"flex flex-col gap-4 border-l-2 pl-5 transition-colors",
+											isSelected
+												? "border-brand"
+												: "border-transparent hover:border-border",
+										)}
+									>
 										<span
 											className={cn(
-												"font-mono text-6xl font-semibold tracking-tighter transition-colors lg:text-7xl",
-												isSelected ? "text-brand" : "text-muted-foreground/45",
+												"font-mono text-4xl font-semibold tracking-tighter transition-colors lg:text-5xl",
+												isSelected ? "text-brand" : "text-muted-foreground/60",
 											)}
 										>
 											{step.step}
 										</span>
 										<div className="space-y-2.5">
-											<h3 className="text-2xl font-semibold tracking-tight text-foreground lg:text-3xl">
+											<h3 className="text-xl font-semibold tracking-tight text-foreground lg:text-2xl">
 												{step.title}
 											</h3>
-											<p className="max-w-xl text-base leading-relaxed text-muted-foreground">
+											<p className="max-w-xl text-base leading-relaxed text-foreground/80">
 												{step.description}
 											</p>
+											{step.link && (
+												<a
+													href={step.link.url}
+													onClick={(event) => event.stopPropagation()}
+													className="inline-flex items-center gap-1.5 pt-1 text-sm font-medium text-foreground transition-colors hover:text-brand"
+												>
+													<span>{step.link.text}</span>
+													<ArrowRight
+														className="size-3.5 text-brand"
+														aria-hidden="true"
+													/>
+												</a>
+											)}
 										</div>
 									</div>
 								</li>

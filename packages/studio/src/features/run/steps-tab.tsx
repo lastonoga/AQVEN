@@ -34,8 +34,21 @@ import { fmtDateTime, fmtDuration, fmtNumber, fmtUsd } from "@/lib/format";
 import { LazyJsonViewer } from "@/lib/lazy-body";
 import { retryClassMeta, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
-import type { Attempt, Step, StepRetryTraceEntry } from "@aqven/shared";
-import { ArrowRight, Braces, ChevronRight, RotateCw } from "lucide-react";
+import {
+	type Attempt,
+	type Step,
+	type StepRetryTraceEntry,
+	type StepToolCallTrace,
+	isLazyBodyRef,
+} from "@aqven/shared";
+import {
+	ArrowRight,
+	Braces,
+	ChevronRight,
+	ChevronsDownUp,
+	ChevronsUpDown,
+	RotateCw,
+} from "lucide-react";
 /**
  * Run Steps tab (§1.5, R2/R15/R22): StepsTable (NOT a graph — the graph
  * lives on Probe), row → StepDrawer with attempts IMMEDIATELY (R15) and
@@ -54,11 +67,29 @@ import { ArrowRight, Braces, ChevronRight, RotateCw } from "lucide-react";
  * the server-projected replayDisabledReason (nested/foreach, no durable
  * state, not failed); only error/aborted runs carry the replay context.
  */
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { LlmMessageTrace } from "./llm-message-trace";
+import {
+	type ResolvedStepRow,
+	type ResolvedStepsView,
+	type StepExecutionEntry,
+	type StepExecutionTreeNode,
+	type StepTreeNode,
+	type StepVirtualGroupTreeNode,
+	resolveStepsView,
+} from "./step-executions";
 
 export { LlmMessageTrace } from "./llm-message-trace";
+export {
+	resolveStepsView,
+	type ResolvedStepRow,
+	type ResolvedStepsView,
+	type StepExecutionEntry,
+	type StepExecutionTreeNode,
+	type StepTreeNode,
+	type StepVirtualGroupTreeNode,
+} from "./step-executions";
 
 /* ---------- R76: per-step Replay (the server guard projected) ---------- */
 
@@ -266,6 +297,81 @@ export function stepRowKey(step: Step, index: number): string {
 	return `${step.id}#${index}`;
 }
 
+export function getStepRowId(step: Step): string | undefined {
+	const direct = (step as { stepRowId?: string }).stepRowId;
+	if (typeof direct === "string" && direct.length > 0) return direct;
+	for (const candidate of [step.inputJson, step.outputJson]) {
+		if (!isLazyBodyRef(candidate)) continue;
+		const match = /[?&]row=([^&]+)/.exec(candidate.__blob.href);
+		if (match?.[1]) {
+			try {
+				return decodeURIComponent(match[1]);
+			} catch {
+				return match[1];
+			}
+		}
+	}
+	return undefined;
+}
+
+export function sameStepIdentity(
+	a: Step | null | undefined,
+	b: Step | null | undefined,
+): boolean {
+	if (!a || !b) return false;
+	if (a === b) return true;
+	const rowA = getStepRowId(a);
+	const rowB = getStepRowId(b);
+	if (rowA && rowB) return rowA === rowB;
+	return (
+		a.id === b.id &&
+		(a.iteration == null || b.iteration == null || a.iteration === b.iteration)
+	);
+}
+
+export function resolveLiveStep(
+	steps: readonly Step[],
+	target: Step | null,
+): Step | null {
+	if (!target) return null;
+	if (steps.length === 0) return target;
+	const flat: Step[] = [];
+	const visit = (list: readonly Step[]) => {
+		for (const s of list) {
+			flat.push(s);
+			if (s.children && s.children.length > 0) {
+				visit(s.children);
+			}
+		}
+	};
+	visit(steps);
+
+	const targetRowId = getStepRowId(target);
+	if (targetRowId) {
+		const byRowId = flat.find((s) => getStepRowId(s) === targetRowId);
+		if (byRowId) return byRowId;
+	}
+	for (let i = flat.length - 1; i >= 0; i--) {
+		const candidate = flat[i];
+		if (candidate && sameStepIdentity(candidate, target)) {
+			return candidate;
+		}
+	}
+	return target;
+}
+
+export function resolveLiveAttempt(
+	attempts: readonly Attempt[],
+	target: Attempt | null,
+): Attempt | null {
+	if (!target) return null;
+	return (
+		attempts.find((a) => a.id === target.id) ??
+		attempts.find((a) => a.n === target.n) ??
+		target
+	);
+}
+
 /** Compute safe nesting depth for a flat step row using parent links, guarding against cycles. */
 export function computeStepDepth(
 	step: Step,
@@ -291,227 +397,254 @@ export function computeStepDepth(
 	return depth;
 }
 
-const HELPER_PARENT_SUFFIXES = [
-	"-initial",
-	"-finalize",
-	"-result",
-	"-prepare",
-] as const;
+export type TreeExpandState = {
+	isExpanded: (nodeId: string) => boolean;
+	toggleExpand: (nodeId: string) => void;
+	isPriorExpanded: (nodeId: string) => boolean;
+	togglePrior: (nodeId: string) => void;
+};
 
-function helperParentCandidate(
-	stepId: string,
-	stepById: ReadonlyMap<string, Step>,
-): string | undefined {
-	for (const suffix of HELPER_PARENT_SUFFIXES) {
-		if (stepId.endsWith(suffix)) {
-			const candidate = stepId.slice(0, -suffix.length);
-			if (candidate.length > 0 && !stepById.has(candidate)) {
-				return candidate;
-			}
-		}
-	}
-	return undefined;
-}
-
-function findRootVirtualParentId(
-	step: Step,
-	stepById: ReadonlyMap<string, Step>,
-): string | undefined {
-	const visited = new Set<string>([step.id]);
-	let current: Step | undefined = step;
-	while (current?.parentStepId) {
-		const pid = current.parentStepId;
-		if (visited.has(pid)) return undefined;
-		if (!stepById.has(pid)) return pid;
-		visited.add(pid);
-		current = stepById.get(pid);
-	}
-	return undefined;
-}
-
-function collectAncestors(
-	step: Step,
-	stepById: ReadonlyMap<string, Step>,
-	groupParentId?: string,
-): Set<string> {
-	const ancestors = new Set<string>([step.id]);
-	if (groupParentId) ancestors.add(groupParentId);
-	let current: Step | undefined = step;
-	while (current?.parentStepId) {
-		if (ancestors.has(current.parentStepId)) break;
-		ancestors.add(current.parentStepId);
-		current = stepById.get(current.parentStepId);
-	}
-	return ancestors;
-}
-
-type StepDisplayItem =
-	| { kind: "group"; parentId: string; count: number }
+type VisibleTreeRow =
+	| {
+			kind: "group";
+			node: StepVirtualGroupTreeNode;
+			depth: number;
+			expanded: boolean;
+			priorExpanded: boolean;
+	  }
 	| {
 			kind: "step";
-			step: Step;
-			index: number;
+			node: StepExecutionTreeNode;
+			resolved: ResolvedStepRow;
 			depth: number;
-			groupParentId?: string;
+			expanded: boolean;
+			priorExpanded: boolean;
 			showParentLabel: boolean;
 			parentLabel?: string;
 	  };
 
-function buildStepDisplayItems(
-	steps: Step[],
+function toResolvedRow(node: StepExecutionTreeNode): ResolvedStepRow {
+	return {
+		step: node.step,
+		rawIndex: node.rawIndex,
+		executionNumber: node.executionNumber,
+		executions: node.executions,
+		superseded: node.superseded,
+		...(node.checkpointSource
+			? { checkpointSource: node.checkpointSource }
+			: {}),
+	};
+}
+
+function flattenVisibleTreeRows(
+	roots: readonly StepTreeNode[],
 	stepById: ReadonlyMap<string, Step>,
-): StepDisplayItem[] {
-	const explicitVirtualParents = new Set<string>();
-	const helperCounts = new Map<string, number>();
+	state: TreeExpandState,
+): VisibleTreeRow[] {
+	const out: VisibleTreeRow[] = [];
 
-	for (const s of steps) {
-		const vp = findRootVirtualParentId(s, stepById);
-		if (vp) {
-			explicitVirtualParents.add(vp);
-		} else if (!s.parentStepId) {
-			const cand = helperParentCandidate(s.id, stepById);
-			if (cand) {
-				helperCounts.set(cand, (helperCounts.get(cand) ?? 0) + 1);
-			}
-		}
-	}
-
-	const groupIds = steps.map((s) => {
-		const vp = findRootVirtualParentId(s, stepById);
-		if (vp) return vp;
-		if (!s.parentStepId) {
-			const cand = helperParentCandidate(s.id, stepById);
+	const visitList = (
+		nodes: readonly StepTreeNode[],
+		treeDepth: number,
+		treeAncestors: ReadonlySet<string>,
+	) => {
+		// Also support legacy adjacent [child, parent] flat swap when both are leaf roots
+		let i = 0;
+		while (i < nodes.length) {
+			const current = nodes[i] as StepTreeNode;
+			const next = nodes[i + 1];
 			if (
-				cand &&
-				(explicitVirtualParents.has(cand) || (helperCounts.get(cand) ?? 0) >= 2)
+				treeDepth === 0 &&
+				current.kind === "step" &&
+				current.children.length === 0 &&
+				current.step.parentStepId &&
+				next &&
+				next.kind === "step" &&
+				next.step.id === current.step.parentStepId
 			) {
-				return cand;
-			}
-		}
-		return undefined;
-	});
-
-	const items: StepDisplayItem[] = [];
-	let prevAncestors = new Set<string>();
-	let i = 0;
-
-	while (i < steps.length) {
-		const groupId = groupIds[i];
-		if (groupId) {
-			let end = i + 1;
-			while (end < steps.length && groupIds[end] === groupId) {
-				end += 1;
-			}
-			const count = end - i;
-			items.push({ kind: "group", parentId: groupId, count });
-			prevAncestors = new Set([groupId]);
-			for (let k = i; k < end; k++) {
-				const step = steps[k] as Step;
-				const depth = Math.max(1, computeStepDepth(step, stepById));
-				const parentLabel = step.parentStepId ?? step.parentStepRowId;
-				const showParentLabel = Boolean(
-					parentLabel &&
-						!(step.parentStepId && prevAncestors.has(step.parentStepId)),
-				);
-				items.push({
-					kind: "step",
-					step,
-					index: k,
-					depth,
-					groupParentId: groupId,
-					showParentLabel,
-					parentLabel,
-				});
-				prevAncestors = collectAncestors(step, stepById, groupId);
-			}
-			i = end;
-		} else {
-			const step = steps[i] as Step;
-			const nextStep = steps[i + 1];
-			if (
-				step.parentStepId &&
-				nextStep &&
-				nextStep.id === step.parentStepId &&
-				!groupIds[i + 1]
-			) {
-				const parentDepth = computeStepDepth(nextStep, stepById);
-				const parentAncestors = collectAncestors(nextStep, stepById);
-				const nextParentLabel =
-					nextStep.parentStepId ?? nextStep.parentStepRowId;
-				items.push({
-					kind: "step",
-					step: nextStep,
-					index: i + 1,
-					depth: parentDepth,
-					showParentLabel: Boolean(
-						nextParentLabel &&
-							!(
-								nextStep.parentStepId &&
-								prevAncestors.has(nextStep.parentStepId)
-							),
-					),
-					parentLabel: nextParentLabel,
-				});
-				const childDepth = computeStepDepth(step, stepById);
-				const childParentLabel = step.parentStepId ?? step.parentStepRowId;
-				items.push({
-					kind: "step",
-					step,
-					index: i,
-					depth: childDepth,
-					showParentLabel: Boolean(
-						childParentLabel &&
-							!(step.parentStepId && parentAncestors.has(step.parentStepId)),
-					),
-					parentLabel: childParentLabel,
-				});
-				prevAncestors = collectAncestors(step, stepById);
+				visitNode(next, treeDepth, treeAncestors);
+				const withParent = new Set(treeAncestors);
+				withParent.add(next.step.id);
+				visitNode(current, treeDepth + 1, withParent);
 				i += 2;
 				continue;
 			}
-			const depth = computeStepDepth(step, stepById);
-			const parentLabel = step.parentStepId ?? step.parentStepRowId;
-			const showParentLabel = Boolean(
-				parentLabel &&
-					!(step.parentStepId && prevAncestors.has(step.parentStepId)),
-			);
-			items.push({
-				kind: "step",
-				step,
-				index: i,
-				depth,
-				showParentLabel,
-				parentLabel,
-			});
-			prevAncestors = collectAncestors(step, stepById);
+			visitNode(current, treeDepth, treeAncestors);
 			i += 1;
 		}
-	}
+	};
 
-	return items;
+	const visitNode = (
+		node: StepTreeNode,
+		treeDepth: number,
+		treeAncestors: ReadonlySet<string>,
+	) => {
+		if (node.kind === "group") {
+			const expanded =
+				node.children.length > 0 && state.isExpanded(node.nodeId);
+			const priorExpanded =
+				node.priorGroupTrees.length > 0 && state.isPriorExpanded(node.nodeId);
+			out.push({
+				kind: "group",
+				node,
+				depth: treeDepth,
+				expanded,
+				priorExpanded,
+			});
+
+			const nextAncestors = new Set(treeAncestors);
+			nextAncestors.add(node.parentId);
+
+			if (priorExpanded) {
+				for (const priorGroup of node.priorGroupTrees) {
+					visitNode(priorGroup, treeDepth + 1, nextAncestors);
+				}
+			}
+			if (expanded) {
+				visitList(node.children, treeDepth + 1, nextAncestors);
+			}
+			return;
+		}
+
+		const s = node.step;
+		const effectiveDepth =
+			treeDepth > 0 ? treeDepth : computeStepDepth(s, stepById);
+		const parentLabel = s.parentStepId ?? s.parentStepRowId;
+		const showParentLabel = Boolean(
+			parentLabel && !(s.parentStepId && treeAncestors.has(s.parentStepId)),
+		);
+		const expanded = node.children.length > 0 && state.isExpanded(node.nodeId);
+		const priorExpanded =
+			node.priorTrees.length > 0 && state.isPriorExpanded(node.nodeId);
+
+		out.push({
+			kind: "step",
+			node,
+			resolved: toResolvedRow(node),
+			depth: effectiveDepth,
+			expanded,
+			priorExpanded,
+			showParentLabel,
+			parentLabel,
+		});
+
+		const nextAncestors = new Set(treeAncestors);
+		nextAncestors.add(s.id);
+
+		// Inline older superseded runs appear right below the step when toggled open,
+		// while their own children stay collapsed until individually expanded!
+		if (priorExpanded) {
+			for (const priorNode of node.priorTrees) {
+				visitNode(priorNode, effectiveDepth + 1, nextAncestors);
+			}
+		}
+		if (expanded) {
+			visitList(node.children, effectiveDepth + 1, nextAncestors);
+		}
+	};
+
+	visitList(roots, 0, new Set());
+	return out;
 }
 
-function renderStepTitleCell(item: Extract<StepDisplayItem, { kind: "step" }>) {
-	const { step: s, depth, showParentLabel, parentLabel } = item;
+function renderGroupStatusRollup(node: StepVirtualGroupTreeNode) {
+	if (node.rollup.statusCounts.length === 0) return null;
+	return (
+		<span className="inline-flex flex-wrap items-center gap-1">
+			{node.rollup.statusCounts.map(({ status, count }) => (
+				<span key={status} className="inline-flex items-center gap-0.5">
+					<StatusBadge domain="step" value={status} size="xs" />
+					{node.rollup.statusCounts.length > 1 && (
+						<span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+							×{count}
+						</span>
+					)}
+				</span>
+			))}
+		</span>
+	);
+}
+
+function renderStepTitleCell(
+	item: Extract<VisibleTreeRow, { kind: "step" }>,
+	state: TreeExpandState,
+) {
+	const { node, depth, expanded, priorExpanded, showParentLabel, parentLabel } =
+		item;
+	const s = node.step;
 	const showPurpose = Boolean(s.purpose && s.purpose !== s.id);
+	const hasChildren = node.children.length > 0;
+	const priorCount = node.priorTrees.length;
+	const totalExecutions = node.executions.length;
+	const descendantCount = node.rollup.descendantStepCount;
+
 	return (
 		<div
-			className="min-w-36"
+			className="min-w-44"
 			style={
-				depth > 0 ? { paddingLeft: `${Math.min(depth, 5) * 14}px` } : undefined
+				depth > 0 ? { paddingLeft: `${Math.min(depth, 6) * 14}px` } : undefined
 			}
 		>
-			<div className={cn(depth > 0 && "border-l border-border pl-2")}>
+			<div
+				className={cn(
+					depth > 0 && "border-l pl-2",
+					node.superseded ? "border-warning/45" : depth > 0 && "border-border",
+				)}
+			>
 				<div className="flex flex-wrap items-center gap-1.5">
-					{depth > 0 && (
+					{hasChildren ? (
+						<button
+							type="button"
+							aria-expanded={expanded}
+							aria-label={
+								expanded
+									? `Collapse ${s.id} (${descendantCount} sub-steps)`
+									: `Expand ${s.id} (${descendantCount} sub-steps)`
+							}
+							data-step-expand={s.id}
+							onClick={(e) => {
+								e.stopPropagation();
+								state.toggleExpand(node.nodeId);
+							}}
+							onKeyDown={(e) => {
+								if (e.key === "Enter" || e.key === " ") {
+									e.stopPropagation();
+								}
+							}}
+							className="-ml-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+						>
+							<ChevronRight
+								aria-hidden
+								className={cn(
+									"size-3.5 transition-transform",
+									expanded && "rotate-90",
+								)}
+							/>
+						</button>
+					) : depth > 0 ? (
 						<span
 							aria-hidden
 							className="font-mono text-[11px] text-muted-foreground"
 						>
 							↳
 						</span>
+					) : null}
+
+					{node.superseded && (
+						<Badge
+							variant="outline"
+							data-step-superseded-badge=""
+							className={cn(
+								"h-4 px-1.5 font-mono text-[10px]",
+								TONE_BADGE_SOFT.warning,
+							)}
+						>
+							old #{node.executionNumber}/{totalExecutions}
+						</Badge>
 					)}
+
 					<span className="font-mono text-xs font-semibold">{s.id}</span>
+
 					{s.iteration != null && (
 						<Badge
 							variant="outline"
@@ -519,6 +652,95 @@ function renderStepTitleCell(item: Extract<StepDisplayItem, { kind: "step" }>) {
 						>
 							iter {s.iteration}
 						</Badge>
+					)}
+
+					{hasChildren && (
+						<button
+							type="button"
+							onClick={(e) => {
+								e.stopPropagation();
+								state.toggleExpand(node.nodeId);
+							}}
+							onKeyDown={(e) => {
+								if (e.key === "Enter" || e.key === " ") {
+									e.stopPropagation();
+								}
+							}}
+							className="inline-flex h-4 cursor-pointer items-center gap-1 rounded border border-border bg-muted/50 px-1.5 font-mono text-[10px] text-secondary-foreground transition-colors hover:border-accent/50 hover:text-foreground"
+						>
+							{descendantCount} {descendantCount === 1 ? "step" : "steps"}
+						</button>
+					)}
+
+					{!node.superseded && node.checkpointSource && (
+						<Tip
+							content={`Checkpoint restored — sub-steps come from execution #${node.checkpointSource.executionNumber}.`}
+						>
+							<Badge
+								variant="outline"
+								data-step-checkpoint-badge={
+									node.checkpointSource.executionNumber
+								}
+								className="h-4 px-1.5 font-mono text-[10px] text-secondary-foreground"
+							>
+								cached #{node.checkpointSource.executionNumber}
+							</Badge>
+						</Tip>
+					)}
+
+					{!node.superseded && priorCount > 0 && (
+						<Tip
+							content={`Executed ${totalExecutions} times (showing latest #${node.executionNumber}). Click to ${priorExpanded ? "collapse" : "expand"} ${priorCount} older ${priorCount === 1 ? "run" : "runs"} inline.`}
+						>
+							<button
+								type="button"
+								aria-expanded={priorExpanded}
+								data-step-exec-badge={`${node.executionNumber}/${totalExecutions}`}
+								data-step-prior-toggle={s.id}
+								onClick={(e) => {
+									e.stopPropagation();
+									state.togglePrior(node.nodeId);
+								}}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" || e.key === " ") {
+										e.stopPropagation();
+									}
+								}}
+								className={cn(
+									"inline-flex h-4 cursor-pointer items-center gap-1 rounded border px-1.5 font-mono text-[10px] transition-colors",
+									priorExpanded
+										? cn("border-warning/50", TONE_BADGE_SOFT.warning)
+										: "border-border bg-card text-muted-foreground hover:border-warning/40 hover:text-foreground",
+								)}
+							>
+								<RotateCw aria-hidden className="size-2.5" />
+								{priorCount} older {priorCount === 1 ? "run" : "runs"}
+								<ChevronRight
+									aria-hidden
+									className={cn(
+										"size-2.5 transition-transform",
+										priorExpanded && "rotate-90",
+									)}
+								/>
+							</button>
+						</Tip>
+					)}
+
+					{!node.superseded && priorCount === 0 && totalExecutions > 1 && (
+						<Tip
+							content={`Executed ${totalExecutions} times across parent retries (showing latest #${node.executionNumber}). Click row to compare executions in the drawer.`}
+						>
+							<Badge
+								variant="outline"
+								data-step-exec-badge={`${node.executionNumber}/${totalExecutions}`}
+								className={cn(
+									"h-4 px-1.5 font-mono text-[10px]",
+									TONE_BADGE_SOFT.info,
+								)}
+							>
+								exec {node.executionNumber}/{totalExecutions}
+							</Badge>
+						</Tip>
 					)}
 				</div>
 				{showParentLabel && parentLabel && (
@@ -542,21 +764,85 @@ function renderStepTitleCell(item: Extract<StepDisplayItem, { kind: "step" }>) {
 	);
 }
 
+function useInternalTreeExpandState(view: ResolvedStepsView): TreeExpandState {
+	const [expandOverrides, setExpandOverrides] = useState<Map<string, boolean>>(
+		() => new Map(),
+	);
+	const [priorOverrides, setPriorOverrides] = useState<Map<string, boolean>>(
+		() => new Map(),
+	);
+
+	const isExpanded = (nodeId: string) => {
+		const override = expandOverrides.get(nodeId);
+		if (override !== undefined) return override;
+		if (!view.allExpandableIds.has(nodeId)) return false;
+		return view.defaultExpandedIds.has(nodeId);
+	};
+
+	const toggleExpand = (nodeId: string) => {
+		const nextVal = !isExpanded(nodeId);
+		setExpandOverrides((prev) => {
+			const next = new Map(prev);
+			next.set(nodeId, nextVal);
+			return next;
+		});
+	};
+
+	const isPriorExpanded = (nodeId: string) =>
+		priorOverrides.get(nodeId) ?? false;
+
+	const togglePrior = (nodeId: string) => {
+		setPriorOverrides((prev) => {
+			const next = new Map(prev);
+			next.set(nodeId, !(prev.get(nodeId) ?? false));
+			return next;
+		});
+	};
+
+	return {
+		isExpanded,
+		toggleExpand,
+		isPriorExpanded,
+		togglePrior,
+	};
+}
+
 export function StepsTable({
 	steps,
+	view,
+	treeState,
 	onStep,
 	replay,
 }: {
 	steps: Step[];
-	onStep: (step: Step) => void;
+	/** Optional pre-computed steps tree view. Defaults to `resolveStepsView(steps)`. */
+	view?: ResolvedStepsView;
+	/** Optional controlled expand/collapse state from `StepsTab` toolbar. */
+	treeState?: TreeExpandState;
+	onStep: (step: Step, resolved?: ResolvedStepRow) => void;
 	/** R76: present only for error/aborted runs (the DTO replay context). */
 	replay?: { onReplay: (stepId: string) => void; pending: boolean };
 }) {
-	const stepById = new Map<string, Step>();
-	for (const s of steps) {
-		if (!stepById.has(s.id)) stepById.set(s.id, s);
-	}
-	const displayItems = buildStepDisplayItems(steps, stepById);
+	const resolvedView = useMemo(
+		() => view ?? resolveStepsView(steps),
+		[steps, view],
+	);
+	const internalState = useInternalTreeExpandState(resolvedView);
+	const activeState = treeState ?? internalState;
+
+	const stepById = useMemo(() => {
+		const map = new Map<string, Step>();
+		for (const r of resolvedView.activeRows) {
+			map.set(r.step.id, r.step);
+		}
+		return map;
+	}, [resolvedView]);
+
+	const visibleRows = flattenVisibleTreeRows(
+		resolvedView.tree,
+		stepById,
+		activeState,
+	);
 	const stickyCls =
 		"sticky left-0 z-[1] bg-background group-hover/row:bg-muted";
 
@@ -565,12 +851,13 @@ export function StepsTable({
 		label: React.ReactNode;
 		termKey?: string;
 		num?: boolean;
-		render: (s: Step) => React.ReactNode;
+		renderStep: (node: StepExecutionTreeNode) => React.ReactNode;
+		renderGroup?: (node: StepVirtualGroupTreeNode) => React.ReactNode;
 	}[] = [
 		{
 			key: "pattern",
 			label: "Pattern",
-			render: (s) => (
+			renderStep: ({ step: s }) => (
 				<span className="inline-flex flex-wrap items-center gap-1">
 					<span className="font-mono text-[11px] text-secondary-foreground">
 						{s.pattern}
@@ -585,28 +872,57 @@ export function StepsTable({
 					)}
 				</span>
 			),
+			renderGroup: () => (
+				<span className="font-mono text-[11px] text-muted-foreground">
+					group
+				</span>
+			),
 		},
 		{
 			key: "status",
 			label: "Status",
-			render: (s) => (
+			renderStep: ({ step: s }) => (
 				<span className="inline-flex flex-wrap items-center gap-1">
 					<StatusBadge domain="step" value={s.status} size="xs" />
 					{repairBadges(s.retryTrace)}
 				</span>
 			),
+			renderGroup: (g) => renderGroupStatusRollup(g),
 		},
 		{
 			key: "attempts",
 			label: "Attempts",
 			termKey: "attempts",
-			render: (s) =>
-				s.attempts.length > 0 ? (
-					<span className="text-xs tabular-nums">{s.attempts.length}</span>
-				) : (
+			renderStep: (node) => {
+				const s = node.step;
+				if (s.attempts.length > 0) {
+					return (
+						<span className="text-xs tabular-nums">{s.attempts.length}</span>
+					);
+				}
+				if (node.children.length > 0 && node.rollup.attemptsCount > 0) {
+					return (
+						<Tip content="Aggregated LLM calls across sub-steps">
+							<span className="text-xs text-secondary-foreground tabular-nums">
+								{node.rollup.attemptsCount}{" "}
+								<span className="text-[10px] text-muted-foreground">sub</span>
+							</span>
+						</Tip>
+					);
+				}
+				return (
 					<span className="text-xs text-muted-foreground">
 						{s.llm ? "0" : "func"}
 					</span>
+				);
+			},
+			renderGroup: (g) =>
+				g.rollup.attemptsCount > 0 ? (
+					<span className="text-xs text-secondary-foreground tabular-nums">
+						{g.rollup.attemptsCount}
+					</span>
+				) : (
+					<span className="text-xs text-muted-foreground">—</span>
 				),
 		},
 		{
@@ -614,20 +930,42 @@ export function StepsTable({
 			label: "Duration",
 			termKey: "duration",
 			num: true,
-			render: (s) => fmtDuration(s.durationMs),
+			renderStep: ({ step: s }) => fmtDuration(s.durationMs),
+			renderGroup: (g) =>
+				g.rollup.childrenDurationMs > 0
+					? fmtDuration(g.rollup.childrenDurationMs)
+					: null,
 		},
 		{
 			key: "costUsd",
 			label: "Cost",
 			termKey: "cost",
 			num: true,
-			render: (s) => fmtUsd(s.costUsd),
+			renderStep: (node) => {
+				const s = node.step;
+				if (
+					s.costUsd === 0 &&
+					node.children.length > 0 &&
+					node.rollup.costUsd > 0
+				) {
+					return (
+						<Tip content="Aggregated LLM cost across sub-steps">
+							<span className="text-secondary-foreground">
+								{fmtUsd(node.rollup.costUsd)}
+							</span>
+						</Tip>
+					);
+				}
+				return fmtUsd(s.costUsd);
+			},
+			renderGroup: (g) =>
+				g.rollup.costUsd > 0 ? fmtUsd(g.rollup.costUsd) : null,
 		},
 		{
 			key: "delta",
 			label: "Δ in/out",
 			termKey: "deltaInOut",
-			render: (s) =>
+			renderStep: ({ step: s }) =>
 				s.deltaInOut ? (
 					<span className="inline-flex gap-2">
 						<Delta
@@ -650,18 +988,18 @@ export function StepsTable({
 					{
 						key: "replay",
 						label: "",
-						render: (s: Step) => (
-							<ReplayButton
-								step={s}
-								onReplay={replay.onReplay}
-								pending={replay.pending}
-							/>
-						),
+						renderStep: (node: StepExecutionTreeNode) =>
+							node.superseded ? null : (
+								<ReplayButton
+									step={node.step}
+									onReplay={replay.onReplay}
+									pending={replay.pending}
+								/>
+							),
 					},
 				]
 			: []),
 	];
-	const totalColumns = columns.length + 1;
 
 	return (
 		<div className="min-w-0">
@@ -697,40 +1035,145 @@ export function StepsTable({
 						</TableRow>
 					</TableHeader>
 					<TableBody>
-						{displayItems.map((item, itemIndex) => {
+						{visibleRows.map((item) => {
 							if (item.kind === "group") {
+								const g = item.node;
+								const count = g.rollup.descendantStepCount;
+								const priorCount = g.priorGroupTrees.length;
 								return (
 									<TableRow
-										key={`group:${item.parentId}#${itemIndex}`}
-										data-step-group={item.parentId}
-										className="bg-muted/35 hover:bg-muted/35"
+										key={g.nodeId}
+										data-step-group={g.parentId}
+										data-step-superseded={g.superseded ? "true" : undefined}
+										aria-expanded={item.expanded}
+										className={cn(
+											"cursor-pointer bg-muted/30 hover:bg-muted/55",
+											g.superseded && "bg-warning/5 opacity-80",
+										)}
+										onClick={() => activeState.toggleExpand(g.nodeId)}
+										onKeyDown={(e) => {
+											if (e.key === "Enter" || e.key === " ") {
+												e.preventDefault();
+												activeState.toggleExpand(g.nodeId);
+											}
+										}}
+										tabIndex={0}
 									>
-										<TableCell colSpan={totalColumns} className="px-2.5 py-1.5">
-											<div className="flex items-center gap-2">
+										<TableCell className="px-2.5 py-1.5 align-middle whitespace-normal">
+											<div
+												className="flex flex-wrap items-center gap-1.5"
+												style={
+													item.depth > 0
+														? {
+																paddingLeft: `${Math.min(item.depth, 6) * 14}px`,
+															}
+														: undefined
+												}
+											>
+												<ChevronRight
+													aria-hidden
+													className={cn(
+														"size-3.5 shrink-0 text-muted-foreground transition-transform",
+														item.expanded && "rotate-90",
+													)}
+												/>
+												{g.superseded && (
+													<Badge
+														variant="outline"
+														data-step-superseded-badge=""
+														className={cn(
+															"h-4 px-1.5 font-mono text-[10px]",
+															TONE_BADGE_SOFT.warning,
+														)}
+													>
+														old #{g.executionNumber}/{g.totalExecutions}
+													</Badge>
+												)}
 												<span className="font-mono text-xs font-semibold text-foreground">
-													{item.parentId}
+													{g.parentId}
 												</span>
 												<Badge
 													variant="outline"
 													className="h-4 px-1.5 text-[10px] text-secondary-foreground"
 												>
-													{item.count} {item.count === 1 ? "step" : "steps"}
+													{count} {count === 1 ? "step" : "steps"}
 												</Badge>
+												{!g.superseded && priorCount > 0 && (
+													<button
+														type="button"
+														aria-expanded={item.priorExpanded}
+														data-step-prior-toggle={g.parentId}
+														onClick={(e) => {
+															e.stopPropagation();
+															activeState.togglePrior(g.nodeId);
+														}}
+														onKeyDown={(e) => {
+															if (e.key === "Enter" || e.key === " ") {
+																e.stopPropagation();
+															}
+														}}
+														className={cn(
+															"inline-flex h-4 cursor-pointer items-center gap-1 rounded border px-1.5 font-mono text-[10px] transition-colors",
+															item.priorExpanded
+																? cn(
+																		"border-warning/50",
+																		TONE_BADGE_SOFT.warning,
+																	)
+																: "border-border bg-card text-muted-foreground hover:border-warning/40 hover:text-foreground",
+														)}
+													>
+														<RotateCw aria-hidden className="size-2.5" />
+														{priorCount} older{" "}
+														{priorCount === 1 ? "run" : "runs"}
+														<ChevronRight
+															aria-hidden
+															className={cn(
+																"size-2.5 transition-transform",
+																item.priorExpanded && "rotate-90",
+															)}
+														/>
+													</button>
+												)}
 											</div>
 										</TableCell>
+										{columns.map((col) => {
+											const raw = col.renderGroup ? col.renderGroup(g) : null;
+											const empty = raw == null || raw === "";
+											return (
+												<TableCell
+													key={col.key}
+													className={cn(
+														"px-2.5 py-1.5 align-middle whitespace-normal",
+														col.num && "text-right tabular-nums",
+													)}
+												>
+													{empty ? (
+														<span className="text-muted-foreground">—</span>
+													) : (
+														raw
+													)}
+												</TableCell>
+											);
+										})}
 									</TableRow>
 								);
 							}
-							const s = item.step;
+
+							const s = item.node.step;
+							const isSuperseded = item.node.superseded;
 							return (
 								<TableRow
-									key={stepRowKey(s, item.index)}
-									className="group/row cursor-pointer"
-									onClick={() => onStep(s)}
+									key={item.node.nodeId}
+									data-step-superseded={isSuperseded ? "true" : undefined}
+									className={cn(
+										"group/row cursor-pointer",
+										isSuperseded && "bg-warning/4 opacity-80",
+									)}
+									onClick={() => onStep(s, item.resolved)}
 									onKeyDown={(e) => {
 										if (e.key === "Enter" || e.key === " ") {
 											e.preventDefault();
-											onStep(s);
+											onStep(s, item.resolved);
 										}
 									}}
 									tabIndex={0}
@@ -740,12 +1183,13 @@ export function StepsTable({
 										className={cn(
 											"px-2.5 py-1 align-top whitespace-normal",
 											stickyCls,
+											isSuperseded && "bg-card/95",
 										)}
 									>
-										{renderStepTitleCell(item)}
+										{renderStepTitleCell(item, activeState)}
 									</TableCell>
 									{columns.map((col) => {
-										const raw = col.render(s);
+										const raw = col.renderStep(item.node);
 										const empty = raw == null || raw === "";
 										return (
 											<TableCell
@@ -987,6 +1431,17 @@ export function AttemptDetails({
 		<>
 			<div className="flex flex-wrap items-center gap-2">
 				<StatusBadge domain="attempt" value={attempt.status} />
+				{attempt.agentName && (
+					<KeyValue>
+						agent:{" "}
+						<Badge
+							variant="outline"
+							className="h-5 px-1.5 font-mono text-[11px] text-foreground"
+						>
+							{attempt.agentName}
+						</Badge>
+					</KeyValue>
+				)}
 				<KeyValue>
 					model:{" "}
 					<b className="font-mono text-[11px] text-foreground">
@@ -1115,8 +1570,9 @@ function AttemptDrawer({
 	);
 }
 
-/** Build the StepDrawer attempt table columns; includes Provider only when observed on at least one attempt. */
+/** Build the StepDrawer attempt table columns; includes Agent / Provider only when observed on at least one attempt. */
 export function buildAttemptColumns(attempts: Attempt[]): Column<Attempt>[] {
+	const hasAgentName = attempts.some((a) => Boolean(a.agentName));
 	const hasObservedProvider = attempts.some((a) => Boolean(a.providerObserved));
 	return [
 		{ key: "n", label: "#", num: true },
@@ -1127,6 +1583,20 @@ export function buildAttemptColumns(attempts: Attempt[]): Column<Attempt>[] {
 				<StatusBadge domain="attempt" value={a.status} size="xs" />
 			),
 		},
+		...(hasAgentName
+			? [
+					{
+						key: "agentName",
+						label: "Agent",
+						render: (a: Attempt) =>
+							a.agentName ? (
+								<span className="font-mono text-[11px]">{a.agentName}</span>
+							) : (
+								<span className="text-xs text-muted-foreground">—</span>
+							),
+					} satisfies Column<Attempt>,
+				]
+			: []),
 		{
 			key: "model",
 			label: "Model",
@@ -1183,26 +1653,219 @@ export function buildAttemptColumns(attempts: Attempt[]): Column<Attempt>[] {
 	];
 }
 
+function StepToolCallsSection({
+	toolCalls,
+}: {
+	toolCalls: StepToolCallTrace[];
+}) {
+	return (
+		<section
+			data-step-tool-calls
+			aria-label={`Tool calls (${toolCalls.length})`}
+			className="space-y-2 border-t border-border pt-3"
+		>
+			<div className="text-xs font-medium">Tool calls ({toolCalls.length})</div>
+			<div className="space-y-2">
+				{toolCalls.map((tc, index) => (
+					<div
+						key={`${tc.toolCallId}-${index}`}
+						className="space-y-1.5 rounded-lg border border-border bg-background p-2.5"
+					>
+						<div className="flex flex-wrap items-center gap-2">
+							<StatusBadge domain="attempt" value={tc.status} size="xs" />
+							<span className="font-mono text-xs font-semibold text-foreground">
+								{tc.toolName}
+							</span>
+							{tc.agentName && (
+								<Badge
+									variant="outline"
+									className="h-4 px-1.5 font-mono text-[10px] text-secondary-foreground"
+								>
+									{tc.agentName}
+								</Badge>
+							)}
+							<span className="font-mono text-[11px] text-muted-foreground">
+								{tc.toolCallId}
+							</span>
+							{tc.durationMs != null && (
+								<span className="ml-auto text-[11px] text-muted-foreground tabular-nums">
+									{fmtDuration(tc.durationMs)}
+								</span>
+							)}
+						</div>
+						{tc.error && (
+							<div className="break-words text-xs text-error">{tc.error}</div>
+						)}
+						{tc.inputPreview !== undefined && (
+							<JsonViewer
+								data={tc.inputPreview}
+								title="Input preview"
+								defaultOpen={false}
+							/>
+						)}
+						{tc.outputPreview !== undefined && (
+							<JsonViewer
+								data={tc.outputPreview}
+								title="Output preview"
+								defaultOpen={false}
+							/>
+						)}
+					</div>
+				))}
+			</div>
+		</section>
+	);
+}
+
+function findMatchingExecution(
+	executions: readonly StepExecutionEntry[],
+	step: Step | null,
+): StepExecutionEntry | undefined {
+	if (!step || executions.length === 0) return undefined;
+	const exact = executions.find((e) => e.step === step);
+	if (exact) return exact;
+	const rowId = getStepRowId(step);
+	if (rowId) {
+		const byRowId = executions.find((e) => getStepRowId(e.step) === rowId);
+		if (byRowId) return byRowId;
+	}
+	for (let i = executions.length - 1; i >= 0; i--) {
+		const candidate = executions[i];
+		if (candidate && sameStepIdentity(candidate.step, step)) {
+			return candidate;
+		}
+	}
+	return undefined;
+}
+
 export function StepDetails({
 	step,
+	executions,
+	selectedExecutionNumber,
+	onSelectExecution,
 	onSelectAttempt,
 	replay,
 }: {
 	step: Step;
+	/** Chronological executions of this logical step across run retries/resumes. */
+	executions?: StepExecutionEntry[];
+	/** Optional controlled 1-based execution number (`1..executions.length`). */
+	selectedExecutionNumber?: number;
+	onSelectExecution?: (entry: StepExecutionEntry) => void;
 	onSelectAttempt: (a: Attempt) => void;
 	/** R76: present only for error/aborted runs (the DTO replay context). */
 	replay?: { onReplay: (stepId: string) => void; pending: boolean };
 }) {
-	const attemptColumns = buildAttemptColumns(step.attempts);
-	const latestAttempt = pickLatestAttempt(step.attempts);
+	const hasHistory = Boolean(executions && executions.length > 1);
+	const matchedInitialNumber = useMemo(() => {
+		if (!executions || executions.length === 0) return 1;
+		const matched = findMatchingExecution(executions, step);
+		return (
+			matched?.executionNumber ??
+			executions[executions.length - 1]?.executionNumber ??
+			1
+		);
+	}, [executions, step]);
+	const [internalSelection, setInternalSelection] = useState<{
+		forStep: Step;
+		execNumber: number;
+	} | null>(null);
+	const internalExecNumber = sameStepIdentity(internalSelection?.forStep, step)
+		? internalSelection?.execNumber
+		: matchedInitialNumber;
+
+	const activeExecNumber = selectedExecutionNumber ?? internalExecNumber;
+	const activeEntry =
+		hasHistory && executions
+			? (executions.find((e) => e.executionNumber === activeExecNumber) ??
+				executions[executions.length - 1])
+			: undefined;
+	const inspectedStep = activeEntry ? activeEntry.step : step;
+	const isLatestExecution =
+		!activeEntry ||
+		!executions ||
+		activeEntry.executionNumber === executions.length;
+
+	const pickExecution = (entry: StepExecutionEntry) => {
+		if (selectedExecutionNumber === undefined) {
+			setInternalSelection({
+				forStep: step,
+				execNumber: entry.executionNumber,
+			});
+		}
+		onSelectExecution?.(entry);
+	};
+
+	const attemptColumns = buildAttemptColumns(inspectedStep.attempts);
+	const latestAttempt = pickLatestAttempt(inspectedStep.attempts);
 	return (
 		<>
+			{hasHistory && executions && activeEntry && (
+				<section
+					data-step-executions={executions.length}
+					aria-label={`Execution history (${executions.length})`}
+					className="space-y-2 rounded-lg border border-border bg-card/60 p-2.5"
+				>
+					<div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+						<span className="font-medium text-foreground">
+							Execution history ({executions.length})
+						</span>
+						<span className="text-[11px] text-muted-foreground">
+							Showing #{activeEntry.executionNumber} of {executions.length}
+							{isLatestExecution ? " (latest)" : " (superseded)"}
+						</span>
+					</div>
+					<div className="flex flex-wrap items-center gap-1">
+						{executions.map((entry, idx) => {
+							const active =
+								entry.executionNumber === activeEntry.executionNumber;
+							const isLatest = idx === executions.length - 1;
+							return (
+								<span
+									key={`${entry.rawIndex}-${entry.executionNumber}`}
+									className="inline-flex items-center gap-1"
+								>
+									{idx > 0 && (
+										<ArrowRight
+											className="size-3 text-muted-foreground"
+											aria-hidden
+										/>
+									)}
+									<Button
+										size="xs"
+										variant={active ? "default" : "outline"}
+										aria-current={active ? "true" : undefined}
+										onClick={() => pickExecution(entry)}
+									>
+										#{entry.executionNumber}
+										{isLatest ? " latest" : ""}
+										<StatusBadge
+											domain="step"
+											value={entry.step.status}
+											size="xs"
+										/>
+										<span className="font-mono text-[10px] opacity-80 tabular-nums">
+											{fmtDuration(entry.step.durationMs)}
+										</span>
+									</Button>
+								</span>
+							);
+						})}
+					</div>
+					{!isLatestExecution && (
+						<div className="text-[11px] text-muted-foreground">
+							Viewing superseded execution #{activeEntry.executionNumber} of{" "}
+							{executions.length} — a later retry or resume replaced this pass.
+						</div>
+					)}
+				</section>
+			)}
 			<div className="flex flex-wrap items-center gap-2">
-				<StatusBadge domain="step" value={step.status} />
-				<KeyValue>{step.purpose}</KeyValue>
-				{replay && (
+				<StatusBadge domain="step" value={inspectedStep.status} />
+				<KeyValue>{inspectedStep.purpose}</KeyValue>
+				{replay && isLatestExecution && (
 					<ReplayButton
-						step={step}
+						step={inspectedStep}
 						onReplay={replay.onReplay}
 						pending={replay.pending}
 						size="sm"
@@ -1211,22 +1874,24 @@ export function StepDetails({
 			</div>
 			{/* R74: the persisted failure cause + repair chain, before the
 			    evidence tables (decision-first). */}
-			{(step.error || step.retryTrace) && <StepFailureTrace step={step} />}
+			{(inspectedStep.error || inspectedStep.retryTrace) && (
+				<StepFailureTrace step={inspectedStep} />
+			)}
 			{/* attempts IMMEDIATELY (R15) */}
-			{step.attempts.length > 0 ? (
+			{inspectedStep.attempts.length > 0 ? (
 				<div>
 					<div className="mb-1.5 text-xs font-medium">
-						LLM attempts ({step.attempts.length})
+						LLM attempts ({inspectedStep.attempts.length})
 					</div>
 					<DataTable
 						columns={attemptColumns}
-						rows={step.attempts}
+						rows={inspectedStep.attempts}
 						rowKey={(a) => a.id}
 						size="sm"
 						onRowClick={onSelectAttempt}
 					/>
 				</div>
-			) : step.llm ? (
+			) : inspectedStep.llm ? (
 				<StateBlock
 					kind="empty"
 					title="No attempts yet"
@@ -1237,6 +1902,9 @@ export function StepDetails({
 					title="No LLM attempts"
 					hint="This is a functional step — it runs deterministic code, not model calls."
 				/>
+			)}
+			{inspectedStep.toolCalls && inspectedStep.toolCalls.length > 0 && (
+				<StepToolCallsSection toolCalls={inspectedStep.toolCalls} />
 			)}
 			{latestAttempt && (
 				<section
@@ -1254,6 +1922,14 @@ export function StepDetails({
 								value={latestAttempt.status}
 								size="xs"
 							/>
+							{latestAttempt.agentName && (
+								<KeyValue>
+									agent:{" "}
+									<b className="font-mono text-[11px] text-foreground">
+										{latestAttempt.agentName}
+									</b>
+								</KeyValue>
+							)}
 							<KeyValue>
 								model:{" "}
 								<b className="font-mono text-[11px] text-foreground">
@@ -1292,12 +1968,12 @@ export function StepDetails({
 			>
 				<div className="text-xs font-medium">Step I/O</div>
 				<LazyJsonViewer
-					data={step.inputJson}
+					data={inspectedStep.inputJson}
 					title="input_json"
 					defaultOpen={false}
 				/>
 				<LazyJsonViewer
-					data={step.outputJson}
+					data={inspectedStep.outputJson}
 					title="output_json"
 					defaultOpen={false}
 				/>
@@ -1308,40 +1984,84 @@ export function StepDetails({
 
 export function StepDrawer({
 	step,
+	executions,
+	initialExecutionNumber,
 	open,
 	onOpenChange,
 	replay,
 }: {
 	step: Step | null;
+	executions?: StepExecutionEntry[];
+	initialExecutionNumber?: number;
 	open: boolean;
 	onOpenChange: (o: boolean) => void;
 	/** R76: present only for error/aborted runs (the DTO replay context). */
 	replay?: { onReplay: (stepId: string) => void; pending: boolean };
 }) {
-	const [attempt, setAttempt] = useState<Attempt | null>(null);
+	const [execOverride, setExecOverride] = useState<{
+		forStep: Step | null;
+		initialExecutionNumber: number | undefined;
+		execNumber: number;
+	} | null>(null);
+	const execNum =
+		execOverride &&
+		sameStepIdentity(execOverride.forStep, step) &&
+		execOverride.initialExecutionNumber === initialExecutionNumber
+			? execOverride.execNumber
+			: initialExecutionNumber;
+
+	const activeExecEntry =
+		executions && executions.length > 0
+			? (executions.find((e) => e.executionNumber === execNum) ??
+				findMatchingExecution(executions, step) ??
+				executions[executions.length - 1])
+			: undefined;
+	const activeStep = activeExecEntry ? activeExecEntry.step : step;
+
+	const [attemptState, setAttemptState] = useState<{
+		forStep: Step | null;
+		attempt: Attempt | null;
+	}>({ forStep: null, attempt: null });
+	const attempt = sameStepIdentity(attemptState.forStep, activeStep)
+		? resolveLiveAttempt(activeStep?.attempts ?? [], attemptState.attempt)
+		: null;
+	const selectAttempt = (picked: Attempt | null) => {
+		setAttemptState({ forStep: activeStep, attempt: picked });
+	};
+
 	return (
 		<>
 			<Drawer
 				open={open}
 				onOpenChange={onOpenChange}
-				title={step ? `Step: ${step.id}` : "Step"}
+				title={activeStep ? `Step: ${activeStep.id}` : "Step"}
 				description="Run step data: attempts, input/output and latest model messages"
 			>
-				{step && (
+				{activeStep && (
 					<StepDetails
-						step={step}
-						onSelectAttempt={setAttempt}
+						step={activeStep}
+						executions={executions}
+						selectedExecutionNumber={activeExecEntry?.executionNumber}
+						onSelectExecution={(entry) => {
+							setExecOverride({
+								forStep: step,
+								initialExecutionNumber,
+								execNumber: entry.executionNumber,
+							});
+							setAttemptState({ forStep: entry.step, attempt: null });
+						}}
+						onSelectAttempt={selectAttempt}
 						replay={replay}
 					/>
 				)}
 			</Drawer>
 			<AttemptDrawer
 				attempt={attempt}
-				attempts={step?.attempts ?? []}
-				step={step}
-				onPick={setAttempt}
+				attempts={activeStep?.attempts ?? []}
+				step={activeStep}
+				onPick={selectAttempt}
 				open={attempt != null}
-				onOpenChange={(o) => !o && setAttempt(null)}
+				onOpenChange={(o) => !o && selectAttempt(null)}
 			/>
 		</>
 	);
@@ -1349,13 +2069,116 @@ export function StepDrawer({
 
 export function StepsTab({
 	steps,
+	view,
 	replay,
 }: {
 	steps: Step[];
+	/** Optional pre-computed steps view from `RunScreen` (avoids recomputing). */
+	view?: ResolvedStepsView;
 	/** R76: the run-level replay context (error/aborted runs only). */
 	replay?: ReplayContext;
 }) {
-	const [step, setStep] = useState<Step | null>(null);
+	const resolvedView = useMemo(
+		() => view ?? resolveStepsView(steps),
+		[steps, view],
+	);
+	const [expandMode, setExpandMode] = useState<"default" | "all" | "none">(
+		"default",
+	);
+	const [expandOverrides, setExpandOverrides] = useState<Map<string, boolean>>(
+		() => new Map(),
+	);
+	const [priorMode, setPriorMode] = useState<"collapsed" | "expanded">(
+		"collapsed",
+	);
+	const [priorOverrides, setPriorOverrides] = useState<Map<string, boolean>>(
+		() => new Map(),
+	);
+
+	const isExpanded = (nodeId: string) => {
+		const override = expandOverrides.get(nodeId);
+		if (override !== undefined) return override;
+		// Superseded nodes' children always start collapsed unless explicitly expanded
+		// or "Expand all" is active while viewing older runs.
+		if (!resolvedView.allExpandableIds.has(nodeId)) {
+			return false;
+		}
+		if (expandMode === "all") return true;
+		if (expandMode === "none") return false;
+		return resolvedView.defaultExpandedIds.has(nodeId);
+	};
+
+	const toggleExpand = (nodeId: string) => {
+		const nextVal = !isExpanded(nodeId);
+		setExpandOverrides((prev) => {
+			const next = new Map(prev);
+			next.set(nodeId, nextVal);
+			return next;
+		});
+	};
+
+	const isPriorExpanded = (nodeId: string) => {
+		const override = priorOverrides.get(nodeId);
+		if (override !== undefined) return override;
+		return priorMode === "expanded";
+	};
+
+	const togglePrior = (nodeId: string) => {
+		const nextVal = !isPriorExpanded(nodeId);
+		setPriorOverrides((prev) => {
+			const next = new Map(prev);
+			next.set(nodeId, nextVal);
+			return next;
+		});
+	};
+
+	const anyPriorOpen = [...resolvedView.allPriorHolderIds].some((id) =>
+		isPriorExpanded(id),
+	);
+
+	const treeState: TreeExpandState = {
+		isExpanded,
+		toggleExpand,
+		isPriorExpanded,
+		togglePrior,
+	};
+
+	const [selected, setSelected] = useState<{
+		step: Step;
+		row?: ResolvedStepRow;
+	} | null>(null);
+	const liveSelectedRow = useMemo(() => {
+		if (!selected) return undefined;
+		const targetRowId = getStepRowId(selected.step);
+		if (targetRowId) {
+			const byRowId = resolvedView.allRows.find(
+				(r) => getStepRowId(r.step) === targetRowId,
+			);
+			if (byRowId) return byRowId;
+		}
+		if (selected.row?.superseded) {
+			const bySupersededExec =
+				resolvedView.allRows.find(
+					(r) =>
+						r.rawIndex === selected.row?.rawIndex &&
+						r.step.id === selected.step.id,
+				) ??
+				resolvedView.allRows.find(
+					(r) =>
+						r.step.id === selected.step.id &&
+						r.executionNumber === selected.row?.executionNumber,
+				);
+			if (bySupersededExec) return bySupersededExec;
+		}
+		return resolvedView.activeRows.find((r) =>
+			sameStepIdentity(r.step, selected.step),
+		);
+	}, [resolvedView, selected]);
+	const liveActiveStep = useMemo(
+		() =>
+			liveSelectedRow?.step ?? resolveLiveStep(steps, selected?.step ?? null),
+		[liveSelectedRow, steps, selected],
+	);
 	const { pending, error, act } = useRunAction();
 	const [launched, setLaunched] = useState(false);
 	const replayControls = replay
@@ -1368,11 +2191,89 @@ export function StepsTab({
 				pending,
 			}
 		: undefined;
+
+	const hasExpandable = resolvedView.allExpandableIds.size > 0;
+	const hasSuperseded = resolvedView.supersededRowCount > 0;
+	const showToolbar = hasExpandable || hasSuperseded;
+
 	return (
 		<div className="space-y-[var(--sp-4)]">
 			<ToneAlert tone="info" title="LLM calls">
 				Attempts are billed per call; retries are counted separately.
 			</ToneAlert>
+			{showToolbar && (
+				<div
+					data-steps-toolbar=""
+					data-steps-retry-bar={hasSuperseded ? "" : undefined}
+					className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/60 px-3 py-2 text-xs"
+				>
+					<span className="text-secondary-foreground">
+						<b className="text-foreground tabular-nums">
+							{resolvedView.activeRows.length}
+						</b>{" "}
+						active {resolvedView.activeRows.length === 1 ? "step" : "steps"}
+						{hasSuperseded && (
+							<>
+								{" "}
+								·{" "}
+								<span className="text-muted-foreground">
+									{resolvedView.retriedStepCount} retried (
+									{resolvedView.supersededRowCount} older{" "}
+									{resolvedView.supersededRowCount === 1 ? "row" : "rows"}{" "}
+									{anyPriorOpen ? "expanded inline" : "collapsed"})
+								</span>
+							</>
+						)}
+					</span>
+					<div className="flex flex-wrap items-center gap-1.5">
+						{hasExpandable && (
+							<>
+								<Button
+									size="xs"
+									variant="outline"
+									data-steps-expand-all=""
+									onClick={() => {
+										setExpandMode("all");
+										setExpandOverrides(new Map());
+									}}
+								>
+									<ChevronsUpDown className="size-3" aria-hidden />
+									Expand all
+								</Button>
+								<Button
+									size="xs"
+									variant="outline"
+									data-steps-collapse-all=""
+									onClick={() => {
+										setExpandMode("none");
+										setExpandOverrides(new Map());
+									}}
+								>
+									<ChevronsDownUp className="size-3" aria-hidden />
+									Collapse all
+								</Button>
+							</>
+						)}
+						{hasSuperseded && (
+							<Button
+								size="xs"
+								variant={anyPriorOpen ? "default" : "outline"}
+								aria-pressed={anyPriorOpen}
+								data-toggle-superseded-steps=""
+								onClick={() => {
+									setPriorMode(anyPriorOpen ? "collapsed" : "expanded");
+									setPriorOverrides(new Map());
+								}}
+							>
+								<RotateCw className="size-3" aria-hidden />
+								{anyPriorOpen
+									? "Collapse older runs"
+									: `Expand older runs (${resolvedView.supersededRowCount})`}
+							</Button>
+						)}
+					</div>
+				</div>
+			)}
 			{/* R76: replay refusal is data (the server re-checks the guard). */}
 			{error && (
 				<ToneAlert tone="error" title="Run control refused">
@@ -1390,11 +2291,23 @@ export function StepsTab({
 					</Link>
 				</ToneAlert>
 			)}
-			<StepsTable steps={steps} onStep={setStep} replay={replayControls} />
+			<StepsTable
+				steps={steps}
+				view={resolvedView}
+				treeState={treeState}
+				onStep={(pickedStep, pickedRow) =>
+					setSelected({ step: pickedStep, row: pickedRow })
+				}
+				replay={replayControls}
+			/>
 			<StepDrawer
-				step={step}
-				open={step != null}
-				onOpenChange={(o) => !o && setStep(null)}
+				step={liveActiveStep}
+				executions={liveSelectedRow?.executions ?? selected?.row?.executions}
+				initialExecutionNumber={
+					liveSelectedRow?.executionNumber ?? selected?.row?.executionNumber
+				}
+				open={selected != null}
+				onOpenChange={(o) => !o && setSelected(null)}
 				replay={replayControls}
 			/>
 		</div>

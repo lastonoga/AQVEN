@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/docs",
-	"version": "0.1.6",
+	"version": "0.2.0",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Single-file LLM-ready API reference (llm.txt) for AQVEN.",
@@ -13,10 +13,7 @@
 	"exports": {
 		"./llm.txt": "./llm.txt"
 	},
-	"files": [
-		"llm.txt",
-		"LICENSE"
-	],
+	"files": ["llm.txt", "LICENSE"],
 	"engines": {
 		"node": ">=20.19.0"
 	},

@@ -28,13 +28,15 @@ import type {
 import type { Client } from "@libsql/client";
 import { probeContractSnapshot } from "../contract-snapshot";
 import { bodyValue, decodeStoredBody, storedJson } from "../journal-read/dto";
-import { readFullStepBody } from "../journal-read/inspection";
+import {
+	collectStepToolCallTraces,
+	readFullStepBody,
+} from "../journal-read/inspection";
 import {
 	getArtifact,
 	getAttemptBodies,
 	getRun,
 	getRunInput,
-	listArtifacts,
 	listEvents,
 	listNotes,
 } from "../journal-read/model";
@@ -45,7 +47,13 @@ import {
 	readDurableReplayState,
 	replayDisabledReason,
 } from "../ui-actions";
-import { embedderModelOf, embedderOf, goldenStateOf, probeOf } from "./context";
+import {
+	embedderModelOf,
+	embedderOf,
+	goldenStateOf,
+	probeOf,
+	runnableDefinitionOf,
+} from "./context";
 import type { ApiContext } from "./context";
 import {
 	contentDescriptorsOf,
@@ -339,6 +347,99 @@ export function eventText(type: string, p: Record<string, unknown>): string {
 		}
 		case "output_normalized":
 			return `output normalized, stage ${p.stage ?? ""}`;
+		case "tool_call": {
+			const toolName =
+				typeof p.toolName === "string" && p.toolName.length > 0
+					? p.toolName
+					: "unknown";
+			const qualifiers = [
+				typeof p.agentName === "string" && p.agentName.length > 0
+					? p.agentName
+					: undefined,
+				typeof p.stage === "string" && p.stage.length > 0 ? p.stage : undefined,
+			].filter((value): value is string => Boolean(value));
+			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+			return `tool call ${toolName}${meta}`;
+		}
+		case "tool_result": {
+			const toolName =
+				typeof p.toolName === "string" && p.toolName.length > 0
+					? p.toolName
+					: "unknown";
+			const qualifiers = [
+				typeof p.agentName === "string" && p.agentName.length > 0
+					? p.agentName
+					: undefined,
+				typeof p.stage === "string" && p.stage.length > 0 ? p.stage : undefined,
+			].filter((value): value is string => Boolean(value));
+			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+			const dur =
+				typeof p.durationMs === "number" && Number.isFinite(p.durationMs)
+					? ` in ${p.durationMs}ms`
+					: "";
+			return `tool result ${toolName}${meta}${dur}`;
+		}
+		case "tool_error": {
+			const toolName =
+				typeof p.toolName === "string" && p.toolName.length > 0
+					? p.toolName
+					: "unknown";
+			const qualifiers = [
+				typeof p.agentName === "string" && p.agentName.length > 0
+					? p.agentName
+					: undefined,
+				typeof p.stage === "string" && p.stage.length > 0 ? p.stage : undefined,
+			].filter((value): value is string => Boolean(value));
+			const meta = qualifiers.length > 0 ? ` (${qualifiers.join(", ")})` : "";
+			const dur =
+				typeof p.durationMs === "number" && Number.isFinite(p.durationMs)
+					? ` in ${p.durationMs}ms`
+					: "";
+			const detail =
+				typeof p.error === "string" && p.error.length > 0
+					? p.error
+					: p.error &&
+							typeof p.error === "object" &&
+							typeof (p.error as { message?: unknown }).message === "string"
+						? String((p.error as { message: string }).message)
+						: "";
+			const suffix = detail ? `: ${detail}` : "";
+			return `tool error ${toolName}${meta}${dur}${suffix}`;
+		}
+		case "subagent_handoff": {
+			const target =
+				typeof p.targetAgentName === "string" && p.targetAgentName.length > 0
+					? p.targetAgentName
+					: typeof p.agentName === "string" && p.agentName.length > 0
+						? p.agentName
+						: "subagent";
+			const source =
+				typeof p.sourceAgentName === "string" && p.sourceAgentName.length > 0
+					? p.sourceAgentName
+					: undefined;
+			const stage =
+				typeof p.stage === "string" && p.stage.length > 0
+					? ` (${p.stage})`
+					: "";
+			return `subagent handoff ${source ? `${source} -> ${target}` : target}${stage}`;
+		}
+		case "subagent_handoff_complete": {
+			const target =
+				typeof p.targetAgentName === "string" && p.targetAgentName.length > 0
+					? p.targetAgentName
+					: typeof p.agentName === "string" && p.agentName.length > 0
+						? p.agentName
+						: "subagent";
+			const source =
+				typeof p.sourceAgentName === "string" && p.sourceAgentName.length > 0
+					? p.sourceAgentName
+					: undefined;
+			const stage =
+				typeof p.stage === "string" && p.stage.length > 0
+					? ` (${p.stage})`
+					: "";
+			return `subagent handoff complete ${source ? `${source} <- ${target}` : target}${stage}`;
+		}
 		default:
 			return `${type}: ${JSON.stringify(p)}`;
 	}
@@ -465,12 +566,12 @@ async function stepMeta(client: Client, runId: string): Promise<StepMetaRow[]> {
 			             CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
 			             status, started_at, finished_at,
 			             (input_json IS NULL) AS input_absent,
-			             COALESCE(length(CAST(input_json AS BLOB)), 0) AS input_stored_bytes,
-			             CASE WHEN json_extract(input_json, '$.truncated') = 1
+			             COALESCE(octet_length(input_json), 0) AS input_stored_bytes,
+			             CASE WHEN octet_length(input_json) < 16384 AND json_extract(input_json, '$.truncated') = 1
 			                  THEN json_extract(input_json, '$.sizeBytes') END AS input_full_bytes,
 			             (output_json IS NULL) AS output_absent,
-			             COALESCE(length(CAST(output_json AS BLOB)), 0) AS output_stored_bytes,
-			             CASE WHEN json_extract(output_json, '$.truncated') = 1
+			             COALESCE(octet_length(output_json), 0) AS output_stored_bytes,
+			             CASE WHEN octet_length(output_json) < 16384 AND json_extract(output_json, '$.truncated') = 1
 			                  THEN json_extract(output_json, '$.sizeBytes') END AS output_full_bytes
 			      FROM steps WHERE run_id = ? ORDER BY started_at, step_row_id`,
 			args: [runId],
@@ -511,6 +612,7 @@ interface AttemptMetaRow {
 	stepRowId: string | null;
 	stage: string | null;
 	itemKey: string | null;
+	agentName: string | null;
 	modelObserved: string | null;
 	modelRequested: string | null;
 	providerObserved: string | null;
@@ -540,20 +642,20 @@ async function attemptMeta(
 	const rows = (
 		await client.execute({
 			sql: `SELECT attempt_id, attempt_seq, status, step_row_id, stage, item_key,
-			             model_observed, model_requested, provider_observed,
+			             agent_name, model_observed, model_requested, provider_observed,
 			             finish_reason, duration_ms,
 			             CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
 			             CAST(usage_json AS BLOB) AS usage_json, typeof(usage_json) AS usage_json_storage,
 			             CAST(error_details_json AS BLOB) AS error_details_json,
 			             typeof(error_details_json) AS error_details_json_storage,
 			             (prompt IS NULL) AS prompt_absent,
-			             COALESCE(length(CAST(prompt AS BLOB)), 0) AS prompt_bytes,
+			             COALESCE(octet_length(prompt), 0) AS prompt_bytes,
 			             (raw_output IS NULL) AS raw_absent,
-			             COALESCE(length(CAST(raw_output AS BLOB)), 0) AS raw_bytes,
+			             COALESCE(octet_length(raw_output), 0) AS raw_bytes,
 			             (parsed_output IS NULL) AS parsed_absent,
-			             COALESCE(length(CAST(parsed_output AS BLOB)), 0) AS parsed_bytes,
+			             COALESCE(octet_length(parsed_output), 0) AS parsed_bytes,
 			             (model_messages IS NULL) AS model_messages_absent,
-			             COALESCE(length(CAST(model_messages AS BLOB)), 0) AS model_messages_bytes
+			             COALESCE(octet_length(model_messages), 0) AS model_messages_bytes
 			      FROM attempts WHERE run_id = ? ORDER BY started_at, attempt_seq, attempt_id`,
 			args: [runId],
 		})
@@ -567,6 +669,10 @@ async function attemptMeta(
 			stepRowId: row.step_row_id == null ? null : String(row.step_row_id),
 			stage: row.stage == null ? null : String(row.stage),
 			itemKey: row.item_key == null ? null : String(row.item_key),
+			agentName:
+				row.agent_name == null || row.agent_name === ""
+					? null
+					: String(row.agent_name),
 			modelObserved:
 				row.model_observed == null ? null : String(row.model_observed),
 			modelRequested:
@@ -623,6 +729,7 @@ function attemptOf(
 		id: meta.attemptId,
 		n: meta.attemptSeq,
 		status: meta.status as Attempt["status"],
+		...(meta.agentName ? { agentName: meta.agentName } : {}),
 		model: meta.modelObserved ?? meta.modelRequested ?? fallbackModel,
 		...(meta.providerObserved
 			? { providerObserved: meta.providerObserved }
@@ -988,6 +1095,45 @@ function stepHierarchyOf(
 	return direct;
 }
 
+/**
+ * Group concurrent parallel branches (e.g. `andAll`) contiguously under their
+ * parent step row via DFS pre-order while preserving original `started_at`
+ * sibling ordering. Prevents parallel sibling subtrees (`zone.images` vs
+ * `service.extract-batched`) from interleaving row-by-row in `StepsTable`.
+ */
+export function orderStepsByParentRowTree<
+	T extends { stepRowId: string; parentStepRowId: string | null },
+>(rows: readonly T[]): T[] {
+	if (rows.length <= 2) return [...rows];
+	const byRowId = new Map(rows.map((r) => [r.stepRowId, r]));
+	const childrenByParent = new Map<string, T[]>();
+	const roots: T[] = [];
+	for (const row of rows) {
+		const pid = row.parentStepRowId;
+		if (pid && pid !== row.stepRowId && byRowId.has(pid)) {
+			const list = childrenByParent.get(pid);
+			if (list) list.push(row);
+			else childrenByParent.set(pid, [row]);
+		} else {
+			roots.push(row);
+		}
+	}
+	const ordered: T[] = [];
+	const visited = new Set<string>();
+	const visit = (node: T) => {
+		if (visited.has(node.stepRowId)) return;
+		visited.add(node.stepRowId);
+		ordered.push(node);
+		const kids = childrenByParent.get(node.stepRowId);
+		if (kids) {
+			for (const kid of kids) visit(kid);
+		}
+	};
+	for (const root of roots) visit(root);
+	for (const row of rows) visit(row);
+	return ordered;
+}
+
 export async function runDetailOf(
 	ctx: ApiContext,
 	record: RunRecord,
@@ -1002,7 +1148,6 @@ export async function runDetailOf(
 	);
 	const report = view.kind === "ok" ? view.report : null;
 	const golden = await goldenBindingOf(ctx, record.probeId);
-	const text = runSummaryText(record, report);
 
 	// Historical pipeline shape: the definition snapshot registered for THIS
 	// run's probe_hash (data-first per-run, not the current live graph).
@@ -1025,7 +1170,8 @@ export async function runDetailOf(
 	const graphNodes =
 		(content.graph as { nodes?: Array<Record<string, unknown>> } | undefined)
 			?.nodes ?? [];
-	const liveProbe = probeOf(ctx, record.probeId);
+	const liveProbe =
+		probeOf(ctx, record.probeId) ?? runnableDefinitionOf(ctx, record.probeId);
 	const liveSnapshot = liveProbe ? probeContractSnapshot(liveProbe) : undefined;
 	// B-read (gap #5/#7): the persisted computational contract carries the
 	// checks desc/rule/threshold for THIS historical hash, enriched by live
@@ -1040,15 +1186,25 @@ export async function runDetailOf(
 		liveProbe,
 		liveSnapshot,
 	);
+	const topLevelPipelineMetrics = record.pipelineRunId
+		? record.metrics.filter((m) => !m.name.includes("::"))
+		: [];
+	const effectiveMetrics =
+		record.pipelineRunId && topLevelPipelineMetrics.length > 0
+			? topLevelPipelineMetrics
+			: record.metrics;
 	const effectiveHeadline =
 		contractMetrics.length > 0
-			? deriveHeadline(record.metrics, contractMetrics)
-			: record.headline;
+			? deriveHeadline(effectiveMetrics, contractMetrics)
+			: effectiveMetrics !== record.metrics
+				? deriveHeadline(effectiveMetrics)
+				: record.headline;
 	const effectiveRecord: RunRecord =
-		effectiveHeadline !== record.headline
-			? { ...record, headline: effectiveHeadline }
+		effectiveHeadline !== record.headline || effectiveMetrics !== record.metrics
+			? { ...record, metrics: effectiveMetrics, headline: effectiveHeadline }
 			: record;
 	summary.headline = effectiveHeadline;
+	const text = runSummaryText(effectiveRecord, report);
 	const coverageThreshold = resolveCoverageThreshold({
 		goldenTargets:
 			record.goldenTargets ??
@@ -1083,12 +1239,22 @@ export async function runDetailOf(
 	}
 	const previousShortId = previousRunId ? previousRunId.slice(0, 8) : null;
 
-	const [notes, events, artifacts] = await Promise.all([
+	const [notes, events, artifactRows] = await Promise.all([
 		listNotes(ctx.client, record.id, FULL),
 		listEvents(ctx.client, record.id, undefined, FULL),
-		listArtifacts(ctx.client, record.id, FULL),
+		ctx.client.execute({
+			sql: `SELECT name, COALESCE(octet_length(json), 0) AS bytes
+			      FROM artifacts WHERE run_id = ? ORDER BY name`,
+			args: [record.id],
+		}),
 	]);
-	const bodies = await stepMeta(ctx.client, record.id);
+	const artifactMeta = (artifactRows.rows as unknown as Row[]).map((row) => ({
+		name: String(row.name),
+		bytes: Number(row.bytes ?? 0),
+	}));
+	const bodies = orderStepsByParentRowTree(
+		await stepMeta(ctx.client, record.id),
+	);
 	const idCounts = new Map<string, number>();
 	for (const step of bodies) {
 		idCounts.set(step.stepId, (idCounts.get(step.stepId) ?? 0) + 1);
@@ -1134,6 +1300,8 @@ export async function runDetailOf(
 	// journaled error / llm_retry events carry the new keys).
 	const { byStepRowId: retryTracesByStepRow, byStage: retryTracesByStage } =
 		collectRetryTraces(events.items);
+	const { byStepRowId: toolCallsByStepRow, byStage: toolCallsByStage } =
+		collectStepToolCallTraces(events.items);
 	const { nodeById, graphParentById, compositeContainerIds } =
 		indexGraphNodes(graphNodes);
 	const stepIdByRowId = new Map(bodies.map((s) => [s.stepRowId, s.stepId]));
@@ -1170,6 +1338,12 @@ export async function runDetailOf(
 			rowTrace && legacyTrace
 				? [...rowTrace, ...legacyTrace]
 				: (rowTrace ?? legacyTrace);
+		const rowToolCalls = toolCallsByStepRow.get(step.stepRowId);
+		const legacyToolCalls = toolCallsByStage.get(step.stepId);
+		const stepToolCalls =
+			rowToolCalls && legacyToolCalls
+				? [...rowToolCalls, ...legacyToolCalls]
+				: (rowToolCalls ?? legacyToolCalls);
 		const hierarchy = stepHierarchyOf(
 			step,
 			index,
@@ -1214,6 +1388,9 @@ export async function runDetailOf(
 			...hierarchy,
 			...(step.error ? { error: step.error } : {}),
 			...(trace ? { retryTrace: trace } : {}),
+			...(stepToolCalls && stepToolCalls.length > 0
+				? { toolCalls: stepToolCalls }
+				: {}),
 			...(replayReason ? { replayDisabledReason: replayReason } : {}),
 		};
 	});
@@ -1245,14 +1422,14 @@ export async function runDetailOf(
 	}
 
 	// Result + input are heavy blobs → lazy markers (perf). Sizes come from the
-	// artifact descriptor / run_inputs byte length, never a full body read.
-	const resultArtifact = artifacts.items.find((a) => a.name === "result");
+	// SQLite record header (octet_length, zero overflow page reads).
+	const resultArtifact = artifactMeta.find((a) => a.name === "result");
 	const resultJson: unknown = resultArtifact
-		? lazyRef(`/api/runs/${record.id}/result`, resultArtifact.body.bytes)
+		? lazyRef(`/api/runs/${record.id}/result`, resultArtifact.bytes)
 		: null;
 	const inputSizeRow = (
 		await ctx.client.execute({
-			sql: `SELECT COALESCE(length(CAST(input_json AS BLOB)), 0) AS bytes,
+			sql: `SELECT COALESCE(octet_length(input_json), 0) AS bytes,
 			             (input_json IS NULL) AS absent
 			      FROM run_inputs WHERE run_id = ?`,
 			args: [record.id],
@@ -1335,14 +1512,32 @@ export async function runDetailOf(
 							tone: "info" as const,
 							sentence: "Run in progress. No verdict yet.",
 						}
-					: {
-							tone: "error" as const,
-							sentence: "Run aborted. Partial result saved.",
-						};
+					: record.status === "suspended"
+						? {
+								tone: "warning" as const,
+								sentence: record.suspension?.reason
+									? `Human review required: ${record.suspension.reason}`
+									: "Run suspended awaiting human decision.",
+							}
+						: {
+								tone: "error" as const,
+								sentence: "Run aborted. Partial result saved.",
+							};
 
 	return {
 		...summary,
 		...(record.modelRequested ? { model: record.modelRequested } : {}),
+		...(record.suspension ? { suspension: record.suspension } : {}),
+		...(record.pipelineRunId && record.pipelineId && record.itemKey
+			? {
+					pipeline: {
+						pipelineRunId: record.pipelineRunId,
+						pipelineId: record.pipelineId,
+						itemKey: record.itemKey,
+						...(record.itemLabel ? { itemLabel: record.itemLabel } : {}),
+					},
+				}
+			: {}),
 		previousRunId,
 		previousShortId,
 		freshness,
@@ -1351,12 +1546,12 @@ export async function runDetailOf(
 		summary: text,
 		qualityKpis: record.status === "done" ? quality : [],
 		processKpis: process,
-		metrics: toMetricValues(record.metrics, contractMetrics),
+		metrics: toMetricValues(effectiveRecord.metrics, contractMetrics),
 		checkResults,
 		steps,
 		resultJson,
 		inputJson,
-		files: artifacts.items.map((artifact) => artifact.name),
+		files: artifactMeta.map((artifact) => artifact.name),
 		notes: notes.items.map((note) => ({
 			kind: note.kind as RunDetail["notes"][number]["kind"],
 			text: note.text,

@@ -12,17 +12,23 @@
  */
 
 export type ErrorClass =
-	/** 429 / quota — back off and retry (respect Retry-After when present). */
+	/** 429 / quota / CDN WAF rate limit — back off and retry (respect Retry-After when present). */
 	| "rate_limited"
-	/** OpenRouter route/pin unavailable ("No allowed providers…"). */
+	/** OpenRouter route/pin unavailable ("No allowed providers…", "No endpoints found…"). */
 	| "provider_unavailable"
-	/** 5xx from the upstream provider (DeepInfra 500 storm 2026-11-20). */
+	/** 5xx / 52x CDN / overloaded upstream provider (DeepInfra 500, Cloudflare 520-530, 529 Overloaded). */
 	| "upstream_error"
-	/** Our attempt timeout or an upstream hold that never answered. */
+	/** Our attempt timeout, 408/504/524 gateway timeout, or an upstream hold that never answered. */
 	| "timeout"
-	/** Socket/DNS/connection-level failure. */
+	/** Socket/DNS/TLS/HTTP2/Undici stream-drop failure ("terminated", "other side closed", ECONNRESET). */
 	| "network"
-	/** Intentional abort — never retry. */
+	/** Upstream safety/moderation/content-filter block (PROHIBITED_CONTENT, content_filter) — never retry same model; allow fallback model. */
+	| "content_blocked"
+	/** Input exceeded model context/payload ceiling (context_length_exceeded, HTTP 413) — never retry same model; allow larger-window fallback. */
+	| "context_length_exceeded"
+	/** Deterministic 4xx client/auth/modality rejection (401/402/403/404/422, invalid_api_key, unsupported image) — never retry same model. */
+	| "invalid_request"
+	/** Intentional abort — never retry and never fallback. */
 	| "abort"
 	/** Output failed the zod schema / could not be parsed — model output
 	 * derp: transient in practice (VoltAgent retries
@@ -87,6 +93,9 @@ export class ProviderUnavailableError extends PlatformError {}
 export class UpstreamServerError extends PlatformError {}
 export class AttemptTimeoutError extends PlatformError {}
 export class NetworkError extends PlatformError {}
+export class ContentBlockedError extends PlatformError {}
+export class ContextLengthExceededError extends PlatformError {}
+export class InvalidRequestError extends PlatformError {}
 export class AbortRunError extends PlatformError {}
 export class SchemaValidationError extends PlatformError {}
 export class OutputParseError extends PlatformError {}
@@ -105,6 +114,9 @@ const CLASS_TO_CTOR: Record<
 	upstream_error: UpstreamServerError,
 	timeout: AttemptTimeoutError,
 	network: NetworkError,
+	content_blocked: ContentBlockedError,
+	context_length_exceeded: ContextLengthExceededError,
+	invalid_request: InvalidRequestError,
 	abort: AbortRunError,
 	schema_validation: SchemaValidationError,
 	parse: OutputParseError,
@@ -118,6 +130,9 @@ const RETRYABLE: Record<ErrorClass, boolean> = {
 	upstream_error: true,
 	timeout: true,
 	network: true,
+	content_blocked: false, // deterministic safety/moderation filter; skip same-model retry, allow model fallback
+	context_length_exceeded: false, // deterministic window overflow; skip same-model retry, allow larger-window fallback
+	invalid_request: false, // deterministic 4xx auth/modality/parameter error
 	abort: false,
 	schema_validation: true, // transient model schema slip (see class comment)
 	parse: true,
@@ -129,6 +144,7 @@ const RETRYABLE: Record<ErrorClass, boolean> = {
 
 interface RawErrorShape {
 	name?: string;
+	code?: string | number;
 	message?: string;
 	statusCode?: number;
 	finishReason?: string;
@@ -149,7 +165,14 @@ function asShape(error: unknown): RawErrorShape {
 function causeChainOf(error: unknown, depth = 0): string[] {
 	if (depth > 4 || !error || typeof error !== "object") return [];
 	const shape = asShape(error);
-	const self = shape.message ? String(shape.message) : String(error);
+	const codeSuffix =
+		typeof shape.code === "string" &&
+		shape.code.length > 0 &&
+		!(shape.message ?? "").includes(shape.code)
+			? ` (${shape.code})`
+			: "";
+	const self =
+		(shape.message ? String(shape.message) : String(error)) + codeSuffix;
 	const nested: string[] = [];
 	if (Array.isArray(shape.errors)) {
 		for (const member of shape.errors) {
@@ -170,22 +193,57 @@ function stripClassPrefix(message: string): string {
 	return message;
 }
 
-function classOf(shape: RawErrorShape, message: string): ErrorClass {
+const CONTENT_BLOCKED_PATTERN =
+	/\b(?:prohibited_content|image_safety|content_filter|content-filter|responsibleaipolicyviolation|moderation_blocked|safety_blocked|spii|blocklist)\b|blocked (?:the )?request:\s*(?:safety|recitation|other)|content management policy|violates (?:our |the )?(?:usage|safety|content) policy|blocked by (?:safety|content|moderation)|safety settings|flagged (?:by|as) (?:moderation|potentially violating)/i;
+
+const CONTEXT_LENGTH_PATTERN =
+	/\bcontext_length_exceeded\b|maximum context length|context (?:length|window) (?:exceeded|is \d+)|prompt is too long|input is too long|exceeds the maximum number of tokens|request entity too large|payload too large|too many tokens/i;
+
+const CDN_RATE_LIMIT_PATTERN =
+	/rate[ -]limit|\btoo many requests\b|\bresource_exhausted\b|\bquota exceeded\b|\berror 1015\b|you are being rate limited/i;
+
+const TIMEOUT_PATTERN =
+	/timed out|\btimeout\b|gateway time-?out|\b524:?\s*a timeout occurred\b|\berror code:?\s*524\b|\betimedout\b|\bund_err_(?:connect|headers|body)_timeout\b|\bdeadline_exceeded\b/i;
+
+const PROVIDER_UNAVAILABLE_PATTERN =
+	/no allowed providers|no endpoints found|no providers available|model is currently loading|model_not_ready/i;
+
+const UPSTREAM_OVERLOAD_OR_CDN_PATTERN =
+	/upstream error|internal server error|\bbad gateway\b|service temporarily unavailable|\boverloaded_error\b|\bengine_overloaded\b|\bserver is overloaded\b|\bmodel is overloaded\b|upstream connect error or disconnect\/reset before headers|no healthy upstream|worker threw exception|web server is down|origin is unreachable|ssl handshake failed|origin dns error|\berror code:?\s*52[0123569]\b|\berror code:?\s*530\b/i;
+
+const NETWORK_TRANSPORT_PATTERN =
+	/fetch failed|\beconnrefused\b|\beconnreset\b|\beconnaborted\b|\bepipe\b|\behostunreach\b|\benetunreach\b|\beai_again\b|\benotfound\b|\bsocket\b|\bdns\b|other side closed|failed to process successful response|premature close|\bterminated\b|\bund_err_(?:socket|aborted)\b|\berr_http2_(?:goaway_session|stream_error)\b|\berr_ssl_[a-z0-9_]+\b|tls handshake|connection (?:reset|closed|aborted)/i;
+
+const INVALID_REQUEST_PATTERN =
+	/\binvalid_api_key\b|incorrect api key|\binsufficient_quota\b|\binsufficient credits\b|unsupported (?:image|mime|media|file|format)|invalid image|does not support (?:image|vision|audio|video)|no endpoints found that can handle the requested parameters/i;
+
+function classOf(
+	shape: RawErrorShape,
+	message: string,
+	causeChain: readonly string[],
+): ErrorClass {
 	if (shape.name === "AbortError") return "abort";
-	if (shape.statusCode === 429) return "rate_limited";
+
+	const finishLower =
+		typeof shape.finishReason === "string"
+			? shape.finishReason.toLowerCase()
+			: "";
 	if (
-		typeof shape.statusCode === "number" &&
-		shape.statusCode >= 500 &&
-		shape.statusCode < 600
-	) {
-		return "upstream_error";
-	}
-	if (
-		shape.finishReason === "length" ||
+		finishLower === "length" ||
 		/finish[\s_-]?reason\s*[:=]\s*["']?length\b/i.test(message)
 	) {
 		return "truncated";
 	}
+	if (
+		finishLower === "content-filter" ||
+		finishLower === "content_filter" ||
+		finishLower === "safety" ||
+		finishLower === "prohibited_content" ||
+		finishLower === "image_safety"
+	) {
+		return "content_blocked";
+	}
+
 	if (shape.name === "ZodError" || shape.name === "SchemaValidationError") {
 		return "schema_validation";
 	}
@@ -196,35 +254,67 @@ function classOf(shape: RawErrorShape, message: string): ErrorClass {
 			? "schema_validation"
 			: "parse";
 	}
-	const lower = message.toLowerCase();
-	if (lower.includes("timed out") || lower.includes("timeout"))
-		return "timeout";
-	if (lower.includes("rate limit") || lower.includes("rate-limited")) {
+
+	const combined = [
+		message,
+		typeof shape.code === "string" ? shape.code : "",
+		typeof shape.responseBody === "string" ? shape.responseBody : "",
+		...causeChain,
+	]
+		.filter((part) => part.length > 0)
+		.join("\n");
+
+	// Content moderation & context-window checks run BEFORE statusCode 4xx/5xx
+	// because gateways often wrap PROHIBITED_CONTENT or context_length_exceeded
+	// inside generic 400, 422, or 502 "Provider returned error" envelopes.
+	if (CONTENT_BLOCKED_PATTERN.test(combined)) {
+		return "content_blocked";
+	}
+	if (shape.statusCode === 413 || CONTEXT_LENGTH_PATTERN.test(combined)) {
+		return "context_length_exceeded";
+	}
+
+	if (shape.statusCode === 429 || CDN_RATE_LIMIT_PATTERN.test(combined)) {
 		return "rate_limited";
 	}
-	if (lower.includes("no allowed providers")) return "provider_unavailable";
 	if (
-		lower.includes("upstream error") ||
-		lower.includes("internal server error")
+		shape.statusCode === 408 ||
+		shape.statusCode === 524 ||
+		TIMEOUT_PATTERN.test(combined)
+	) {
+		return "timeout";
+	}
+	if (INVALID_REQUEST_PATTERN.test(combined)) {
+		return "invalid_request";
+	}
+	if (PROVIDER_UNAVAILABLE_PATTERN.test(combined)) {
+		return "provider_unavailable";
+	}
+	if (
+		(typeof shape.statusCode === "number" &&
+			shape.statusCode >= 500 &&
+			shape.statusCode < 600) ||
+		UPSTREAM_OVERLOAD_OR_CDN_PATTERN.test(combined)
 	) {
 		return "upstream_error";
 	}
-	if (
-		lower.includes("fetch failed") ||
-		lower.includes("econnrefused") ||
-		lower.includes("econnreset") ||
-		lower.includes("socket") ||
-		lower.includes("dns") ||
-		// "Cannot connect to API: other side closed" — connection dropped by
-		// provider (DeepInfra mass-close, 2026-11-21); "Failed to process
-		// successful response" — stream/response died mid-processing. Both are
-		// transient network failures rather than "unknown" (honest circuit class).
-		lower.includes("other side closed") ||
-		lower.includes("failed to process successful response")
-	) {
+	if (NETWORK_TRANSPORT_PATTERN.test(combined)) {
 		return "network";
 	}
-	if (lower.includes("parse") || lower.includes("json")) return "parse";
+	if (
+		shape.statusCode === 401 ||
+		shape.statusCode === 402 ||
+		shape.statusCode === 403 ||
+		shape.statusCode === 404 ||
+		shape.statusCode === 422
+	) {
+		return "invalid_request";
+	}
+
+	const lowerMessage = message.toLowerCase();
+	if (lowerMessage.includes("parse") || lowerMessage.includes("json")) {
+		return "parse";
+	}
 	return "unknown";
 }
 
@@ -233,14 +323,22 @@ export function classifyError(error: unknown): PlatformError {
 	if (error instanceof PlatformError) return error;
 	const shape = asShape(error);
 	const message = stripClassPrefix(shape.message ?? String(error));
-	const errorClass = classOf(shape, message);
-	// Upstream flag overrides the table only toward "do not retry": upstream
-	// may set isRetryable=false (e.g. 400), whereas we do not trust default true
-	// without an error class. Exception — HTTP 200: AI SDK derives false purely
-	// from the status code even though processing a successful response can abort
-	// transiently; here the error class governs, not the HTTP status.
+	const causeChain = causeChainOf(error);
+	const errorClass = classOf(shape, message, causeChain);
+	// Upstream flag overrides the table only toward "do not retry" on generic
+	// unclassified/400 errors (e.g. raw 400 "bad request" with isRetryable=false),
+	// never vetoing explicitly diagnosed transient classes (truncated, rate_limited
+	// on Cloudflare 403/1015, timeout on 408/524, network stream drops, or HTTP 200 SSE failures).
+	const TRANSIENT_OVERRIDE_CLASSES: ReadonlySet<ErrorClass> = new Set([
+		"truncated",
+		"rate_limited",
+		"timeout",
+		"upstream_error",
+		"provider_unavailable",
+		"network",
+	]);
 	const upstreamVeto =
-		errorClass !== "truncated" &&
+		!TRANSIENT_OVERRIDE_CLASSES.has(errorClass) &&
 		shape.isRetryable === false &&
 		shape.statusCode !== 200;
 	const retryable = upstreamVeto ? false : RETRYABLE[errorClass];
@@ -257,7 +355,7 @@ export function classifyError(error: unknown): PlatformError {
 		responseHeaders: shape.responseHeaders,
 		upstreamRetryable:
 			typeof shape.isRetryable === "boolean" ? shape.isRetryable : undefined,
-		causeChain: causeChainOf(error),
+		causeChain,
 	};
 	return new CLASS_TO_CTOR[errorClass](details, { cause: error });
 }

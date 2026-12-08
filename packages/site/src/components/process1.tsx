@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { Asterisk, CornerDownRight } from "lucide-react";
+import { CornerDownRight } from "lucide-react";
 import type React from "react";
 
 export interface Process1Step {
@@ -31,14 +31,10 @@ export const Process1 = ({
 		<section className={cn("py-20 lg:py-28", className)}>
 			<div className="container mx-auto px-6">
 				<div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 lg:grid-cols-6 lg:gap-16">
-					<div className="top-20 col-span-2 h-fit space-y-5 lg:sticky">
-						<div className="relative inline-flex items-start gap-2 text-4xl font-semibold tracking-tight lg:text-5xl">
-							<h2>{heading}</h2>
-							<Asterisk
-								className="mt-1 size-6 shrink-0 text-brand lg:size-8"
-								aria-hidden="true"
-							/>
-						</div>
+					<div className="top-24 col-span-2 h-fit space-y-5 lg:sticky">
+						<h2 className="text-3xl font-semibold tracking-tight text-balance lg:text-4xl">
+							{heading}
+						</h2>
 						<p className="text-base leading-relaxed text-muted-foreground">
 							{description}
 						</p>

@@ -1,31 +1,34 @@
 ---
 name: aqven-build
-description: Builds AQVEN schemas, prompts, inferences, workflows, and custom matchers in TypeScript: promptedEnum, allowedField vs withCompleteness, evidence-gated workflow escalation (Level 1 single call to batching, merge, 2-step critic loop, and divergent), multimodal messages, and remeda transforms. Use before creating or editing schemas/, probes/<name>/*.ts, or custom matchers.
+description: Builds AQVEN schemas, prompts, inferences, workflows, custom matchers, multi-probe pipelines (definePipeline), and Human-in-the-Loop (HITL) suspension gates in TypeScript: promptedEnum, allowedField vs withCompleteness, evidence-gated workflow escalation (Level 1 single call to batching, merge, 2-step critic loop, and divergent), multimodal messages, remeda transforms, and durable pipeline DAGs. Use before creating or editing schemas/, probes/<name>/*.ts, pipelines/<name>/*.ts, or custom matchers.
 ---
 
-# Building Schemas, Inferences & Minimal Workflows (`aqven-build`)
+# Building Schemas, Inferences, Workflows & Pipelines (`aqven-build`)
 
 ## MUST
 
 1. **Start at Level 1 (1 LLM Call -> Inspect -> Instrument -> Improve):** Every probe starts as **one constrained `andAgent` call**. Run a small `--smoke` first, inspect the raw emitted items for duplicates, child bloat, field echo, verbosity, and unstable boundaries, and **lock in `probe.evaluate` metrics (`$0` `aqven evaluate recompute`) BEFORE tuning prompts or adding workflow steps**. Never build multi-agent loops, splitters, or divergent ensembles until instrumented trace evidence proves a single call hit a real ceiling.
 2. **Derive deterministic facts in TypeScript (`remeda`), never in the LLM:** Never ask the model to compute character offsets, array lengths, sums, occurrence ordinals, or copy input text verbatim. Ask the model only for semantic choices + source IDs; compute everything else with `R.indexBy`, `R.groupBy`, `R.unique`, `R.countBy`, `R.sumBy`.
-3. **Workflows never perform file or network I/O:** Dataset loading/slicing belongs exclusively in `probe.prepareInput`. `defineWorkflow` takes pure JSON-serializable input and returns pure data so proven steps compose directly in production.
+3. **Workflows and pipeline stages never perform file or network I/O:** Dataset loading/slicing belongs exclusively in `probe.prepareInput` and `pipeline.prepareItems` / `pipeline.prepareInput`. `defineWorkflow` and `definePipeline` take pure JSON-serializable inputs and return pure data so proven probes compose directly into multi-stage campaigns and production services.
 4. **Declare enums once with `promptedEnum`:** Never hand-copy enum lists or descriptions into prompt templates — AQVEN injects `promptedEnum` values + descriptions automatically.
 5. **Every output `z.object(...)` is `.strict()` and flat by default:** Only require fields decidable from the step's actual input; include explicit `"other"` or `"cannot_tell"` enum states instead of forcing guesses.
 
 ---
 
-## Probe Folder Anatomy
+## Probe & Pipeline Folder Anatomy
 
-Keep every probe folder self-contained so AQVEN hashes revisions deterministically:
+Keep every probe and pipeline folder self-contained so AQVEN hashes revisions deterministically:
 
 ```text
 probes/<probe-name>/
   schema.ts       # Input/output Zod schemas, promptedEnum, allowedField (single source of truth; types via z.infer)
   prompt.ts       # definePrompt({ template, vars }) — compile-time {{var}} checked
-  inferences.ts   # 1-arg defineInference({ agent, input, prompt, messages?, allowedSets?, output, validate? })
+  inferences.ts   # 1-arg defineInference({ agent, input, prompt, messages?, tools?, allowedSets?, output, validate? })
   workflow.ts     # defineWorkflow({ id, name, input, result, config?, inferences, build })
   probe.ts        # export const probe = defineProbe({ workflow, prepareInput, stability, golden?, evaluate })
+
+pipelines/<pipeline-name>/
+  pipeline.ts     # export const pipeline = definePipeline({ id, version, input?, result?, prepareItems, execution?, build, evaluate? })
 ```
 
 ---
@@ -56,7 +59,7 @@ Know the exact invariant each primitive enforces — do not confuse or duplicate
 
 ---
 
-## The Evidence-Gated Escalation Ladder
+## The Evidence-Gated Escalation Ladder (Inside a Probe)
 
 **When to split steps (Lusser's Law: $0.95^5 \approx 77\%$, $0.95^{10} \approx 59\%$):** Split ONLY where uncertainty type changes (extraction -> classification -> judgment), where a deterministic gate checks the intermediate artifact, or where error cost / model tier changes. Never chain `> 5–7` sequential LLM steps without hard gates; do not split short homogeneous tasks that benefit from shared context.
 
@@ -65,9 +68,9 @@ Offer complex shapes as **options backed by an experiment** (and compare multi-c
 | Level | Combinator | Add ONLY when trace evidence shows… | Key rules & empirical bounds |
 |---|---|---|---|
 | **L1 (Default)** | `chain.andAgent({ id, inference, input?, map? })` | Baseline for ~80% of tasks. Always build and measure L1 first. | Use `andAgent` (there is no `andInference`). Keep deterministic mapping inside `map`. |
-| **L2 (Scale)** | `chain.andForEach({ id, items, concurrency?, step, map })` | Output scales with input (`input_scaling`) and long batches suffer context rot, drop tail items, or hit `max_tokens`. | Batch size bounds: **`b ≈ 4–16`** for simple extraction/triage, **`b < 8`** for reasoning-heavy items. Reconcile cross-batch duplicates at L3 if needed. |
+| **L2 (Scale)** | `chain.andForEach({ id, items, concurrency?, step, map })` | Output scales with input (`input_scaling`), long batches suffer context rot/tail drops, or multimodal assets risk VLM safety batch poisoning. | Text batch bounds: **`b ≈ 4–16`** simple, **`b < 8`** reasoning-heavy. Multimodal VLM safety: **`b = 1`** image per call over `LlmQueue` (`aqven-models`). |
 | **L3 (Reconcile)** | `chain.andMerge({ items?, fields \| strategy, clustering?, output? })` | Parallel batches (L2) or divergent writers (L4) produce duplicate/overlapping semantic entities. | Use `@aqven/matching` (`identifierSafeEmbeddingMatcher`, `aliasField`) and `@aqven/patterns` graph/shard helpers (`packMergeShards`, `validateMergeGraph`, `resolveMergeGraph`, `selectCrossShardGroups`). Never deduplicate LLM concepts by naive string equality! |
-| **L4a (Verify)** | `chain.andCriticLoop({ writer, critic, shouldStop, finalize, ... })` | Rubric violations persist after tightening `promptedEnum` & `validate()`, **AND** an external signal or asymmetric (prefer cross-family) critic exists. | **Intrinsic self-critique (same model + same context, no external check) degrades accuracy (ICLR 2024)!** Use **2 roles ONLY (`writer` + `critic`)**, localize errors by item/span, cap at **`2–3` iterations** (>80% of gain occurs in rounds 1–2), enforce **Scope-Lock on rounds 2+** (do not reverse accepted round-1 edits or expand scope to prevent flip-flop), and keep critic context compact (avoid duplicating raw upstream excerpts that trigger context rot). |
+| **L4a (Verify)** | `chain.andCriticLoop({ writer, critic, shouldStop, finalize, ... })` | Rubric violations persist after tightening `promptedEnum` & `validate()`, **AND** an external signal or asymmetric (prefer cross-family) critic exists. | **Intrinsic self-critique (same model + same context, no external check) degrades accuracy (ICLR 2024)!** Use **2 roles ONLY (`writer` + `critic`)**, localize errors by item/span, cap at **`2–3` iterations**, enforce **Scope-Lock on rounds 2+** (never reverse accepted round-1 edits), and keep critic context compact. |
 | **L4b (Recall)** | `chain.andDivergent({ writers, ... })` -> `andMerge` | Single model family consistently misses hard recall items or exhibits high variance. | Diversity rank: **different model families / distinct prompt angles `>>` temperature alone**. Reduces *variance*, never systematic prompt *bias*; keep `N = 2–5` writers. |
 
 ---
@@ -75,17 +78,73 @@ Offer complex shapes as **options backed by an experiment** (and compare multi-c
 ## Multimodal Inputs, L3 Reconciliation & Custom Matchers
 
 - **Multimodal Messages & Media Schemas (`@aqven/patterns`):**
-  - Annotate media fields in `schema.ts` with `mediaPath`, `mediaUrl`, `mediaBase64` (auto-offloaded to `.aqven/blobs`), `contentText`, or `withContent` — AQVEN sanitizes `x-content` / non-portable JSON Schema keys automatically for strict provider grammars.
-  - Assemble attachments in `messages.ts` / `defineInference({ messages })` via `buildInterleavedMediaMessages(renderedPrompt, items, { label?, data | src, mediaType, filename?, epilogue? } | { toParts, epilogue? })`, which interleaves per-item text headers with `ImagePart` (`image/*`) or `FilePart` (PDF, audio, video). Ensure prompt wording matches the exact number of attached items.
+  - Annotate every binary/multimodal field in `schema.ts` with `mediaPath`, `mediaUrl`, `mediaBase64` (auto-offloaded to `.aqven/blobs`), `contentText`, or `withContent` — AQVEN sanitizes `x-content` / non-portable JSON Schema keys automatically for strict provider grammars, **and `$0` `aqven pipeline validate <id> --batch` inspects these Zod media tags statically** against `BatchTransportCapabilities` + `batch.stageMedia` (avoiding `batch-untyped-custom-messages` warnings when `defineInference({ messages })` is used).
+  - Assemble attachments in `defineInference({ messages })` via `buildInterleavedMediaMessages(renderedPrompt, items, { label?, data | src, mediaType, filename?, epilogue? } | { toParts, epilogue? })`, which interleaves per-item text headers with `ImagePart` (`image/*`) or `FilePart` (PDF, audio, video). Ensure prompt wording matches the exact number of attached items.
 - **L3 Graph, Shard & Schedule Primitives (`@aqven/patterns`):**
-  - **Directed `keep | merge | drop` graphs:** Validate in `defineInference({ validate })` with `validateMergeGraph(decisions, spec)` (catches cycles, self-merges, missing universe IDs, and merges into `drop`ped nodes for auto-repair), then materialize roots/members deterministically with `resolveMergeGraph(decisions, spec)`.
-  - **Bounded merge sharding:** `packMergeShards(mergeResult, items, { idOf, maxShardSize, sortKey? })` packs connected components via First-Fit with an exact-cover assertion; `selectCrossShardGroups(mergeResult, { shardOf, idOf? })` isolates clusters spanning `>= 2` shards.
-  - **Deterministic aggregation:** `uniqueByKey(lists, keyOf)` (collision-free `stableStringify` dedup) and `pickMostFrequent(candidates)` (frequency/weight winner with deterministic tie-breaking).
+  - **Directed `keep | merge | drop` graphs:** Validate in `defineInference({ validate })` with `validateMergeGraph(decisions, spec)`, then materialize roots/members deterministically with `resolveMergeGraph(decisions, spec)`.
+  - **Bounded merge sharding & aggregation:** `packMergeShards(mergeResult, items, { idOf, maxShardSize, sortKey? })`, `selectCrossShardGroups(mergeResult, { shardOf, idOf? })`, `uniqueByKey(lists, keyOf)`, `pickMostFrequent(candidates)`.
 - **Matchers & Alias Rules (`@aqven/matching`):**
-  - Use `identifierSafeEmbeddingMatcher({ threshold: 0.85, numbersOnly?, nullish? })` whenever labels may carry numbers, codes, or Roman numerals, and `aliasField({ primary, aliases, matcher?, nullish? })` to compare `[primary, ...aliases]` via best-pair (`mode: "any"`).
-  - **Keep blocking aliases clean & verify embedder separability first:** Pass only genuine surface names/aliases into `aliasField` — never append raw multi-entity evidence quotes (causes transitive laundry-list chaining across unrelated items) and never stack punctuation-stripping hacks or threshold/clustering thrashing to compensate for an overlapping embedder. Audit 12-pair `ROC-AUC >= 0.85` in `aqven-models` before tuning `threshold` or `clustering`.
-  - Any custom domain/modality comparison (CLIP image embeddings, perceptual hashes, unit normalizers) plugs into both `andMerge` and `probe.stability.fields` via `by(extractor, matcher)` / `features({ ... })`. Deferred `embeddingMatcher()` binds `resources.embedder` from `aqven.config.ts`.
+  - Use `identifierSafeEmbeddingMatcher({ threshold: 0.85, numbersOnly?, nullish? })` whenever labels carry numbers/codes/Roman numerals, and `aliasField({ primary, aliases, matcher?, nullish? })` for `[primary, ...aliases]` best-pair matching.
+  - Pass only genuine surface names/aliases into `aliasField` (never raw multi-entity evidence quotes), and audit 12-pair `ROC-AUC >= 0.85` in `aqven-models` before tuning `threshold` or `clustering`. Deferred `embeddingMatcher()` binds `resources.embedder` from `aqven.config.ts`.
 
-## Chaining Proven Steps into Production
+---
 
-Once Probe A and Probe B each pass their production gates independently, import their `workflow` exports directly (`createWorkflowChain` + `.andWorkflow(stepAWorkflow)` / `.andThen(...)`) — **never copy-paste or rewrite tested probe logic into a separate "production" codebase**.
+## Composing Proven Probes into Pipelines (`definePipeline`) & Human-in-the-Loop (HITL)
+
+Never copy-paste tested probe logic into a separate "production" codebase. Choose the right composition layer:
+
+- **Intra-probe sub-workflow (`chain.andWorkflow(subWorkflow)` in `probes/<name>/workflow.ts`):** Embeds a helper `DefinedWorkflow` inside **one** probe that shares a single evaluation & Golden benchmark.
+- **Multi-stage campaign orchestration (`definePipeline` in `pipelines/<name>/pipeline.ts`):** Connects independently proven `ProbeDefinition`s into a typed stage DAG across `prepareItems(ref) -> PipelineItem<TInput>[]` (`{ key, label?, input }`), automatically running every stage probe's `probe.evaluate` (`checks` + `metrics`), persisting per-stage checkpoints for in-place `retryPipelineRun`, and governing stage failures via `execution`:
+
+```ts
+import { definePipeline } from "@aqven/runtime";
+import { probe as extractProbe } from "../../probes/extract/probe";
+import { probe as auditProbe } from "../../probes/audit/probe";
+
+export const pipeline = definePipeline({
+  id: "document-review",
+  version: 1,
+  prepareItems: async (ref) => loadCampaignItems(ref), // [{ key, label, input }]
+  execution: {
+    mode: "settle",          // "settle" (isolate item faults) | "fail_fast" | "auto"
+    onCheckFail: "block",    // default stage check gate: "block" | "suspend" | "continue"
+  },
+  build: ({ chain }) =>
+    chain
+      .andProbe(extractProbe, { id: "extract", onCheckFail: "block" })
+      .andAll({
+        id: "enrichment",
+        branches: {
+          audit: (sub) =>
+            sub.andProbe(auditProbe, {
+              id: "audit",
+              onCheckFail: "suspend", // pauses item for HITL if audit checks fail
+              adapt: ({ data, initialInput }) => ({ docId: initialInput.id, items: data.items }),
+              when: ({ data }) => data.items.length > 0, // false -> stage skipped, returns null
+            }),
+        },
+      })
+      .andThen({
+        id: "assemble", // deterministic pure TypeScript/remeda "step" node (zero I/O)
+        execute: ({ data, steps }) => ({ extracted: steps.extract.items, audit: data.audit }),
+      }),
+  evaluate: ({ check, metric }) => ({
+    checks: [check.coverage()],
+    metrics: [metric.errorRate()],
+  }),
+});
+```
+
+- **Pipeline Chain Combinators (`PipelineChainBuilder`, context `{ data, initialInput, steps }`):**
+  - `chain.andProbe(probe, { id?, name?, onCheckFail?, batch?, adapt?, when? })` — `adapt` is compile-time required whenever `TCurrent` is not assignable to `ProbeInputType<P>`; `when` makes the stage conditional (`TOut | null`, recorded as `"skipped"` when `false`). Pass explicit `{ id }` if the same probe appears twice in one DAG. Pass `{ batch: false }` (`mode: "sync_disabled"`) on stages requiring real-time interaction or external side effects during `--batch` campaigns (note: stages declaring tools/MCP/subagents auto-classify as `"sync_tools"` and fall back to live `LlmQueue` automatically).
+  - `chain.andAll({ id, name?, branches })` — parallel DAG branches; completed sibling branches are preserved on `aqven pipeline retry`.
+  - `chain.andPipeline(subPipeline, { id?, name?, onCheckFail?, batch?, adapt?, when? })` — composes a nested `PipelineDefinition` (`{ batch: false }` disables batching across the sub-pipeline).
+  - `chain.andThen({ id, name?, execute })` — pure deterministic data transform (`kind: "step"`, `mode: "non_llm_step"` in the pipeline graph).
+
+### Designing Human-in-the-Loop (HITL) Suspension Points (`$0` Durable Pause & Resume)
+
+1. **Declarative check-gate suspension (`onCheckFail: "suspend"`):** Set `onCheckFail: "suspend"` on `andProbe` (or pipeline `execution`). Whenever a check in that stage's `probe.evaluate` fails, AQVEN checkpoints the stage output & metrics and suspends the item at `$0` idle cost with `reasonCode: "stage_check_failed"` and `availableActions: ["retry_with_note", "continue", "block"]` (`"retry_with_note"` / Studio **Continue with comment** re-runs the stage agent immediately on live `LlmQueue` with `resumeData.note` + prior pause diagnostics injected into `modelMessages` and re-evaluates checks; `"continue"` promotes the checkpointed output downstream at `$0`; `"block"` halts the item cleanly).
+2. **Programmatic step suspension (`await suspend(reason, suspendData)` inside `defineWorkflow`):** For domain-level operational decisions inside a step, declare JSON-representable `suspendSchema` / `resumeSchema` on `chain.andThen({ ..., execute })` and branches:
+   - When `resumeData` is absent and ambiguity is detected, call `return await suspend("Manual review required", { reasonCode: "ambiguous_match", availableActions: ["approve", "reject"], candidate })` (Studio groups items by `(stageId, reasonCode)` and renders `availableActions` buttons).
+   - When resumed (`aqven pipeline resume <id> --action approve` or `--resume-data '{...}'`), `execute` receives `resumeData` (`{ action: "approve" }`) and completes deterministically while upstream steps replay from durable checkpoints at `$0`.
+3. **Never swallow VoltAgent control signals:** Any `try / catch` inside custom step code MUST check `if (isWorkflowControlSignal(err)) throw err;` (`@aqven/patterns`), and any custom `SuspendController` must use `createStepSuspendController()` to avoid timer leaks.

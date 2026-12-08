@@ -26,6 +26,7 @@ import type {
 	Paginated,
 	RunHeadline,
 	RunSummary,
+	RunSuspensionView,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import {
@@ -872,6 +873,11 @@ export interface RunRecord {
 	status: string;
 	datasetRef: string;
 	matrixId: string | null;
+	pipelineRunId?: string | null;
+	pipelineId?: string | null;
+	itemKey?: string | null;
+	itemLabel?: string | null;
+	suspension?: RunSuspensionView | null;
 	variant: Record<string, string | number> | null;
 	modelRequested: string | null;
 	startedAt: string;
@@ -896,35 +902,97 @@ const str = (v: unknown): string => String(v ?? "");
 const nullableStr = (v: unknown): string | null =>
 	v === null || v === undefined ? null : String(v);
 
-/** Bulk journal read: every run + its aggregates. Newest first.
- * Attempt aggregates come from the stats_json persisted at finish time
- * (write-time invariant, owner @669/@676) — NOT a full attempts scan with
- * per-row json_extract (that was ~1s on the live journal). Only runs without
- * stats_json (still running, or legacy terminal runs) get a scoped live
- * aggregate over just their own attempts. */
+const terminalAttemptAggMemo = new WeakMap<
+	Client,
+	Map<
+		string,
+		{ ok: number; total: number; cost: number; tin: number; tout: number }
+	>
+>();
+
+/** Bulk journal read: every run (or a single `filter.runId`) + its aggregates.
+ * Newest first. Attempt aggregates come from the stats_json persisted at finish
+ * time (write-time invariant, owner @669/@676) — NOT a full attempts scan.
+ * Terminal runs lacking stats_json are aggregated once and memoized per Client. */
 async function computeRunIndex(
 	client: Client,
 	probes?: ReadonlyMap<string, { definition: RuntimeProbeDefinition }>,
+	filter?: { runId?: string },
 ): Promise<RunRecord[]> {
+	const runsInfo = await client.execute("PRAGMA table_info(runs)");
+	const runCols = new Set(runsInfo.rows.map((r) => String(r.name)));
+	const hasPipelineCols =
+		runCols.has("pipeline_run_id") &&
+		runCols.has("pipeline_id") &&
+		runCols.has("item_key") &&
+		runCols.has("item_label");
+	const hasSuspendCol = runCols.has("suspend_json");
+	const extraSelect = `${
+		hasPipelineCols
+			? "pipeline_run_id, pipeline_id, item_key, item_label,"
+			: "NULL AS pipeline_run_id, NULL AS pipeline_id, NULL AS item_key, NULL AS item_label,"
+	} ${
+		hasSuspendCol
+			? "CAST(suspend_json AS BLOB) AS suspend_json, typeof(suspend_json) AS suspend_json_storage,"
+			: "NULL AS suspend_json, 'null' AS suspend_json_storage,"
+	}`;
+
+	const singleRunId = filter?.runId;
 	const [runs, checks, metrics, goldenRows] = await Promise.all([
-		client.execute(`
-			SELECT run_id, probe_id, probe_hash, kind, status, dataset_ref, matrix_id,
-			       CAST(variant_json AS BLOB) AS variant_json,
-			       typeof(variant_json) AS variant_json_storage,
-			       model_requested, started_at, finished_at,
-			       CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
-			       CAST(stats_json AS BLOB) AS stats_json,
-			       typeof(stats_json) AS stats_json_storage
-			FROM runs ORDER BY started_at DESC, run_id DESC`),
-		client.execute("SELECT run_id, name, status FROM checks"),
-		client.execute(`
-			SELECT run_id, name, CAST(value_json AS BLOB) AS value_json,
-			       typeof(value_json) AS value_json_storage
-			FROM metrics ORDER BY rowid`),
-		client.execute(`
-			SELECT scope_id, computed_at, CAST(report_json AS BLOB) AS report_json,
-			       typeof(report_json) AS report_json_storage
-			FROM stability_reports WHERE report_kind = 'run_golden'`),
+		singleRunId
+			? client.execute({
+					sql: `
+						SELECT run_id, probe_id, probe_hash, kind, status, dataset_ref, matrix_id,
+						       ${extraSelect}
+						       CAST(variant_json AS BLOB) AS variant_json,
+						       typeof(variant_json) AS variant_json_storage,
+						       model_requested, started_at, finished_at,
+						       CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
+						       CAST(stats_json AS BLOB) AS stats_json,
+						       typeof(stats_json) AS stats_json_storage
+						FROM runs WHERE run_id = ?`,
+					args: [singleRunId],
+				})
+			: client.execute(`
+					SELECT run_id, probe_id, probe_hash, kind, status, dataset_ref, matrix_id,
+					       ${extraSelect}
+					       CAST(variant_json AS BLOB) AS variant_json,
+					       typeof(variant_json) AS variant_json_storage,
+					       model_requested, started_at, finished_at,
+					       CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
+					       CAST(stats_json AS BLOB) AS stats_json,
+					       typeof(stats_json) AS stats_json_storage
+					FROM runs ORDER BY started_at DESC, run_id DESC`),
+		singleRunId
+			? client.execute({
+					sql: "SELECT run_id, name, status FROM checks WHERE run_id = ?",
+					args: [singleRunId],
+				})
+			: client.execute("SELECT run_id, name, status FROM checks"),
+		singleRunId
+			? client.execute({
+					sql: `
+						SELECT run_id, name, CAST(value_json AS BLOB) AS value_json,
+						       typeof(value_json) AS value_json_storage
+						FROM metrics WHERE run_id = ? ORDER BY rowid`,
+					args: [singleRunId],
+				})
+			: client.execute(`
+					SELECT run_id, name, CAST(value_json AS BLOB) AS value_json,
+					       typeof(value_json) AS value_json_storage
+					FROM metrics ORDER BY rowid`),
+		singleRunId
+			? client.execute({
+					sql: `
+						SELECT scope_id, computed_at, CAST(report_json AS BLOB) AS report_json,
+						       typeof(report_json) AS report_json_storage
+						FROM stability_reports WHERE report_kind = 'run_golden' AND scope_id = ?`,
+					args: [singleRunId],
+				})
+			: client.execute(`
+					SELECT scope_id, computed_at, CAST(report_json AS BLOB) AS report_json,
+					       typeof(report_json) AS report_json_storage
+					FROM stability_reports WHERE report_kind = 'run_golden'`),
 	]);
 	const runRows = runs.rows as unknown as Row[];
 	const distinctHashes = [
@@ -958,13 +1026,24 @@ async function computeRunIndex(
 			});
 		}
 	}
+	let termCache = terminalAttemptAggMemo.get(client);
+	if (!termCache) {
+		termCache = new Map();
+		terminalAttemptAggMemo.set(client, termCache);
+	}
 	const aggBy = new Map<
 		string,
 		{ ok: number; total: number; cost: number; tin: number; tout: number }
 	>();
 	const missingStatsIds: string[] = [];
+	const terminalMissingSet = new Set<string>();
 	for (const row of runRows) {
 		const id = str(row.run_id);
+		const runStatus = str(row.status);
+		const isTerminal =
+			runStatus !== "running" &&
+			runStatus !== "evaluating" &&
+			runStatus !== "suspended";
 		const stats = storedJson(
 			decodeStoredBody(row.stats_json, row.stats_json_storage),
 		) as {
@@ -979,28 +1058,47 @@ async function computeRunIndex(
 				tin: Number(stats.usage.inputTokens ?? 0),
 				tout: Number(stats.usage.outputTokens ?? 0),
 			});
+		} else if (isTerminal && termCache.has(id)) {
+			const cachedAgg = termCache.get(id);
+			if (cachedAgg) aggBy.set(id, cachedAgg);
 		} else {
 			missingStatsIds.push(id);
+			if (isTerminal) terminalMissingSet.add(id);
 		}
 	}
 	if (missingStatsIds.length > 0) {
-		const placeholders = missingStatsIds.map(() => "?").join(",");
-		const agg = await client.execute({
-			sql: `SELECT run_id, count(*) AS total, sum(status = 'ok') AS ok,
-			             coalesce(sum(json_extract(usage_json, '$.raw.cost')), 0) AS cost,
-			             coalesce(sum(json_extract(usage_json, '$.inputTokens')), 0) AS tin,
-			             coalesce(sum(json_extract(usage_json, '$.outputTokens')), 0) AS tout
-			      FROM attempts WHERE run_id IN (${placeholders}) GROUP BY run_id`,
-			args: missingStatsIds,
-		});
-		for (const row of agg.rows as unknown as Row[]) {
-			aggBy.set(str(row.run_id), {
-				ok: Number(row.ok ?? 0),
-				total: Number(row.total ?? 0),
-				cost: Number(row.cost ?? 0),
-				tin: Number(row.tin ?? 0),
-				tout: Number(row.tout ?? 0),
+		for (let i = 0; i < missingStatsIds.length; i += 400) {
+			const chunk = missingStatsIds.slice(i, i + 400);
+			const placeholders = chunk.map(() => "?").join(",");
+			const agg = await client.execute({
+				sql: `SELECT run_id, count(*) AS total, sum(status = 'ok') AS ok,
+				             coalesce(sum(json_extract(usage_json, '$.raw.cost')), 0) AS cost,
+				             coalesce(sum(json_extract(usage_json, '$.inputTokens')), 0) AS tin,
+				             coalesce(sum(json_extract(usage_json, '$.outputTokens')), 0) AS tout
+				      FROM attempts WHERE run_id IN (${placeholders}) GROUP BY run_id`,
+				args: chunk,
 			});
+			const seenInChunk = new Set<string>();
+			for (const row of agg.rows as unknown as Row[]) {
+				const rid = str(row.run_id);
+				seenInChunk.add(rid);
+				const computed = {
+					ok: Number(row.ok ?? 0),
+					total: Number(row.total ?? 0),
+					cost: Number(row.cost ?? 0),
+					tin: Number(row.tin ?? 0),
+					tout: Number(row.tout ?? 0),
+				};
+				aggBy.set(rid, computed);
+				if (terminalMissingSet.has(rid)) {
+					termCache.set(rid, computed);
+				}
+			}
+			for (const rid of chunk) {
+				if (!seenInChunk.has(rid) && terminalMissingSet.has(rid)) {
+					termCache.set(rid, { ok: 0, total: 0, cost: 0, tin: 0, tout: 0 });
+				}
+			}
 		}
 	}
 	const checksBy = new Map<string, Array<{ name: string; status: string }>>();
@@ -1052,8 +1150,16 @@ async function computeRunIndex(
 		const id = str(row.run_id);
 		const probeId = str(row.probe_id);
 		const probeHash = str(row.probe_hash);
+		const pipelineRunId = nullableStr(row.pipeline_run_id);
 		const agg = aggBy.get(id);
-		const runMetrics = metricsBy.get(id) ?? [];
+		const rawRunMetrics = metricsBy.get(id) ?? [];
+		const topLevelPipelineMetrics = pipelineRunId
+			? rawRunMetrics.filter((m) => !m.name.includes("::"))
+			: [];
+		const runMetrics =
+			pipelineRunId && topLevelPipelineMetrics.length > 0
+				? topLevelPipelineMetrics
+				: rawRunMetrics;
 		const persistedContract = contractByHash.get(probeHash);
 		const liveDef = probes?.get(probeId)?.definition;
 		const liveSnap = liveSnapOf(probeId, liveDef);
@@ -1076,6 +1182,39 @@ async function computeRunIndex(
 				: null;
 		const golden = goldenBy.get(id) ?? null;
 		const errorDecoded = decodeStoredBody(row.error, row.error_storage);
+		const suspendRaw = storedJson(
+			decodeStoredBody(row.suspend_json, row.suspend_json_storage),
+		);
+		const suspension: RunSuspensionView | null = isPlainRecord(suspendRaw)
+			? {
+					...(typeof suspendRaw.stepId === "string"
+						? { stepId: suspendRaw.stepId }
+						: {}),
+					...(typeof suspendRaw.stageId === "string"
+						? { stageId: suspendRaw.stageId }
+						: {}),
+					...(typeof suspendRaw.reason === "string"
+						? { reason: suspendRaw.reason }
+						: {}),
+					...(typeof suspendRaw.reasonCode === "string"
+						? { reasonCode: suspendRaw.reasonCode }
+						: {}),
+					...(suspendRaw.suspendData !== undefined
+						? { suspendData: suspendRaw.suspendData }
+						: {}),
+					...(Array.isArray(suspendRaw.availableActions)
+						? {
+								availableActions: suspendRaw.availableActions.filter(
+									(a): a is string => typeof a === "string",
+								),
+							}
+						: {}),
+					suspendedAt:
+						typeof suspendRaw.suspendedAt === "string"
+							? suspendRaw.suspendedAt
+							: str(row.started_at),
+				}
+			: null;
 		return {
 			id,
 			probeId,
@@ -1084,6 +1223,11 @@ async function computeRunIndex(
 			status: str(row.status),
 			datasetRef: str(row.dataset_ref),
 			matrixId: nullableStr(row.matrix_id),
+			pipelineRunId,
+			pipelineId: nullableStr(row.pipeline_id),
+			itemKey: nullableStr(row.item_key),
+			itemLabel: nullableStr(row.item_label),
+			suspension,
 			variant,
 			modelRequested: nullableStr(row.model_requested),
 			startedAt: str(row.started_at),
@@ -1124,14 +1268,218 @@ async function computeRunIndex(
 	});
 }
 
-/* Perf (owner @669/@676): NO TTL cache. The index is a handful of bulk reads
- * over persisted invariants (stats_json, run_golden reports) — cheap enough to
- * compute live per request. Measurements: docs/ui-review/api-perf-review.md. */
+export interface RunHeader {
+	id: string;
+	probeId: string;
+	probeHash: string;
+	status: string;
+}
+
+export type ResolveRunHeaderResult =
+	| { kind: "found"; run: RunHeader }
+	| { kind: "not_found"; id: string }
+	| { kind: "ambiguous"; id: string; matches: number };
+
+/**
+ * Fast O(log N) primary-key / prefix lookup on `runs` for single-run lazy
+ * endpoints (`/steps/:stepId/io`, `/attempts/:attemptId/io`, `/result`,
+ * `/input`, `/golden`) that do not require the full `loadRunIndex`.
+ */
+export async function resolveRunHeader(
+	client: Client,
+	idOrPrefix: string,
+): Promise<ResolveRunHeaderResult> {
+	const exactRes = await client.execute({
+		sql: "SELECT run_id, probe_id, probe_hash, status FROM runs WHERE run_id = ? LIMIT 1",
+		args: [idOrPrefix],
+	});
+	const exactRow = exactRes.rows[0] as unknown as Row | undefined;
+	if (exactRow) {
+		return {
+			kind: "found",
+			run: {
+				id: str(exactRow.run_id),
+				probeId: str(exactRow.probe_id),
+				probeHash: str(exactRow.probe_hash),
+				status: str(exactRow.status),
+			},
+		};
+	}
+
+	let whereClause: string;
+	let whereArgs: Array<string | number>;
+	if (idOrPrefix.length === 0) {
+		whereClause = "1=1";
+		whereArgs = [];
+	} else {
+		const lastCode = idOrPrefix.charCodeAt(idOrPrefix.length - 1);
+		if (lastCode < 0x7f) {
+			const upperBound =
+				idOrPrefix.slice(0, -1) + String.fromCharCode(lastCode + 1);
+			whereClause = "run_id >= ? AND run_id < ?";
+			whereArgs = [idOrPrefix, upperBound];
+		} else {
+			whereClause = "substr(run_id, 1, ?) = ?";
+			whereArgs = [idOrPrefix.length, idOrPrefix];
+		}
+	}
+
+	const prefixRes = await client.execute({
+		sql: `SELECT run_id, probe_id, probe_hash, status FROM runs WHERE ${whereClause} LIMIT 2`,
+		args: whereArgs,
+	});
+	if (prefixRes.rows.length === 0) {
+		return { kind: "not_found", id: idOrPrefix };
+	}
+	if (prefixRes.rows.length === 1) {
+		const row = prefixRes.rows[0] as unknown as Row;
+		return {
+			kind: "found",
+			run: {
+				id: str(row.run_id),
+				probeId: str(row.probe_id),
+				probeHash: str(row.probe_hash),
+				status: str(row.status),
+			},
+		};
+	}
+	const countRes = await client.execute({
+		sql: `SELECT COUNT(*) AS n FROM runs WHERE ${whereClause}`,
+		args: whereArgs,
+	});
+	const countRow = countRes.rows[0] as unknown as Row | undefined;
+	return {
+		kind: "ambiguous",
+		id: idOrPrefix,
+		matches: Math.max(2, Number(countRow?.n ?? prefixRes.rows.length)),
+	};
+}
+
+/**
+ * Construct a minimal `RunRecord` header shell for single-run lazy body readers
+ * (`stepIoOf`, `attemptIoOf`, `runResultOf`, `runInputOf`) that only access
+ * `record.id` and `record.probeId`.
+ */
+export function toRunRecordHeaderShell(header: RunHeader): RunRecord {
+	return {
+		id: header.id,
+		probeId: header.probeId,
+		probeHash: header.probeHash,
+		kind: "smoke",
+		status: header.status,
+		datasetRef: "",
+		matrixId: null,
+		variant: null,
+		modelRequested: null,
+		startedAt: "",
+		finishedAt: null,
+		error: null,
+		attempts: { ok: 0, total: 0 },
+		costUsd: 0,
+		tokensIn: 0,
+		tokensOut: 0,
+		metrics: [],
+		checks: [],
+		headline: { label: "No metric", value: null, source: "no metric" },
+		coverage: null,
+		golden: null,
+		goldenComputedAt: null,
+	};
+}
+
+const probeSnapshotKeyMemo = new WeakMap<RuntimeProbeDefinition, string>();
+
+function serializeProbeDefinitionKey(def: RuntimeProbeDefinition): string {
+	const cachedSnap = probeSnapshotKeyMemo.get(def);
+	const snapJson =
+		cachedSnap ??
+		(() => {
+			const serialized = JSON.stringify(probeContractSnapshot(def));
+			probeSnapshotKeyMemo.set(def, serialized);
+			return serialized;
+		})();
+	return `${def.sourceHash ?? ""}:${String(def.version ?? "")}:${JSON.stringify(def.contractMeta ?? null)}:${snapJson}`;
+}
+
+function serializeProbesMapIdentity(
+	probes?: ReadonlyMap<string, { definition: RuntimeProbeDefinition }>,
+): string {
+	if (!probes) return "none";
+	if (probes.size === 0) return "empty";
+	return [...probes.entries()]
+		.sort(([a], [b]) => ordinal(a, b))
+		.map(
+			([id, entry]) => `${id}=${serializeProbeDefinitionKey(entry.definition)}`,
+		)
+		.join(";");
+}
+
+async function computeRunIndexWatermark(
+	client: Client,
+): Promise<string | null> {
+	try {
+		const [dvRes, wmRes] = await Promise.all([
+			client.execute("PRAGMA data_version"),
+			client.execute(`
+				SELECT
+					(SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(MAX(started_at), '') || ':' || COALESCE(MAX(finished_at), '') || ':' || COALESCE(SUM(status = 'done'), 0) || ':' || COALESCE(SUM(status = 'running'), 0) || ':' || COALESCE(SUM(status = 'evaluating'), 0) || ':' || COALESCE(SUM(status = 'error'), 0) || ':' || COALESCE(SUM(status = 'aborted'), 0) || ':' || COALESCE(SUM(status = 'suspended'), 0) || ':' || COALESCE(SUM(stats_json IS NOT NULL), 0) || ':' || COALESCE(SUM(error IS NOT NULL), 0) FROM runs) AS r_wm,
+					(SELECT COALESCE(MAX(rowid), 0) FROM attempts) AS a_max,
+					(SELECT COUNT(*) || ':' || COALESCE(SUM(status = 'ok'), 0) FROM attempts WHERE run_id IN (SELECT run_id FROM runs WHERE status IN ('running', 'evaluating', 'suspended'))) AS a_active,
+					(SELECT COALESCE(MAX(rowid), 0) FROM checks) AS c_max,
+					(SELECT COALESCE(SUM(status = 'passed'), 0) || ':' || COALESCE(SUM(status = 'failed'), 0) FROM (SELECT status FROM checks LIMIT 500)) AS c_head,
+					(SELECT COALESCE(MAX(rowid), 0) FROM metrics) AS m_max,
+					(SELECT COALESCE(MAX(rowid), 0) FROM stability_reports) AS g_max,
+					(SELECT COALESCE(MAX(rowid), 0) FROM definitions) AS d_max
+			`),
+		]);
+		const dvRow = dvRes.rows[0] as unknown as Row | undefined;
+		const dv = Number(
+			dvRow?.data_version ?? (dvRow ? Object.values(dvRow)[0] : 0) ?? 0,
+		);
+		const wm = (wmRes.rows[0] ?? {}) as unknown as Row;
+		return `${dv}|${wm.r_wm ?? ""}|${wm.a_max ?? 0}:${wm.a_active ?? ""}|${wm.c_max ?? 0}:${wm.c_head ?? ""}|${wm.m_max ?? 0}|${wm.g_max ?? 0}|${wm.d_max ?? 0}`;
+	} catch {
+		return null;
+	}
+}
+
+const runIndexMemo = new WeakMap<
+	Client,
+	{ key: string; records: RunRecord[] }
+>();
+
+/** Fast O(log N) single-run `RunRecord` loader for `GET /api/runs/:id` — avoids
+ *  scanning the full `runs` / `checks` / `metrics` / `stability_reports` tables. */
+export async function loadSingleRunRecord(
+	client: Client,
+	runId: string,
+	probes?: ReadonlyMap<string, { definition: RuntimeProbeDefinition }>,
+): Promise<RunRecord | null> {
+	const records = await computeRunIndex(client, probes, { runId });
+	return records[0] ?? null;
+}
+
+/* Perf (owner @669/@676 + 3-Lite): strict invariant memoization (NEVER a TTL
+ * cache). Combines PRAGMA data_version (cross-process WAL commits) + a <0.15ms
+ * scalar row-count/max watermark (same-connection test writes) + serialized
+ * probes contract identity. Zero stale reads; skips multi-table BLOB scans
+ * when persisted state is provably unchanged. */
 export async function loadRunIndex(
 	client: Client,
 	probes?: ReadonlyMap<string, { definition: RuntimeProbeDefinition }>,
 ): Promise<RunRecord[]> {
-	return computeRunIndex(client, probes);
+	const dbWatermark = await computeRunIndexWatermark(client);
+	if (dbWatermark === null) {
+		return computeRunIndex(client, probes);
+	}
+	const key = `${dbWatermark}||${serializeProbesMapIdentity(probes)}`;
+	const cached = runIndexMemo.get(client);
+	if (cached && cached.key === key) {
+		return [...cached.records];
+	}
+	const records = await computeRunIndex(client, probes);
+	runIndexMemo.set(client, { key, records });
+	return [...records];
 }
 
 export function toRunSummary(r: RunRecord): RunSummary {
@@ -1148,6 +1496,11 @@ export function toRunSummary(r: RunRecord): RunSummary {
 		datasetLabel: datasetLabelOf(r.datasetRef),
 		datasetNote: meta.note,
 		matrixId: r.matrixId,
+		...(r.pipelineRunId ? { pipelineRunId: r.pipelineRunId } : {}),
+		...(r.pipelineId ? { pipelineId: r.pipelineId } : {}),
+		...(r.itemKey ? { itemKey: r.itemKey } : {}),
+		...(r.itemLabel ? { itemLabel: r.itemLabel } : {}),
+		...(r.suspension ? { suspension: r.suspension } : {}),
 		rep: typeof r.variant?.rep === "number" ? r.variant.rep : null,
 		variant: r.variant,
 		headline: r.headline,

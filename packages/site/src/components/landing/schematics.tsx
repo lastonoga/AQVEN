@@ -105,8 +105,8 @@ const FileCard = ({ path, lines }: { path: string; lines: string[] }) => (
 			<code className="font-mono text-xs text-muted-foreground">{path}</code>
 		</div>
 		<div className="bg-card px-3 py-2 font-mono text-xs leading-relaxed text-foreground">
-			{lines.map((line, i) => (
-				<div key={i} className="whitespace-pre">
+			{lines.map((line) => (
+				<div key={`${path}-${line}`} className="whitespace-pre">
 					{line || " "}
 				</div>
 			))}
@@ -167,8 +167,8 @@ const TerminalCard = ({ lines }: { lines: string[] }) => (
 			<span className="size-2 rounded-full bg-border" />
 		</div>
 		<div className="bg-card px-3 py-2 font-mono text-xs leading-relaxed">
-			{lines.map((line, i) => (
-				<div key={i} className="whitespace-pre text-muted-foreground">
+			{lines.map((line) => (
+				<div key={line} className="whitespace-pre text-muted-foreground">
 					<span className="text-success">$ </span>
 					{line}
 				</div>
