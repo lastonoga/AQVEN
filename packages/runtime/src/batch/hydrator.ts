@@ -202,7 +202,7 @@ export async function findCompletedBatchItem(
 		if (!input.consumedBatchItemsInPass?.has(passKey)) {
 			const existingAttempt = await client.execute({
 				sql: `SELECT 1 FROM attempts
-				      WHERE run_id = ? AND status = 'ok'
+				      WHERE run_id = ? AND status IN ('ok', 'retried', 'error')
 				        AND json_extract(usage_json, '$.raw.batchJobId') = ?
 				        AND json_extract(usage_json, '$.raw.customId') = ?
 				      LIMIT 1`,

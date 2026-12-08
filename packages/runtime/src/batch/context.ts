@@ -170,6 +170,7 @@ export interface BatchStageContext {
 	readonly collector: BatchWaveCollector;
 	readonly mediaUrlCache: Map<string, Promise<string>>;
 	readonly repairedStepRowIds: Set<string>;
+	readonly dedupHydratedStepRowIds: Set<string>;
 	readonly syncBypassRequestKeys: Set<string>;
 	readonly consumedBatchItemsInPass: Set<string>;
 	readonly tracker: BatchStageStepTracker;
@@ -220,6 +221,7 @@ export function createBatchStageContext(init: {
 		collector: init.collector,
 		mediaUrlCache: init.mediaUrlCache,
 		repairedStepRowIds: new Set<string>(),
+		dedupHydratedStepRowIds: new Set<string>(),
 		syncBypassRequestKeys: init.syncBypassRequestKeys ?? new Set<string>(),
 		consumedBatchItemsInPass: new Set<string>(),
 		tracker: createBatchStageStepTracker(),

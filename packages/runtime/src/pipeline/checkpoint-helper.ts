@@ -73,6 +73,17 @@ export async function deleteEvictedStageRecords(
 			args: [params.runId, `${sid}::%`],
 		});
 	}
+	if (!params.preserveWaitingBatch) {
+		try {
+			await runtime.client.execute({
+				sql: `DELETE FROM batch_sync_calls
+				      WHERE run_id = ? AND stage_id IN (${placeholders})`,
+				args: [params.runId, ...evictedList],
+			});
+		} catch {
+			// Legacy DBs without batch_sync_calls
+		}
+	}
 }
 
 export async function readHydratedStepOutput(

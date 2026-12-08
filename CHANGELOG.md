@@ -4,6 +4,16 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-08
+
+### Fixed
+
+- **Durable Intra-Stage Synchronous Call Memoization for Hybrid `sync + batch` Multi-Wave Stages (`@aqven/runtime`, `@aqven/db`):**
+  - Added durable SQLite memoization (`batch_sync_calls`, `computeSyncCallHash`, `findCachedBatchSyncCall`, and `storeCachedBatchSyncCall`) inside `createAmbientBatchCallInterceptor` so completed synchronous LLM sub-steps within a batch-enabled pipeline stage — including `batch.routes[model].enabled = false` sync-only models (e.g. `andCriticLoop` critics), `schema_validation` auto-repair rounds, `minBatchSize` sync-bypassed calls, tool-calling turns, and quarantined sync fallbacks — replay deterministically (`0ms`, `$0`, `dedupAttempt: true`) across `waiting_batch` wave resumptions instead of re-invoking live models and drifting downstream batch `requestHash` values into endless wave submissions.
+  - Suppressed duplicate `llm_retry` `run_events` emission when replaying already-journaled batch repair passes (`dedupHydratedStepRowIds`), broadened `findCompletedBatchItem` attempt deduplication across `'ok'`, `'retried'`, and `'error'` attempt statuses, and wired `batch_sync_calls` eviction into `deleteEvictedStageRecords` + `hasActiveOperatorGuidance()` so explicit `aqven pipeline retry` and HITL `retry_with_note` re-execute cleanly.
+- **Per-Execution Loop Iteration Isolation in `instrumentLoop` (`@aqven/patterns`):**
+  - Eliminated a shared closure loop counter (`let iteration = 0`) on cached `defineWorkflow` definitions in `instrumentLoop`: `andCriticLoop` now derives `scope.itemKey` deterministically from `currentStep.iteration`, and generic loops isolate iteration state per execution (`WeakMap` on `context.state`), preventing step-key and sync-cache hash drift across concurrent items and multi-wave stage re-entries.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

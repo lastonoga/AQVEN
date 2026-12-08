@@ -51,6 +51,9 @@ export function createBatchPassJournalProxy(
 						payload.stepRowId.length > 0
 					) {
 						batchCtx.repairedStepRowIds.add(payload.stepRowId);
+						if (batchCtx.dedupHydratedStepRowIds.has(payload.stepRowId)) {
+							return;
+						}
 					}
 					return target.emit(runId, type, payload);
 				};

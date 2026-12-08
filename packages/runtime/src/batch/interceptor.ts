@@ -6,10 +6,11 @@ import { currentScope } from "@aqven/core";
 import type { Client } from "@libsql/client";
 import { extractProviderFromOptions } from "../llm/model-spec";
 import { hasActiveOperatorGuidance } from "../operator-guidance";
-import type {
-	LlmCallInterceptInput,
-	LlmCallInterceptOutcome,
-	LlmCallInterceptor,
+import {
+	type LlmCallInterceptInput,
+	type LlmCallInterceptOutcome,
+	type LlmCallInterceptor,
+	SYNC_CACHE_TOKEN_SYMBOL,
 } from "../ports/llm-port";
 import {
 	BatchPendingSignal,
@@ -23,6 +24,12 @@ import {
 	findCompletedBatchItem,
 } from "./hydrator";
 import { resolveBatchRoute } from "./router";
+import {
+	type BatchSyncCacheToken,
+	computeSyncCallHash,
+	findCachedBatchSyncCall,
+	storeCachedBatchSyncCall,
+} from "./sync-cache";
 
 export interface AmbientBatchCallInterceptorOptions {
 	readonly client?: Client;
@@ -47,15 +54,33 @@ function extractClientFromJournal(journal: unknown): Client | undefined {
 	return isClientLike(candidate) ? candidate : undefined;
 }
 
+function isDedupHydratedResult(result: unknown): boolean {
+	if (!isPlainRecord(result) || !isPlainRecord(result.providerMetadata)) {
+		return false;
+	}
+	const aqven = result.providerMetadata.aqven;
+	return isPlainRecord(aqven) && aqven.dedupAttempt === true;
+}
+
+function isBatchSyncCacheToken(value: unknown): value is BatchSyncCacheToken {
+	return (
+		isPlainRecord(value) &&
+		typeof value.runId === "string" &&
+		typeof value.stageId === "string" &&
+		typeof value.callHash === "string" &&
+		isClientLike(value.client)
+	);
+}
+
 /**
  * Create an ambient `LlmCallInterceptor` driven by `currentBatchStageContext()`.
  *
  * Returns:
- * - `{ kind: "proceed_sync" }` when outside a batch stage, during repair/tool/HITL
- *   passes, when a route is disabled (`enabled: false`), or when the request was
- *   quarantined / bypassed (`minBatchSize` sync bypass).
- * - `{ kind: "hydrated", result }` when a completed `batch_job_items` row matches
- *   `(runId, stageId, requestHash)`.
+ * - `{ kind: "proceed_sync", afterGenerateToken? }` when outside a batch stage,
+ *   during repair/tool/HITL passes, when a route is disabled (`enabled: false`),
+ *   or when the request was quarantined / bypassed (`minBatchSize` sync bypass).
+ * - `{ kind: "hydrated", result }` when a completed `batch_job_items` row OR
+ *   previously completed intra-stage `batch_sync_calls` entry matches.
  * - Throws `BatchPendingSignal` after registering the request into the wave's
  *   `BatchWaveCollector` during `collect_or_execute` collection passes.
  */
@@ -69,6 +94,11 @@ export function createAmbientBatchCallInterceptor(
 			return isBatchPendingSignal(error);
 		},
 
+		async afterGenerate(token: unknown, outcome: unknown): Promise<void> {
+			if (!isBatchSyncCacheToken(token)) return;
+			await storeCachedBatchSyncCall(token, outcome);
+		},
+
 		async beforeGenerate(
 			input: LlmCallInterceptInput,
 		): Promise<LlmCallInterceptOutcome> {
@@ -78,7 +108,8 @@ export function createAmbientBatchCallInterceptor(
 			}
 
 			const scope = currentScope();
-			const syncBypassKey = `${scope?.runId ?? batchCtx.runId}::${scope?.stepRowId ?? ""}::${scope?.stage ?? ""}::${scope?.itemKey ?? batchCtx.itemKey}`;
+			const runId = scope?.runId ?? batchCtx.runId;
+			const syncBypassKey = `${runId}::${scope?.stepRowId ?? ""}::${scope?.stage ?? ""}::${scope?.itemKey ?? batchCtx.itemKey}`;
 			const isRepairOrFallbackStep =
 				(scope?.stepRowId !== undefined &&
 					batchCtx.repairedStepRowIds.has(scope.stepRowId)) ||
@@ -88,18 +119,79 @@ export function createAmbientBatchCallInterceptor(
 				? input.callOptions
 				: undefined;
 
-			if (
-				isRepairOrFallbackStep ||
-				isOperatorGuidedRetry ||
-				!rawCall ||
-				hasActiveToolsInCallOptions(rawCall)
-			) {
+			if (isOperatorGuidedRetry || !rawCall) {
+				if (scope?.stepRowId) {
+					batchCtx.dedupHydratedStepRowIds.delete(scope.stepRowId);
+				}
 				return { kind: "proceed_sync" };
 			}
 
 			const subProviderPin =
 				input.providerPin ??
 				extractProviderFromOptions(rawCall.providerOptions);
+			const resolvedClient =
+				explicitClient ??
+				batchCtx.client ??
+				extractClientFromJournal(scope?.journal);
+
+			// Check durable intra-stage sync call cache (`batch_sync_calls`) first so
+			// already-completed sync sub-steps (`enabled: false`, schema-repair rounds,
+			// tool turns, `minBatchSize` sync-bypassed calls, and quarantined fallbacks)
+			// replay deterministically across multi-wave stage resumptions.
+			let syncCacheToken: BatchSyncCacheToken | undefined;
+			if (resolvedClient) {
+				const callHash = computeSyncCallHash({
+					modelId: input.modelId,
+					provider: input.provider,
+					providerPin: subProviderPin,
+					agentName: input.agentName,
+					scopeStage: scope?.stage,
+					scopeItemKey:
+						scope?.itemKey != null ? String(scope.itemKey) : undefined,
+					callOptions: rawCall,
+				});
+				const cachedSync = await findCachedBatchSyncCall(resolvedClient, {
+					runId,
+					stageId: batchCtx.stageId,
+					callHash,
+				});
+				if (cachedSync) {
+					if (scope?.stepRowId) {
+						batchCtx.dedupHydratedStepRowIds.add(scope.stepRowId);
+					}
+					return { kind: "hydrated", result: cachedSync };
+				}
+				syncCacheToken = {
+					client: resolvedClient,
+					pipelineRunId: batchCtx.pipelineRunId,
+					runId,
+					itemKey: batchCtx.itemKey,
+					stageId: batchCtx.stageId,
+					callHash,
+					...(input.agentName ? { agentName: input.agentName } : {}),
+					modelRequested: input.modelId,
+				};
+			}
+
+			const proceedSync = (): LlmCallInterceptOutcome => {
+				if (scope?.stepRowId) {
+					batchCtx.dedupHydratedStepRowIds.delete(scope.stepRowId);
+				}
+				const out: LlmCallInterceptOutcome = { kind: "proceed_sync" };
+				if (syncCacheToken) {
+					Object.defineProperty(out, SYNC_CACHE_TOKEN_SYMBOL, {
+						value: syncCacheToken,
+						enumerable: false,
+						configurable: true,
+					});
+				}
+				return out;
+			};
+
+			if (isRepairOrFallbackStep || hasActiveToolsInCallOptions(rawCall)) {
+				return proceedSync();
+			}
+
 			const route = await resolveBatchRoute({
 				batchConfig: batchCtx.batchConfig,
 				transportOverride: batchCtx.transportOverride,
@@ -108,7 +200,7 @@ export function createAmbientBatchCallInterceptor(
 				providerPin: subProviderPin,
 			});
 			if (!route) {
-				return { kind: "proceed_sync" };
+				return proceedSync();
 			}
 
 			const leaveCall = batchCtx.tracker.onCallEnter(scope?.stepRowId);
@@ -138,15 +230,10 @@ export function createAmbientBatchCallInterceptor(
 							`Stage "${batchCtx.stageId}" contains media unsupported by batch transport "${route.transport.id}" and no stageMedia hook is configured`,
 						);
 					}
-					return { kind: "proceed_sync" };
+					return proceedSync();
 				}
 
-				const runId = scope?.runId ?? batchCtx.runId;
 				const requestBypassKey = `${runId}::${batchCtx.stageId}::${converted.requestHash}`;
-				const resolvedClient =
-					explicitClient ??
-					batchCtx.client ??
-					extractClientFromJournal(scope?.journal);
 
 				const lookup: BatchItemLookupOutcome = resolvedClient
 					? await findCompletedBatchItem(resolvedClient, {
@@ -160,6 +247,13 @@ export function createAmbientBatchCallInterceptor(
 					: { kind: "missing" };
 
 				if (lookup.kind === "completed") {
+					if (scope?.stepRowId) {
+						if (isDedupHydratedResult(lookup.generateResult)) {
+							batchCtx.dedupHydratedStepRowIds.add(scope.stepRowId);
+						} else {
+							batchCtx.dedupHydratedStepRowIds.delete(scope.stepRowId);
+						}
+					}
 					return { kind: "hydrated", result: lookup.generateResult };
 				}
 
@@ -171,7 +265,7 @@ export function createAmbientBatchCallInterceptor(
 						batchCtx.repairedStepRowIds.add(scope.stepRowId);
 					}
 					batchCtx.repairedStepRowIds.add(syncBypassKey);
-					return { kind: "proceed_sync" };
+					return proceedSync();
 				}
 
 				if (batchCtx.mode === "collect_or_execute") {
@@ -205,7 +299,7 @@ export function createAmbientBatchCallInterceptor(
 					throw new BatchPendingSignal(batchCtx.stageId, converted.requestHash);
 				}
 
-				return { kind: "proceed_sync" };
+				return proceedSync();
 			} finally {
 				leaveCall();
 			}

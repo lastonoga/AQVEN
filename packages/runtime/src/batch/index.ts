@@ -68,6 +68,17 @@ export {
 } from "./interceptor";
 
 export {
+	computeSyncCallHash,
+	deserializeCachedSyncGenerateResult,
+	findCachedBatchSyncCall,
+	isCacheableSyncGenerateResult,
+	serializeSyncGenerateResult,
+	storeCachedBatchSyncCall,
+	type BatchSyncCacheToken,
+	type ComputeSyncCallHashInput,
+} from "./sync-cache";
+
+export {
 	BatchWaveCollector,
 	extractOffendingCustomId,
 	persistAndSubmitBatchChunk,

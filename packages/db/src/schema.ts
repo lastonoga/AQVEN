@@ -197,6 +197,20 @@ CREATE TABLE IF NOT EXISTS batch_job_items (
 );
 CREATE INDEX IF NOT EXISTS idx_batch_job_items_lookup ON batch_job_items(run_id, stage_id, request_hash);
 CREATE INDEX IF NOT EXISTS idx_batch_job_items_campaign ON batch_job_items(pipeline_run_id, stage_id, status);
+
+CREATE TABLE IF NOT EXISTS batch_sync_calls (
+  run_id          TEXT NOT NULL REFERENCES runs(run_id),
+  stage_id        TEXT NOT NULL,
+  call_hash       TEXT NOT NULL,
+  pipeline_run_id TEXT NOT NULL REFERENCES pipeline_runs(pipeline_run_id),
+  item_key        TEXT NOT NULL,
+  agent_name      TEXT,
+  model_requested TEXT NOT NULL,
+  result_json     TEXT NOT NULL CHECK (json_valid(result_json)),
+  created_at      TEXT NOT NULL DEFAULT (${TS}),
+  PRIMARY KEY (run_id, stage_id, call_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_sync_calls_campaign ON batch_sync_calls(pipeline_run_id, stage_id);
 `;
 
 export const PLATFORM_DDL = `

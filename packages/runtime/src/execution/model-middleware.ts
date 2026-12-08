@@ -24,7 +24,11 @@ import {
 	resolveProviderRouteKey,
 	routeKeyOf,
 } from "../llm";
-import type { LlmCallInterceptor, LlmQueuePort } from "../ports/llm-port";
+import {
+	type LlmCallInterceptor,
+	type LlmQueuePort,
+	SYNC_CACHE_TOKEN_SYMBOL,
+} from "../ports/llm-port";
 import { isPlainRecord, isPromiseLike, mergeProviderOptions } from "./types";
 
 export const DEFAULT_ATTEMPT_TIMEOUT_MS = 1_800_000;
@@ -297,9 +301,17 @@ export function wrapModelObjectForExecution(
 		for (;;) {
 			let reportedRateLimitWaitMs: number | undefined;
 			try {
-				return await doGenerateOnce(args, priority, (waitMs) => {
+				const outcome = await doGenerateOnce(args, priority, (waitMs) => {
 					reportedRateLimitWaitMs = waitMs;
 				});
+				const afterToken =
+					interceptOutcome.kind === "proceed_sync"
+						? interceptOutcome[SYNC_CACHE_TOKEN_SYMBOL]
+						: undefined;
+				if (afterToken !== undefined && ctx.llmCallInterceptor.afterGenerate) {
+					await ctx.llmCallInterceptor.afterGenerate(afterToken, outcome);
+				}
+				return outcome;
 			} catch (error) {
 				if (
 					isJobCancelledError(error) ||

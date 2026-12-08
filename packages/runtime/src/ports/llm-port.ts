@@ -107,8 +107,10 @@ export interface LlmCallInterceptInput {
 	signal?: AbortSignal;
 }
 
+export const SYNC_CACHE_TOKEN_SYMBOL = Symbol.for("aqven.batch.syncCacheToken");
+
 export type LlmCallInterceptOutcome =
-	| { kind: "proceed_sync" }
+	| { kind: "proceed_sync"; [SYNC_CACHE_TOKEN_SYMBOL]?: unknown }
 	| { kind: "hydrated"; result: unknown };
 
 /**
@@ -119,5 +121,6 @@ export interface LlmCallInterceptor {
 	beforeGenerate(
 		input: LlmCallInterceptInput,
 	): Promise<LlmCallInterceptOutcome>;
+	afterGenerate?(token: unknown, outcome: unknown): Promise<void>;
 	isControlSignal?(error: unknown): boolean;
 }

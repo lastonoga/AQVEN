@@ -306,6 +306,41 @@ export function instrumentForEach(
  * else a per-execution counter). Chain instances are built per run, so the
  * closure counter is run-scoped.
  */
+function extractCriticLoopIteration(
+	data: unknown,
+	stepIndex: number,
+): number | undefined {
+	if (!data || typeof data !== "object") return undefined;
+	const currentStep = (
+		data as { currentStep?: { stage?: unknown; iteration?: unknown } }
+	).currentStep;
+	if (
+		!currentStep ||
+		typeof currentStep !== "object" ||
+		typeof currentStep.iteration !== "number"
+	) {
+		return undefined;
+	}
+	return stepIndex === 0
+		? currentStep.iteration + 1
+		: Math.max(1, currentStep.iteration);
+}
+
+function resolveExecutionRunToken(state: unknown): object | undefined {
+	if (!state || typeof state !== "object") return undefined;
+	const rec = state as {
+		signal?: unknown;
+		startAt?: unknown;
+		workflowContext?: unknown;
+	};
+	if (rec.signal && typeof rec.signal === "object") return rec.signal;
+	if (rec.startAt && typeof rec.startAt === "object") return rec.startAt;
+	if (rec.workflowContext && typeof rec.workflowContext === "object") {
+		return rec.workflowContext;
+	}
+	return undefined;
+}
+
 export function instrumentLoop(
 	config: Record<string, unknown> & StepExtras,
 ): Record<string, unknown> {
@@ -315,7 +350,8 @@ export function instrumentLoop(
 		pattern?: string;
 	} & Record<string, unknown>;
 	const id = String(rest.id ?? "loop");
-	let iteration = 0;
+	const iterationsByRun = new WeakMap<object, number>();
+	let fallbackIteration = 0;
 	const wrap = (
 		inner: Record<string, unknown> | undefined,
 		index: number,
@@ -327,15 +363,37 @@ export function instrumentLoop(
 		if (!innerExecute) return inner;
 		const wrapped = {
 			...inner,
-			execute: async (context: { data: unknown }) => {
+			execute: async (context: { data: unknown; state?: unknown }) => {
+				const runToken = resolveExecutionRunToken(context.state);
 				const dataAttempt = (context.data as { attempt?: unknown } | undefined)
 					?.attempt;
+				const criticIter =
+					pattern === "critic-loop"
+						? extractCriticLoopIteration(context.data, index)
+						: undefined;
+				let currentIteration: number;
 				if (typeof dataAttempt === "number") {
-					iteration = dataAttempt;
-				} else if (index === 0 || iteration === 0) {
-					iteration += 1;
+					currentIteration = dataAttempt;
+					if (runToken) {
+						iterationsByRun.set(runToken, currentIteration);
+					} else {
+						fallbackIteration = currentIteration;
+					}
+				} else if (criticIter !== undefined) {
+					currentIteration = criticIter;
+					if (runToken) {
+						iterationsByRun.set(runToken, currentIteration);
+					}
+				} else if (runToken) {
+					const prev = iterationsByRun.get(runToken) ?? 0;
+					currentIteration = index === 0 || prev === 0 ? prev + 1 : prev;
+					iterationsByRun.set(runToken, currentIteration);
+				} else {
+					if (index === 0 || fallbackIteration === 0) {
+						fallbackIteration += 1;
+					}
+					currentIteration = fallbackIteration;
 				}
-				const currentIteration = iteration;
 				const innerId =
 					typeof inner.id === "string" && inner.id.length > 0
 						? inner.id
