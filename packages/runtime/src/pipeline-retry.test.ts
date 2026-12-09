@@ -751,3 +751,186 @@ test("retryProbeInPlace downgrades superseded error attempts to retried so top-l
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("POST /api/pipeline-runs/:id/retry retries settled failed items in-flight while sibling items are still running", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "aqven-inflight-retry-"));
+	try {
+		const dbUrl = `file:${path.join(dir, "platform.db")}`;
+		let failFastItem = true;
+		let releaseSlowItem!: () => void;
+		const slowItemGate = new Promise<void>((resolve) => {
+			releaseSlowItem = resolve;
+		});
+		let fastItemSettledFirstFailure!: () => void;
+		const fastItemFailedOnce = new Promise<void>((resolve) => {
+			fastItemSettledFirstFailure = resolve;
+		});
+		let slowItemEntered!: () => void;
+		const slowItemRunning = new Promise<void>((resolve) => {
+			slowItemEntered = resolve;
+		});
+
+		const collectWf = defineWorkflow({
+			id: "stage.collect",
+			input: z.object({ key: z.string() }),
+			result: z.object({ key: z.string(), collected: z.boolean() }),
+			inferences: {},
+			build: (_deps, { chain }) =>
+				chain.andThen({
+					id: "fetch",
+					execute: async ({ data }) => {
+						if (data.key === "item-slow") {
+							slowItemEntered();
+							await slowItemGate;
+							return { key: data.key, collected: true };
+						}
+						if (failFastItem) {
+							queueMicrotask(() => fastItemSettledFirstFailure());
+							throw new Error("transient provider 403 on fast item");
+						}
+						return { key: data.key, collected: true };
+					},
+				}),
+		});
+		const collectProbe = defineProbe({
+			id: "stage.collect",
+			version: 1,
+			workflow: collectWf,
+			evaluate: ({ check }) => ({
+				checks: [check.attempts({ maxFailed: 0, maxRunaway: 0 })],
+				metrics: [],
+			}),
+		});
+
+		const downstreamWf = defineWorkflow({
+			id: "stage.after",
+			input: z.object({ key: z.string(), collected: z.boolean() }),
+			result: z.object({ key: z.string(), done: z.boolean() }),
+			inferences: {},
+			build: (_deps, { chain }) =>
+				chain.andThen({
+					id: "finish",
+					execute: async ({ data }) => ({
+						key: data.key,
+						done: data.collected,
+					}),
+				}),
+		});
+		const downstreamProbe = defineProbe({
+			id: "stage.after",
+			version: 1,
+			workflow: downstreamWf,
+			evaluate: ({ check }) => ({
+				checks: [check.attempts({ maxFailed: 0, maxRunaway: 0 })],
+				metrics: [],
+			}),
+		});
+
+		const pipeline = definePipeline({
+			id: "gamma.inflight",
+			version: 1,
+			input: z.object({ key: z.string() }),
+			result: z.object({ key: z.string(), done: z.boolean() }),
+			prepareItems: async () => [
+				{ key: "item-fast-fail", input: { key: "item-fast-fail" } },
+				{ key: "item-slow", input: { key: "item-slow" } },
+			],
+			build: ({ chain }) =>
+				chain
+					.andProbe(collectProbe)
+					.andBarrier({ id: "after-collect", mode: "auto" })
+					.andProbe(downstreamProbe),
+		});
+
+		const runtime = await createProbeRuntime({
+			dbUrl,
+			blobsDir: path.join(dir, "blobs"),
+		});
+		try {
+			const campaignPromise = runPipeline(runtime, pipeline, {
+				datasetRef: "ds",
+				kind: "smoke",
+			});
+
+			await Promise.all([fastItemFailedOnce, slowItemRunning]);
+			// Wait until `item-fast-fail` row is persisted as `error` in SQLite while `item-slow` is `running`
+			let pipelineRunId = "";
+			for (let i = 0; i < 60; i += 1) {
+				const rows = (
+					await runtime.client.execute(
+						"SELECT pipeline_run_id, item_key, status FROM runs WHERE probe_id = 'gamma.inflight'",
+					)
+				).rows;
+				const fastRow = rows.find(
+					(r) => String(r.item_key) === "item-fast-fail",
+				);
+				const slowRow = rows.find((r) => String(r.item_key) === "item-slow");
+				if (
+					fastRow &&
+					String(fastRow.status) === "error" &&
+					slowRow &&
+					String(slowRow.status) === "running"
+				) {
+					pipelineRunId = String(fastRow.pipeline_run_id);
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.ok(
+				pipelineRunId.length > 0,
+				"expected item-fast-fail=error and item-slow=running concurrently",
+			);
+
+			const apiCtx: ApiContext = {
+				client: runtime.client,
+				dbUrl,
+				probeDir: dir,
+				config: undefined,
+				probes: new Map(),
+				probeErrors: [],
+				pipelines: new Map([
+					[pipeline.id, { definition: pipeline, dir, pipelineFile: dir }],
+				]),
+				pipelineErrors: [],
+			};
+			const app = createApiApp(apiCtx);
+
+			// Targeting the actively running sibling `item-slow` must still return 409:
+			const busyRes = await app.request(
+				`/api/pipeline-runs/${pipelineRunId}/retry`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ itemKeys: ["item-slow"] }),
+				},
+			);
+			assert.equal(busyRes.status, 409);
+
+			// Retrying settled `item-fast-fail` (or campaign-wide failed retry) while `item-slow` is running MUST succeed!
+			failFastItem = false;
+			const retryRes = await app.request(
+				`/api/pipeline-runs/${pipelineRunId}/retry`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({}),
+				},
+			);
+			assert.equal(retryRes.status, 200);
+			const retryBody = (await retryRes.json()) as PipelineRetryResult;
+			assert.equal(retryBody.matchedCount, 1);
+
+			// Now let `item-slow` finish; both items converge at `after-collect` and complete downstream!
+			releaseSlowItem();
+			const finalSummary = await campaignPromise;
+			assert.equal(finalSummary.status, "done");
+			assert.equal(finalSummary.counts.done, 2);
+			assert.equal(finalSummary.counts.error, 0);
+		} finally {
+			releaseSlowItem();
+			await runtime.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

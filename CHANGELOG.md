@@ -4,6 +4,14 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-09
+
+### Fixed
+
+- **In-Flight Pipeline Checkpoint Retry While Sibling Items Are Running (`@aqven/runtime`, `@aqven/studio`):**
+  - Updated `retryPipelineRun` (`retry.ts`) and `retryPipelineRunViaApi` (`POST /api/pipeline-runs/:id/retry`) to allow retrying settled failed (`error` / `blocked` / `aborted`) or explicitly targeted completed items immediately while sibling items in the same campaign are still actively `running` — skipping live sibling leases, rejecting with `409 Conflict` only when an explicitly requested `itemKey` is itself currently `running`, and deferring automatic cohort barrier release until all active sibling runs settle.
+  - Updated `PipelineRunScreen` (`pipeline-run-screen.tsx`) so the campaign-header `Retry failed` action and per-item `Retry` buttons remain available whenever failed items exist instead of hiding while `status === "running"`, and added concurrent in-flight retry regression coverage in `pipeline-retry.test.ts`.
+
 ## [0.3.5] - 2026-12-09
 
 ### Fixed

@@ -618,11 +618,10 @@ export default function PipelineRunScreen() {
 		(item) => statusMeta("run", item.status).tone === "error",
 	);
 	const canRetryCampaign =
-		data.status !== "running" &&
-		(retryableItems.length > 0 ||
-			data.counts.error > 0 ||
-			data.counts.blocked > 0 ||
-			data.counts.aborted > 0);
+		retryableItems.length > 0 ||
+		data.counts.error > 0 ||
+		data.counts.blocked > 0 ||
+		data.counts.aborted > 0;
 
 	const batches = data.batches ?? [];
 	const batchRollup = summarizeRunBatches(batches);
@@ -1277,17 +1276,16 @@ export default function PipelineRunScreen() {
 								{humanizeHitlAction(act)}
 							</Button>
 						))}
-					{statusMeta("run", item.status).tone === "error" &&
-						data.status !== "running" && (
-							<Button
-								size="xs"
-								variant="outline"
-								disabled={retry.pending || mode === "mocks"}
-								onClick={() => openRetryDrawer([item.itemKey])}
-							>
-								<RotateCw aria-hidden className="size-3" /> Retry
-							</Button>
-						)}
+					{statusMeta("run", item.status).tone === "error" && (
+						<Button
+							size="xs"
+							variant="outline"
+							disabled={retry.pending || mode === "mocks"}
+							onClick={() => openRetryDrawer([item.itemKey])}
+						>
+							<RotateCw aria-hidden className="size-3" /> Retry
+						</Button>
+					)}
 					<Button size="xs" variant="outline" asChild>
 						<Link to={`/runs/${encodeURIComponent(item.runId)}`}>
 							{item.shortRunId} <ArrowRight aria-hidden />

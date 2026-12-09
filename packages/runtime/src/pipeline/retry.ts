@@ -77,11 +77,7 @@ export async function retryPipelineRun(
 			? { unclaimedGraceMs: options.unclaimedGraceMs }
 			: undefined,
 	);
-	if (retryLeaseInspection.liveRunIds.length > 0) {
-		throw new Error(
-			`Pipeline run ${options.pipelineRunId} is currently running; wait for active items to settle before retrying`,
-		);
-	}
+	const liveRunIdSet = new Set(retryLeaseInspection.liveRunIds);
 	if (retryLeaseInspection.orphanedRunIds.length > 0) {
 		await finalizeOrphanedPipelineItemRuns(
 			runtime.client,
@@ -93,7 +89,7 @@ export async function retryPipelineRun(
 				: undefined,
 		);
 	}
-	if (String(campaignRow.status) === "running") {
+	if (String(campaignRow.status) === "running" && liveRunIdSet.size === 0) {
 		await computeAndPersistCampaignRollup(runtime, options.pipelineRunId);
 	}
 
@@ -179,6 +175,8 @@ export async function retryPipelineRun(
 			: undefined;
 
 	const matching = allItemRows.filter((row) => {
+		const rid = String(row.run_id);
+		if (liveRunIdSet.has(rid)) return false;
 		const st = String(row.status);
 		if (st === "suspended" || st === "running" || st === "evaluating") {
 			return false;
@@ -193,7 +191,28 @@ export async function retryPipelineRun(
 	});
 
 	if (matching.length === 0) {
-		if (!options.deferBarrierRelease) {
+		if (itemKeyFilter) {
+			const requestedActive = allItemRows.some((row) => {
+				const itemKey = String(row.item_key ?? "");
+				if (!itemKeyFilter.has(itemKey)) return false;
+				const st = String(row.status);
+				return (
+					liveRunIdSet.has(String(row.run_id)) ||
+					st === "running" ||
+					st === "evaluating"
+				);
+			});
+			if (requestedActive) {
+				throw new Error(
+					`Requested item(s) in pipeline run ${options.pipelineRunId} are currently running; wait for them to finish before retrying`,
+				);
+			}
+		} else if (liveRunIdSet.size > 0) {
+			throw new Error(
+				`Pipeline run ${options.pipelineRunId} has no settled failed items to retry while ${liveRunIdSet.size} item(s) are currently running`,
+			);
+		}
+		if (!options.deferBarrierRelease && liveRunIdSet.size === 0) {
 			const fallbackProjectConfig =
 				runtime.config ?? (await loadAqvenConfig(probesDir)) ?? undefined;
 			const fallbackBatchCfg = resolveEffectiveBatchConfig(
@@ -539,33 +558,43 @@ export async function retryPipelineRun(
 			},
 		});
 		if (!options.deferBarrierRelease) {
-			const barrierResumed = await advancePipelineBarriers({
-				runtime,
-				pipeline: effectivePipeline,
-				pipelineRunId: options.pipelineRunId,
-				datasetRef: String(campaignRow.dataset_ref ?? ""),
-				kind: String(campaignRow.kind ?? "smoke") as RunKind,
-				itemsTotal: allItemRows.length,
-				projectConfig,
-				effectiveBatchConfig,
-				batchMode,
-				baseMaxInFlight: maxInFlight,
-				pollIntervalMs,
-				stageBarrier,
-				skipBreakpoints: options.skipBreakpoints,
-				batchTransportOverride: options.batchTransportOverride,
-				modelOverride: options.modelOverride,
-				policyOverride: options.policyOverride,
-				evaluateEmbedder,
-			});
-			const byKey = new Map<string, number>();
-			retriedItems.forEach((entry, idx) => {
-				if (entry) byKey.set(entry.itemKey, idx);
-			});
-			for (const adv of barrierResumed) {
-				const existingIdx = byKey.get(adv.itemKey);
-				if (existingIdx !== undefined) {
-					retriedItems[existingIdx] = adv;
+			const postRetryLeaseInspection = await inspectPipelineRunningLeases(
+				runtime.client,
+				options.pipelineRunId,
+				pipeline.id,
+				options.unclaimedGraceMs !== undefined
+					? { unclaimedGraceMs: options.unclaimedGraceMs }
+					: undefined,
+			);
+			if (postRetryLeaseInspection.liveRunIds.length === 0) {
+				const barrierResumed = await advancePipelineBarriers({
+					runtime,
+					pipeline: effectivePipeline,
+					pipelineRunId: options.pipelineRunId,
+					datasetRef: String(campaignRow.dataset_ref ?? ""),
+					kind: String(campaignRow.kind ?? "smoke") as RunKind,
+					itemsTotal: allItemRows.length,
+					projectConfig,
+					effectiveBatchConfig,
+					batchMode,
+					baseMaxInFlight: maxInFlight,
+					pollIntervalMs,
+					stageBarrier,
+					skipBreakpoints: options.skipBreakpoints,
+					batchTransportOverride: options.batchTransportOverride,
+					modelOverride: options.modelOverride,
+					policyOverride: options.policyOverride,
+					evaluateEmbedder,
+				});
+				const byKey = new Map<string, number>();
+				retriedItems.forEach((entry, idx) => {
+					if (entry) byKey.set(entry.itemKey, idx);
+				});
+				for (const adv of barrierResumed) {
+					const existingIdx = byKey.get(adv.itemKey);
+					if (existingIdx !== undefined) {
+						retriedItems[existingIdx] = adv;
+					}
 				}
 			}
 		}

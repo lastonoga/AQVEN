@@ -1034,11 +1034,33 @@ export async function retryPipelineRunViaApi(
 	if (!detail) {
 		throw new ApiError(404, `Pipeline run "${idOrPrefix}" not found`);
 	}
-	if (detail.status === "running" && detail.counts.running > 0) {
-		throw new ApiError(
-			409,
-			`Pipeline run "${detail.id}" is currently running; wait for active items to settle before retrying`,
-		);
+	if (detail.counts.running > 0) {
+		if (body.itemKeys && body.itemKeys.length > 0) {
+			const requestedSet = new Set(body.itemKeys);
+			const requestedItems = detail.items.filter((item) =>
+				requestedSet.has(item.itemKey),
+			);
+			const allRequestedRunning =
+				requestedItems.length > 0 &&
+				requestedItems.every((item) => item.status === "running");
+			if (allRequestedRunning) {
+				throw new ApiError(
+					409,
+					`Requested item(s) in pipeline run "${detail.id}" are currently running; wait for them to finish before retrying`,
+				);
+			}
+		} else {
+			const hasSettledFailed =
+				detail.counts.error > 0 ||
+				detail.counts.blocked > 0 ||
+				detail.counts.aborted > 0;
+			if (!hasSettledFailed && !body.stageId) {
+				throw new ApiError(
+					409,
+					`Pipeline run "${detail.id}" has no settled failed items to retry while active items are running`,
+				);
+			}
+		}
 	}
 	const loaded = ctx.pipelines?.get(detail.pipelineId);
 	if (!loaded) {
