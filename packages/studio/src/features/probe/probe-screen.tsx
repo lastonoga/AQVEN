@@ -1,4 +1,4 @@
-import type { Column } from "@/components/core";
+import type { Column, PageSizeOption } from "@/components/core";
 import {
 	DataTable,
 	Drawer,
@@ -8,6 +8,7 @@ import {
 	StateBlock,
 	Tabs,
 	ToneAlert,
+	resolveQueryPerPage,
 } from "@/components/core";
 import { GlossaryTerm } from "@/components/core";
 import { Button } from "@/components/ui/button";
@@ -69,7 +70,11 @@ export default function ProbeScreen() {
 	const navigate = useNavigate();
 	const probe = useProbe(id);
 	const [runsPage, setRunsPage] = useState(1);
-	const runs = useProbeRuns(id, { page: runsPage, perPage: 6 });
+	const [runsPageSize, setRunsPageSize] = useState<PageSizeOption>(6);
+	const runs = useProbeRuns(id, {
+		page: runsPage,
+		perPage: resolveQueryPerPage(runsPageSize),
+	});
 	const latest = useProbeRuns(id, { page: 1, perPage: 2 });
 	const series = useProbeRuns(id, { page: 1, perPage: 12 });
 	const versions = useProbeVersions(id);
@@ -359,6 +364,8 @@ export default function ProbeScreen() {
 										<Pagination
 											page={runs.data.page}
 											perPage={runs.data.perPage}
+											pageSize={runsPageSize}
+											onPageSizeChange={setRunsPageSize}
 											total={runs.data.total}
 											onPage={setRunsPage}
 										/>

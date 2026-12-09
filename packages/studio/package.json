@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/studio",
-	"version": "0.3.6",
+	"version": "0.3.7",
 	"private": true,
 	"type": "module",
 	"scripts": {
@@ -11,8 +11,8 @@
 		"test": "tsx --conditions=@aqven/source --tsconfig tsconfig.app.json --test 'src/**/*.test.ts'"
 	},
 	"dependencies": {
-		"@aqven/db": "^0.3.6",
-		"@aqven/shared": "^0.3.6",
+		"@aqven/db": "^0.3.7",
+		"@aqven/shared": "^0.3.7",
 		"class-variance-authority": "^0.7.1",
 		"clsx": "^2.1.1",
 		"cn": "^0.5.2",

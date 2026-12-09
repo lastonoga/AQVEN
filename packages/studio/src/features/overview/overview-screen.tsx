@@ -3,8 +3,10 @@ import {
 	type Column,
 	DataTable,
 	LiveIndicator,
+	type PageSizeOption,
 	Pagination,
 	Section,
+	resolveQueryPerPage,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
@@ -30,7 +32,8 @@ import { Link } from "react-router-dom";
    previous/latest buttons on a run/probe (the /compare picker stays). */
 export default function OverviewScreen() {
 	const [page, setPage] = useState(1);
-	const overview = useOverview({ page, perPage: 6 });
+	const [pageSize, setPageSize] = useState<PageSizeOption>(6);
+	const overview = useOverview({ page, perPage: resolveQueryPerPage(pageSize) });
 
 	if (overview.loading) return <ScreenSkeleton />;
 	if (overview.error)
@@ -131,6 +134,8 @@ export default function OverviewScreen() {
 					className="mt-3"
 					page={data.runs.page}
 					perPage={data.runs.perPage}
+					pageSize={pageSize}
+					onPageSizeChange={setPageSize}
 					total={data.runs.total}
 					onPage={setPage}
 				/>

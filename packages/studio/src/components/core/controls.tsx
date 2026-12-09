@@ -7,6 +7,13 @@ import {
 	Pagination as PaginationNav,
 } from "@/components/ui/pagination";
 import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from "@/components/ui/select";
+import {
 	TabsContent,
 	TabsList,
 	Tabs as TabsRoot,
@@ -293,6 +300,59 @@ export function SearchInput({
 
 /* ---------- Pagination ---------- */
 
+export type PageSizeOption = number | "all";
+
+export const DEFAULT_PAGE_SIZE_OPTIONS: readonly PageSizeOption[] = [
+	10,
+	20,
+	50,
+	100,
+	"all",
+];
+
+export const ALL_QUERY_PER_PAGE = 1_000_000;
+
+export function resolveQueryPerPage(pageSize: PageSizeOption): number {
+	return pageSize === "all"
+		? ALL_QUERY_PER_PAGE
+		: Math.max(1, Math.floor(pageSize));
+}
+
+export function slicePage<T>(
+	items: readonly T[],
+	page: number,
+	pageSize: PageSizeOption,
+): T[] {
+	if (pageSize === "all") return [...items];
+	const size = Math.max(1, Math.floor(pageSize));
+	const pages = Math.max(1, Math.ceil(items.length / size));
+	const current = Math.min(Math.max(1, page), pages);
+	return items.slice((current - 1) * size, current * size);
+}
+
+export function normalizePageSizeOptions(
+	options: readonly PageSizeOption[] | undefined,
+	current: PageSizeOption,
+): PageSizeOption[] {
+	const base = options ?? DEFAULT_PAGE_SIZE_OPTIONS;
+	const numeric = new Set<number>();
+	let includeAll = false;
+	for (const opt of base) {
+		if (opt === "all") includeAll = true;
+		else if (Number.isFinite(opt) && opt >= 1) numeric.add(Math.floor(opt));
+	}
+	if (current === "all") {
+		includeAll = true;
+	} else if (Number.isFinite(current) && current >= 1) {
+		numeric.add(Math.floor(current));
+	}
+	const sorted: PageSizeOption[] = [...numeric].sort((a, b) => a - b);
+	if (includeAll || base === DEFAULT_PAGE_SIZE_OPTIONS) {
+		sorted.push("all");
+	}
+	return sorted;
+}
+
 function pageList(page: number, pages: number): (number | "ellipsis")[] {
 	if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1);
 	const out: (number | "ellipsis")[] = [1];
@@ -310,16 +370,30 @@ export function Pagination({
 	perPage,
 	total,
 	onPage,
+	pageSize,
+	pageSizeOptions,
+	onPageSizeChange,
 	className,
 }: {
 	page: number;
 	perPage: number;
 	total: number;
 	onPage: (page: number) => void;
+	pageSize?: PageSizeOption;
+	pageSizeOptions?: readonly PageSizeOption[];
+	onPageSizeChange?: (next: PageSizeOption) => void;
 	className?: string;
 }) {
-	const pages = Math.max(1, Math.ceil(total / Math.max(1, perPage)));
+	const selectedSize: PageSizeOption = pageSize ?? perPage;
+	const effectivePerPage =
+		selectedSize === "all" ? Math.max(1, total) : Math.max(1, perPage);
+	const pages =
+		selectedSize === "all" ? 1 : Math.max(1, Math.ceil(total / effectivePerPage));
 	const current = Math.min(Math.max(1, page), pages);
+	const resolvedOptions = normalizePageSizeOptions(
+		pageSizeOptions,
+		selectedSize,
+	);
 	const navBtn = (
 		target: number,
 		disabled: boolean,
@@ -373,10 +447,45 @@ export function Pagination({
 					</PaginationItem>
 				</PaginationContent>
 			</PaginationNav>
-			<span className="flex flex-wrap gap-x-3 text-[11px] text-muted-foreground tabular-nums">
-				<span>{perPage} per page</span>
+			<div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
+				{onPageSizeChange ? (
+					<Select
+						value={String(selectedSize)}
+						onValueChange={(raw) => {
+							const next: PageSizeOption =
+								raw === "all" ? "all" : Math.max(1, Math.floor(Number(raw)));
+							onPageSizeChange(next);
+							onPage(1);
+						}}
+					>
+						<SelectTrigger
+							size="xs"
+							aria-label="Items per page"
+							className="bg-background font-medium text-foreground tabular-nums"
+						>
+							<SelectValue>
+								{selectedSize === "all" ? "All" : `${selectedSize} / page`}
+							</SelectValue>
+						</SelectTrigger>
+						<SelectContent align="start">
+							{resolvedOptions.map((opt) => (
+								<SelectItem
+									key={String(opt)}
+									value={String(opt)}
+									className="text-xs tabular-nums"
+								>
+									{opt === "all" ? "All" : `${opt} / page`}
+								</SelectItem>
+							))}
+						</SelectContent>
+					</Select>
+				) : (
+					<span>
+						{selectedSize === "all" ? "All" : `${perPage} per page`}
+					</span>
+				)}
 				<span>{total} total</span>
-			</span>
+			</div>
 		</div>
 	);
 }

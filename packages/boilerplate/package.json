@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/create",
-	"version": "0.3.6",
+	"version": "0.3.7",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Scaffold a new AQVEN AI workflow & probe project with pre-wired MCP configs, AGENTS.md, and coding-agent skills (npm create @aqven@latest).",

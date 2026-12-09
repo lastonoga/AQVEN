@@ -9,6 +9,7 @@ import {
 	JsonViewer,
 	KpiStrip,
 	LiveIndicator,
+	type PageSizeOption,
 	Pagination,
 	PanelHeading,
 	SearchInput,
@@ -23,6 +24,7 @@ import {
 	Toolbar,
 	ToolbarSpacer,
 	UuidCopy,
+	resolveQueryPerPage,
 } from "@/components/core";
 import type { RichKpiDescriptor } from "@/components/core/kpi";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
@@ -132,7 +134,8 @@ export default function SystemScreen() {
 	const [logSearch, setLogSearch] = useState("");
 	const [jobFilterId, setJobFilterId] = useState<string>("");
 	const [logPage, setLogPage] = useState(1);
-	const [logPerPage, setLogPerPage] = useState(100);
+	const [logPageSize, setLogPageSize] = useState<PageSizeOption>(100);
+	const logPerPage = resolveQueryPerPage(logPageSize);
 	const [inspectedEvent, setInspectedEvent] =
 		useState<ControllerLogEntry | null>(null);
 
@@ -1216,19 +1219,6 @@ export default function SystemScreen() {
 											]}
 										/>
 									)}
-									<Segmented
-										ariaLabel="Rows per page"
-										value={String(logPerPage)}
-										onChange={(v) => {
-											setLogPerPage(Number(v));
-											setLogPage(1);
-										}}
-										items={[
-											{ id: "50", label: "50" },
-											{ id: "100", label: "100" },
-											{ id: "250", label: "250" },
-										]}
-									/>
 									{logItems.length > 0 && (
 										<Button
 											size="xs"
@@ -1263,14 +1253,19 @@ export default function SystemScreen() {
 											rowKey={(e) => String(e.eventId)}
 											total={logFilteredTotal}
 										/>
-										{logFilteredTotal > logPerPage && (
-											<Pagination
-												page={logPage}
-												perPage={logPerPage}
-												total={logFilteredTotal}
-												onPage={setLogPage}
-											/>
-										)}
+										<Pagination
+											page={logPage}
+											perPage={
+												logPageSize === "all"
+													? Math.max(1, logFilteredTotal)
+													: logPageSize
+											}
+											pageSize={logPageSize}
+											pageSizeOptions={[20, 50, 100, 250, "all"]}
+											onPageSizeChange={setLogPageSize}
+											total={logFilteredTotal}
+											onPage={setLogPage}
+										/>
 									</div>
 								)}
 							</div>

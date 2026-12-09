@@ -2,12 +2,14 @@ import {
 	type Column,
 	DataTable,
 	FilterChips,
+	type PageSizeOption,
 	Pagination,
 	PanelHeading,
 	SearchInput,
 	StateBlock,
 	Toolbar,
 	ToolbarSpacer,
+	resolveQueryPerPage,
 } from "@/components/core";
 import { TONE_BADGE_SOFT } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
@@ -28,9 +30,10 @@ export default function DatasetsScreen() {
 	const [q, setQ] = useState("");
 	const [type, setType] = useState<string>("all");
 	const [page, setPage] = useState(1);
+	const [pageSize, setPageSize] = useState<PageSizeOption>(10);
 	const datasets = useDatasets({
 		page,
-		perPage: 10,
+		perPage: resolveQueryPerPage(pageSize),
 		q: q || undefined,
 		type: type === "all" ? undefined : (type as DatasetSummary["type"]),
 	});
@@ -146,6 +149,8 @@ export default function DatasetsScreen() {
 					<Pagination
 						page={datasets.data.page}
 						perPage={datasets.data.perPage}
+						pageSize={pageSize}
+						onPageSizeChange={setPageSize}
 						total={datasets.data.total}
 						onPage={setPage}
 					/>

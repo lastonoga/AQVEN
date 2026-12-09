@@ -7,6 +7,7 @@ import {
 	EntityHeader,
 	FilterChips,
 	Meter,
+	type PageSizeOption,
 	Pagination,
 	SearchInput,
 	Section,
@@ -19,6 +20,7 @@ import {
 	ToneAlert,
 	Toolbar,
 	ToolbarSpacer,
+	slicePage,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import {
@@ -526,6 +528,8 @@ export default function PipelineRunScreen() {
 	);
 	const [searchQuery, setSearchQuery] = useState<string>("");
 	const [itemsPage, setItemsPage] = useState(1);
+	const [itemsPageSize, setItemsPageSize] =
+		useState<PageSizeOption>(ITEMS_PER_PAGE);
 	const [retryDrawerOpen, setRetryDrawerOpen] = useState(false);
 	const [retryTargetKeys, setRetryTargetKeys] = useState<string[] | null>(null);
 	const [retryStageId, setRetryStageId] = useState<string>("__failed__");
@@ -598,10 +602,7 @@ export default function PipelineRunScreen() {
 		? data.stages.filter((s) => s.stageId === selectedStageId)
 		: data.stages;
 
-	const pagedItems = filteredItems.slice(
-		(itemsPage - 1) * ITEMS_PER_PAGE,
-		itemsPage * ITEMS_PER_PAGE,
-	);
+	const pagedItems = slicePage(filteredItems, itemsPage, itemsPageSize);
 
 	const observedBadgeValues = new Set(
 		data.items.map((item) => resolveRunBadgeTarget(item).value),
@@ -1690,7 +1691,13 @@ export default function PipelineRunScreen() {
 
 								<Pagination
 									page={itemsPage}
-									perPage={ITEMS_PER_PAGE}
+									perPage={
+										itemsPageSize === "all"
+											? Math.max(1, filteredItems.length)
+											: itemsPageSize
+									}
+									pageSize={itemsPageSize}
+									onPageSizeChange={setItemsPageSize}
 									total={filteredItems.length}
 									onPage={setItemsPage}
 								/>

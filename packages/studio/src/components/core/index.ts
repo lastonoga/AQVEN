@@ -51,8 +51,14 @@ export {
 	Pagination,
 	Toolbar,
 	ToolbarSpacer,
+	DEFAULT_PAGE_SIZE_OPTIONS,
+	ALL_QUERY_PER_PAGE,
+	resolveQueryPerPage,
+	slicePage,
+	normalizePageSizeOptions,
 	type TabItem,
 	type FilterGroup,
+	type PageSizeOption,
 } from "./controls";
 export {
 	PanelHeading,

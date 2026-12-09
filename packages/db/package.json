@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/db",
-	"version": "0.3.6",
+	"version": "0.3.7",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "LibSQL schema, migrations, and canonical status/verdict enums for AQVEN.",
@@ -31,7 +31,7 @@
 		"build": "tsdown src/index.ts src/enums.ts --format esm --dts --sourcemap --clean --no-config --out-dir dist"
 	},
 	"dependencies": {
-		"@aqven/core": "^0.3.6",
+		"@aqven/core": "^0.3.7",
 		"@libsql/client": "^0.15.15",
 		"libsql": "^0.5.22"
 	},

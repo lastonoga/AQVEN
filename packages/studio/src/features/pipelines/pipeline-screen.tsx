@@ -7,6 +7,7 @@ import {
 	FieldStructure,
 	FilterChips,
 	KpiStrip,
+	type PageSizeOption,
 	Pagination,
 	Section,
 	StateBlock,
@@ -17,6 +18,7 @@ import {
 	Tip,
 	ToneAlert,
 	Toolbar,
+	slicePage,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
@@ -829,6 +831,8 @@ export default function PipelineScreen() {
 	const batchReadiness = usePipelineBatchReadiness(id);
 	const [tab, setTab] = useTabParam(TABS, "runs");
 	const [runsPage, setRunsPage] = useState(1);
+	const [runsPageSize, setRunsPageSize] =
+		useState<PageSizeOption>(RUNS_PER_PAGE);
 	const [drawerStageId, setDrawerStageId] = useState<string | null>(null);
 	const [launchKind, setLaunchKind] = useState<RunKind | null>(null);
 
@@ -854,10 +858,7 @@ export default function PipelineScreen() {
 		(r) => statusMeta("pipelineRun", r.status).tone === "error",
 	).length;
 
-	const pagedRuns = p.runs.slice(
-		(runsPage - 1) * RUNS_PER_PAGE,
-		runsPage * RUNS_PER_PAGE,
-	);
+	const pagedRuns = slicePage(p.runs, runsPage, runsPageSize);
 	const drawerNode = drawerStageId
 		? (p.graph.nodes.find((n) => n.id === drawerStageId) ?? null)
 		: null;
@@ -1147,7 +1148,13 @@ export default function PipelineScreen() {
 									))}
 									<Pagination
 										page={runsPage}
-										perPage={RUNS_PER_PAGE}
+										perPage={
+											runsPageSize === "all"
+												? Math.max(1, p.runs.length)
+												: runsPageSize
+										}
+										pageSize={runsPageSize}
+										onPageSizeChange={setRunsPageSize}
 										total={p.runs.length}
 										onPage={setRunsPage}
 									/>

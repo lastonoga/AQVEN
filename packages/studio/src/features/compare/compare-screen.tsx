@@ -9,6 +9,7 @@ import {
 	KpiStrip,
 	MediaValue,
 	NaBadge,
+	type PageSizeOption,
 	Pagination,
 	StateBlock,
 	StatusBadge,
@@ -16,6 +17,7 @@ import {
 	Tabs,
 	ToneAlert,
 	VerdictBanner,
+	resolveQueryPerPage,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
@@ -116,14 +118,18 @@ function RunPickerTable({
 	runs,
 	total,
 	page,
+	pageSize,
 	onPage,
+	onPageSizeChange,
 	baseHash,
 	onPick,
 }: {
 	runs: RunSummary[];
 	total: number;
 	page: number;
+	pageSize: PageSizeOption;
 	onPage: (p: number) => void;
+	onPageSizeChange: (next: PageSizeOption) => void;
 	baseHash?: string | null;
 	onPick: (slot: "a" | "b", run: RunSummary) => void;
 }) {
@@ -204,7 +210,9 @@ function RunPickerTable({
 			<Pagination
 				className="mt-2"
 				page={page}
-				perPage={10}
+				perPage={pageSize === "all" ? Math.max(1, total) : pageSize}
+				pageSize={pageSize}
+				onPageSizeChange={onPageSizeChange}
 				total={total}
 				onPage={onPage}
 			/>
@@ -317,14 +325,16 @@ export default function CompareScreen() {
 	const a = params.get("a") ?? "";
 	const b = params.get("b") ?? "";
 	const [page, setPage] = useState(1);
+	const [pageSize, setPageSize] = useState<PageSizeOption>(10);
 	const [tab, setTab] = useTabParam(TABS, "overview");
 	const [filter, setFilter] = useState<Record<string, string[]>>({});
 
-	const overview = useOverview({ page, perPage: 10 });
+	const perPage = resolveQueryPerPage(pageSize);
+	const overview = useOverview({ page, perPage });
 	const runA = useRun(a);
 	const probeRuns = useProbeRuns(runA.data?.probeId ?? "", {
 		page,
-		perPage: 10,
+		perPage,
 	});
 	const compare = useCompare(a, b);
 
@@ -373,7 +383,9 @@ export default function CompareScreen() {
 						runs={pickerRuns.items}
 						total={pickerRuns.total}
 						page={page}
+						pageSize={pageSize}
 						onPage={setPage}
+						onPageSizeChange={setPageSize}
 						baseHash={runA.data?.probeHash ?? null}
 						onPick={pick}
 					/>

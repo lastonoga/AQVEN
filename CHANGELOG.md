@@ -4,6 +4,14 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-09
+
+### Added
+
+- **Unified Page-Size Dropdown (`10 / 20 / 50 / 100 / All`) Across Studio Pagination (`@aqven/studio`):**
+  - Added `size="xs"` (`24px` height, `12px` typography and chevron geometry matching `<Button size="xs">`) to `<SelectTrigger>` (`select.tsx`) and integrated an interactive page-size `<Select>` dropdown (with `"All"` unpaginated access, `slicePage`, `resolveQueryPerPage`, and automatic reset to page `1`) into the shared `<Pagination>` component (`controls.tsx`).
+  - Wired dynamic page-size selection across `PipelineRunScreen` (`Items`), `PipelineScreen` (`Runs`), `OverviewScreen`, `ProbeScreen`, `DatasetsScreen`, `GoldenScreen`, `CompareScreen`, `SystemScreen` (`Controller Event Log` `20 / 50 / 100 / 250 / All`), and the design-system `Gallery`, with unit coverage in `controls.test.ts`.
+
 ## [0.3.6] - 2026-12-09
 
 ### Fixed

@@ -20,6 +20,7 @@ import {
 	MetaStrip,
 	Meter,
 	NoteCard,
+	type PageSizeOption,
 	Pagination,
 	PanelHeading,
 	PhaseSteps,
@@ -36,6 +37,7 @@ import {
 	Toolbar,
 	ToolbarSpacer,
 	VerdictBanner,
+	slicePage,
 } from "@/components/core";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -148,6 +150,7 @@ export function Gallery() {
 	const [filters, setFilters] = useState<Record<string, string[]>>({});
 	const [search, setSearch] = useState("");
 	const [page, setPage] = useState(1);
+	const [pageSize, setPageSize] = useState<PageSizeOption>(10);
 
 	const report = matrix.data;
 	const issues = useMemo(() => {
@@ -159,7 +162,7 @@ export function Gallery() {
 				(search === "" || i.text.toLowerCase().includes(search.toLowerCase())),
 		);
 	}, [report, filters, search]);
-	const pageIssues = issues.slice((page - 1) * 10, page * 10);
+	const pageIssues = slicePage(issues, page, pageSize);
 
 	/* Viz derivations — all from mock DTOs, never literals. */
 	const partition = report?.partitionReport ?? null;
@@ -582,7 +585,11 @@ export function Gallery() {
 							<Pagination
 								className="mt-2"
 								page={page}
-								perPage={10}
+								perPage={
+									pageSize === "all" ? Math.max(1, issues.length) : pageSize
+								}
+								pageSize={pageSize}
+								onPageSizeChange={setPageSize}
 								total={issues.length}
 								onPage={setPage}
 							/>

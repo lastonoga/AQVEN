@@ -7,11 +7,13 @@ import {
 	FilterChips,
 	JsonViewer,
 	KeyValue,
+	type PageSizeOption,
 	Pagination,
 	Section,
 	StateBlock,
 	StatusBadge,
 	ToneAlert,
+	slicePage,
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
@@ -47,6 +49,7 @@ import { Link, useParams } from "react-router-dom";
 function GoldenSetTable({ items }: { items: GoldenSetItem[] }) {
 	const [verdict, setVerdict] = useState<string>("all");
 	const [page, setPage] = useState(1);
+	const [pageSize, setPageSize] = useState<PageSizeOption>(10);
 	const extraVerdicts = [
 		...new Set(
 			items.map((i) => String(i.verdict)).filter((v) => !isOneOf(VERDICTS, v)),
@@ -55,7 +58,7 @@ function GoldenSetTable({ items }: { items: GoldenSetItem[] }) {
 	const allVerdicts = [...VERDICTS, ...extraVerdicts];
 	const rows =
 		verdict === "all" ? items : items.filter((i) => i.verdict === verdict);
-	const pageRows = rows.slice((page - 1) * 10, page * 10);
+	const pageRows = slicePage(rows, page, pageSize);
 	const columns: Column<GoldenSetItem>[] = [
 		{
 			key: "text",
@@ -128,7 +131,9 @@ function GoldenSetTable({ items }: { items: GoldenSetItem[] }) {
 					<Pagination
 						className="mt-2"
 						page={page}
-						perPage={10}
+						perPage={pageSize === "all" ? Math.max(1, rows.length) : pageSize}
+						pageSize={pageSize}
+						onPageSizeChange={setPageSize}
 						total={rows.length}
 						onPage={setPage}
 					/>
