@@ -650,14 +650,22 @@ test("parallel multi-stage multi-probe pipeline + concurrent jobs stress: 40 pip
 			assert.equal(stage.counts.error, 0);
 		}
 
-		// Verify LlmBroker reclaimed all worker leases cleanly
-		const health = (await fetch(`${baseUrl}/api/controller/health`).then((r) =>
-			r.json(),
-		)) as {
+		// Verify LlmBroker reclaimed all worker leases cleanly (allow brief OS teardown for settled child exit event)
+		type HealthSnap = {
 			activeWorkers: number;
 			activeJobs: number;
 			llmRoutes: Array<{ inFlight: number }>;
 		};
+		let health = (await fetch(`${baseUrl}/api/controller/health`).then((r) =>
+			r.json(),
+		)) as HealthSnap;
+		const drainDeadline = Date.now() + 3_000;
+		while (health.activeWorkers > 0 && Date.now() < drainDeadline) {
+			await new Promise((r) => setTimeout(r, 25));
+			health = (await fetch(`${baseUrl}/api/controller/health`).then((r) =>
+				r.json(),
+			)) as HealthSnap;
+		}
 		assert.equal(health.activeWorkers, 0);
 		assert.equal(health.activeJobs, 0);
 		for (const route of health.llmRoutes) {
