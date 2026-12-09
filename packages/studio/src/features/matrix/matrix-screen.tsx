@@ -1,6 +1,7 @@
 import {
 	AriMeter,
 	Card,
+	ConfirmActionPopover,
 	Drawer,
 	EntityHeader,
 	GlossaryTerm,
@@ -256,6 +257,7 @@ export function PerFieldStabilitySection({
 							</>
 						)}
 						<Button
+							data-inline-action=""
 							size="xs"
 							variant="ghost"
 							className="h-5 px-1.5 text-[11px]"
@@ -407,13 +409,14 @@ export default function MatrixScreen() {
 			: mode === "mocks"
 				? "Mock mode — resume requires the live API (no run is relaunched in mocks)."
 				: undefined;
-	const doStopAll = () => {
-		void (async () => {
-			for (const c of stoppable) {
-				const ok = await act(c.runId, "stop");
-				if (!ok) break;
-			}
-		})();
+	const doStopAll = async () => {
+		for (const c of stoppable) {
+			const ok = await act(c.runId, "stop");
+			if (!ok) return false;
+		}
+		matrix.reload();
+		control.reload();
+		return true;
 	};
 	const doResumeFailed = () => {
 		void (async () => {
@@ -495,20 +498,20 @@ export default function MatrixScreen() {
 				live={matrix}
 				primaryAction={
 					<>
-						{stopDisabled ? (
-							<Tip content={stopTip ?? "Stopping…"}>
-								{/* biome-ignore lint/a11y/noNoninteractiveTabindex: focusable tooltip anchor — a disabled button cannot receive focus itself */}
-								<span tabIndex={0} className="inline-flex cursor-not-allowed">
-									<Button size="sm" variant="outline" disabled>
-										<Square aria-hidden /> Stop all running
-									</Button>
-								</span>
-							</Tip>
-						) : (
-							<Button size="sm" variant="outline" onClick={doStopAll}>
+						<ConfirmActionPopover
+							title="Stop all running repeats?"
+							description={`Signals ${stoppable.length} live controller/UI-owned repeat(s) in matrix ${r.id} to abort immediately.`}
+							confirmLabel={`Stop ${stoppable.length} running`}
+							pending={controlPending}
+							disabled={stopDisabled}
+							disabledReason={stopTip ?? "Stopping…"}
+							error={controlError?.message ?? null}
+							onConfirm={doStopAll}
+						>
+							<Button size="sm" variant="outline">
 								<Square aria-hidden /> Stop all running
 							</Button>
-						)}
+						</ConfirmActionPopover>
 						{resumeDisabled ? (
 							<Tip content={resumeTip ?? "Resuming…"}>
 								{/* biome-ignore lint/a11y/noNoninteractiveTabindex: focusable tooltip anchor — a disabled button cannot receive focus itself */}

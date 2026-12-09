@@ -1,5 +1,6 @@
 import {
 	type BatchJobStatus,
+	type OrchestratorDesiredState,
 	RUN_STATUSES,
 	type ReportKind,
 	type RunKind,
@@ -7,6 +8,7 @@ import {
 	isOneOf,
 } from "@aqven/db/enums";
 import type {
+	AcceptPipelineSmokeInput,
 	AcceptSmokeInput,
 	AcceptanceRecordView,
 	AcceptanceView,
@@ -18,12 +20,15 @@ import type {
 	BatchSyncRequest,
 	BatchSyncResult,
 	CompareResult,
+	ControllerLifecycleAction,
+	ControllerLifecycleResult,
 	ControllerLogsQuery,
 	ControllerLogsResponse,
 	ControllerReconcileCheckResult,
 	ControllerStatusView,
 	DatasetDetail,
 	DatasetSummary,
+	EvaluationRecomputeResult,
 	GoldenBinding,
 	GoldenSetData,
 	HitlNotificationsSummary,
@@ -31,14 +36,21 @@ import type {
 	HitlResumeResult,
 	LaunchResult,
 	MatrixConfigOptions,
+	OrchestratorJobDesiredStateResult,
 	OrchestratorJobSummary,
 	OverviewData,
 	Paginated,
+	PipelineAcceptanceRecordView,
+	PipelineAcceptanceView,
 	PipelineBatchReadinessReport,
 	PipelineDetail,
+	PipelineLaunchRequest,
+	PipelineLaunchResult,
 	PipelineRetryRequest,
 	PipelineRetryResult,
 	PipelineRunDetail,
+	PipelineStopRequest,
+	PipelineStopResult,
 	PipelineSummary,
 	ProbeDetail,
 	ProbeVersion,
@@ -245,6 +257,46 @@ export interface StudioApi {
 		query?: ControllerLogsQuery & { includeFileTail?: boolean },
 	): Promise<ControllerLogsResponse>;
 	reconcileController?(): Promise<ControllerReconcileCheckResult>;
+	controllerLifecycle?(
+		action: ControllerLifecycleAction,
+	): Promise<ControllerLifecycleResult>;
+	setControllerJobDesiredState?(
+		jobId: string,
+		desiredState: OrchestratorDesiredState,
+	): Promise<OrchestratorJobDesiredStateResult>;
+	getPipelineAcceptance?(
+		pipelineId: string,
+		query: { dataset: string; pipelineHash?: string },
+	): Promise<PipelineAcceptanceView>;
+	acceptPipelineSmoke?(
+		pipelineId: string,
+		input: AcceptPipelineSmokeInput,
+	): Promise<PipelineAcceptanceRecordView>;
+	launchPipeline?(
+		pipelineId: string,
+		body: PipelineLaunchRequest,
+	): Promise<PipelineLaunchResult>;
+	stopPipelineRun?(
+		pipelineRunId: string,
+		body?: PipelineStopRequest,
+	): Promise<PipelineStopResult>;
+	recomputeEvaluation?(
+		scope: "run" | "probe" | "pipeline_run",
+		id: string,
+	): Promise<EvaluationRecomputeResult>;
+	addRunNote?(
+		runId: string,
+		text: string,
+	): Promise<{
+		noteId: string;
+		runId: string;
+		kind: "human";
+		text: string;
+		createdAt: string;
+	}>;
+	approveGoldenSet?(
+		goldenId: string,
+	): Promise<{ goldenId: string; status: string }>;
 }
 
 /* ---------- HTTP adapter ---------- */
@@ -551,6 +603,55 @@ export const httpApi: StudioApi = {
 		}),
 	reconcileController: () =>
 		apiPost<ControllerReconcileCheckResult>("/api/controller/reconcile", {}),
+	controllerLifecycle: (action) =>
+		apiPost<ControllerLifecycleResult>(`/api/controller/${action}`, {}),
+	setControllerJobDesiredState: (jobId, desiredState) =>
+		apiPost<OrchestratorJobDesiredStateResult>(
+			`/api/controller/jobs/${encodeURIComponent(jobId)}/desired-state`,
+			{ desiredState },
+		),
+	getPipelineAcceptance: (pipelineId, query) =>
+		apiGet<PipelineAcceptanceView>(
+			`/api/pipelines/${encodeURIComponent(pipelineId)}/acceptance`,
+			{ dataset: query.dataset, pipelineHash: query.pipelineHash },
+		),
+	acceptPipelineSmoke: (pipelineId, input) =>
+		apiPost<PipelineAcceptanceRecordView>(
+			`/api/pipelines/${encodeURIComponent(pipelineId)}/accept`,
+			input,
+		),
+	launchPipeline: (pipelineId, body) =>
+		apiPost<PipelineLaunchResult>(
+			`/api/pipelines/${encodeURIComponent(pipelineId)}/run`,
+			body,
+		),
+	stopPipelineRun: (pipelineRunId, body) =>
+		apiPost<PipelineStopResult>(
+			`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/stop`,
+			body ?? {},
+		),
+	recomputeEvaluation: (scope, id) => {
+		const path =
+			scope === "run"
+				? `/api/runs/${encodeURIComponent(id)}/evaluate/recompute`
+				: scope === "probe"
+					? `/api/probes/${encodeURIComponent(id)}/evaluate/recompute`
+					: `/api/pipeline-runs/${encodeURIComponent(id)}/evaluate/recompute`;
+		return apiPost<EvaluationRecomputeResult>(path, {});
+	},
+	addRunNote: (runId, text) =>
+		apiPost<{
+			noteId: string;
+			runId: string;
+			kind: "human";
+			text: string;
+			createdAt: string;
+		}>(`/api/runs/${encodeURIComponent(runId)}/notes`, { text }),
+	approveGoldenSet: (goldenId) =>
+		apiPost<{ goldenId: string; status: string }>(
+			`/api/golden-sets/${encodeURIComponent(goldenId)}/approve`,
+			{},
+		),
 };
 
 /* ---------- adapter resolution (lazy mock import) ---------- */
@@ -1731,4 +1832,321 @@ export function useControllerReconcile(): {
 	}, []);
 
 	return { pending, error, lastCheck, reconcileNow };
+}
+
+export function useControllerLifecycle(): {
+	pending: boolean;
+	activeAction: ControllerLifecycleAction | null;
+	error: Error | null;
+	runLifecycle: (
+		action: ControllerLifecycleAction,
+	) => Promise<ControllerLifecycleResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [activeAction, setActiveAction] =
+		useState<ControllerLifecycleAction | null>(null);
+	const [error, setError] = useState<Error | null>(null);
+
+	const runLifecycle = useCallback(
+		async (action: ControllerLifecycleAction) => {
+			setPending(true);
+			setActiveAction(action);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.controllerLifecycle) {
+					throw new Error(
+						"Mock mode — controller lifecycle controls require the live API.",
+					);
+				}
+				const res = await api.controllerLifecycle(action);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+				setActiveAction(null);
+			}
+		},
+		[],
+	);
+
+	return { pending, activeAction, error, runLifecycle };
+}
+
+export function useControllerJobDesiredState(): {
+	pending: boolean;
+	actingJobId: string | null;
+	error: Error | null;
+	setDesiredState: (
+		jobId: string,
+		desiredState: OrchestratorDesiredState,
+	) => Promise<boolean>;
+} {
+	const [pending, setPending] = useState(false);
+	const [actingJobId, setActingJobId] = useState<string | null>(null);
+	const [error, setError] = useState<Error | null>(null);
+
+	const setDesiredState = useCallback(
+		async (jobId: string, desiredState: OrchestratorDesiredState) => {
+			setPending(true);
+			setActingJobId(jobId);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.setControllerJobDesiredState) {
+					throw new Error(
+						"Mock mode — controller job controls require the live API.",
+					);
+				}
+				await api.setControllerJobDesiredState(jobId, desiredState);
+				refreshAll();
+				return true;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return false;
+			} finally {
+				setPending(false);
+				setActingJobId(null);
+			}
+		},
+		[],
+	);
+
+	return { pending, actingJobId, error, setDesiredState };
+}
+
+export function usePipelineAcceptance(
+	pipelineId: string,
+	query: { dataset: string; pipelineHash?: string },
+): AsyncState<PipelineAcceptanceView | null> {
+	const dataset = query.dataset.trim();
+	const pipelineHash = query.pipelineHash ?? "";
+	return useLiveData(
+		() =>
+			pipelineId && dataset
+				? resolveApi().then((api) =>
+						api.getPipelineAcceptance
+							? api.getPipelineAcceptance(pipelineId, {
+									dataset,
+									...(query.pipelineHash
+										? { pipelineHash: query.pipelineHash }
+										: {}),
+								})
+							: Promise.resolve(null),
+					)
+				: Promise.resolve(null),
+		["pipelineAcceptance", pipelineId, dataset, pipelineHash],
+		() => false,
+	);
+}
+
+export function useAcceptPipelineSmoke(): {
+	pending: boolean;
+	error: Error | null;
+	accept: (
+		pipelineId: string,
+		input: AcceptPipelineSmokeInput,
+	) => Promise<boolean>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const accept = useCallback(
+		async (pipelineId: string, input: AcceptPipelineSmokeInput) => {
+			setPending(true);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.acceptPipelineSmoke) {
+					throw new Error(
+						"Mock mode — pipeline smoke acceptance requires the live API.",
+					);
+				}
+				await api.acceptPipelineSmoke(pipelineId, input);
+				refreshAll();
+				return true;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return false;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+	return { pending, error, accept };
+}
+
+export function useLaunchPipeline(): {
+	pending: boolean;
+	error: Error | null;
+	clearError: () => void;
+	launchPipeline: (
+		pipelineId: string,
+		body: PipelineLaunchRequest,
+	) => Promise<PipelineLaunchResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const clearError = useCallback(() => setError(null), []);
+	const launchPipeline = useCallback(
+		async (pipelineId: string, body: PipelineLaunchRequest) => {
+			setPending(true);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.launchPipeline) {
+					throw new Error("Mock mode — pipeline launch requires the live API.");
+				}
+				const res = await api.launchPipeline(pipelineId, body);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+	return { pending, error, clearError, launchPipeline };
+}
+
+export function useStopPipelineRun(): {
+	pending: boolean;
+	error: Error | null;
+	stopCampaign: (
+		pipelineRunId: string,
+		body?: PipelineStopRequest,
+	) => Promise<PipelineStopResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const stopCampaign = useCallback(
+		async (pipelineRunId: string, body?: PipelineStopRequest) => {
+			setPending(true);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.stopPipelineRun) {
+					throw new Error(
+						"Mock mode — stopping a pipeline campaign requires the live API.",
+					);
+				}
+				const res = await api.stopPipelineRun(pipelineRunId, body);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+	return { pending, error, stopCampaign };
+}
+
+export function useRecomputeEvaluation(): {
+	pending: boolean;
+	error: Error | null;
+	lastResult: EvaluationRecomputeResult | null;
+	recomputeEvaluation: (
+		scope: "run" | "probe" | "pipeline_run",
+		id: string,
+	) => Promise<EvaluationRecomputeResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const [lastResult, setLastResult] =
+		useState<EvaluationRecomputeResult | null>(null);
+
+	const recomputeEvaluation = useCallback(
+		async (scope: "run" | "probe" | "pipeline_run", id: string) => {
+			setPending(true);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.recomputeEvaluation) {
+					throw new Error(
+						"Mock mode — evaluation recompute requires the live API.",
+					);
+				}
+				const res = await api.recomputeEvaluation(scope, id);
+				setLastResult(res);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(err instanceof Error ? err : new Error(String(err)));
+				return null;
+			} finally {
+				setPending(false);
+			}
+		},
+		[],
+	);
+
+	return { pending, error, lastResult, recomputeEvaluation };
+}
+
+export function useAddRunNote(): {
+	pending: boolean;
+	error: Error | null;
+	addNote: (runId: string, text: string) => Promise<boolean>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const addNote = useCallback(async (runId: string, text: string) => {
+		setPending(true);
+		setError(null);
+		try {
+			const api = await resolveApi();
+			if (!api.addRunNote) {
+				throw new Error("Mock mode — adding run notes requires the live API.");
+			}
+			await api.addRunNote(runId, text);
+			refreshAll();
+			return true;
+		} catch (err) {
+			setError(err instanceof Error ? err : new Error(String(err)));
+			return false;
+		} finally {
+			setPending(false);
+		}
+	}, []);
+	return { pending, error, addNote };
+}
+
+export function useApproveGoldenSet(): {
+	pending: boolean;
+	error: Error | null;
+	approveSet: (goldenId: string) => Promise<boolean>;
+} {
+	const [pending, setPending] = useState(false);
+	const [error, setError] = useState<Error | null>(null);
+	const approveSet = useCallback(async (goldenId: string) => {
+		setPending(true);
+		setError(null);
+		try {
+			const api = await resolveApi();
+			if (!api.approveGoldenSet) {
+				throw new Error(
+					"Mock mode — golden set approval requires the live API.",
+				);
+			}
+			await api.approveGoldenSet(goldenId);
+			refreshAll();
+			return true;
+		} catch (err) {
+			setError(err instanceof Error ? err : new Error(String(err)));
+			return false;
+		} finally {
+			setPending(false);
+		}
+	}, []);
+	return { pending, error, approveSet };
 }

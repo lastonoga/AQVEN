@@ -66,9 +66,9 @@ export function FreshnessStrip({
 				onClick={recompute.onAction}
 			>
 				{recompute.pending ? (
-					<LoaderCircle aria-hidden className="size-3 animate-spin" />
+					<LoaderCircle aria-hidden className="animate-spin" />
 				) : (
-					<RefreshCw aria-hidden className="size-3" />
+					<RefreshCw aria-hidden />
 				)}
 				{recompute.pending ? "Recomputing…" : (recompute.label ?? "Recompute")}
 			</Button>

@@ -4,6 +4,25 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-09
+
+### Added
+
+- **AQVEN Studio Operational Control Plane & Launch Workbench (`@aqven/studio`, `@aqven/runtime`, `@aqven/db`, `@aqven/shared`):**
+  - Added `PipelineRunConfigDrawer` for launching synchronous `--smoke` and production `--full` / `--batch` / `--batch-detach` pipeline campaigns directly from Studio, backed by the `pipeline_acceptance` table, `GET/POST /api/pipelines/:id/acceptance`, `POST /api/pipelines/:id/accept`, `POST /api/pipelines/:id/run`, and a live Sync vs ~50% Async Batch economic ROI calculator (`computePipelineBatchRoi`).
+  - Added end-to-end operational controls across Studio and the JSON API: `Stop campaign` (`POST /api/pipeline-runs/:id/stop` with optional active provider batch cancellation), `$0` evaluation recompute of checks and metrics from persisted outputs without Golden (`POST /api/{runs,probes,pipeline-runs}/:id/evaluate/recompute`), passive controller status inspection (`GET /api/controller/health`) with `Start / Stop / Restart` daemon controls (`POST /api/controller/{start,stop,restart}`) and `Pause / Resume / Cancel` job controls (`POST /api/controller/jobs/:id/desired-state`) on `/system`, active run `Pause / Unpause / Stop` & inline hypothesis note composer (`POST /api/runs/:id/notes`), draft Golden set approval (`POST /api/golden-sets/:id/approve`), and anchored `ConfirmActionPopover` blast-radius guardrails.
+- **High-Concurrency Multi-Stage Parallel Pipeline & Crash-Recovery Stress Suite (`@aqven/runtime`):**
+  - Added a `$0` multi-process controller stress and fault-injection test suite (`controller-parallel-pipeline-stress.test.ts`) verifying 250+ concurrent LLM calls across multi-stage, multi-probe `definePipeline` campaigns, parallel standalone jobs, continuous API polling (`0` `SQLITE_BUSY` errors), and automatic `CrashLoopBackOff` in-place `resumePipelineRunId` recovery across `SQLITE_BUSY` and `SIGKILL` worker crashes.
+
+### Fixed
+
+- **SQLite High-Concurrency WAL Resilience & `@libsql/client` Transaction Pragma Preservation (`@aqven/db`, `@aqven/runtime`):**
+  - Added `wrapSqliteResilientClient` across platform write/read connections and `PlatformMemoryAdapter` (`@voltagent/libsql`): enforces intra-connection FIFO write serialization (including `WITH ... INSERT|UPDATE|DELETE|REPLACE` CTE writes), defaults `client.batch()` to `"write"` (`BEGIN IMMEDIATE`) to eliminate `BEGIN DEFERRED` instant read-upgrade `SQLITE_BUSY` failures, applies jittered exponential retry across transient cross-process lock bursts, and automatically re-applies `PRAGMA busy_timeout = 60000`, `synchronous = NORMAL`, and `foreign_keys = ON` whenever `@libsql/client`'s `transaction()` or `reconnect()` swaps the underlying SQLite connection handle.
+- **Automatic `pipeline_run` `CrashLoopBackOff` Recovery & Immediate Execution-Lease Liveness (`@aqven/runtime`):**
+  - `runProbe` now stamps live OS `restart_claim_pid` execution leases from startup so dead-PID items settle in `0ms` after `SIGKILL` without colliding with the 30-second unclaimed-grace window; Worker Pods coalesce child `run_bound` IPC updates under `pipeline_run`, surface transient DB/runtime crashes to `Reconciler.handleWorkerExit`, and automatically resume interrupted `pipeline_run` jobs in place (`resumePipelineRunId`) without duplicate campaigns or re-execution of completed upstream stage checkpoints.
+- **Unified Studio Button Geometry, Typography & Radix `asChild` Slot Preservation (`@aqven/studio`):**
+  - Prevented Radix `TooltipTrigger` and `PopoverTrigger` `asChild` from overwriting `data-slot="button"`, stamped `data-button` across `<Button>`, and standardized `size="sm"` (`32px` height, `12px` font, `14px` icons, `12px` horizontal padding, 1px border box-model parity) and `size="xs"` (`24px` height, `12px` font, `12px` icons, `10px` horizontal padding) across all Studio headers, toolbars, drawers, popovers, and state blocks.
+
 ## [0.3.2] - 2026-12-09
 
 ### Added

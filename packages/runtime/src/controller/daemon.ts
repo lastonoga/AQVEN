@@ -180,10 +180,24 @@ export async function startControllerDaemon(
 
 	const workerHost = new WorkerHost({
 		onWorkerMessage: (msg) => {
-			void refs.reconciler?.handleWorkerMessage(msg);
+			void refs.reconciler?.handleWorkerMessage(msg).catch((err) => {
+				eventLog.error(
+					"reconciler",
+					"worker_message_error",
+					`Failed handling worker message (${msg.type}): ${err instanceof Error ? err.message : String(err)}`,
+					{ jobId: msg.jobId },
+				);
+			});
 		},
 		onWorkerExit: (ev) => {
-			void refs.reconciler?.handleWorkerExit(ev);
+			void refs.reconciler?.handleWorkerExit(ev).catch((err) => {
+				eventLog.error(
+					"reconciler",
+					"worker_exit_error",
+					`Failed handling worker exit: ${err instanceof Error ? err.message : String(err)}`,
+					{ jobId: ev.jobId, workerPid: ev.pid },
+				);
+			});
 		},
 		onWorkerLog: (jobId, workerId, stream, line) => {
 			refs.reconciler?.handleWorkerLog(jobId, workerId, stream, line);

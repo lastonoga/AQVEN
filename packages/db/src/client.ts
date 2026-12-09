@@ -1,7 +1,14 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { contentHash } from "@aqven/core";
-import { type Client, createClient } from "@libsql/client";
+import {
+	type Client,
+	type InStatement,
+	type ResultSet,
+	type Transaction,
+	type TransactionMode,
+	createClient,
+} from "@libsql/client";
 import {
 	DEFINITION_KINDS,
 	PIPELINE_EXECUTION_MODES,
@@ -30,6 +37,327 @@ const [REPORT_KIND_MATRIX] = REPORT_KINDS;
 
 export const DEFAULT_DB_URL = "file:./.aqven/platform.db";
 
+const SQLITE_BUSY_MAX_ATTEMPTS = 20;
+const SQLITE_BUSY_BASE_DELAY_MS = 15;
+const SQLITE_BUSY_MAX_DELAY_MS = 1_000;
+const SQLITE_WRAPPED_SYMBOL = Symbol.for("aqven.db.sqliteResilientWrapped");
+
+export function isSqliteBusyError(error: unknown): boolean {
+	if (!error) return false;
+	const code =
+		typeof error === "object" && "code" in error
+			? String((error as { code?: unknown }).code ?? "")
+			: "";
+	const rawCode =
+		typeof error === "object" && "rawCode" in error
+			? Number((error as { rawCode?: unknown }).rawCode)
+			: Number.NaN;
+	const msg =
+		error instanceof Error
+			? error.message
+			: typeof error === "string"
+				? error
+				: String(error);
+	return (
+		code.startsWith("SQLITE_BUSY") ||
+		code.startsWith("SQLITE_LOCKED") ||
+		rawCode === 5 ||
+		rawCode === 6 ||
+		/SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(
+			msg,
+		)
+	);
+}
+
+function stripLeadingSqlComments(sql: string): string {
+	return sql.replace(/^(?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)+/g, "");
+}
+
+function isLikelyWriteSql(sql: string): boolean {
+	const trimmed = stripLeadingSqlComments(sql);
+	if (
+		/^(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|REINDEX|BEGIN\s+IMMEDIATE|BEGIN\s+EXCLUSIVE)/i.test(
+			trimmed,
+		)
+	) {
+		return true;
+	}
+	if (/^PRAGMA\s+\w+\s*=/i.test(trimmed)) {
+		return true;
+	}
+	if (
+		/^WITH\b/i.test(trimmed) &&
+		/\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(trimmed)
+	) {
+		return true;
+	}
+	return false;
+}
+
+function statementSql(stmt: InStatement): string {
+	if (typeof stmt === "string") return stmt;
+	if (Array.isArray(stmt)) return String(stmt[0] ?? "");
+	return String((stmt as { sql?: unknown }).sql ?? "");
+}
+
+async function withSqliteBusyRetry<T>(op: () => Promise<T>): Promise<T> {
+	let attempt = 0;
+	while (true) {
+		try {
+			return await op();
+		} catch (err) {
+			attempt += 1;
+			if (!isSqliteBusyError(err) || attempt >= SQLITE_BUSY_MAX_ATTEMPTS) {
+				throw err;
+			}
+			const exp = Math.min(
+				SQLITE_BUSY_MAX_DELAY_MS,
+				SQLITE_BUSY_BASE_DELAY_MS * 1.75 ** (attempt - 1),
+			);
+			const jitterMs = Math.round(exp * (0.7 + Math.random() * 0.6));
+			await new Promise((resolve) => setTimeout(resolve, jitterMs));
+		}
+	}
+}
+
+/**
+ * Decorates a `@libsql/client` `Client` with:
+ * 1. Intra-connection FIFO serialization for write statements/batches/transactions
+ *    so concurrent `Promise.all` workers never interleave transactions on one handle.
+ * 2. Default `"write"` (`BEGIN IMMEDIATE`) mode on `batch()` when `mode` is omitted
+ *    on a writable client (eliminating SQLite `BEGIN DEFERRED` instant read-upgrade
+ *    `SQLITE_BUSY` deadlocks that bypass `PRAGMA busy_timeout`).
+ * 3. Exponential jittered retry across transient cross-process `SQLITE_BUSY` /
+ *    `SQLITE_LOCKED` contention peaks.
+ */
+export function wrapSqliteResilientClient(
+	rawClient: Client,
+	options?: { readOnly?: boolean },
+): Client {
+	if (
+		(rawClient as unknown as Record<symbol, unknown>)[SQLITE_WRAPPED_SYMBOL] ===
+		true
+	) {
+		return rawClient;
+	}
+	const readOnly = Boolean(options?.readOnly);
+	const origExecute = rawClient.execute.bind(rawClient);
+	const origBatch = rawClient.batch.bind(rawClient);
+	const origExecuteMultiple = rawClient.executeMultiple.bind(rawClient);
+	const origTransaction = rawClient.transaction.bind(rawClient);
+	const origReconnect =
+		typeof (rawClient as { reconnect?: unknown }).reconnect === "function"
+			? (
+					rawClient as unknown as {
+						reconnect: (...a: unknown[]) => Promise<void>;
+					}
+				).reconnect.bind(rawClient)
+			: undefined;
+	const propOverrides = new Map<PropertyKey, unknown>();
+	const interceptedProps = new Set<PropertyKey>([
+		"execute",
+		"batch",
+		"executeMultiple",
+		"transaction",
+		"reconnect",
+	]);
+
+	let writeChain: Promise<void> = Promise.resolve();
+	// `@libsql/client`'s `Sqlite3Client.transaction()` transfers `this.#db` to the
+	// `Sqlite3Transaction` and sets `this.#db = null`, opening an unconfigured
+	// `new Database(...)` (with `busy_timeout = 0` and `foreign_keys = OFF`!) on the
+	// next `execute`/`batch`/`transaction` call. Track connection freshness so every
+	// replacement handle receives `PRAGMA busy_timeout = 60000` before use.
+	let connConfigured = false;
+	let configPromise: Promise<void> | null = null;
+
+	const ensureConnPragmas = async (): Promise<void> => {
+		if (connConfigured) return;
+		if (configPromise) {
+			await configPromise;
+			return;
+		}
+		configPromise = (async () => {
+			try {
+				await withSqliteBusyRetry(() =>
+					origExecute("PRAGMA busy_timeout = 60000"),
+				);
+				if (readOnly) {
+					await withSqliteBusyRetry(() =>
+						origExecute("PRAGMA query_only = ON"),
+					);
+				} else {
+					await withSqliteBusyRetry(() =>
+						origExecute("PRAGMA synchronous = NORMAL"),
+					);
+					await withSqliteBusyRetry(() =>
+						origExecute("PRAGMA foreign_keys = ON"),
+					);
+				}
+				connConfigured = true;
+			} catch {
+				// Best effort for in-memory or non-SQLite mock clients
+				connConfigured = true;
+			} finally {
+				configPromise = null;
+			}
+		})();
+		await configPromise;
+	};
+
+	const enqueueWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+		const run = writeChain.then(fn, fn);
+		writeChain = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	};
+
+	const wrapped = new Proxy(rawClient, {
+		set(target, prop, value, receiver) {
+			if (interceptedProps.has(prop)) {
+				propOverrides.set(prop, value);
+				return true;
+			}
+			return Reflect.set(target, prop, value, receiver);
+		},
+		get(target, prop, receiver) {
+			if (prop === SQLITE_WRAPPED_SYMBOL) return true;
+			if (propOverrides.has(prop)) {
+				return propOverrides.get(prop);
+			}
+			if (prop === "reconnect" && origReconnect) {
+				return async (...a: unknown[]) => {
+					connConfigured = false;
+					await origReconnect(...a);
+					await ensureConnPragmas();
+				};
+			}
+			if (prop === "execute") {
+				return (stmt: InStatement): Promise<ResultSet> => {
+					const call = async () => {
+						await ensureConnPragmas();
+						return withSqliteBusyRetry(() => origExecute(stmt));
+					};
+					if (!readOnly && isLikelyWriteSql(statementSql(stmt))) {
+						return enqueueWrite(call);
+					}
+					return call();
+				};
+			}
+			if (prop === "batch") {
+				return (
+					stmts: InStatement[],
+					mode?: TransactionMode,
+				): Promise<ResultSet[]> => {
+					const effectiveMode: TransactionMode =
+						mode ?? (readOnly ? "read" : "write");
+					const call = async () => {
+						await ensureConnPragmas();
+						return withSqliteBusyRetry(() => origBatch(stmts, effectiveMode));
+					};
+					if (!readOnly && effectiveMode !== "read") {
+						return enqueueWrite(call);
+					}
+					return call();
+				};
+			}
+			if (prop === "executeMultiple") {
+				return (sql: string): Promise<void> => {
+					const call = async () => {
+						await ensureConnPragmas();
+						return withSqliteBusyRetry(() => origExecuteMultiple(sql));
+					};
+					return readOnly ? call() : enqueueWrite(call);
+				};
+			}
+			if (prop === "transaction") {
+				return (mode?: TransactionMode): Promise<Transaction> => {
+					const effectiveMode: TransactionMode =
+						mode ?? (readOnly ? "read" : "write");
+					if (readOnly || effectiveMode === "read") {
+						return (async () => {
+							await ensureConnPragmas();
+							try {
+								return await withSqliteBusyRetry(() =>
+									origTransaction(effectiveMode),
+								);
+							} finally {
+								connConfigured = false;
+							}
+						})();
+					}
+					// Hold the intra-connection write lock from BEGIN IMMEDIATE until commit/rollback/close
+					let releaseLock!: () => void;
+					const lockReleased = new Promise<void>((resolve) => {
+						releaseLock = resolve;
+					});
+					const prev = writeChain;
+					writeChain = prev.then(
+						() => lockReleased,
+						() => lockReleased,
+					);
+					return prev
+						.catch(() => undefined)
+						.then(async () => {
+							try {
+								await ensureConnPragmas();
+								let tx: Transaction;
+								try {
+									tx = await withSqliteBusyRetry(() =>
+										origTransaction(effectiveMode),
+									);
+								} finally {
+									connConfigured = false;
+								}
+								let settled = false;
+								const settle = () => {
+									if (!settled) {
+										settled = true;
+										releaseLock();
+									}
+								};
+								return new Proxy(tx, {
+									get(txTarget, txProp, txReceiver) {
+										if (
+											txProp === "commit" ||
+											txProp === "rollback" ||
+											txProp === "close"
+										) {
+											const orig = Reflect.get(
+												txTarget,
+												txProp,
+												txReceiver,
+											) as (...a: unknown[]) => unknown;
+											return async (...a: unknown[]) => {
+												try {
+													return await withSqliteBusyRetry(async () =>
+														orig.apply(txTarget, a),
+													);
+												} finally {
+													settle();
+												}
+											};
+										}
+										const v = Reflect.get(txTarget, txProp, txReceiver);
+										return typeof v === "function" ? v.bind(txTarget) : v;
+									},
+								});
+							} catch (err) {
+								releaseLock();
+								throw err;
+							}
+						});
+				};
+			}
+			const value = Reflect.get(target, prop, receiver);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return wrapped;
+}
+
 /**
  * Opens (and migrates) the platform database. The runtime owns the single
  * write connection; readers (UI, CLI list) open their own connections.
@@ -41,13 +369,14 @@ export async function createPlatformDb(
 		const filePath = url.slice("file:".length);
 		mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
 	}
-	const client = createClient({ url });
+	const client = wrapSqliteResilientClient(createClient({ url }));
 	await client.execute("PRAGMA journal_mode = WAL");
+	await client.execute("PRAGMA synchronous = NORMAL");
 	await client.execute("PRAGMA foreign_keys = ON");
-	// Two concurrent runs are two writers in one file: without busy_timeout
-	// the second fails with SQLITE_BUSY instead of waiting its turn
-	// (incident 2026-11-20: parallel full + smoke runs).
-	await client.execute("PRAGMA busy_timeout = 30000");
+	// Multi-worker campaigns and controller heartbeats contend on one WAL file:
+	// combine a 60s SQLite busy_timeout with wrapSqliteResilientClient's
+	// BEGIN IMMEDIATE batch default + intra-process write queue + jittered retry.
+	await client.execute("PRAGMA busy_timeout = 60000");
 	await client.executeMultiple(PLATFORM_DDL);
 	await migrateVerdictsCandidateColumn(client);
 	await migrateAttemptsErrorDetailsColumn(client);

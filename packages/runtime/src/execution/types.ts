@@ -217,6 +217,8 @@ export interface RetryProbeInPlaceOptions {
 	inputData?: unknown;
 	forceDanger?: boolean;
 	mutateSourceState?: (state: WorkflowStateEntry) => WorkflowStateEntry;
+	/** When true, runs interrupted before their first durable VoltAgent checkpoint restart from step 0 into the same `runId`. */
+	allowFreshStartWhenMissingState?: boolean;
 	modelOverride?: string;
 	policyOverride?: RunOptions["policyOverride"];
 	skipLifecycleHooks?: boolean;

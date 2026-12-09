@@ -14,6 +14,10 @@ export {
 	TONE_BORDER,
 } from "./tone-classes";
 export { Tip } from "./tip";
+export {
+	ConfirmActionPopover,
+	type ConfirmActionPopoverProps,
+} from "./confirm-popover";
 export { NaBadge } from "./na-badge";
 export { GlossaryTerm, LegendRow } from "./glossary-term";
 export { Meter, AriMeter, ScoreBar, Delta } from "./meters";

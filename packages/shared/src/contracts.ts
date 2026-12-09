@@ -537,6 +537,8 @@ export type GoldenBinding = {
 	bound: boolean;
 	kind: "file" | "set";
 	target?: string;
+	/** Persisted golden_sets.golden_id when kind === "set". */
+	goldenId?: string;
 	status?: GoldenSetStatus | (string & {});
 	asOf?: string;
 	itemsCount?: number;
@@ -1225,11 +1227,25 @@ export type PipelineSummary = {
 	latestRun: PipelineRunListItem | null;
 };
 
+export type PipelineValidationItem = {
+	code: string;
+	message: string;
+	stageId?: string;
+	path?: string;
+};
+
+export type PipelineValidation = {
+	issues: PipelineValidationItem[];
+	warnings: PipelineValidationItem[];
+};
+
 export type PipelineDetail = PipelineSummary & {
 	hash: string;
 	runs: PipelineRunListItem[];
 	checks?: PipelineGraphNodeDto["checks"];
 	metrics?: MetricContract[];
+	/** Definition validation — additive: present ONLY when the pipeline has issues/warnings. */
+	validation?: PipelineValidation;
 };
 
 export type PipelineStageMetricRollup = {
@@ -1328,6 +1344,80 @@ export type PipelineRetryRequest = {
 	stageId?: string;
 	itemKeys?: string[];
 	forceDanger?: boolean;
+	modelOverride?: string;
+};
+
+export type PipelineAcceptanceRecordView = {
+	reviewer: string;
+	acceptedAt: string;
+	rationale: string;
+	smokePipelineRunId: string;
+};
+
+export type PipelineAcceptanceView = {
+	pipelineId: string;
+	pipelineHash: string;
+	datasetRef: string;
+	accepted: boolean;
+	record: PipelineAcceptanceRecordView | null;
+	latestSmoke: {
+		pipelineRunId: string;
+		status: PipelineRunStatus;
+		startedAt: string;
+		itemsTotal: number;
+		costUsd: number;
+	} | null;
+	datasetItemsTotal?: number | null;
+};
+
+export type AcceptPipelineSmokeInput = {
+	dataset?: string;
+	smokePipelineRunId?: string;
+	reviewer: string;
+	rationale: string;
+};
+
+export type PipelineBatchLaunchMode = "none" | "attached" | "detach";
+
+export type PipelineLaunchRequest = {
+	dataset: string;
+	kind: RunKind;
+	limit?: number;
+	only?: string[];
+	batchMode?: PipelineBatchLaunchMode;
+	confirmBatch?: boolean;
+	mode?: PipelineExecutionMode;
+	onCheckFail?: StageCheckPolicy;
+	modelOverride?: string;
+	policy?: { concurrency?: string; retry?: string };
+	force?: boolean;
+};
+
+export type PipelineLaunchResult = {
+	jobId: string;
+	pipelineRunId: string | null;
+	batchMode: PipelineBatchLaunchMode;
+};
+
+export type PipelineStopRequest = {
+	cancelActiveBatches?: boolean;
+};
+
+export type PipelineStopResult = {
+	pipelineRunId: string;
+	status: PipelineRunStatus;
+	cancelledJobs: number;
+	cancelledBatches: number;
+	abortedRuns: number;
+};
+
+export type EvaluationRecomputeResult = {
+	scope: "run" | "probe" | "pipeline_run";
+	id: string;
+	recomputedRuns: number;
+	recomputedStages: number;
+	promotedRuns: number;
+	computedAt: string;
 };
 
 export type PipelineRetryResult = {
@@ -1632,4 +1722,24 @@ export type OrchestratorJobSummary = {
 	updatedAt: string;
 	startedAt: string | null;
 	finishedAt: string | null;
+};
+
+export type ControllerLifecycleAction = "start" | "stop" | "restart";
+
+export type ControllerLifecycleResult = {
+	action: ControllerLifecycleAction;
+	running: boolean;
+	pid: number | null;
+	epoch: number | null;
+	status: ControllerStatusView;
+};
+
+export type OrchestratorJobDesiredStateRequest = {
+	desiredState: OrchestratorDesiredState;
+};
+
+export type OrchestratorJobDesiredStateResult = {
+	jobId: string;
+	desiredState: OrchestratorDesiredState;
+	updatedJobIds: string[];
 };

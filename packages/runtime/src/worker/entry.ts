@@ -8,13 +8,13 @@
  * `ProbeRuntime`, and exits `0` (`0 MB` leaked RAM).
  */
 import path from "node:path";
-import { DEFAULT_DB_URL, createPlatformDb } from "@aqven/db";
+import { DEFAULT_DB_URL, createPlatformDb, isSqliteBusyError } from "@aqven/db";
 import {
 	ControllerClient,
 	createRemoteLlmQueueFromEnv,
 } from "../controller/client";
 import { JobStore } from "../controller/job-store";
-import type { ProbeRuntime } from "../execution";
+import { type ProbeRuntime, SmokeGateError } from "../execution";
 import type {
 	ControllerToWorkerIpcMessage,
 	WorkerToControllerIpcMessage,
@@ -22,6 +22,15 @@ import type {
 import { executeJobSpec } from "./executors";
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
+
+function isPermanentJobDefinitionError(error: unknown): boolean {
+	if (error instanceof SmokeGateError) return true;
+	if (isSqliteBusyError(error)) return false;
+	const msg = error instanceof Error ? error.message : String(error);
+	return /^(Unknown probe |Unknown pipeline |Pipeline ".+" prepared 0 items|Pipeline run not found:)/.test(
+		msg,
+	);
+}
 
 async function runWorkerMain(): Promise<void> {
 	const workerId = process.env.AQVEN_WORKER_ID;
@@ -154,25 +163,44 @@ async function runWorkerMain(): Promise<void> {
 			setRuntime: (rt) => {
 				activeRuntime = rt;
 				if (!rt) return;
-				const origStartRun = rt.journal.startRun.bind(rt.journal);
-				rt.journal.startRun = async (startArgs) => {
-					const runId = await origStartRun(startArgs);
-					currentRunId = runId;
-					activeRunIds.add(runId);
+				const origStartPipelineRun = rt.journal.startPipelineRun.bind(
+					rt.journal,
+				);
+				rt.journal.startPipelineRun = async (pipelineArgs) => {
+					const pipelineRunId = await origStartPipelineRun(pipelineArgs);
 					progressMadeSinceLastBeat = true;
 					await sendEvent(
 						{
 							type: "run_bound",
 							workerId,
 							jobId,
-							runId,
-							...(startArgs.pipelineRunId
-								? { pipelineRunId: startArgs.pipelineRunId }
-								: {}),
-							...(startArgs.matrixId ? { matrixId: startArgs.matrixId } : {}),
+							pipelineRunId,
 						},
 						true,
 					);
+					return pipelineRunId;
+				};
+				const origStartRun = rt.journal.startRun.bind(rt.journal);
+				rt.journal.startRun = async (startArgs) => {
+					const runId = await origStartRun(startArgs);
+					currentRunId = runId;
+					activeRunIds.add(runId);
+					progressMadeSinceLastBeat = true;
+					// For multi-item pipeline campaigns (`pipelineRunId` already bound once
+					// above), avoid firing N synchronous cross-process `UPDATE orchestrator_jobs`
+					// RPCs during parallel startup; standalone probe/matrix runs still bind `runId`.
+					if (!startArgs.pipelineRunId) {
+						await sendEvent(
+							{
+								type: "run_bound",
+								workerId,
+								jobId,
+								runId,
+								...(startArgs.matrixId ? { matrixId: startArgs.matrixId } : {}),
+							},
+							true,
+						);
+					}
 					return runId;
 				};
 			},
@@ -211,16 +239,23 @@ async function runWorkerMain(): Promise<void> {
 	} catch (error) {
 		if (!aborting) {
 			const message = error instanceof Error ? error.message : String(error);
-			await sendEvent(
-				{
-					type: "completed",
-					workerId,
-					jobId,
-					phase: "failed",
-					error: message,
-				},
-				true,
-			);
+			if (isPermanentJobDefinitionError(error)) {
+				await sendEvent(
+					{
+						type: "completed",
+						workerId,
+						jobId,
+						phase: "failed",
+						error: message,
+					},
+					true,
+				);
+			} else {
+				// Recoverable runtime / SQLite / network / transient worker crash:
+				// rethrow so the worker exits non-zero (code 1) and `Reconciler.handleWorkerExit`
+				// transitions the job into `CrashLoopBackOff` for automatic checkpoint resume!
+				throw error;
+			}
 		}
 	} finally {
 		clearInterval(heartbeatTimer);

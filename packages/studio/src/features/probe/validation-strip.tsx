@@ -2,6 +2,7 @@ import { TONE_BADGE_SOFT } from "@/components/core";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import type {
+	PipelineValidation,
 	ProbeValidation,
 	ProbeValidationItem,
 	ProbeValidationSection,
@@ -40,18 +41,30 @@ const SECTION_LABELS: Record<ProbeValidationSection, string> = {
 	golden: "Review tab",
 };
 
-export function validationTotal(validation?: ProbeValidation): number {
+export type AnyDefinitionValidation = ProbeValidation | PipelineValidation;
+
+type AnyValidationItem = {
+	code: string;
+	message: string;
+	path?: string;
+	stageId?: string;
+	section?: ProbeValidationSection;
+};
+
+export function validationTotal(validation?: AnyDefinitionValidation): number {
 	return (validation?.issues.length ?? 0) + (validation?.warnings.length ?? 0);
 }
 
 /** Header strip (AttentionStrip pattern): alert icon + counts, one click
- *  target → the Definition tab. Hidden for a healthy probe. */
+ *  target → the Definition tab. Hidden for a healthy probe/pipeline. */
 export function ValidationStrip({
 	validation,
 	onOpen,
+	ctaLabel = "Review in Definition →",
 }: {
-	validation?: ProbeValidation;
+	validation?: AnyDefinitionValidation;
 	onOpen: () => void;
+	ctaLabel?: string;
 }) {
 	if (!validation || validationTotal(validation) === 0) return null;
 	const issues = validation.issues.length;
@@ -83,7 +96,7 @@ export function ValidationStrip({
 				</span>
 			)}
 			<span className="ml-auto font-medium text-accent underline-offset-3 hover:underline">
-				Review in Definition →
+				{ctaLabel}
 			</span>
 		</button>
 	);
@@ -97,11 +110,12 @@ function ValidationCard({
 	severity,
 	onNavigate,
 }: {
-	item: ProbeValidationItem;
+	item: AnyValidationItem;
 	severity: "issue" | "warning";
-	onNavigate: (item: ProbeValidationItem) => void;
+	onNavigate?: (item: ProbeValidationItem) => void;
 }) {
 	const sectionLabel = item.section ? SECTION_LABELS[item.section] : undefined;
+	const locator = item.path ?? item.stageId;
 	const body = (
 		<>
 			<span className="flex flex-wrap items-center gap-1.5">
@@ -132,14 +146,14 @@ function ValidationCard({
 				)}
 			</span>
 			<span className="mt-1 block text-xs text-foreground">{item.message}</span>
-			{item.path && (
+			{locator && (
 				<span className="mt-0.5 block font-mono text-[11px] text-muted-foreground">
-					{item.path}
+					{locator}
 				</span>
 			)}
 		</>
 	);
-	if (!sectionLabel) {
+	if (!sectionLabel || !onNavigate) {
 		return (
 			<div className="rounded-lg border border-border bg-card px-4 py-3">
 				{body}
@@ -149,7 +163,7 @@ function ValidationCard({
 	return (
 		<button
 			type="button"
-			onClick={() => onNavigate(item)}
+			onClick={() => onNavigate(item as ProbeValidationItem)}
 			className="w-full rounded-lg border border-border bg-card px-4 py-3 text-left transition-colors hover:border-accent/60"
 		>
 			{body}
@@ -162,8 +176,8 @@ export function ValidationCards({
 	validation,
 	onNavigate,
 }: {
-	validation?: ProbeValidation;
-	onNavigate: (item: ProbeValidationItem) => void;
+	validation?: AnyDefinitionValidation;
+	onNavigate?: (item: ProbeValidationItem) => void;
 }) {
 	if (!validation || validationTotal(validation) === 0) return null;
 	return (

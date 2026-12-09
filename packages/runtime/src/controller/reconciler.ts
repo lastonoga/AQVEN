@@ -229,6 +229,26 @@ export class Reconciler {
 		}
 		if (msg.type === "completed") {
 			this.opts.llmBroker.reclaimWorkerLeases(msg.workerId);
+			if (
+				msg.phase === "failed" &&
+				typeof msg.error === "string" &&
+				/SQLITE_BUSY|SQLITE_LOCKED|database is locked|ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET/i.test(
+					msg.error,
+				)
+			) {
+				// Transient infra/DB error reported over IPC: defer to `handleWorkerExit`
+				// (`CrashLoopBackOff`) instead of permanently marking the job terminal `"failed"`.
+				this.opts.eventLog?.warn(
+					"worker",
+					"transient_error",
+					`Job ${msg.jobId.slice(0, 8)} reported transient failure (${msg.error}); deferring to CrashLoopBackOff recovery`,
+					{
+						jobId: msg.jobId,
+						details: { workerId: msg.workerId, error: msg.error },
+					},
+				);
+				return;
+			}
 			const updated = await this.opts.jobStore.markJobTerminal(
 				msg.jobId,
 				msg.phase,
@@ -280,24 +300,29 @@ export class Reconciler {
 		line: string,
 	): void {
 		const trimmed = line.trim();
-		void this.opts.jobStore.getJob(jobId).then((job) => {
-			if (job) {
-				this.emitEvent("log", job, line);
-				if (trimmed.length > 0) {
-					this.opts.eventLog?.log({
-						level: stream === "stderr" ? "warn" : "debug",
-						component: "worker",
-						action: stream === "stderr" ? "stderr" : "stdout",
-						message: trimmed.slice(0, 500),
-						jobId,
-						runId: job.runId,
-						pipelineRunId: job.pipelineRunId,
-						workerPid: job.workerPid,
-						details: { workerId, stream },
-					});
+		void this.opts.jobStore
+			.getJob(jobId)
+			.then((job) => {
+				if (job) {
+					this.emitEvent("log", job, line);
+					if (trimmed.length > 0) {
+						this.opts.eventLog?.log({
+							level: stream === "stderr" ? "warn" : "debug",
+							component: "worker",
+							action: stream === "stderr" ? "stderr" : "stdout",
+							message: trimmed.slice(0, 500),
+							jobId,
+							runId: job.runId,
+							pipelineRunId: job.pipelineRunId,
+							workerPid: job.workerPid,
+							details: { workerId, stream },
+						});
+					}
 				}
-			}
-		});
+			})
+			.catch(() => {
+				// Best-effort log attachment during heavy contention or shutdown
+			});
 	}
 
 	async handleWorkerExit(event: WorkerExitEvent): Promise<void> {

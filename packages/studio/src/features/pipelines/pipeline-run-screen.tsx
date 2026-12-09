@@ -1,6 +1,7 @@
 import {
 	Card,
 	type Column,
+	ConfirmActionPopover,
 	DataTable,
 	Drawer,
 	EntityHeader,
@@ -29,7 +30,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { CfgCheck, CfgRow, CfgSelect } from "@/features/config/cfg";
+import { CfgCheck, CfgInput, CfgRow, CfgSelect } from "@/features/config/cfg";
 import {
 	HitlReviewWorkbench,
 	RETRY_WITH_NOTE_ACTION,
@@ -49,7 +50,9 @@ import {
 	useHitlResume,
 	usePipelineRetry,
 	usePipelineRun,
+	useRecomputeEvaluation,
 	useRetryBatch,
+	useStopPipelineRun,
 	useSyncBatches,
 } from "@/lib/api";
 import {
@@ -73,9 +76,11 @@ import type {
 import {
 	ArrowRight,
 	Ban,
+	FileCode2,
 	LoaderCircle,
 	RefreshCw,
 	RotateCw,
+	Square,
 	TriangleAlert,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
@@ -488,6 +493,9 @@ export default function PipelineRunScreen() {
 	const sync = useSyncBatches();
 	const cancel = useCancelBatch();
 	const batchRetry = useRetryBatch();
+	const stopPipeline = useStopPipelineRun();
+	const evalRecompute = useRecomputeEvaluation();
+	const [cancelBatchesOnStop, setCancelBatchesOnStop] = useState(true);
 	const [batchRetryTarget, setBatchRetryTarget] =
 		useState<BatchJobSummary | null>(null);
 	const [batchRetryProviderPin, setBatchRetryProviderPin] =
@@ -511,6 +519,7 @@ export default function PipelineRunScreen() {
 	const [retryDrawerOpen, setRetryDrawerOpen] = useState(false);
 	const [retryTargetKeys, setRetryTargetKeys] = useState<string[] | null>(null);
 	const [retryStageId, setRetryStageId] = useState<string>("__failed__");
+	const [retryModelOverride, setRetryModelOverride] = useState<string>("");
 	const [forceDangerAck, setForceDangerAck] = useState(false);
 	const [nowMs, setNowMs] = useState(() => Date.now());
 	const isLiveElapsed = Boolean(
@@ -532,6 +541,7 @@ export default function PipelineRunScreen() {
 		if (!retryItemParam || !data) return;
 		setRetryTargetKeys([retryItemParam]);
 		setRetryStageId("__failed__");
+		setRetryModelOverride("");
 		setForceDangerAck(false);
 		retry.clearError();
 		setRetryDrawerOpen(true);
@@ -645,6 +655,7 @@ export default function PipelineRunScreen() {
 	const openRetryDrawer = (targetKeys: string[] | null) => {
 		setRetryTargetKeys(targetKeys);
 		setRetryStageId("__failed__");
+		setRetryModelOverride("");
 		setForceDangerAck(false);
 		retry.clearError();
 		setRetryDrawerOpen(true);
@@ -656,6 +667,9 @@ export default function PipelineRunScreen() {
 			...(retryStageId !== "__failed__" ? { stageId: retryStageId } : {}),
 			...(retryTargetKeys && retryTargetKeys.length > 0
 				? { itemKeys: retryTargetKeys }
+				: {}),
+			...(retryModelOverride.trim()
+				? { modelOverride: retryModelOverride.trim() }
 				: {}),
 			...(requiresForceDanger ? { forceDanger: true } : {}),
 		});
@@ -1019,21 +1033,33 @@ export default function PipelineRunScreen() {
 			num: true,
 			render: (b) =>
 				isActiveBatchStatus(b.status) ? (
-					<Button
-						size="xs"
-						variant="outline"
+					<ConfirmActionPopover
+						title={`Cancel Wave #${b.waveIndex} batch?`}
+						description={`Cancels remote provider batch ${b.shortBatchJobId} on stage "${b.stageId}" (${Math.max(0, b.totalRequests - b.completedRequests)} pending requests).`}
+						confirmLabel="Cancel batch"
+						pending={cancel.cancellingId === b.batchJobId}
 						disabled={cancel.pending || mode === "mocks"}
-						onClick={() => {
-							void cancel.cancelBatch(b.batchJobId).then(() => run.reload());
+						disabledReason={
+							mode === "mocks"
+								? "Mock mode — batch cancellation requires the live API."
+								: undefined
+						}
+						error={cancel.error?.message ?? null}
+						onConfirm={async () => {
+							const ok = await cancel.cancelBatch(b.batchJobId);
+							if (ok) run.reload();
+							return ok;
 						}}
 					>
-						{cancel.cancellingId === b.batchJobId ? (
-							<LoaderCircle aria-hidden className="size-3 animate-spin" />
-						) : (
-							<Ban aria-hidden className="size-3" />
-						)}
-						Cancel
-					</Button>
+						<Button size="xs" variant="outline">
+							{cancel.cancellingId === b.batchJobId ? (
+								<LoaderCircle aria-hidden className="size-3 animate-spin" />
+							) : (
+								<Ban aria-hidden className="size-3" />
+							)}
+							Cancel
+						</Button>
+					</ConfirmActionPopover>
 				) : b.canRetry ? (
 					<Button
 						size="xs"
@@ -1327,6 +1353,46 @@ export default function PipelineRunScreen() {
 				live={run}
 				primaryAction={
 					<>
+						{(statusMeta("pipelineRun", data.status).live === true ||
+							data.status === "waiting_batch") && (
+							<ConfirmActionPopover
+								title={`Stop campaign ${data.shortId}?`}
+								description={`Stops orchestrator jobs and aborts ${data.counts.running + (cancelBatchesOnStop ? (data.counts.waitingBatch ?? 0) : 0)} in-flight item(s). Completed stage checkpoints are preserved for later retry.`}
+								confirmLabel="Stop campaign"
+								pending={stopPipeline.pending}
+								disabled={stopPipeline.pending || mode === "mocks"}
+								disabledReason={
+									mode === "mocks"
+										? "Mock mode — stopping a pipeline campaign requires the live API."
+										: undefined
+								}
+								error={stopPipeline.error?.message ?? null}
+								extraContent={
+									batchRollup.activeBatches.length > 0 ? (
+										<CfgCheck
+											id="stop-campaign-cancel-batches"
+											checked={cancelBatchesOnStop}
+											onChange={setCancelBatchesOnStop}
+											label={`Also cancel active provider batch jobs (${batchRollup.activeBatches.length})`}
+										/>
+									) : undefined
+								}
+								onConfirm={async () => {
+									const res = await stopPipeline.stopCampaign(data.id, {
+										cancelActiveBatches:
+											batchRollup.activeBatches.length > 0
+												? cancelBatchesOnStop
+												: true,
+									});
+									if (res) run.reload();
+									return Boolean(res);
+								}}
+							>
+								<Button size="sm" variant="destructive">
+									<Square aria-hidden /> Stop campaign
+								</Button>
+							</ConfirmActionPopover>
+						)}
 						{canRetryCampaign && (
 							<Button
 								size="sm"
@@ -1334,15 +1400,41 @@ export default function PipelineRunScreen() {
 								onClick={() => openRetryDrawer(null)}
 							>
 								{retry.pending ? (
-									<LoaderCircle aria-hidden className="size-3.5 animate-spin" />
+									<LoaderCircle aria-hidden className="animate-spin" />
 								) : (
-									<RotateCw aria-hidden className="size-3.5" />
+									<RotateCw aria-hidden />
 								)}
 								{retry.pending
-									? "Retrying items…"
-									: `Retry failed items (${retryableItems.length || data.counts.error + data.counts.aborted || data.counts.blocked})`}
+									? "Retrying…"
+									: `Retry failed (${retryableItems.length || data.counts.error + data.counts.aborted || data.counts.blocked})`}
 							</Button>
 						)}
+						{statusMeta("pipelineRun", data.status).live !== true &&
+							data.status !== "waiting_batch" &&
+							data.status !== "suspended" &&
+							data.items.length > 0 && (
+								<Tip content="Re-evaluate stage and item checks & metrics from persisted outputs ($0, zero LLM calls).">
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={evalRecompute.pending || mode === "mocks"}
+										onClick={() => {
+											void evalRecompute
+												.recomputeEvaluation("pipeline_run", data.id)
+												.then((res) => {
+													if (res) run.reload();
+												});
+										}}
+									>
+										{evalRecompute.pending ? (
+											<LoaderCircle aria-hidden className="animate-spin" />
+										) : (
+											<RefreshCw aria-hidden />
+										)}
+										{evalRecompute.pending ? "Recomputing…" : "Recompute"}
+									</Button>
+								</Tip>
+							)}
 						{data.items.length === 1 && data.items[0] && (
 							<Button size="sm" variant="outline" asChild>
 								<Link to={`/runs/${encodeURIComponent(data.items[0].runId)}`}>
@@ -1355,7 +1447,7 @@ export default function PipelineRunScreen() {
 							<Link
 								to={`/pipelines/${encodeURIComponent(data.pipelineId)}?tab=definition`}
 							>
-								View definition
+								<FileCode2 aria-hidden /> View definition
 							</Link>
 						</Button>
 					</>
@@ -1660,6 +1752,18 @@ export default function PipelineRunScreen() {
 						/>
 					</CfgRow>
 
+					<CfgRow
+						label="Model override"
+						hint="Optional --model override applied only to retried/evicted stages."
+					>
+						<CfgInput
+							value={retryModelOverride}
+							onChange={(e) => setRetryModelOverride(e.target.value)}
+							placeholder="(stage defaults)"
+							aria-label="Retry model override"
+						/>
+					</CfgRow>
+
 					{requiresForceDanger && (
 						<ToneAlert
 							tone="warning"
@@ -1717,7 +1821,7 @@ export default function PipelineRunScreen() {
 						<div className="flex items-center gap-2">
 							<Button
 								size="sm"
-								variant="ghost"
+								variant="outline"
 								disabled={batchRetry.pending}
 								onClick={() => setBatchRetryTarget(null)}
 							>

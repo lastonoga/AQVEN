@@ -2,6 +2,7 @@ import { resolvePolicy } from "@aqven/core";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
 import { type ProbeRuntime, SmokeGateError } from "../runtime";
 import { compilePipelineItemProbe } from "./compiler";
+import { retryPipelineRun } from "./retry";
 import {
 	computeAndPersistCampaignRollup,
 	gitSha,
@@ -101,27 +102,85 @@ export async function runPipeline(
 
 	const evaluateEmbedder = resolveEvaluateEmbedder(runtime, projectConfig);
 
-	const pipelineRunId = await runtime.journal.startPipelineRun({
-		pipelineHash,
-		pipelineId: effectivePipeline.id,
-		kind: options.kind,
-		datasetRef: options.datasetRef,
-		mode,
-		onCheckFail,
-		concurrency: Math.min(maxInFlight, items.length),
-		itemsTotal: items.length,
-		parentPipelineRunId: options.fromPipelineRunId,
-		gitSha: gitSha(),
-	});
+	let pipelineRunId: string;
+	let executionItems = items;
+	const recoveredResults: PipelineCampaignItemSummary[] = [];
+
+	if (options.resumePipelineRunId) {
+		const existingRow = (
+			await runtime.client.execute({
+				sql: "SELECT pipeline_run_id FROM pipeline_runs WHERE pipeline_run_id = ? LIMIT 1",
+				args: [options.resumePipelineRunId],
+			})
+		).rows[0];
+		if (existingRow) {
+			pipelineRunId = options.resumePipelineRunId;
+			// 1. Settle any dead-lease `running` items and recover `aborted` / `error` items from stage checkpoints
+			const retried = await retryPipelineRun(
+				runtime,
+				effectivePipeline,
+				{
+					pipelineRunId,
+					forceDanger: true,
+					unclaimedGraceMs: 0,
+					...(options.batch !== undefined ? { batch: options.batch } : {}),
+					modelOverride: options.modelOverride,
+					policyOverride: options.policyOverride,
+				},
+				probesDir,
+			);
+			recoveredResults.push(...retried.retriedItems);
+			// 2. Skip items that already have a `runs` row in this campaign so only unstarted items launch fresh
+			const existingRuns = (
+				await runtime.client.execute({
+					sql: "SELECT item_key FROM runs WHERE pipeline_run_id = ? AND item_key IS NOT NULL",
+					args: [pipelineRunId],
+				})
+			).rows;
+			const existingItemKeys = new Set(
+				existingRuns.map((r) => String(r.item_key)),
+			);
+			executionItems = items.filter((item) => !existingItemKeys.has(item.key));
+			if (executionItems.length > 0) {
+				await runtime.journal.updatePipelineRunStatus(pipelineRunId, "running");
+			}
+		} else {
+			pipelineRunId = await runtime.journal.startPipelineRun({
+				pipelineHash,
+				pipelineId: effectivePipeline.id,
+				kind: options.kind,
+				datasetRef: options.datasetRef,
+				mode,
+				onCheckFail,
+				concurrency: Math.min(maxInFlight, items.length),
+				itemsTotal: items.length,
+				parentPipelineRunId: options.fromPipelineRunId,
+				gitSha: gitSha(),
+			});
+		}
+	} else {
+		pipelineRunId = await runtime.journal.startPipelineRun({
+			pipelineHash,
+			pipelineId: effectivePipeline.id,
+			kind: options.kind,
+			datasetRef: options.datasetRef,
+			mode,
+			onCheckFail,
+			concurrency: Math.min(maxInFlight, items.length),
+			itemsTotal: items.length,
+			parentPipelineRunId: options.fromPipelineRunId,
+			gitSha: gitSha(),
+		});
+	}
 
 	const results: Array<PipelineCampaignItemSummary | undefined> = new Array(
-		items.length,
+		executionItems.length,
 	);
 	let stopLaunching = false;
 
 	if (!batchActive) {
 		await runAdaptiveItemWindow({
-			items,
+			items: executionItems,
 			maxInFlight,
 			shouldStopLaunching: () => stopLaunching,
 			executeItem: async (item, idx) => {
@@ -182,10 +241,10 @@ export async function runPipeline(
 		const sliceSize = Math.max(1, maxInFlight);
 		for (
 			let offset = 0;
-			offset < items.length && !stopLaunching;
+			offset < executionItems.length && !stopLaunching;
 			offset += sliceSize
 		) {
-			const slice = items.slice(offset, offset + sliceSize);
+			const slice = executionItems.slice(offset, offset + sliceSize);
 			const waveCoordinator = new CampaignWaveCoordinator({
 				runtime,
 				pipelineRunId,
@@ -278,8 +337,11 @@ export async function runPipeline(
 		onCheckFail,
 		itemsTotal: items.length,
 		counts,
-		items: results.filter(
-			(entry): entry is PipelineCampaignItemSummary => entry !== undefined,
-		),
+		items: [
+			...recoveredResults,
+			...results.filter(
+				(entry): entry is PipelineCampaignItemSummary => entry !== undefined,
+			),
+		],
 	};
 }

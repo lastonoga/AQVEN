@@ -27,22 +27,29 @@ import type {
 	BatchSyncRequest,
 	BatchSyncResult,
 	CompareResult,
+	ControllerLifecycleResult,
 	ControllerLogsResponse,
 	ControllerReconcileCheckResult,
 	ControllerStatusView,
 	DatasetDetail,
 	DatasetSummary,
+	EvaluationRecomputeResult,
 	GoldenBinding,
 	HitlNotificationsSummary,
 	HitlResumeRequest,
+	OrchestratorJobDesiredStateResult,
 	OverviewData,
 	Paginated,
+	PipelineAcceptanceView,
 	PipelineBatchReadinessReport,
 	PipelineDetail,
+	PipelineLaunchResult,
 	PipelineRetryRequest,
 	PipelineRetryResult,
 	PipelineRunDetail,
 	PipelineRunListItem,
+	PipelineStopRequest,
+	PipelineStopResult,
 	PipelineSummary,
 	ProbeDefinition,
 	ProbeDetail,
@@ -55,7 +62,6 @@ import type {
 import type { Client } from "@libsql/client";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { readControllerStatus } from "../controller/ensure-controller";
 import { queryControllerLogs } from "../controller/event-log";
 import { JobStore } from "../controller/job-store";
 import { resolveControllerPaths } from "../controller/paths";
@@ -70,9 +76,21 @@ import {
 	syncBatchesViaApi,
 } from "./batches";
 import { compareOf } from "./compare";
-import { probeOf, runnableDefinitionsOf, withApiController } from "./context";
+import {
+	probeOf,
+	runnableDefinitionsOf,
+	withApiController,
+	withPassiveApiController,
+} from "./context";
 import type { ApiContext } from "./context";
 import { runControlStatuses, settleOrphanedRuns } from "./control";
+import {
+	readPassiveControllerStatusView,
+	restartControllerViaApi,
+	setControllerJobDesiredStateViaApi,
+	startControllerViaApi,
+	stopControllerViaApi,
+} from "./controller-actions";
 import { datasetCatalog, datasetDetailOf, filterDatasets } from "./datasets";
 import { probeDefinitionOf } from "./definition";
 import { goldenBindingOf } from "./golden";
@@ -93,13 +111,17 @@ import { stabilityReportOf } from "./matrix";
 import { mountMediaRoutes } from "./media";
 import {
 	hitlNotificationsOf,
+	launchPipelineViaApi,
+	pipelineAcceptanceOf,
 	pipelineDetailOf,
 	pipelineRunDetailOf,
 	pipelineRunsOf,
 	pipelineSummariesOf,
+	recordPipelineAcceptanceViaApi,
 	resumePipelineHitlViaApi,
 	resumeSingleRunHitlViaApi,
 	retryPipelineRunViaApi,
+	stopPipelineRunViaApi,
 } from "./pipelines";
 import { probeDetailOf, probeSummariesOf, probeVersionsOf } from "./probes";
 import {
@@ -107,7 +129,13 @@ import {
 	matchesIfNoneMatch,
 	readApiPulse,
 } from "./pulse";
-import { recomputeReportViaApi } from "./recompute";
+import {
+	addRunNoteViaApi,
+	recomputeEvaluationForPipelineRunViaApi,
+	recomputeEvaluationForProbeViaApi,
+	recomputeEvaluationForRunViaApi,
+	recomputeReportViaApi,
+} from "./recompute";
 import {
 	type RunAction,
 	approveGoldenSetViaApi,
@@ -374,53 +402,23 @@ export function createApiApp(
 	);
 
 	app.get("/api/controller/health", async (c) => {
-		try {
-			const health = await withApiController(ctx, (ctl) => ctl.health());
-			if (health) {
-				return c.json({
-					...health,
-					running: true,
-				} satisfies ControllerStatusView);
-			}
-		} catch {
-			// Fall through to passive status probe
-		}
-		const status = await readControllerStatus({
-			workspaceRoot: ctx.cwd ?? process.cwd(),
-			dbUrl: ctx.dbUrl,
-		});
-		if (status.health) {
-			return c.json({
-				...status.health,
-				running: true,
-				...(status.info
-					? {
-							transport: status.info.transport,
-							endpoint: status.info.endpoint,
-						}
-					: {}),
-			} satisfies ControllerStatusView);
-		}
-		let lastKnownEpoch: number | null = null;
-		let lastKnownControllerId: string | null = null;
-		try {
-			const evRes = await ctx.client.execute(
-				"SELECT epoch, controller_id FROM controller_events ORDER BY event_id DESC LIMIT 1",
-			);
-			if (evRes.rows[0]) {
-				lastKnownEpoch = Number(evRes.rows[0].epoch ?? 1);
-				lastKnownControllerId = String(evRes.rows[0].controller_id ?? "");
-			}
-		} catch {
-			// Optional table on legacy DBs
-		}
-		return c.json({
-			ok: false,
-			running: status.running,
-			staleInfoFile: status.staleInfoFile,
-			lastKnownEpoch,
-			lastKnownControllerId,
-		} satisfies ControllerStatusView);
+		const status = await readPassiveControllerStatusView(ctx);
+		return c.json(status satisfies ControllerStatusView);
+	});
+
+	app.post("/api/controller/start", async (c) => {
+		const res = await startControllerViaApi(ctx);
+		return c.json(res satisfies ControllerLifecycleResult);
+	});
+
+	app.post("/api/controller/stop", async (c) => {
+		const res = await stopControllerViaApi(ctx);
+		return c.json(res satisfies ControllerLifecycleResult);
+	});
+
+	app.post("/api/controller/restart", async (c) => {
+		const res = await restartControllerViaApi(ctx);
+		return c.json(res satisfies ControllerLifecycleResult);
 	});
 
 	app.get("/api/controller/logs", async (c) => {
@@ -526,7 +524,7 @@ export function createApiApp(
 			(url.searchParams.get("activeOnly") ?? "").toLowerCase(),
 		);
 		try {
-			const jobs = await withApiController(ctx, (ctl) =>
+			const jobs = await withPassiveApiController(ctx, (ctl) =>
 				ctl.listJobs({ activeOnly }),
 			);
 			if (jobs) return c.json({ jobs });
@@ -543,6 +541,25 @@ export function createApiApp(
 		} catch {
 			return c.json({ jobs: [] });
 		}
+	});
+
+	app.post("/api/controller/jobs/:id/desired-state", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(
+				400,
+				"desired-state requires a JSON body { desiredState }",
+			);
+		}
+		const res = await setControllerJobDesiredStateViaApi(
+			ctx,
+			c.req.param("id"),
+			body,
+		);
+		return c.json(res satisfies OrchestratorJobDesiredStateResult);
 	});
 
 	app.get("/api/pulse", async (c) => {
@@ -574,6 +591,46 @@ export function createApiApp(
 			throw new ApiError(404, `Pipeline "${c.req.param("id")}" not found`);
 		}
 		return c.json(report satisfies PipelineBatchReadinessReport);
+	});
+
+	app.get("/api/pipelines/:id/acceptance", async (c) => {
+		const view = await pipelineAcceptanceOf(
+			ctx,
+			c.req.param("id"),
+			new URL(c.req.url),
+		);
+		return c.json(view satisfies PipelineAcceptanceView);
+	});
+
+	app.post("/api/pipelines/:id/accept", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(400, "pipeline accept requires a JSON body");
+		}
+		const record = await recordPipelineAcceptanceViaApi(
+			ctx,
+			c.req.param("id"),
+			body,
+		);
+		return c.json(record, 201);
+	});
+
+	app.post("/api/pipelines/:id/run", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(
+				400,
+				"pipeline launch requires a JSON body (PipelineLaunchRequest)",
+			);
+		}
+		const launched = await launchPipelineViaApi(ctx, c.req.param("id"), body);
+		return c.json(launched satisfies PipelineLaunchResult, 202);
 	});
 
 	app.get("/api/batches", async (c) => {
@@ -654,6 +711,20 @@ export function createApiApp(
 		const body = (await c.req.json().catch(() => ({}))) as PipelineRetryRequest;
 		const res = await retryPipelineRunViaApi(ctx, c.req.param("id"), body);
 		return c.json(res satisfies PipelineRetryResult);
+	});
+
+	app.post("/api/pipeline-runs/:id/stop", async (c) => {
+		const body = (await c.req.json().catch(() => ({}))) as PipelineStopRequest;
+		const res = await stopPipelineRunViaApi(ctx, c.req.param("id"), body ?? {});
+		return c.json(res satisfies PipelineStopResult);
+	});
+
+	app.post("/api/pipeline-runs/:id/evaluate/recompute", async (c) => {
+		const res = await recomputeEvaluationForPipelineRunViaApi(
+			ctx,
+			c.req.param("id"),
+		);
+		return c.json(res satisfies EvaluationRecomputeResult);
 	});
 
 	app.post("/api/runs/:id/hitl/resume", async (c) => {
@@ -841,6 +912,11 @@ export function createApiApp(
 		return c.json(result, 202);
 	});
 
+	app.post("/api/probes/:id/evaluate/recompute", async (c) => {
+		const res = await recomputeEvaluationForProbeViaApi(ctx, c.req.param("id"));
+		return c.json(res satisfies EvaluationRecomputeResult);
+	});
+
 	// Recompute action (gap #13, R49): real persisted-report recompute through
 	// the CLI derive paths — no new runs; embedder gated; one per scope (409).
 	// The heavy derive runs through the executor (worker_threads in the live
@@ -999,6 +1075,23 @@ export function createApiApp(
 		});
 		const statuses = await runControlStatuses(ctx, ctx.cwd);
 		return c.json(statuses);
+	});
+
+	app.post("/api/runs/:id/evaluate/recompute", async (c) => {
+		const res = await recomputeEvaluationForRunViaApi(ctx, c.req.param("id"));
+		return c.json(res satisfies EvaluationRecomputeResult);
+	});
+
+	app.post("/api/runs/:id/notes", async (c) => {
+		const body = (await c.req.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null;
+		if (!body || typeof body !== "object") {
+			throw new ApiError(400, "run note requires a JSON body { text }");
+		}
+		const note = await addRunNoteViaApi(ctx, c.req.param("id"), body);
+		return c.json(note, 201);
 	});
 
 	// Run-control actions (gap #15): ownership/alive checked server-side; an

@@ -1,5 +1,6 @@
 import {
 	Card,
+	ConfirmActionPopover,
 	EntityHeader,
 	FieldStructure,
 	JsonViewer,
@@ -22,6 +23,7 @@ import {
 } from "@/components/core";
 import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { RunConfigDrawer } from "@/features/config/run-config-drawer";
 import { ChecksTable } from "@/features/shared/checks-table";
 import {
@@ -40,13 +42,16 @@ import {
 } from "@/features/shared/metric-helpers";
 import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
 import {
+	useAddRunNote,
 	useApiMode,
 	useHitlResume,
 	useProbe,
 	useProbeRuns,
 	useRecompute,
+	useRecomputeEvaluation,
 	useRun,
 	useRunAction,
+	useRunControl,
 	useSyncBatches,
 } from "@/lib/api";
 import {
@@ -72,11 +77,16 @@ import {
 import {
 	ArrowRight,
 	Bell,
+	BookMarked,
 	FileText,
 	GitCompareArrows,
 	LoaderCircle,
+	Pause,
+	Play,
+	Plus,
 	RefreshCw,
 	RotateCw,
+	Square,
 } from "lucide-react";
 /**
  * Run (/runs/:id) — unified EntityHeader with golden KPIs lifted into the
@@ -714,11 +724,16 @@ export default function RunScreen() {
 		error: recomputeError,
 		recompute,
 	} = useRecompute();
+	const evalRecompute = useRecomputeEvaluation();
+	const runControl = useRunControl();
+	const noteWriter = useAddRunNote();
 	const { pending: controlPending, error: controlError, act } = useRunAction();
 	const syncBatches = useSyncBatches();
 	const mode = useApiMode();
 	const [resumeLaunched, setResumeLaunched] = useState(false);
 	const [restartOpen, setRestartOpen] = useState(false);
+	const [noteComposerOpen, setNoteComposerOpen] = useState(false);
+	const [noteDraft, setNoteDraft] = useState("");
 	const hitl = useHitlResume();
 
 	const r = run.data;
@@ -773,6 +788,46 @@ export default function RunScreen() {
 			if (ok) run.reload();
 		});
 	};
+	const doEvalRecompute = () => {
+		void evalRecompute.recomputeEvaluation("run", r.id).then((res) => {
+			if (res) run.reload();
+		});
+	};
+	const effectiveFreshness = r.pipeline ? null : r.freshness;
+	const canEvalRecompute =
+		!live &&
+		r.status !== "suspended" &&
+		r.resultJson != null &&
+		!effectiveFreshness;
+
+	const liveControlEntry = live
+		? ((runControl.data ?? []).find((c) => c.runId === r.id) ?? null)
+		: null;
+	const canSignalLiveRun = Boolean(
+		liveControlEntry &&
+			liveControlEntry.ownership === "ui" &&
+			liveControlEntry.alive &&
+			!liveControlEntry.orphan,
+	);
+	const isLiveRunPaused = Boolean(
+		liveControlEntry?.phase &&
+			statusMeta("orchestratorJobPhase", liveControlEntry.phase).icon ===
+				"PauseCircle",
+	);
+	const liveControlDisabledReason =
+		mode === "mocks"
+			? "Mock mode — live run control requires the live API."
+			: !liveControlEntry
+				? runControl.loading
+					? "Checking live process ownership…"
+					: "No live controller/UI execution lease found for this run."
+				: liveControlEntry.orphan
+					? "Run lease is orphaned — owner process is no longer alive."
+					: liveControlEntry.ownership !== "ui"
+						? "Run was launched externally outside Studio/Controller — stop it in its originating terminal."
+						: !liveControlEntry.alive
+							? "Owner process is no longer alive."
+							: undefined;
 	const stateBlock = isWaitingBatch ? (
 		<StateBlock
 			kind="running"
@@ -813,7 +868,7 @@ export default function RunScreen() {
 							<Link
 								to={`/pipeline-runs/${encodeURIComponent(r.pipeline.pipelineRunId)}?tab=batches`}
 							>
-								Open Batches
+								Open Batches <ArrowRight aria-hidden />
 							</Link>
 						</Button>
 					)}
@@ -882,7 +937,7 @@ export default function RunScreen() {
 							variant="outline"
 							onClick={() => setRestartOpen(true)}
 						>
-							Restart as new run
+							<RotateCw aria-hidden /> Restart as new run
 						</Button>
 					)}
 				</>
@@ -893,7 +948,7 @@ export default function RunScreen() {
 			kind="not_computed"
 			actions={
 				<Button size="xs" variant="outline" onClick={doRecompute}>
-					Recompute
+					<RefreshCw aria-hidden /> Recompute
 				</Button>
 			}
 		/>
@@ -902,23 +957,25 @@ export default function RunScreen() {
 			kind="no-reference"
 			actions={
 				<>
-					{r.status === "done" && (
+					{!live && r.status !== "suspended" && r.resultJson != null && (
 						<Button
 							size="xs"
 							variant="outline"
-							disabled={recomputePending}
-							onClick={doRecompute}
+							disabled={evalRecompute.pending || mode === "mocks"}
+							onClick={doEvalRecompute}
 						>
-							{recomputePending ? (
-								<LoaderCircle aria-hidden className="size-3 animate-spin" />
+							{evalRecompute.pending ? (
+								<LoaderCircle aria-hidden className="animate-spin" />
 							) : (
-								<RefreshCw aria-hidden className="size-3" />
+								<RefreshCw aria-hidden />
 							)}
-							{recomputePending ? "Recomputing…" : "Recompute"}
+							{evalRecompute.pending ? "Recomputing…" : "Recompute checks"}
 						</Button>
 					)}
 					<Button size="xs" variant="outline" asChild>
-						<Link to={`/golden/${r.probeId}`}>Bind golden</Link>
+						<Link to={`/golden/${r.probeId}`}>
+							<BookMarked aria-hidden /> Bind golden
+						</Link>
 					</Button>
 				</>
 			}
@@ -1046,20 +1103,86 @@ export default function RunScreen() {
 				live={run}
 				primaryAction={
 					<>
-						{!r.pipeline && r.status === "done" && !r.freshness && (
-							<Button
-								size="sm"
-								variant="outline"
-								disabled={recomputePending}
-								onClick={doRecompute}
-							>
-								{recomputePending ? (
-									<LoaderCircle aria-hidden className="size-3 animate-spin" />
+						{live && !isWaitingBatch && (
+							<>
+								{!canSignalLiveRun || controlPending || mode === "mocks" ? (
+									<Tip content={liveControlDisabledReason ?? "Working…"}>
+										<span className="inline-flex cursor-not-allowed">
+											<Button size="sm" variant="outline" disabled>
+												{isLiveRunPaused ? (
+													<Play aria-hidden className="size-3.5" />
+												) : (
+													<Pause aria-hidden className="size-3.5" />
+												)}
+												{isLiveRunPaused ? "Unpause" : "Pause"}
+											</Button>
+										</span>
+									</Tip>
 								) : (
-									<RefreshCw aria-hidden className="size-3" />
+									<Button
+										size="sm"
+										variant="outline"
+										onClick={() => {
+											void act(
+												r.id,
+												isLiveRunPaused ? "unpause" : "pause",
+											).then((ok) => {
+												if (ok) {
+													run.reload();
+													runControl.reload();
+												}
+											});
+										}}
+									>
+										{isLiveRunPaused ? (
+											<Play aria-hidden className="size-3.5" />
+										) : (
+											<Pause aria-hidden className="size-3.5" />
+										)}
+										{isLiveRunPaused ? "Unpause" : "Pause"}
+									</Button>
 								)}
-								{recomputePending ? "Recomputing…" : "Recompute"}
-							</Button>
+								<ConfirmActionPopover
+									title={`Stop run ${r.shortId}?`}
+									description="Signals the active worker/process to abort this run immediately."
+									confirmLabel="Stop run"
+									pending={controlPending}
+									disabled={
+										!canSignalLiveRun || controlPending || mode === "mocks"
+									}
+									disabledReason={liveControlDisabledReason ?? "Stopping…"}
+									error={controlError?.message ?? null}
+									onConfirm={async () => {
+										const ok = await act(r.id, "stop");
+										if (ok) {
+											run.reload();
+											runControl.reload();
+										}
+										return ok;
+									}}
+								>
+									<Button size="sm" variant="destructive">
+										<Square aria-hidden className="size-3.5" /> Stop run
+									</Button>
+								</ConfirmActionPopover>
+							</>
+						)}
+						{canEvalRecompute && (
+							<Tip content="Re-run declared checks & metrics against the persisted result artifact ($0, zero LLM calls).">
+								<Button
+									size="sm"
+									variant="outline"
+									disabled={evalRecompute.pending || mode === "mocks"}
+									onClick={doEvalRecompute}
+								>
+									{evalRecompute.pending ? (
+										<LoaderCircle aria-hidden className="animate-spin" />
+									) : (
+										<RefreshCw aria-hidden />
+									)}
+									{evalRecompute.pending ? "Recomputing…" : "Recompute checks"}
+								</Button>
+							</Tip>
 						)}
 						<Button
 							size="sm"
@@ -1094,9 +1217,9 @@ export default function RunScreen() {
 				}
 			/>
 
-			{recomputeError && (
+			{(recomputeError || evalRecompute.error) && (
 				<ToneAlert tone="error" title="Recompute failed">
-					{recomputeError.message}
+					{(recomputeError ?? evalRecompute.error)?.message}
 				</ToneAlert>
 			)}
 			{isHitlSuspended && activeTab !== "hitl" && (
@@ -1300,18 +1423,89 @@ export default function RunScreen() {
 						label: "Events & policy",
 						content: (
 							<div className="space-y-[var(--sp-4)]">
-								{r.notes.length > 0 && (
-									<div className="space-y-2">
-										{r.notes.map((n, i) => (
-											<NoteCard
-												key={`${n.at}-${i}`}
-												kind={n.kind}
-												text={n.text}
-												meta={fmtDateTime(n.at)}
-											/>
-										))}
+								<div className="space-y-2">
+									<div className="flex flex-wrap items-center justify-between gap-2">
+										<div className="text-xs font-medium">
+											Notes ({r.notes.length})
+										</div>
+										{!noteComposerOpen && (
+											<Button
+												type="button"
+												size="xs"
+												variant="outline"
+												disabled={mode === "mocks"}
+												onClick={() => setNoteComposerOpen(true)}
+											>
+												<Plus aria-hidden className="size-3" /> Add note
+											</Button>
+										)}
 									</div>
-								)}
+									{noteComposerOpen && (
+										<form
+											className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-2.5"
+											onSubmit={(e) => {
+												e.preventDefault();
+												const trimmed = noteDraft.trim();
+												if (!trimmed || noteWriter.pending) return;
+												void noteWriter.addNote(r.id, trimmed).then((ok) => {
+													if (ok) {
+														setNoteDraft("");
+														setNoteComposerOpen(false);
+														run.reload();
+													}
+												});
+											}}
+										>
+											<Input
+												value={noteDraft}
+												onChange={(e) => setNoteDraft(e.target.value)}
+												placeholder="Record hypothesis, observation, or decision for this run…"
+												aria-label="Run note text"
+												className="h-8 min-w-56 flex-1 bg-muted text-xs"
+											/>
+											<Button
+												type="submit"
+												size="sm"
+												disabled={
+													!noteDraft.trim() ||
+													noteWriter.pending ||
+													mode === "mocks"
+												}
+											>
+												{noteWriter.pending ? "Saving…" : "Save note"}
+											</Button>
+											<Button
+												type="button"
+												size="sm"
+												variant="outline"
+												disabled={noteWriter.pending}
+												onClick={() => {
+													setNoteComposerOpen(false);
+													setNoteDraft("");
+												}}
+											>
+												Cancel
+											</Button>
+											{noteWriter.error && (
+												<span className="w-full text-xs text-error">
+													{noteWriter.error.message}
+												</span>
+											)}
+										</form>
+									)}
+									{r.notes.length > 0 && (
+										<div className="space-y-2">
+											{r.notes.map((n, i) => (
+												<NoteCard
+													key={`${n.at}-${i}`}
+													kind={n.kind}
+													text={n.text}
+													meta={fmtDateTime(n.at)}
+												/>
+											))}
+										</div>
+									)}
+								</div>
 								<FieldStructure
 									title="Resolved policy"
 									rows={[

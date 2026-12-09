@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import type { Client } from "@libsql/client";
 import { Sqlite3Client } from "@libsql/client/sqlite3";
 import Database from "libsql";
-import { DEFAULT_DB_URL } from "./client";
+import { DEFAULT_DB_URL, wrapSqliteResilientClient } from "./client";
 
 /**
  * Opens an existing local journal through SQLite URI mode=ro, then adds the
@@ -18,14 +18,16 @@ import { DEFAULT_DB_URL } from "./client";
 export async function createPlatformReadDb(
 	url: string = DEFAULT_DB_URL,
 ): Promise<Client> {
-	const client = openExistingLocalClient(url, "ro");
+	const client = wrapSqliteResilientClient(openExistingLocalClient(url, "ro"), {
+		readOnly: true,
+	});
 	try {
 		await client.execute("PRAGMA query_only = ON");
 		// Symmetric with the write path (client.ts): a reader that meets a
 		// transient lock (WAL restart while a writer drains readers, checkpoint
 		// I/O) must wait its turn, not fail the request with SQLITE_BUSY at
 		// timeout=0 (owner WRITE-perf, 25.11.2026).
-		await client.execute("PRAGMA busy_timeout = 30000");
+		await client.execute("PRAGMA busy_timeout = 60000");
 		return client;
 	} catch (error) {
 		client.close();
@@ -40,10 +42,11 @@ export async function createPlatformReadDb(
 export async function createPlatformJournalWriteDb(
 	url: string = DEFAULT_DB_URL,
 ): Promise<Client> {
-	const client = openExistingLocalClient(url, "rw");
+	const client = wrapSqliteResilientClient(openExistingLocalClient(url, "rw"));
 	try {
+		await client.execute("PRAGMA synchronous = NORMAL");
 		await client.execute("PRAGMA foreign_keys = ON");
-		await client.execute("PRAGMA busy_timeout = 30000");
+		await client.execute("PRAGMA busy_timeout = 60000");
 		return client;
 	} catch (error) {
 		client.close();

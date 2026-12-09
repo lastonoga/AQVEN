@@ -26,6 +26,7 @@ import { datasetCardOf, fmtDateTime } from "@/lib/format";
  * or preview items carry media descriptors), runs-using with INLINE full
  * access (R68). States: present / run-result / absent (ENOENT) / no-runs.
  */
+import { ArrowRight, Eye } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
@@ -157,14 +158,14 @@ export default function DatasetScreen() {
 				primaryAction={
 					<>
 						<Button size="sm" onClick={() => scrollTo("dataset-preview")}>
-							Open structure
+							<Eye aria-hidden /> Open structure
 						</Button>
 						<Button
 							size="sm"
 							variant="outline"
 							onClick={() => scrollTo("dataset-runs")}
 						>
-							Runs using
+							Runs using <ArrowRight aria-hidden />
 						</Button>
 					</>
 				}

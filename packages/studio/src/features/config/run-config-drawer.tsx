@@ -1,9 +1,15 @@
 import { Drawer, KeyValue, Tip, ToneAlert } from "@/components/core";
 import { Button } from "@/components/ui/button";
 import { ScreenError } from "@/features/shared/screen";
-import { useApiMode, useDatasets, useLaunchRun, useRunConfig } from "@/lib/api";
+import {
+	useAcceptance,
+	useApiMode,
+	useDatasets,
+	useLaunchRun,
+	useRunConfig,
+} from "@/lib/api";
 import { datasetCardOf } from "@/lib/format";
-import type { RunKind } from "@aqven/db/enums";
+import { RUN_STATUSES, type RunKind, isOneOf } from "@aqven/db/enums";
 import type { RunConfigOptions, Variant } from "@aqven/shared";
 import { ArrowRight, Play } from "lucide-react";
 /**
@@ -13,7 +19,7 @@ import { ArrowRight, Play } from "lucide-react";
  * NEVER launches a run. «Stability matrix instead →» switches to the matrix
  * config drawer (same level, not nested).
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	AcceptanceGateAlert,
 	CfgCheck,
@@ -22,6 +28,7 @@ import {
 	CfgSelect,
 	RETRY_OPTIONS,
 	SmokeGateAlert,
+	shouldHydrateDrawerSession,
 } from "./cfg";
 
 export function parseVariant(text: string): {
@@ -74,9 +81,18 @@ export function RunConfigDrawer({
 	const [matrixId, setMatrixId] = useState("");
 	const [variantText, setVariantText] = useState("");
 	const [force, setForce] = useState(false);
+	const hydratedKeyRef = useRef<string | null>(null);
 
 	useEffect(() => {
-		if (!opts) return;
+		const sessionKey = `${probeId}:${kind}`;
+		const decision = shouldHydrateDrawerSession(
+			hydratedKeyRef.current,
+			sessionKey,
+			open,
+			Boolean(opts),
+		);
+		hydratedKeyRef.current = decision.nextHydratedKey;
+		if (!decision.hydrate || !opts) return;
 		setDatasetRef(opts.datasetRef);
 		setLimit(String(opts.smokeLimit ?? 10));
 		setModel(opts.modelOverride ?? "");
@@ -90,17 +106,44 @@ export function RunConfigDrawer({
 				: "",
 		);
 		setForce(opts.force ?? false);
-	}, [opts]);
+	}, [open, probeId, kind, opts]);
+
+	const activeDatasetRef = datasetRef || opts?.datasetRef || "";
+	const acceptanceQuery = useAcceptance(probeId, {
+		dataset: activeDatasetRef,
+	});
+	const liveAcceptance = acceptanceQuery.data;
+
+	const effectiveSmokeGate: RunConfigOptions["smokeGate"] = liveAcceptance
+		? liveAcceptance.latestSmoke &&
+			isOneOf(RUN_STATUSES, liveAcceptance.latestSmoke.status)
+			? {
+					satisfied: liveAcceptance.latestSmoke.status === "done",
+					latestSmoke: {
+						status: liveAcceptance.latestSmoke.status,
+						probeHash: liveAcceptance.probeHash,
+						at: liveAcceptance.latestSmoke.startedAt,
+					},
+				}
+			: { satisfied: false }
+		: (opts?.smokeGate ?? { satisfied: false });
+
+	const effectiveOwnerAcceptance: RunConfigOptions["ownerAcceptance"] =
+		liveAcceptance
+			? {
+					accepted: liveAcceptance.accepted,
+					record: liveAcceptance.record,
+				}
+			: (opts?.ownerAcceptance ?? { accepted: false, record: null });
 
 	const variant = parseVariant(variantText);
 	const limitNum = Number(limit);
 	const limitValid =
 		kind !== "smoke" || (Number.isInteger(limitNum) && limitNum >= 1);
-	const smokeOk =
-		kind !== "full" || (opts?.smokeGate.satisfied ?? false) || force;
+	const smokeOk = kind !== "full" || effectiveSmokeGate.satisfied || force;
 	/* §8.5: acceptance gates FULL launches only — a smoke is the review entry
 	   point and is never acceptance-gated (server agrees: kind smoke ungated). */
-	const accepted = kind !== "full" || (opts?.ownerAcceptance.accepted ?? false);
+	const accepted = kind !== "full" || effectiveOwnerAcceptance.accepted;
 	const {
 		pending: launchPending,
 		error: launchError,
@@ -140,8 +183,8 @@ export function RunConfigDrawer({
 			...(matrixId.trim() ? { matrixId: matrixId.trim() } : {}),
 			...(variant.variant ? { variant: variant.variant } : {}),
 			force,
-			smokeGate: opts.smokeGate,
-			ownerAcceptance: opts.ownerAcceptance,
+			smokeGate: effectiveSmokeGate,
+			ownerAcceptance: effectiveOwnerAcceptance,
 		};
 		void launchRun(probeId, config).then((ok) => {
 			if (ok) onOpenChange(false);
@@ -194,7 +237,7 @@ export function RunConfigDrawer({
 			)}
 			{opts && (
 				<>
-					<SmokeGateAlert gate={opts.smokeGate} kind={kind} />
+					<SmokeGateAlert gate={effectiveSmokeGate} kind={kind} />
 					<div className="space-y-[var(--sp-4)]">
 						<CfgRow
 							label="Dataset"
@@ -322,9 +365,9 @@ export function RunConfigDrawer({
 						<AcceptanceGateAlert
 							accepted={accepted}
 							what="a full dataset run"
-							record={opts.ownerAcceptance.record}
+							record={effectiveOwnerAcceptance.record}
 							probeId={probeId}
-							datasetRef={opts.datasetRef}
+							datasetRef={activeDatasetRef}
 						/>
 					)}
 				</>

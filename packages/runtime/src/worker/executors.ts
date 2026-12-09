@@ -279,6 +279,16 @@ export async function executeJobSpec(
 				: spec.batchMode === "attached"
 					? true
 					: undefined;
+		const resumePipelineRunId =
+			spec.resumePipelineRunId ??
+			(job.crashCount > 0 && job.pipelineRunId ? job.pipelineRunId : undefined);
+		if (resumePipelineRunId) {
+			await ctx.bindIdentifiers({ pipelineRunId: resumePipelineRunId });
+		}
+		const specWithPolicy = spec as typeof spec & {
+			mode?: "settle" | "fail_fast";
+			onCheckFail?: "block" | "suspend" | "continue";
+		};
 		const summary = await runPipeline(
 			runtime,
 			loaded.definition,
@@ -288,6 +298,11 @@ export async function executeJobSpec(
 				limit: spec.limit,
 				only: spec.only,
 				force: spec.force,
+				...(specWithPolicy.mode ? { mode: specWithPolicy.mode } : {}),
+				...(specWithPolicy.onCheckFail
+					? { onCheckFail: specWithPolicy.onCheckFail }
+					: {}),
+				...(resumePipelineRunId ? { resumePipelineRunId } : {}),
 				...(batchOpt !== undefined ? { batch: batchOpt } : {}),
 				modelOverride: spec.modelOverride,
 			},

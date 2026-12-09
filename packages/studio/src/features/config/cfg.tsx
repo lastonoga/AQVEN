@@ -117,6 +117,29 @@ export const RETRY_OPTIONS = [
 	{ value: "none", label: "none" },
 ];
 
+/**
+ * Cursor-safe drawer hydration guard: hydrates form state AT MOST ONCE per
+ * `(sessionKey, open)` transition so live background polling never clobbers
+ * half-typed inputs while a configuration drawer is open.
+ */
+export function shouldHydrateDrawerSession(
+	prevHydratedKey: string | null,
+	sessionKey: string,
+	open: boolean,
+	dataReady: boolean,
+): { hydrate: boolean; nextHydratedKey: string | null } {
+	if (!open) {
+		return { hydrate: false, nextHydratedKey: null };
+	}
+	if (!dataReady) {
+		return { hydrate: false, nextHydratedKey: prevHydratedKey };
+	}
+	if (prevHydratedKey === sessionKey) {
+		return { hydrate: false, nextHydratedKey: prevHydratedKey };
+	}
+	return { hydrate: true, nextHydratedKey: sessionKey };
+}
+
 export function SmokeGateAlert({
 	gate,
 	kind,

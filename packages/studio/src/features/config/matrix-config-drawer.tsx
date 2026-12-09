@@ -2,6 +2,7 @@ import { Drawer, KeyValue, Tip, ToneAlert } from "@/components/core";
 import { Button } from "@/components/ui/button";
 import { ScreenError } from "@/features/shared/screen";
 import {
+	useAcceptance,
 	useApiMode,
 	useDatasets,
 	useLaunchMatrix,
@@ -12,12 +13,12 @@ import type { MatrixConfigOptions } from "@aqven/shared";
 import { ArrowRight, Rocket } from "lucide-react";
 /**
  * MatrixConfigDrawer — CLI `aqven stabilize` options as a form (R38).
- * dataset / repeats 2..100 (default 10, ICC 8–16) / retry /
+ * dataset / repeats 2..100 (default 10, ICC 8–16) / parallelReps 1..10 / retry /
  * model / variant overrides; concurrency governed by aqven.config.ts;
  * matrixId auto-gen preview; owner acceptance gate (Launch disabled until
  * accepted). The mock NEVER launches.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
 	AcceptanceGateAlert,
@@ -25,6 +26,7 @@ import {
 	CfgRow,
 	CfgSelect,
 	RETRY_OPTIONS,
+	shouldHydrateDrawerSession,
 } from "./cfg";
 import { parseVariant } from "./run-config-drawer";
 
@@ -48,14 +50,24 @@ export function MatrixConfigDrawer({
 
 	const [datasetRef, setDatasetRef] = useState("");
 	const [repeats, setRepeats] = useState("10");
+	const [parallelReps, setParallelReps] = useState("1");
 	const [retry, setRetry] = useState("standard");
 	const [model, setModel] = useState("");
 	const [variantText, setVariantText] = useState("");
+	const hydratedKeyRef = useRef<string | null>(null);
 
 	useEffect(() => {
-		if (!opts) return;
+		const decision = shouldHydrateDrawerSession(
+			hydratedKeyRef.current,
+			probeId,
+			open,
+			Boolean(opts),
+		);
+		hydratedKeyRef.current = decision.nextHydratedKey;
+		if (!decision.hydrate || !opts) return;
 		setDatasetRef(opts.datasetRef);
 		setRepeats(String(opts.repeats));
+		setParallelReps(String(opts.parallelReps ?? 1));
 		setRetry(opts.retry);
 		setModel(opts.modelOverride ?? "");
 		setVariantText(
@@ -65,12 +77,27 @@ export function MatrixConfigDrawer({
 						.join(",")
 				: "",
 		);
-	}, [opts]);
+	}, [open, probeId, opts]);
+
+	const activeDatasetRef = datasetRef || opts?.datasetRef || "";
+	const acceptanceQuery = useAcceptance(probeId, {
+		dataset: activeDatasetRef,
+	});
+	const effectiveOwnerAcceptance = acceptanceQuery.data
+		? {
+				accepted: acceptanceQuery.data.accepted,
+				record: acceptanceQuery.data.record,
+			}
+		: (opts?.ownerAcceptance ?? { accepted: false, record: null });
 
 	const variant = parseVariant(variantText);
 	const repsNum = Number(repeats);
 	const repsValid = Number.isInteger(repsNum) && repsNum >= 2 && repsNum <= 100;
-	const accepted = opts?.ownerAcceptance.accepted ?? false;
+	const parallelTrim = parallelReps.trim();
+	const parallelNum = parallelTrim === "" ? 1 : Number(parallelTrim);
+	const parallelValid =
+		Number.isInteger(parallelNum) && parallelNum >= 1 && parallelNum <= 10;
+	const accepted = effectiveOwnerAcceptance.accepted;
 	const {
 		pending: launchPending,
 		error: launchError,
@@ -84,6 +111,7 @@ export function MatrixConfigDrawer({
 		!opts ||
 		!accepted ||
 		!repsValid ||
+		!parallelValid ||
 		!!variant.error ||
 		mockNeverLaunches ||
 		launchPending;
@@ -93,19 +121,22 @@ export function MatrixConfigDrawer({
 			? "Mock mode — the mock never launches a stability matrix (project rule); use the live API."
 			: !repsValid
 				? "Repeats must be an integer 2..100."
-				: variant.error
-					? variant.error
-					: undefined;
+				: !parallelValid
+					? "Parallel reps (K) must be an integer 1..10."
+					: variant.error
+						? variant.error
+						: undefined;
 	const doLaunch = () => {
 		if (!opts || launchDisabled) return;
 		const config: MatrixConfigOptions = {
-			datasetRef,
+			datasetRef: activeDatasetRef,
 			repeats: repsNum,
+			...(parallelNum > 1 ? { parallelReps: parallelNum } : {}),
 			retry: retry as MatrixConfigOptions["retry"],
 			...(model.trim() ? { modelOverride: model.trim() } : {}),
 			...(variant.variant ? { variantOverrides: variant.variant } : {}),
 			matrixIdPreview: opts.matrixIdPreview,
-			ownerAcceptance: opts.ownerAcceptance,
+			ownerAcceptance: effectiveOwnerAcceptance,
 		};
 		void launchMatrix(probeId, config).then((ok) => {
 			if (ok) onOpenChange(false);
@@ -211,6 +242,20 @@ export function MatrixConfigDrawer({
 							/>
 						</CfgRow>
 						<CfgRow
+							label="Parallel reps (K)"
+							hint="CLI --parallel-reps: integer 1..10 (1 = sequential)"
+						>
+							<CfgInput
+								type="number"
+								min={1}
+								max={10}
+								value={parallelReps}
+								onChange={(e) => setParallelReps(e.target.value)}
+								aria-label="Parallel reps"
+								className="w-24"
+							/>
+						</CfgRow>
+						<CfgRow
 							label="Concurrency"
 							hint="providers, defaultLimit, and workflows.maxInFlight"
 						>
@@ -266,9 +311,9 @@ export function MatrixConfigDrawer({
 					<AcceptanceGateAlert
 						accepted={accepted}
 						what="a stability matrix"
-						record={opts.ownerAcceptance.record}
+						record={effectiveOwnerAcceptance.record}
 						probeId={probeId}
-						datasetRef={opts.datasetRef}
+						datasetRef={activeDatasetRef}
 					/>
 				</>
 			)}

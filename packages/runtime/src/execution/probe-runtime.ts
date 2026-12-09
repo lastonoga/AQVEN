@@ -213,27 +213,37 @@ export async function createProbeRuntime(
 				: runOptions.variant,
 			gitSha: gitSha(),
 		});
-		const prevActiveRunId = activeRunId;
-		activeRunId = runId;
-		await markUiProcessLaunch(runId);
-		await writeRunFile(probe.id, runId, "input", persistedInput);
-
-		return executeAndFinalize({
-			probe,
-			workflow,
-			runId,
-			probeHash,
-			policy,
-			input,
-			skipLifecycleHooks: runOptions.skipLifecycleHooks,
-			previousActiveRunId: prevActiveRunId,
-			execute: () =>
-				workflow.run(input, {
-					executionId: runId,
-					checkpointInterval: 1,
-					suspendController: createStepSuspendController(),
-				}),
-		});
+		const lease = await acquireRestartLease(client, runId);
+		let handedOffLease = false;
+		try {
+			const prevActiveRunId = activeRunId;
+			activeRunId = runId;
+			await markUiProcessLaunch(runId);
+			await writeRunFile(probe.id, runId, "input", persistedInput);
+			handedOffLease = true;
+			return executeAndFinalize({
+				probe,
+				workflow,
+				runId,
+				probeHash,
+				policy,
+				input,
+				skipLifecycleHooks: runOptions.skipLifecycleHooks,
+				previousActiveRunId: prevActiveRunId,
+				executionLease: lease,
+				execute: () =>
+					workflow.run(input, {
+						executionId: runId,
+						checkpointInterval: 1,
+						suspendController: createStepSuspendController(),
+					}),
+			});
+		} catch (err) {
+			if (!handedOffLease) {
+				await lease.release().catch(() => {});
+			}
+			throw err;
+		}
 	}
 
 	async function resumeProbe(
@@ -488,24 +498,33 @@ export async function createProbeRuntime(
 		const sourceState = sourceExecutionId
 			? await workflowMemory.getWorkflowState(sourceExecutionId)
 			: null;
-		if (!sourceExecutionId || !sourceState) {
+		const canFreshStartInPlace =
+			(!sourceExecutionId || !sourceState) &&
+			Boolean(retryOptions.allowFreshStartWhenMissingState);
+		if ((!sourceExecutionId || !sourceState) && !canFreshStartInPlace) {
 			throw new Error(
 				`run is not replayable: ${retryOptions.runId} has no durable workflow state`,
 			);
 		}
-		const effectiveSourceState = retryOptions.mutateSourceState
-			? retryOptions.mutateSourceState(sourceState)
-			: sourceState;
-		if (effectiveSourceState.status === "running") {
+		const effectiveSourceState =
+			sourceState && retryOptions.mutateSourceState
+				? retryOptions.mutateSourceState(sourceState)
+				: sourceState;
+		if (effectiveSourceState?.status === "running") {
 			throw new Error(
 				`run ${retryOptions.runId} is running; use restart() for crash recovery instead of timeTravel`,
 			);
 		}
 		const resolvedStepId =
-			typeof retryOptions.stepId === "function"
-				? retryOptions.stepId(effectiveSourceState, workflow.steps)
-				: retryOptions.stepId;
-		if (!workflow.steps.some((step) => step.id === resolvedStepId)) {
+			effectiveSourceState && sourceExecutionId
+				? typeof retryOptions.stepId === "function"
+					? retryOptions.stepId(effectiveSourceState, workflow.steps)
+					: retryOptions.stepId
+				: (workflow.steps[0]?.id ?? "start");
+		if (
+			!canFreshStartInPlace &&
+			!workflow.steps.some((step) => step.id === resolvedStepId)
+		) {
 			throw new Error(
 				`Step '${resolvedStepId}' not found in workflow '${probe.workflow?.id ?? probe.id}'`,
 			);
@@ -633,20 +652,26 @@ export async function createProbeRuntime(
 				afterStepRowId,
 				executionLease: lease,
 				execute: () =>
-					workflowMemory.withReplayRecovery(
-						{
-							sourceExecutionId,
-							sourceState: effectiveSourceState,
-							stepIds: workflow.steps.map((step) => step.id),
-							inputData: retryOptions.inputData,
-						},
-						() =>
-							workflow.timeTravel({
-								executionId: sourceExecutionId,
-								stepId: resolvedStepId,
-								inputData: retryOptions.inputData,
-							}),
-					),
+					canFreshStartInPlace || !sourceExecutionId || !effectiveSourceState
+						? workflow.run(input, {
+								executionId: runId,
+								checkpointInterval: 1,
+								suspendController: createStepSuspendController(),
+							})
+						: workflowMemory.withReplayRecovery(
+								{
+									sourceExecutionId,
+									sourceState: effectiveSourceState,
+									stepIds: workflow.steps.map((step) => step.id),
+									inputData: retryOptions.inputData,
+								},
+								() =>
+									workflow.timeTravel({
+										executionId: sourceExecutionId,
+										stepId: resolvedStepId,
+										inputData: retryOptions.inputData,
+									}),
+							),
 			});
 		} catch (err) {
 			if (!handedOffLease) {

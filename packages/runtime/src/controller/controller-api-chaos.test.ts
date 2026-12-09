@@ -241,9 +241,25 @@ export const probe = defineProbe({
 			2,
 		);
 
-		// 4. Hard SIGKILL on Controller Daemon while API server stays running
+		// 4. Hard SIGKILL on Controller Daemon while API server stays running:
+		//    - Passive GET /api/controller/health honestly reports stopped (never auto-spawning on passive reads)
+		//    - Active POST /api/controller/reconcile self-heals the singleton controller into epoch >= 2
 		process.kill(h1.pid, "SIGKILL");
 		await sleep(150);
+		const passiveDown = (await fetch(`${baseUrl}/api/controller/health`).then(
+			(r) => r.json(),
+		)) as {
+			ok: boolean;
+			running: boolean;
+		};
+		assert.equal(passiveDown.ok, false);
+		assert.equal(passiveDown.running, false);
+
+		const reconRes = await fetch(`${baseUrl}/api/controller/reconcile`, {
+			method: "POST",
+		});
+		assert.equal(reconRes.status, 200);
+
 		const h2 = (await fetch(`${baseUrl}/api/controller/health`).then((r) =>
 			r.json(),
 		)) as {
@@ -253,7 +269,10 @@ export const probe = defineProbe({
 		};
 		assert.equal(h2.ok, true);
 		assert.notEqual(h2.pid, h1.pid);
-		assert.equal(h2.epoch, 2);
+		assert.ok(
+			h2.epoch >= 2,
+			`Expected epoch >= 2 after SIGKILL self-heal, got ${h2.epoch}`,
+		);
 
 		// 5. Launch run #2 and cancel via POST /api/runs/:id/stop
 		writeFileSync(holdFile, "HOLD_AGAIN");

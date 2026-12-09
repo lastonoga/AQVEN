@@ -1,5 +1,6 @@
 import {
 	type Column,
+	ConfirmActionPopover,
 	DataTable,
 	Drawer,
 	EntityHeader,
@@ -21,6 +22,8 @@ import {
 } from "@/features/shared/golden-tables";
 import { NotFound, ScreenError } from "@/features/shared/screen";
 import {
+	useApiMode,
+	useApproveGoldenSet,
 	useGoldenBinding,
 	useGoldenSet,
 	useProbe,
@@ -30,7 +33,7 @@ import {
 import { fmtDateTime, fmtRatio } from "@/lib/format";
 import { VERDICTS, isOneOf } from "@aqven/db/enums";
 import type { GoldenSetItem } from "@aqven/shared";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, CircleCheck } from "lucide-react";
 /**
  * Golden binding (/golden/:id) — unified reference header: present/absent,
  * which file, status/asOf/items. File-first: probe Review is the main
@@ -146,6 +149,8 @@ export default function GoldenScreen() {
 	const latestRunId = latest.data?.items[0]?.id ?? "";
 	const latestDetail = useRun(latestRunId);
 	const [fileOpen, setFileOpen] = useState(false);
+	const approveGolden = useApproveGoldenSet();
+	const mode = useApiMode();
 
 	if (binding.loading || probe.loading) return <ScreenSkeleton />;
 	if (binding.error)
@@ -230,8 +235,49 @@ export default function GoldenScreen() {
 				]}
 				primaryAction={
 					<>
+						{b.bound &&
+							b.kind === "set" &&
+							b.status === "draft" &&
+							b.goldenId && (
+								<ConfirmActionPopover
+									title={`Approve draft golden set (${b.asOf ?? "draft"})?`}
+									description={`Promotes ${b.target ?? "journal set"} (${b.itemsCount ?? 0} items) from draft to approved immutable reference.`}
+									confirmLabel="Approve golden set"
+									tone="warning"
+									pending={approveGolden.pending}
+									disabled={approveGolden.pending || mode === "mocks"}
+									disabledReason={
+										mode === "mocks"
+											? "Mock mode — golden set approval requires the live API."
+											: undefined
+									}
+									error={approveGolden.error?.message ?? null}
+									onConfirm={async () => {
+										if (!b.goldenId) return false;
+										const ok = await approveGolden.approveSet(b.goldenId);
+										if (ok) {
+											binding.reload();
+											set.reload();
+											probe.reload();
+										}
+										return ok;
+									}}
+								>
+									<Button size="sm">
+										<CircleCheck aria-hidden /> Approve draft set
+									</Button>
+								</ConfirmActionPopover>
+							)}
 						<Button
 							size="sm"
+							variant={
+								b.bound &&
+								b.kind === "set" &&
+								b.status === "draft" &&
+								b.goldenId
+									? "outline"
+									: "default"
+							}
 							disabled={!b.bound}
 							onClick={() => setFileOpen(true)}
 						>
@@ -239,12 +285,18 @@ export default function GoldenScreen() {
 						</Button>
 						<Button size="sm" variant="outline" asChild>
 							<Link to={`/probes/${probe.data.id}?tab=review`}>
-								Probe Review
+								Probe review <ArrowRight aria-hidden />
 							</Link>
 						</Button>
 					</>
 				}
 			/>
+
+			{approveGolden.error && (
+				<ToneAlert tone="error" title="Golden set approval failed">
+					{approveGolden.error.message}
+				</ToneAlert>
+			)}
 
 			<BindingCard
 				binding={b}

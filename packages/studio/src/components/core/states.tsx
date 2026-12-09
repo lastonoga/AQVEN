@@ -32,6 +32,9 @@ import { TONE_SURFACE, TONE_TEXT } from "./tone-classes";
 
 /* ---------- ToneAlert ---------- */
 
+const ALERT_ACTIONS_UNIFORM =
+	"[&_[data-button]]:h-6 [&_[data-button]]:gap-1 [&_[data-button]]:px-2.5 [&_[data-button]]:text-xs [&_[data-button]_svg]:size-3";
+
 const TONE_ALERT_ICON: Record<Tone, LucideIcon> = {
 	success: CircleCheck,
 	warning: TriangleAlert,
@@ -70,7 +73,12 @@ export function ToneAlert({
 				<AlertDescription className="text-xs text-secondary-foreground">
 					{children}
 					{actions && (
-						<div className="mt-2 flex flex-wrap items-center gap-2">
+						<div
+							className={cn(
+								"mt-2 flex flex-wrap items-center gap-2",
+								ALERT_ACTIONS_UNIFORM,
+							)}
+						>
 							{actions}
 						</div>
 					)}
@@ -78,7 +86,14 @@ export function ToneAlert({
 			)}
 			{!children && actions && (
 				<AlertDescription>
-					<div className="flex flex-wrap items-center gap-2">{actions}</div>
+					<div
+						className={cn(
+							"flex flex-wrap items-center gap-2",
+							ALERT_ACTIONS_UNIFORM,
+						)}
+					>
+						{actions}
+					</div>
 				</AlertDescription>
 			)}
 		</Alert>
@@ -123,7 +138,12 @@ export function EmptyState({
 					<div className="mt-1 text-xs text-muted-foreground">{hint}</div>
 				)}
 				{actions && (
-					<div className="mt-3 flex flex-wrap items-center gap-2">
+					<div
+						className={cn(
+							"mt-3 flex flex-wrap items-center gap-2",
+							ALERT_ACTIONS_UNIFORM,
+						)}
+					>
 						{actions}
 					</div>
 				)}

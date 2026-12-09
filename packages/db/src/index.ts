@@ -1,4 +1,9 @@
-export { createPlatformDb, DEFAULT_DB_URL } from "./client";
+export {
+	createPlatformDb,
+	DEFAULT_DB_URL,
+	isSqliteBusyError,
+	wrapSqliteResilientClient,
+} from "./client";
 export {
 	createPlatformJournalWriteDb,
 	createPlatformReadDb,

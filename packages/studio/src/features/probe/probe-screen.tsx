@@ -24,16 +24,26 @@ import {
 import { RunCardList } from "@/features/shared/run-card";
 import { VersionsTable } from "@/features/shared/versions-table";
 import {
+	useApiMode,
 	useProbe,
 	useProbeRuns,
 	useProbeVersions,
 	useRecompute,
+	useRecomputeEvaluation,
 	useRun,
 } from "@/lib/api";
 import { datasetCardOf, ratioFraction } from "@/lib/format";
 import { runInProgress } from "@/lib/live";
 import { statusMeta } from "@/lib/tones";
-import { ArrowRight, GitCompareArrows, Play, Settings2 } from "lucide-react";
+import {
+	ArrowRight,
+	BookMarked,
+	GitCompareArrows,
+	LoaderCircle,
+	Play,
+	RefreshCw,
+	Settings2,
+} from "lucide-react";
 /**
  * Probe (/probes/:id) — unified EntityHeader (dataset = LABEL, R38),
  * quality KPIs first, process secondary; tabs Runs / Review / Definition /
@@ -73,6 +83,8 @@ export default function ProbeScreen() {
 		error: recomputeError,
 		recompute,
 	} = useRecompute();
+	const evalRecompute = useRecomputeEvaluation();
+	const mode = useApiMode();
 
 	const p = probe.data;
 	const latestRun = latest.data?.items[0] ?? null;
@@ -158,9 +170,34 @@ export default function ProbeScreen() {
 			<StateBlock
 				kind="no-reference"
 				actions={
-					<Button size="xs" variant="outline" asChild>
-						<Link to={`/golden/${p.id}`}>Bind golden</Link>
-					</Button>
+					<>
+						{p.rollup.done > 0 && (
+							<Button
+								size="xs"
+								variant="outline"
+								disabled={evalRecompute.pending || mode === "mocks"}
+								onClick={() => {
+									void evalRecompute
+										.recomputeEvaluation("probe", p.id)
+										.then((res) => {
+											if (res) probe.reload();
+										});
+								}}
+							>
+								{evalRecompute.pending ? (
+									<LoaderCircle aria-hidden className="animate-spin" />
+								) : (
+									<RefreshCw aria-hidden />
+								)}
+								{evalRecompute.pending ? "Recomputing…" : "Recompute checks"}
+							</Button>
+						)}
+						<Button size="xs" variant="outline" asChild>
+							<Link to={`/golden/${p.id}`}>
+								<BookMarked aria-hidden /> Bind golden
+							</Link>
+						</Button>
+					</>
 				}
 			/>
 		) : null;
@@ -269,9 +306,9 @@ export default function ProbeScreen() {
 			/>
 
 			{/* Recompute failure is data (gap #13 endpoint live: gated/conflict errors). */}
-			{recomputeError && (
+			{(recomputeError || evalRecompute.error) && (
 				<ToneAlert tone="error" title="Recompute failed">
-					{recomputeError.message}
+					{(recomputeError ?? evalRecompute.error)?.message}
 				</ToneAlert>
 			)}
 

@@ -65,6 +65,9 @@ export async function retryPipelineRun(
 		runtime.client,
 		options.pipelineRunId,
 		pipeline.id,
+		options.unclaimedGraceMs !== undefined
+			? { unclaimedGraceMs: options.unclaimedGraceMs }
+			: undefined,
 	);
 	if (retryLeaseInspection.liveRunIds.length > 0) {
 		throw new Error(
@@ -77,6 +80,9 @@ export async function retryPipelineRun(
 			options.pipelineRunId,
 			retryLeaseInspection.orphanedRunIds,
 			"owner process exited before pipeline retry",
+			options.unclaimedGraceMs !== undefined
+				? { unclaimedGraceMs: options.unclaimedGraceMs }
+				: undefined,
 		);
 	}
 	if (String(campaignRow.status) === "running") {
@@ -232,8 +238,9 @@ export async function retryPipelineRun(
 		isBatchCampaign = Number(bjRes.rows[0]?.n ?? 0) > 0;
 	}
 	const batchConfig = projectConfig?.batch;
+	const explicitBatch = options.batch === true || options.batch === "detach";
 	const useBatchWaveOnRetry =
-		isBatchCampaign &&
+		(explicitBatch || isBatchCampaign) &&
 		Boolean(batchConfig) &&
 		Object.keys(batchConfig?.transports ?? {}).length > 0;
 
@@ -244,7 +251,9 @@ export async function retryPipelineRun(
 			pipelineRunId: options.pipelineRunId,
 			pipelineId: effectivePipeline.id,
 			batchConfig,
-			detach: true,
+			detach:
+				options.batch === "detach" ||
+				(options.batch === undefined && isBatchCampaign),
 			pollIntervalMs: Math.max(10, batchConfig.pollIntervalMs ?? 15_000),
 		});
 		const matchIds = matching.map((r) => String(r.run_id));
@@ -380,6 +389,7 @@ export async function retryPipelineRun(
 					summary = await runtime.retryProbeInPlace(itemProbe, {
 						runId,
 						forceDanger: options.forceDanger,
+						allowFreshStartWhenMissingState: options.stageId === undefined,
 						skipLifecycleHooks: true,
 						modelOverride: options.modelOverride,
 						policyOverride: options.policyOverride,

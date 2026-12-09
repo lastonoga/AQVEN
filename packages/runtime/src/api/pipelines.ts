@@ -1,16 +1,29 @@
+import { randomUUID } from "node:crypto";
 import { contentHash } from "@aqven/core";
+import {
+	PIPELINE_EXECUTION_MODES,
+	RUN_KINDS,
+	STAGE_CHECK_POLICIES,
+	createPlatformDb,
+	isOneOf,
+} from "@aqven/db";
 import type {
+	AcceptPipelineSmokeInput,
 	HitlNotificationItem,
 	HitlNotificationsSummary,
 	HitlResumeRequest,
 	HitlResumeResult,
 	MetricContract,
+	PipelineAcceptanceRecordView,
+	PipelineAcceptanceView,
+	PipelineBatchLaunchMode,
 	PipelineDetail,
 	PipelineExecutionMode,
 	PipelineGraphDto,
 	PipelineGraphNodeDto,
 	PipelineHitlGroup,
 	PipelineItemRow,
+	PipelineLaunchResult,
 	PipelineNodeKind,
 	PipelineRetryRequest,
 	PipelineRetryResult,
@@ -21,14 +34,19 @@ import type {
 	PipelineStageMetricRollup,
 	PipelineStageRollup,
 	PipelineStageStatus,
+	PipelineStopRequest,
+	PipelineStopResult,
 	PipelineSummary,
+	PipelineValidationItem,
 	RunKind,
 	RunStatus,
 	RunSuspensionView,
 	StageCheckPolicy,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import { validatePipelineBatchReadiness } from "../batch-validate";
 import { probeContractSnapshot } from "../contract-snapshot";
+import { JobStore } from "../controller/job-store";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
 import {
 	type PipelineDefinition,
@@ -36,10 +54,21 @@ import {
 	compilePipelineItemProbe,
 	resumePipelineHitl,
 	retryPipelineRun,
+	validatePipelineDefinition,
 } from "../pipeline";
+import { reconcilePipelineRunHeaderFromSiblings } from "../repositories/campaign-rollup";
 import { createProbeRuntime } from "../runtime";
-import { listBatchJobsOf } from "./batches";
-import { type ApiContext, withApiController } from "./context";
+import {
+	ACTIVE_BATCH_JOB_STATUSES,
+	cancelBatchViaApi,
+	listBatchJobsOf,
+} from "./batches";
+import {
+	type ApiContext,
+	withApiController,
+	withPassiveApiController,
+} from "./context";
+import { readDatasetPreview } from "./datasets";
 import { datasetMeta, msBetween, round4 } from "./journal";
 import { ApiError } from "./routes";
 
@@ -374,6 +403,20 @@ export async function pipelineSummariesOf(
 	return summaries;
 }
 
+export function currentPipelineHash(live: PipelineDefinition): string {
+	if (live.sourceHash) {
+		return contentHash({
+			id: live.id,
+			version: String(live.version),
+			source: live.sourceHash,
+		});
+	}
+	const compiled = compilePipelineItemProbe(live);
+	return compiled.content
+		? contentHash(compiled.content() as Record<string, unknown>)
+		: contentHash({ id: live.id, version: String(live.version) });
+}
+
 export async function pipelineDetailOf(
 	ctx: ApiContext,
 	pipelineId: string,
@@ -383,15 +426,33 @@ export async function pipelineDetailOf(
 	if (!live && runs.length === 0) return null;
 	if (live) {
 		const topSnap = probeContractSnapshot(compilePipelineItemProbe(live));
+		const validationRes = validatePipelineDefinition(live);
+		const issues: PipelineValidationItem[] = validationRes.diagnostics
+			.filter((d) => d.severity === "error")
+			.map((d) => ({
+				code: d.code,
+				message: d.message,
+				...(d.stageId ? { stageId: d.stageId, path: d.stageId } : {}),
+			}));
+		const warnings: PipelineValidationItem[] = validationRes.diagnostics
+			.filter((d) => d.severity === "warning")
+			.map((d) => ({
+				code: d.code,
+				message: d.message,
+				...(d.stageId ? { stageId: d.stageId, path: d.stageId } : {}),
+			}));
 		return {
 			...summaryFromLivePipeline(live, runs),
-			hash: live.sourceHash ?? runs[0]?.pipelineHash ?? "",
+			hash: currentPipelineHash(live) || runs[0]?.pipelineHash || "",
 			runs,
 			...(topSnap?.checks && topSnap.checks.length > 0
 				? { checks: topSnap.checks }
 				: {}),
 			...(topSnap?.metrics && topSnap.metrics.length > 0
 				? { metrics: topSnap.metrics }
+				: {}),
+			...(issues.length > 0 || warnings.length > 0
+				? { validation: { issues, warnings } }
 				: {}),
 		};
 	}
@@ -925,6 +986,11 @@ export async function retryPipelineRunViaApi(
 			},
 		);
 	}
+	const modelOverride =
+		typeof body.modelOverride === "string" &&
+		body.modelOverride.trim().length > 0
+			? body.modelOverride.trim()
+			: undefined;
 	if (
 		(ctx.controllerEnabled || ctx.controller) &&
 		!ctx.dbUrl.includes("mode=ro")
@@ -935,6 +1001,7 @@ export async function retryPipelineRunViaApi(
 					stageId: body.stageId,
 					itemKeys: body.itemKeys,
 					forceDanger: body.forceDanger === true,
+					...(modelOverride ? { modelOverride } : {}),
 				}),
 			);
 			if (retried) return retried;
@@ -973,6 +1040,7 @@ export async function retryPipelineRunViaApi(
 				stageId: body.stageId,
 				itemKeys: body.itemKeys,
 				forceDanger: body.forceDanger === true,
+				...(modelOverride ? { modelOverride } : {}),
 			},
 			ctx.probeDir,
 		);
@@ -1291,4 +1359,818 @@ export async function hitlNotificationsOf(
 		totalPending: items.length,
 		items,
 	};
+}
+
+/* ---------- Pipeline Smoke Acceptance, Launch & Stop Controls ---------- */
+
+function requireNonEmptyString(value: unknown, fieldName: string): string {
+	if (typeof value !== "string" || value.trim().length === 0) {
+		throw new ApiError(400, `${fieldName} must be a non-empty string`);
+	}
+	return value.trim();
+}
+
+async function latestPersistedPipelineHash(
+	client: Client,
+	pipelineId: string,
+): Promise<string | null> {
+	try {
+		const row = (
+			await client.execute({
+				sql: `SELECT hash FROM definitions
+				      WHERE id = ? AND kind = 'pipeline'
+				      ORDER BY created_at DESC LIMIT 1`,
+				args: [pipelineId],
+			})
+		).rows[0];
+		if (row?.hash) return String(row.hash);
+	} catch {
+		// ignore missing table on empty DBs
+	}
+	if (await hasPipelineTables(client)) {
+		const prRow = (
+			await client.execute({
+				sql: `SELECT pipeline_hash FROM pipeline_runs
+				      WHERE pipeline_id = ?
+				      ORDER BY started_at DESC LIMIT 1`,
+				args: [pipelineId],
+			})
+		).rows[0];
+		if (prRow?.pipeline_hash) return String(prRow.pipeline_hash);
+	}
+	return null;
+}
+
+async function resolvePipelineGateHash(
+	ctx: ApiContext,
+	pipelineId: string,
+	requestedHash?: string,
+): Promise<string> {
+	const live = ctx.pipelines?.get(pipelineId)?.definition;
+	const liveHash = live ? currentPipelineHash(live) : null;
+	const persistedHash = await latestPersistedPipelineHash(
+		ctx.client,
+		pipelineId,
+	);
+	if (!live && !persistedHash) {
+		throw new ApiError(404, `Pipeline "${pipelineId}" not found`);
+	}
+	if (requestedHash && requestedHash.trim().length > 0) {
+		const trimmed = requestedHash.trim();
+		if (liveHash && (liveHash === trimmed || liveHash.startsWith(trimmed))) {
+			return liveHash;
+		}
+		const matched = (
+			await ctx.client.execute({
+				sql: `SELECT hash FROM definitions
+				      WHERE id = ? AND kind = 'pipeline'
+				        AND (hash = ? OR substr(hash, 1, ?) = ?)
+				      ORDER BY created_at DESC LIMIT 1`,
+				args: [pipelineId, trimmed, trimmed.length, trimmed],
+			})
+		).rows[0];
+		if (matched?.hash) return String(matched.hash);
+		return trimmed;
+	}
+	return liveHash ?? persistedHash ?? "";
+}
+
+async function resolveDatasetItemsTotal(
+	ctx: ApiContext,
+	pipelineId: string,
+	live: PipelineDefinition | undefined,
+	datasetRef: string,
+): Promise<number | null> {
+	if (live?.prepareItems) {
+		try {
+			const prepared = await live.prepareItems({ datasetPath: datasetRef });
+			if (Array.isArray(prepared)) {
+				return prepared.length;
+			}
+		} catch {
+			// Fall through to persisted full campaign or generic dataset preview
+		}
+	}
+	if (await hasPipelineTables(ctx.client)) {
+		const fullRow = (
+			await ctx.client.execute({
+				sql: `SELECT items_total FROM pipeline_runs
+				      WHERE pipeline_id = ? AND dataset_ref = ? AND kind = 'full' AND items_total > 0
+				      ORDER BY started_at DESC LIMIT 1`,
+				args: [pipelineId, datasetRef],
+			})
+		).rows[0];
+		if (fullRow?.items_total !== undefined && fullRow?.items_total !== null) {
+			return Number(fullRow.items_total);
+		}
+	}
+	const { preview } = await readDatasetPreview(datasetRef);
+	if (preview.exists && preview.structure && preview.structure.items > 0) {
+		return preview.structure.items;
+	}
+	return null;
+}
+
+async function readPipelineSmokeReviewState(
+	client: Client,
+	input: { pipelineId: string; pipelineHash: string; datasetRef: string },
+): Promise<{
+	latestSmoke: PipelineAcceptanceView["latestSmoke"];
+	accepted: boolean;
+	record: PipelineAcceptanceRecordView | null;
+}> {
+	if (!(await hasPipelineTables(client))) {
+		return { latestSmoke: null, accepted: false, record: null };
+	}
+	const smokeRow = (
+		await client.execute({
+			sql: `SELECT pr.pipeline_run_id, pr.status, pr.started_at, pr.items_total, pr.stats_json,
+			             (SELECT COALESCE(SUM(psr.cost_usd), 0)
+			              FROM pipeline_stage_results psr
+			              WHERE psr.pipeline_run_id = pr.pipeline_run_id) AS stage_cost
+			      FROM pipeline_runs pr
+			      WHERE pr.pipeline_id = ? AND pr.pipeline_hash = ? AND pr.dataset_ref = ? AND pr.kind = 'smoke'
+			      ORDER BY pr.started_at DESC LIMIT 1`,
+			args: [input.pipelineId, input.pipelineHash, input.datasetRef],
+		})
+	).rows[0] as unknown as Row | undefined;
+
+	if (!smokeRow) {
+		return { latestSmoke: null, accepted: false, record: null };
+	}
+
+	const stats = smokeRow.stats_json
+		? (storedJson(String(smokeRow.stats_json)) as { costUsd?: number } | null)
+		: null;
+	const costUsd = round4(
+		Number(
+			stats?.costUsd && stats.costUsd > 0
+				? stats.costUsd
+				: (smokeRow.stage_cost ?? 0),
+		),
+	);
+	const latestSmoke: NonNullable<PipelineAcceptanceView["latestSmoke"]> = {
+		pipelineRunId: String(smokeRow.pipeline_run_id),
+		status: String(smokeRow.status) as PipelineRunStatus,
+		startedAt: String(smokeRow.started_at),
+		itemsTotal: Number(smokeRow.items_total ?? 0),
+		costUsd,
+	};
+
+	if (latestSmoke.status !== "done") {
+		return { latestSmoke, accepted: false, record: null };
+	}
+
+	let record: PipelineAcceptanceRecordView | null = null;
+	try {
+		const accRow = (
+			await client.execute({
+				sql: `SELECT smoke_pipeline_run_id, reviewer, rationale, accepted_at
+				      FROM pipeline_acceptance
+				      WHERE pipeline_id = ? AND pipeline_hash = ? AND dataset_ref = ?
+				      ORDER BY accepted_at DESC, rowid DESC LIMIT 1`,
+				args: [input.pipelineId, input.pipelineHash, input.datasetRef],
+			})
+		).rows[0] as unknown as Row | undefined;
+		if (accRow) {
+			record = {
+				reviewer: String(accRow.reviewer),
+				rationale: String(accRow.rationale),
+				acceptedAt: String(accRow.accepted_at),
+				smokePipelineRunId: String(accRow.smoke_pipeline_run_id),
+			};
+		}
+	} catch {
+		// Pre-migration read-only DB without pipeline_acceptance table
+		record = null;
+	}
+
+	if (record && record.smokePipelineRunId === latestSmoke.pipelineRunId) {
+		return { latestSmoke, accepted: true, record };
+	}
+	return { latestSmoke, accepted: false, record: null };
+}
+
+export async function pipelineAcceptanceOf(
+	ctx: ApiContext,
+	pipelineId: string,
+	url: URL,
+): Promise<PipelineAcceptanceView> {
+	const datasetRef = url.searchParams.get("dataset")?.trim() ?? "";
+	if (!datasetRef) {
+		throw new ApiError(
+			400,
+			"pipeline acceptance requires ?dataset=<dataset_ref> (the gate is per pipeline_hash + dataset)",
+		);
+	}
+	const pipelineHash = await resolvePipelineGateHash(
+		ctx,
+		pipelineId,
+		url.searchParams.get("pipelineHash") ?? undefined,
+	);
+	const live = ctx.pipelines?.get(pipelineId)?.definition;
+	const [review, datasetItemsTotal] = await Promise.all([
+		readPipelineSmokeReviewState(ctx.client, {
+			pipelineId,
+			pipelineHash,
+			datasetRef,
+		}),
+		resolveDatasetItemsTotal(ctx, pipelineId, live, datasetRef),
+	]);
+	return {
+		pipelineId,
+		pipelineHash,
+		datasetRef,
+		accepted: review.accepted,
+		record: review.record,
+		latestSmoke: review.latestSmoke,
+		datasetItemsTotal,
+	};
+}
+
+export async function recordPipelineAcceptanceViaApi(
+	ctx: ApiContext,
+	pipelineId: string,
+	input: Partial<AcceptPipelineSmokeInput> & Record<string, unknown>,
+): Promise<
+	PipelineAcceptanceRecordView & {
+		acceptanceId: string;
+		pipelineId: string;
+		pipelineHash: string;
+		datasetRef: string;
+	}
+> {
+	const reviewer = requireNonEmptyString(input.reviewer, "reviewer");
+	const rationale = requireNonEmptyString(input.rationale, "rationale");
+	const live = ctx.pipelines?.get(pipelineId)?.definition;
+	const persistedHash = await latestPersistedPipelineHash(
+		ctx.client,
+		pipelineId,
+	);
+	if (!live && !persistedHash) {
+		throw new ApiError(404, `Pipeline "${pipelineId}" not found`);
+	}
+	if (!(await hasPipelineTables(ctx.client))) {
+		throw new ApiError(
+			400,
+			`No pipeline runs recorded for "${pipelineId}" — run a smoke first`,
+		);
+	}
+
+	let smokeRow: Row | undefined;
+	if (input.smokePipelineRunId !== undefined) {
+		const smokeId = requireNonEmptyString(
+			input.smokePipelineRunId,
+			"smokePipelineRunId",
+		);
+		smokeRow = (
+			await ctx.client.execute({
+				sql: `SELECT pipeline_run_id, pipeline_id, pipeline_hash, kind, status, dataset_ref
+				      FROM pipeline_runs
+				      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
+				      ORDER BY (pipeline_run_id = ?) DESC, started_at DESC LIMIT 1`,
+				args: [smokeId, smokeId.length, smokeId, smokeId],
+			})
+		).rows[0] as unknown as Row | undefined;
+		if (!smokeRow) {
+			throw new ApiError(404, `Pipeline run "${smokeId}" not found`);
+		}
+	} else {
+		const dataset = requireNonEmptyString(
+			input.dataset,
+			"dataset (or smokePipelineRunId)",
+		);
+		const targetHash = live ? currentPipelineHash(live) : persistedHash;
+		smokeRow = (
+			await ctx.client.execute(
+				targetHash
+					? {
+							sql: `SELECT pipeline_run_id, pipeline_id, pipeline_hash, kind, status, dataset_ref
+							      FROM pipeline_runs
+							      WHERE pipeline_id = ? AND pipeline_hash = ? AND dataset_ref = ? AND kind = 'smoke' AND status = 'done'
+							      ORDER BY started_at DESC LIMIT 1`,
+							args: [pipelineId, targetHash, dataset],
+						}
+					: {
+							sql: `SELECT pipeline_run_id, pipeline_id, pipeline_hash, kind, status, dataset_ref
+							      FROM pipeline_runs
+							      WHERE pipeline_id = ? AND dataset_ref = ? AND kind = 'smoke' AND status = 'done'
+							      ORDER BY started_at DESC LIMIT 1`,
+							args: [pipelineId, dataset],
+						},
+			)
+		).rows[0] as unknown as Row | undefined;
+		if (!smokeRow) {
+			throw new ApiError(
+				400,
+				`No done smoke for pipeline "${pipelineId}" on dataset "${dataset}" — nothing to accept`,
+			);
+		}
+	}
+
+	if (String(smokeRow.pipeline_id) !== pipelineId) {
+		throw new ApiError(
+			400,
+			`Pipeline run ${String(smokeRow.pipeline_run_id)} belongs to pipeline ${String(smokeRow.pipeline_id)}, not ${pipelineId}`,
+		);
+	}
+	if (String(smokeRow.kind) !== "smoke" || String(smokeRow.status) !== "done") {
+		throw new ApiError(
+			400,
+			`Acceptance requires a DONE SMOKE pipeline run; ${String(smokeRow.pipeline_run_id)} is ${String(smokeRow.kind)}/${String(smokeRow.status)}`,
+		);
+	}
+	if (ctx.dbUrl.includes("mode=ro")) {
+		throw new ApiError(
+			500,
+			"pipeline acceptance write requires a writable PLATFORM_DB_URL (context is read-only)",
+		);
+	}
+
+	const acceptanceId = randomUUID();
+	const acceptedAt = new Date().toISOString();
+	const smokePipelineRunId = String(smokeRow.pipeline_run_id);
+	const pipelineHash = String(smokeRow.pipeline_hash);
+	const datasetRef = String(smokeRow.dataset_ref);
+
+	const writeClient = await createPlatformDb(ctx.dbUrl);
+	try {
+		await writeClient.execute({
+			sql: `INSERT INTO pipeline_acceptance (
+			        acceptance_id, pipeline_id, pipeline_hash, dataset_ref,
+			        smoke_pipeline_run_id, reviewer, rationale, accepted_at
+			      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			args: [
+				acceptanceId,
+				pipelineId,
+				pipelineHash,
+				datasetRef,
+				smokePipelineRunId,
+				reviewer,
+				rationale,
+				acceptedAt,
+			],
+		});
+		return {
+			acceptanceId,
+			pipelineId,
+			pipelineHash,
+			datasetRef,
+			smokePipelineRunId,
+			reviewer,
+			rationale,
+			acceptedAt,
+		};
+	} finally {
+		writeClient.close();
+	}
+}
+
+const PIPELINE_BATCH_MODES = new Set<PipelineBatchLaunchMode>([
+	"none",
+	"attached",
+	"detach",
+]);
+
+export async function launchPipelineViaApi(
+	ctx: ApiContext,
+	pipelineId: string,
+	body: Record<string, unknown>,
+	options?: { pollMs?: number },
+): Promise<PipelineLaunchResult> {
+	const loaded = ctx.pipelines?.get(pipelineId);
+	if (!loaded) {
+		throw new ApiError(404, `Pipeline "${pipelineId}" not found`);
+	}
+	const datasetRef = requireNonEmptyString(
+		body.dataset ?? body.datasetRef,
+		"dataset",
+	);
+	const rawKind = body.kind;
+	if (typeof rawKind !== "string" || !isOneOf(RUN_KINDS, rawKind)) {
+		throw new ApiError(400, `kind must be one of: ${RUN_KINDS.join(", ")}`);
+	}
+	const runKind: RunKind = rawKind;
+
+	const rawBatchMode = body.batchMode ?? "none";
+	if (
+		typeof rawBatchMode !== "string" ||
+		!PIPELINE_BATCH_MODES.has(rawBatchMode as PipelineBatchLaunchMode)
+	) {
+		throw new ApiError(400, "batchMode must be none | attached | detach");
+	}
+	const batchMode = rawBatchMode as PipelineBatchLaunchMode;
+
+	if (runKind === "smoke" && batchMode !== "none") {
+		throw new ApiError(
+			400,
+			"Smoke pipeline runs are always synchronous (batchMode must be 'none')",
+		);
+	}
+
+	let limit: number | undefined;
+	if (body.limit !== undefined && body.limit !== null) {
+		const parsedLimit = Number(body.limit);
+		if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+			throw new ApiError(400, "limit must be a positive integer");
+		}
+		limit = parsedLimit;
+	}
+
+	let only: string[] | undefined;
+	if (body.only !== undefined && body.only !== null) {
+		if (!Array.isArray(body.only)) {
+			throw new ApiError(400, "only must be an array of item keys");
+		}
+		const trimmed = body.only
+			.map((v) => (typeof v === "string" ? v.trim() : ""))
+			.filter(Boolean);
+		if (trimmed.length > 0) only = trimmed;
+	}
+
+	let mode: PipelineExecutionMode | undefined;
+	if (body.mode !== undefined && body.mode !== null && body.mode !== "") {
+		if (
+			typeof body.mode !== "string" ||
+			!isOneOf(PIPELINE_EXECUTION_MODES, body.mode)
+		) {
+			throw new ApiError(
+				400,
+				`mode must be one of: ${PIPELINE_EXECUTION_MODES.join(", ")}`,
+			);
+		}
+		mode = body.mode;
+	}
+
+	let onCheckFail: StageCheckPolicy | undefined;
+	if (
+		body.onCheckFail !== undefined &&
+		body.onCheckFail !== null &&
+		body.onCheckFail !== ""
+	) {
+		if (
+			typeof body.onCheckFail !== "string" ||
+			!isOneOf(STAGE_CHECK_POLICIES, body.onCheckFail)
+		) {
+			throw new ApiError(
+				400,
+				`onCheckFail must be one of: ${STAGE_CHECK_POLICIES.join(", ")}`,
+			);
+		}
+		onCheckFail = body.onCheckFail;
+	}
+
+	let modelOverride: string | undefined;
+	if (
+		body.modelOverride !== undefined &&
+		body.modelOverride !== null &&
+		String(body.modelOverride).trim().length > 0
+	) {
+		modelOverride = requireNonEmptyString(body.modelOverride, "modelOverride");
+	}
+
+	let policyOverride: { concurrency?: string; retry?: string } | undefined;
+	if (body.policy !== undefined && body.policy !== null) {
+		if (!isPlainRecord(body.policy)) {
+			throw new ApiError(400, "policy must be an object");
+		}
+		const concurrency =
+			typeof body.policy.concurrency === "string" &&
+			body.policy.concurrency.trim().length > 0
+				? body.policy.concurrency.trim()
+				: undefined;
+		const retry =
+			typeof body.policy.retry === "string" &&
+			body.policy.retry.trim().length > 0
+				? body.policy.retry.trim()
+				: undefined;
+		if (concurrency || retry) {
+			policyOverride = {
+				...(concurrency ? { concurrency } : {}),
+				...(retry ? { retry } : {}),
+			};
+		}
+	}
+
+	const force = body.force === true;
+	if (body.force !== undefined && typeof body.force !== "boolean") {
+		throw new ApiError(400, "force must be a boolean");
+	}
+
+	const pipelineHash = currentPipelineHash(loaded.definition);
+
+	if (runKind === "full" && !force) {
+		const review = await readPipelineSmokeReviewState(ctx.client, {
+			pipelineId,
+			pipelineHash,
+			datasetRef,
+		});
+		if (!review.latestSmoke || review.latestSmoke.status !== "done") {
+			throw new ApiError(
+				403,
+				"Full pipeline launch requires a done smoke for the current pipeline_hash and selected dataset",
+				{
+					gate: "smoke",
+					disabledReason: "no done smoke of this pipeline_hash + dataset",
+				},
+			);
+		}
+		if (!review.accepted) {
+			throw new ApiError(
+				403,
+				"Owner acceptance pending — the latest pipeline smoke must be accepted before a full campaign launch",
+				{
+					gate: "acceptance",
+					disabledReason:
+						"owner acceptance pending for the latest pipeline smoke",
+					latestSmoke: review.latestSmoke,
+				},
+			);
+		}
+	}
+
+	if (batchMode === "attached" || batchMode === "detach") {
+		const readiness = validatePipelineBatchReadiness(
+			loaded.definition,
+			ctx.config,
+		);
+		if (!readiness.ready) {
+			const firstErr = readiness.issues.find((i) => i.severity === "error");
+			throw new ApiError(
+				400,
+				firstErr
+					? `Pipeline "${pipelineId}" is not batch-ready: ${firstErr.message}`
+					: `Pipeline "${pipelineId}" is not batch-ready`,
+				{
+					code: "BATCH_NOT_READY",
+					readiness,
+				},
+			);
+		}
+		if (body.confirmBatch !== true) {
+			throw new ApiError(
+				400,
+				"Asynchronous batch launches require explicit user confirmation (confirmBatch: true)",
+				{
+					code: "BATCH_CONFIRMATION_REQUIRED",
+				},
+			);
+		}
+	}
+
+	if (ctx.dbUrl.includes("mode=ro")) {
+		throw new ApiError(
+			409,
+			"Pipeline launch requires a writable PLATFORM_DB_URL (context is read-only)",
+		);
+	}
+	if (ctx.controllerEnabled === false && !ctx.controller) {
+		throw new ApiError(
+			409,
+			"Unified controller is disabled on this API instance",
+		);
+	}
+
+	const launchCtx: ApiContext =
+		ctx.controller || ctx.controllerEnabled
+			? ctx
+			: { ...ctx, controllerEnabled: true };
+
+	const launched = await withApiController(launchCtx, async (ctl) => {
+		if (launchCtx !== ctx && launchCtx.controller) {
+			ctx.controller = launchCtx.controller;
+		}
+		const submitted = await ctl.submitJob(
+			{
+				kind: "pipeline_run",
+				pipelineId,
+				datasetRef,
+				runKind,
+				...(limit !== undefined ? { limit } : {}),
+				...(only ? { only } : {}),
+				batchMode,
+				...(mode ? { mode } : {}),
+				...(onCheckFail ? { onCheckFail } : {}),
+				...(modelOverride ? { modelOverride } : {}),
+				...(policyOverride ? { policyOverride } : {}),
+				...(force ? { force: true } : {}),
+				probesDir: ctx.probeDir,
+				...(ctx.pipelineDir ? { pipelinesDir: ctx.pipelineDir } : {}),
+			},
+			{ expectedHash: pipelineHash },
+		);
+
+		const pollWindowMs = options?.pollMs ?? 1_500;
+		const deadline = Date.now() + pollWindowMs;
+		let pipelineRunId: string | null = submitted.job.pipelineRunId ?? null;
+		while (!pipelineRunId && Date.now() < deadline) {
+			const job = await ctl.getJob(submitted.jobId);
+			if (job?.pipelineRunId) {
+				pipelineRunId = job.pipelineRunId;
+				break;
+			}
+			if (
+				job &&
+				(job.phase === "succeeded" ||
+					job.phase === "failed" ||
+					job.phase === "cancelled" ||
+					job.phase === "waiting_batch")
+			) {
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 40));
+		}
+		return {
+			jobId: submitted.jobId,
+			pipelineRunId,
+			batchMode,
+		};
+	});
+
+	if (!launched) {
+		throw new ApiError(500, "Failed to submit pipeline launch job");
+	}
+	return launched;
+}
+
+export async function stopPipelineRunViaApi(
+	ctx: ApiContext,
+	idOrPrefix: string,
+	body: PipelineStopRequest = {},
+): Promise<PipelineStopResult> {
+	const detail = await pipelineRunDetailOf(ctx, idOrPrefix);
+	if (!detail) {
+		throw new ApiError(404, `Pipeline run "${idOrPrefix}" not found`);
+	}
+	if (ctx.dbUrl.includes("mode=ro")) {
+		throw new ApiError(
+			409,
+			"Stopping a pipeline campaign requires a writable PLATFORM_DB_URL",
+		);
+	}
+
+	const cancelActiveBatches = body.cancelActiveBatches !== false;
+	const updatedJobIds = new Set<string>();
+
+	// 1. Signal live controller over IPC if running (passive — never spawns daemon to stop!)
+	try {
+		const viaCtl = await withPassiveApiController(ctx, (ctl) =>
+			ctl.setDesiredState(detail.id, "cancelled", { byPipelineRunId: true }),
+		);
+		for (const jid of viaCtl?.updatedJobIds ?? []) {
+			updatedJobIds.add(jid);
+		}
+	} catch {
+		// Fall through to SQLite JobStore reconciliation
+	}
+
+	// 2. Optionally cancel active provider batch jobs
+	let cancelledBatches = 0;
+	if (cancelActiveBatches) {
+		const activeBatches = (detail.batches ?? []).filter((b) =>
+			ACTIVE_BATCH_JOB_STATUSES.has(b.status),
+		);
+		for (const batch of activeBatches) {
+			try {
+				await cancelBatchViaApi(ctx, batch.batchJobId);
+				cancelledBatches += 1;
+			} catch (err) {
+				if (err instanceof ApiError && err.status === 409) {
+					continue;
+				}
+				throw err;
+			}
+		}
+	}
+
+	// 3. Settle orchestrator_jobs fallback, active item leases, stages, and header rollup
+	const nowIso = new Date().toISOString();
+	const stopMessage = "Stopped via Studio operator control";
+	const writeClient = await createPlatformDb(ctx.dbUrl);
+	try {
+		try {
+			const tableCheck = await writeClient.execute(
+				"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_jobs'",
+			);
+			if (tableCheck.rows.length > 0) {
+				const fallbackJobs = await new JobStore(writeClient).updateDesiredState(
+					detail.id,
+					"cancelled",
+					{ byPipelineRunId: true },
+				);
+				for (const jid of fallbackJobs.updatedJobIds) {
+					updatedJobIds.add(jid);
+				}
+			}
+		} catch {
+			// Optional table
+		}
+
+		const targetRunsRes = await writeClient.execute(
+			cancelActiveBatches
+				? {
+						sql: `SELECT run_id FROM runs
+						      WHERE pipeline_run_id = ?
+						        AND (
+						          status IN ('running', 'evaluating')
+						          OR (
+						            status = 'suspended'
+						            AND (
+						              COALESCE(json_extract(suspend_json, '$.reasonCode'), '') = 'waiting_batch'
+						              OR EXISTS (
+						                SELECT 1 FROM pipeline_stage_results psr
+						                WHERE psr.run_id = runs.run_id
+						                  AND psr.pipeline_run_id = ?
+						                  AND psr.status = 'waiting_batch'
+						              )
+						            )
+						          )
+						        )`,
+						args: [detail.id, detail.id],
+					}
+				: {
+						sql: `SELECT run_id FROM runs
+						      WHERE pipeline_run_id = ?
+						        AND status IN ('running', 'evaluating')`,
+						args: [detail.id],
+					},
+		);
+
+		const targetRunIds = targetRunsRes.rows.map((r) => String(r.run_id));
+		if (targetRunIds.length > 0) {
+			const placeholders = targetRunIds.map(() => "?").join(", ");
+			await writeClient.batch(
+				[
+					{
+						sql: `UPDATE runs
+						      SET status = 'aborted',
+						          error = COALESCE(error, ?),
+						          suspend_json = NULL,
+						          restart_claim_pid = NULL,
+						          restart_claimed_at = NULL,
+						          restart_claim_token = NULL,
+						          finished_at = COALESCE(finished_at, ?)
+						      WHERE run_id IN (${placeholders})`,
+						args: [stopMessage, nowIso, ...targetRunIds],
+					},
+					{
+						sql: `UPDATE steps
+						      SET status = 'error',
+						          error = COALESCE(error, ?),
+						          finished_at = COALESCE(finished_at, ?)
+						      WHERE run_id IN (${placeholders})
+						        AND status IN (${cancelActiveBatches ? "'running', 'suspended'" : "'running'"})`,
+						args: [stopMessage, nowIso, ...targetRunIds],
+					},
+				],
+				"write",
+			);
+		}
+
+		await writeClient.execute({
+			sql: `UPDATE pipeline_stage_results
+			      SET status = 'error',
+			          error = COALESCE(error, ?),
+			          finished_at = COALESCE(finished_at, ?)
+			      WHERE pipeline_run_id = ?
+			        AND status IN (${cancelActiveBatches ? "'running', 'waiting_batch'" : "'running'"})`,
+			args: [stopMessage, nowIso, detail.id],
+		});
+
+		const rollup = await reconcilePipelineRunHeaderFromSiblings(
+			writeClient,
+			detail.id,
+			{ finishedAt: nowIso },
+		);
+		let finalStatus: PipelineRunStatus = rollup?.status ?? detail.status;
+		if (
+			(finalStatus === "running" ||
+				(cancelActiveBatches && finalStatus === "waiting_batch") ||
+				(rollup &&
+					detail.itemsTotal === 0 &&
+					detail.status === "running" &&
+					finalStatus === "done")) &&
+			detail.status !== "done"
+		) {
+			finalStatus = "aborted";
+			await writeClient.execute({
+				sql: `UPDATE pipeline_runs
+				      SET status = 'aborted',
+				          error = COALESCE(error, ?),
+				          finished_at = COALESCE(finished_at, ?)
+				      WHERE pipeline_run_id = ?`,
+				args: [stopMessage, nowIso, detail.id],
+			});
+		}
+
+		return {
+			pipelineRunId: detail.id,
+			status: finalStatus,
+			cancelledJobs: updatedJobIds.size,
+			cancelledBatches,
+			abortedRuns: targetRunIds.length,
+		};
+	} finally {
+		writeClient.close();
+	}
 }

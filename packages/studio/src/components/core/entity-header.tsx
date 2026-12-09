@@ -40,9 +40,9 @@ import { LiveIndicator, type LiveState } from "./live-indicator";
 import { StatusBadge } from "./status-badge";
 import { Tip } from "./tip";
 
-/** Uniform header-button sizing (R33) — applies to any shadcn Button inside. */
+/** Uniform header-button sizing (R33) — applies equally across direct Buttons and Tip/Popover-wrapped Buttons. */
 const HEADER_ACTIONS =
-	"[&_[data-slot=button]]:h-8 [&_[data-slot=button]]:px-3 [&_[data-slot=button]]:text-xs";
+	"[&_[data-button]:not([data-inline-action])]:h-8 [&_[data-button]:not([data-inline-action])]:gap-1.5 [&_[data-button]:not([data-inline-action])]:px-3 [&_[data-button]:not([data-inline-action])]:text-xs [&_[data-button]:not([data-inline-action])_svg]:size-3.5";
 
 export function EntityHeader({
 	breadcrumb,

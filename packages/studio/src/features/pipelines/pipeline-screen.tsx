@@ -22,6 +22,10 @@ import { ScreenSkeleton } from "@/components/layout/app-shell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+	ValidationCards,
+	ValidationStrip,
+} from "@/features/probe/validation-strip";
 import { ChecksTable } from "@/features/shared/checks-table";
 import {
 	FormulaDisclosureBadge,
@@ -33,7 +37,7 @@ import { usePipeline, usePipelineBatchReadiness } from "@/lib/api";
 import { datasetCardOf, fmtDateTime, fmtDuration, fmtUsd } from "@/lib/format";
 import { metricKindMeta, metricPolarityMeta, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
-import { BATCH_STAGE_MODES } from "@aqven/db/enums";
+import { BATCH_STAGE_MODES, type RunKind } from "@aqven/db/enums";
 import type {
 	MetricContract,
 	PipelineBatchReadinessReport,
@@ -41,10 +45,11 @@ import type {
 	PipelineRunListItem,
 	PipelineStageBatchReadiness,
 } from "@aqven/shared";
-import { ArrowRight, CircleCheck, RefreshCw } from "lucide-react";
+import { ArrowRight, CircleCheck, Play, Rocket } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { PipelineDagGraph } from "./pipeline-dag-graph";
+import { PipelineRunConfigDrawer } from "./pipeline-run-config-drawer";
 
 const TABS = ["runs", "definition", "batch"] as const;
 const RUNS_PER_PAGE = 6;
@@ -819,11 +824,13 @@ export function PipelineBatchReadinessPanel({
 
 export default function PipelineScreen() {
 	const { id = "" } = useParams();
+	const navigate = useNavigate();
 	const pipeline = usePipeline(id);
 	const batchReadiness = usePipelineBatchReadiness(id);
 	const [tab, setTab] = useTabParam(TABS, "runs");
 	const [runsPage, setRunsPage] = useState(1);
 	const [drawerStageId, setDrawerStageId] = useState<string | null>(null);
+	const [launchKind, setLaunchKind] = useState<RunKind | null>(null);
 
 	if (pipeline.loading) return <ScreenSkeleton />;
 	if (pipeline.error) {
@@ -863,7 +870,12 @@ export default function PipelineScreen() {
 		p.runs.length === 0 ? (
 			<StateBlock
 				kind="no-runs"
-				hint={`Run \`npm run aqven -- pipeline run ${p.id} --dataset <path> --smoke 1\` to execute a 1-item smoke across all ${p.stageCount} stages.`}
+				hint={`Run a synchronous smoke across all ${p.stageCount} stages to verify stage contracts and unlock full campaign ROI extrapolation.`}
+				actions={
+					<Button size="xs" onClick={() => setLaunchKind("smoke")}>
+						<Play aria-hidden className="size-3" /> Run smoke
+					</Button>
+				}
 			/>
 		) : runningRuns > 0 || waitingBatchRuns > 0 ? (
 			<StateBlock
@@ -1081,20 +1093,18 @@ export default function PipelineScreen() {
 				primaryAction={
 					<>
 						<Button
-							size="xs"
-							variant="outline"
-							disabled={pipeline.refreshing}
-							onClick={() => {
-								pipeline.reload();
-								batchReadiness.reload();
-							}}
-							aria-label="Refresh pipeline"
+							size="sm"
+							variant={p.runs.length === 0 ? "default" : "outline"}
+							onClick={() => setLaunchKind("smoke")}
 						>
-							<RefreshCw
-								aria-hidden
-								className={cn("size-3", pipeline.refreshing && "animate-spin")}
-							/>
-							Refresh
+							<Play aria-hidden className="size-3.5" /> Run smoke
+						</Button>
+						<Button
+							size="sm"
+							variant="outline"
+							onClick={() => setLaunchKind("full")}
+						>
+							<Rocket aria-hidden className="size-3.5" /> Run full…
 						</Button>
 						{latestRun && (
 							<Button size="sm" asChild>
@@ -1105,6 +1115,18 @@ export default function PipelineScreen() {
 						)}
 					</>
 				}
+			/>
+
+			<ValidationStrip
+				validation={p.validation}
+				onOpen={() => {
+					setTab("definition");
+					requestAnimationFrame(() => {
+						document
+							.getElementById("def-validation")
+							?.scrollIntoView({ behavior: "smooth", block: "start" });
+					});
+				}}
 			/>
 
 			<Tabs
@@ -1138,6 +1160,7 @@ export default function PipelineScreen() {
 						count: p.stageCount,
 						content: (
 							<div className="space-y-[var(--sp-5)]">
+								<ValidationCards validation={p.validation} />
 								<Section
 									title={`Workflow graph (${p.stageCount} stages)`}
 									actions={
@@ -1240,6 +1263,23 @@ export default function PipelineScreen() {
 				onOpenBatchTab={() => {
 					setDrawerStageId(null);
 					setTab("batch");
+				}}
+			/>
+
+			<PipelineRunConfigDrawer
+				pipeline={p}
+				kind={launchKind ?? "smoke"}
+				open={launchKind !== null}
+				onOpenChange={(open) => {
+					if (!open) setLaunchKind(null);
+				}}
+				batchReadiness={batchReadiness.data}
+				onSwitchKind={(nextKind) => setLaunchKind(nextKind)}
+				onLaunched={(res) => {
+					pipeline.reload();
+					if (res.pipelineRunId) {
+						navigate(`/pipeline-runs/${encodeURIComponent(res.pipelineRunId)}`);
+					}
 				}}
 			/>
 		</div>

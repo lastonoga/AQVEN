@@ -14,6 +14,7 @@ import { type AcceptanceRecord, Journal } from "@aqven/journal";
 import type { Client } from "@libsql/client";
 import { readSmokeReviewState } from "../ui-actions";
 import type { ApiContext } from "./context";
+import { currentProbeHash } from "./launch";
 import { ApiError } from "./routes";
 
 export interface AcceptanceView {
@@ -60,9 +61,33 @@ export async function acceptanceOf(
 			"acceptance requires ?dataset=<dataset_ref> (the gate is per probe_hash + dataset)",
 		);
 	}
-	const probeHash =
-		url.searchParams.get("probeHash") ??
-		(await latestProbeHash(ctx.client, probeId));
+	const requestedHash = url.searchParams.get("probeHash")?.trim() || undefined;
+	const liveLoaded = ctx.probes.get(probeId);
+	const liveHash = liveLoaded
+		? currentProbeHash(liveLoaded.definition)
+		: undefined;
+	let probeHash: string | null = null;
+	if (requestedHash) {
+		if (
+			liveHash &&
+			(liveHash === requestedHash || liveHash.startsWith(requestedHash))
+		) {
+			probeHash = liveHash;
+		} else {
+			const matched = (
+				await ctx.client.execute({
+					sql: `SELECT hash FROM definitions
+					      WHERE id = ? AND kind = 'probe'
+					        AND (hash = ? OR substr(hash, 1, ?) = ?)
+					      ORDER BY created_at DESC LIMIT 1`,
+					args: [probeId, requestedHash, requestedHash.length, requestedHash],
+				})
+			).rows[0];
+			probeHash = matched ? String(matched.hash) : requestedHash;
+		}
+	} else {
+		probeHash = liveHash ?? (await latestProbeHash(ctx.client, probeId));
+	}
 	if (!probeHash) {
 		throw new ApiError(404, `No definitions for probe "${probeId}"`);
 	}

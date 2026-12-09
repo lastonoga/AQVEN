@@ -97,6 +97,35 @@ export async function goldenBindingOf(
 			})
 		).rows[0];
 		if (!setRow) {
+			const draftRow = (
+				await ctx.client.execute({
+					sql: `SELECT golden_id, name, version, status, created_at FROM golden_sets
+					      WHERE name = ?
+					      ORDER BY version DESC LIMIT 1`,
+					args: [binding.set],
+				})
+			).rows[0];
+			if (draftRow) {
+				const countRow = (
+					await ctx.client.execute({
+						sql: "SELECT COUNT(*) AS n FROM golden_items WHERE golden_id = ?",
+						args: [draftRow.golden_id],
+					})
+				).rows[0];
+				const draftStatus = String(draftRow.status);
+				return {
+					bound: true,
+					kind: "set",
+					target: `golden_set: ${binding.set}`,
+					goldenId: String(draftRow.golden_id),
+					...(draftStatus.length > 0 ? { status: draftStatus } : {}),
+					asOf: `v${Number(draftRow.version)}`,
+					itemsCount: Number(countRow?.n ?? 0),
+					items: [],
+					...extraMeta,
+					deriveStatus: "no_golden_items",
+				};
+			}
 			return {
 				bound: true,
 				kind: "set",
@@ -121,6 +150,7 @@ export async function goldenBindingOf(
 			bound: true,
 			kind: "set",
 			target: `golden_set: ${binding.set}`,
+			goldenId: String(setRow.golden_id),
 			...(status.length > 0 ? { status } : {}),
 			asOf: `v${Number(setRow.version)}`,
 			itemsCount: items.length,

@@ -139,6 +139,19 @@ CREATE TABLE IF NOT EXISTS pipeline_stage_results (
   PRIMARY KEY (run_id, stage_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_stage_results_campaign ON pipeline_stage_results(pipeline_run_id, stage_id);
+
+CREATE TABLE IF NOT EXISTS pipeline_acceptance (
+  acceptance_id          TEXT PRIMARY KEY,
+  pipeline_id            TEXT NOT NULL,
+  pipeline_hash          TEXT NOT NULL,
+  dataset_ref            TEXT NOT NULL,
+  smoke_pipeline_run_id  TEXT NOT NULL REFERENCES pipeline_runs(pipeline_run_id),
+  reviewer               TEXT NOT NULL,
+  rationale              TEXT NOT NULL,
+  accepted_at            TEXT NOT NULL DEFAULT (${TS})
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_acceptance_gate
+  ON pipeline_acceptance(pipeline_id, pipeline_hash, dataset_ref, accepted_at DESC);
 `;
 
 export const BATCH_DDL = `

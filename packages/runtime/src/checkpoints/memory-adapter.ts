@@ -3,6 +3,7 @@
  * checkpoint deduplication and size/inline-media guards.
  */
 import path from "node:path";
+import { wrapSqliteResilientClient } from "@aqven/db";
 import type { Client } from "@libsql/client";
 import type { WorkflowStateEntry } from "@voltagent/core";
 import { LibSQLMemoryAdapter } from "@voltagent/libsql";
@@ -45,6 +46,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 
 	constructor(options: PlatformMemoryAdapterOptions) {
 		super({ url: options.url, tablePrefix: options.tablePrefix });
+		this.client = wrapSqliteResilientClient(this.client);
 		const dbDir = options.url.startsWith("file:")
 			? path.dirname(options.url.slice("file:".length))
 			: null;
@@ -69,6 +71,17 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 	protected override async initialize(): Promise<void> {
 		await super.initialize();
 		if (this.payloadsReady) return;
+		// Override @voltagent/libsql's 5000ms busy_timeout so 100+ parallel
+		// workflow checkpoint writes never fail on transient WAL contention.
+		await this.client
+			.execute("PRAGMA journal_mode = WAL")
+			.catch(() => undefined);
+		await this.client
+			.execute("PRAGMA synchronous = NORMAL")
+			.catch(() => undefined);
+		await this.client
+			.execute("PRAGMA busy_timeout = 60000")
+			.catch(() => undefined);
 		await this.client.execute(`
 			CREATE TABLE IF NOT EXISTS ${CHECKPOINT_PAYLOADS_TABLE} (
 				hash TEXT PRIMARY KEY,

@@ -6,6 +6,8 @@ import {
 	ORCHESTRATOR_DESIRED_STATES,
 	ORCHESTRATOR_JOB_KINDS,
 	ORCHESTRATOR_JOB_PHASES,
+	PIPELINE_EXECUTION_MODES,
+	STAGE_CHECK_POLICIES,
 } from "@aqven/db/enums";
 import type {
 	BatchRetryRequest,
@@ -72,7 +74,10 @@ export const pipelineRunJobSpecSchema = z
 		runKind: z.enum(["smoke", "full"]),
 		limit: z.number().int().positive().optional(),
 		only: z.array(z.string()).optional(),
-		batchMode: z.enum(["none", "attached", "detach"]).default("none"),
+		batchMode: z.enum(["none", "attached", "detach"]).optional(),
+		mode: z.enum(PIPELINE_EXECUTION_MODES).optional(),
+		onCheckFail: z.enum(STAGE_CHECK_POLICIES).optional(),
+		resumePipelineRunId: z.string().min(1).optional(),
 		modelOverride: z.string().optional(),
 		policyOverride: policyOverrideWireSchema.optional(),
 		force: z.boolean().optional(),

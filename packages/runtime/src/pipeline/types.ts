@@ -482,6 +482,8 @@ export interface RunPipelineOptions {
 	batchTransportOverride?: BatchTransport;
 	/** Re-run subset of items from a previous `pipelineRunId` matching optional stage/reason/status filters. */
 	fromPipelineRunId?: string;
+	/** Resume an existing interrupted `pipelineRunId` in place (recovering unfinished items from checkpoints and running remaining unstarted items into the same campaign). */
+	resumePipelineRunId?: string;
 	filterStageId?: string;
 	filterReasonCode?: string;
 	filterStatus?: PipelineStageStatus | "suspended" | "error" | "blocked";
@@ -542,6 +544,8 @@ export interface RetryPipelineRunOptions {
 	stageId?: string;
 	itemKeys?: string[];
 	forceDanger?: boolean;
+	batch?: boolean | "detach";
+	unclaimedGraceMs?: number;
 	modelOverride?: string;
 	policyOverride?: RunOptions["policyOverride"];
 }

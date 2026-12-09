@@ -108,15 +108,15 @@ export default function OverviewScreen() {
 				title="Probes"
 				actions={
 					<Button
-						size="xs"
-						variant="ghost"
+						size="sm"
+						variant="outline"
 						disabled={overview.refreshing}
 						onClick={overview.reload}
 						aria-label="Refresh overview"
 					>
 						<RefreshCw
 							aria-hidden
-							className={cn("size-3", overview.refreshing && "animate-spin")}
+							className={cn(overview.refreshing && "animate-spin")}
 						/>
 						Refresh
 					</Button>

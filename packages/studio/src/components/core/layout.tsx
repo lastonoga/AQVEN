@@ -14,7 +14,7 @@ import type * as React from "react";
 import { Link } from "react-router-dom";
 
 const ACTIONS_UNIFORM =
-	"[&_[data-slot=button]]:h-8 [&_[data-slot=button]]:px-3 [&_[data-slot=button]]:text-xs";
+	"[&_[data-button]:not([data-inline-action])]:h-8 [&_[data-button]:not([data-inline-action])]:gap-1.5 [&_[data-button]:not([data-inline-action])]:px-3 [&_[data-button]:not([data-inline-action])]:text-xs [&_[data-button]:not([data-inline-action])_svg]:size-3.5";
 
 export function PanelHeading({
 	title,

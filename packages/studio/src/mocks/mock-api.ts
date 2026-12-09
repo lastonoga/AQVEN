@@ -8,6 +8,7 @@ import type {
 	AcceptanceView,
 	CompareResult,
 	Freshness,
+	PipelineAcceptanceRecordView,
 	RunSummary,
 } from "@aqven/shared";
 import type { CompareScenario, RunQuery, StudioApi } from "../lib/api";
@@ -101,6 +102,12 @@ function applyRecompute<T extends { freshness?: Freshness | null }>(
 }
 
 const acceptanceLog = new Map<string, AcceptanceRecordView>();
+const pipelineAcceptanceLog = new Map<string, PipelineAcceptanceRecordView>();
+const mockNotesLog = new Map<
+	string,
+	Array<{ kind: "human"; text: string; at: string }>
+>();
+const approvedGoldenSetIds = new Set<string>();
 
 function mockAcceptanceView(
 	probeId: string,
@@ -355,19 +362,24 @@ export const mockApi: StudioApi = {
 			"run_golden",
 			id,
 		);
+		const extraNotes = run ? (mockNotesLog.get(run.id) ?? []) : [];
+		const runWithNotes =
+			run && extraNotes.length > 0
+				? { ...run, notes: [...extraNotes, ...run.notes] }
+				: run;
 		const at = recomputeLog.get(`run_golden:${id}`);
-		if (run && at && run.goldenReport) {
+		if (runWithNotes && at && runWithNotes.goldenReport) {
 			return {
-				...run,
+				...runWithNotes,
 				goldenReport: {
-					...run.goldenReport,
+					...runWithNotes.goldenReport,
 					reportState: "fresh",
 					computedAt: at,
 					staleReasons: undefined,
 				},
 			};
 		}
-		return run;
+		return runWithNotes;
 	},
 	async getCompare(a, b, scenario) {
 		await delay();
@@ -408,8 +420,13 @@ export const mockApi: StudioApi = {
 	},
 	async getGoldenBinding(probeId, scenario) {
 		await delay();
-		if (scenario) return GOLDEN_BINDINGS[scenario];
-		return probeDefinition(probeId)?.golden ?? GOLDEN_BINDINGS["no-binding"];
+		const base = scenario
+			? GOLDEN_BINDINGS[scenario]
+			: (probeDefinition(probeId)?.golden ?? GOLDEN_BINDINGS["no-binding"]);
+		if (base.goldenId && approvedGoldenSetIds.has(base.goldenId)) {
+			return { ...base, status: "approved" };
+		}
+		return base;
 	},
 	async getGoldenSet() {
 		await delay();
@@ -568,5 +585,82 @@ export const mockApi: StudioApi = {
 		throw new Error(
 			"Mock mode — controller reconciliation requires the live API.",
 		);
+	},
+	async controllerLifecycle(action) {
+		await delay(200);
+		throw new Error(`Mock mode — controller ${action} requires the live API.`);
+	},
+	async setControllerJobDesiredState(_jobId, desiredState) {
+		await delay(200);
+		throw new Error(`Mock mode — job ${desiredState} requires the live API.`);
+	},
+	async getPipelineAcceptance(pipelineId, query) {
+		await delay();
+		const record =
+			pipelineAcceptanceLog.get(`${pipelineId}:${query.dataset}`) ?? null;
+		return {
+			pipelineId,
+			pipelineHash: query.pipelineHash ?? "",
+			datasetRef: query.dataset,
+			accepted: record != null,
+			record,
+			latestSmoke: null,
+			datasetItemsTotal: DATASETS[0] ? 10 : null,
+		};
+	},
+	async acceptPipelineSmoke(pipelineId, input) {
+		await delay(300);
+		const dataset = input.dataset ?? DATASET_REF;
+		const record: PipelineAcceptanceRecordView = {
+			reviewer: input.reviewer,
+			rationale: input.rationale,
+			acceptedAt: new Date().toISOString(),
+			smokePipelineRunId: input.smokePipelineRunId ?? "mock-smoke",
+		};
+		pipelineAcceptanceLog.set(`${pipelineId}:${dataset}`, record);
+		return record;
+	},
+	async launchPipeline() {
+		await delay(200);
+		throw new Error(
+			"Mock mode — the mock never launches pipeline campaigns (project rule); use the live API.",
+		);
+	},
+	async stopPipelineRun() {
+		await delay(200);
+		throw new Error(
+			"Mock mode — stopping a pipeline campaign requires the live API.",
+		);
+	},
+	async recomputeEvaluation(scope, id) {
+		await delay(300);
+		const computedAt = new Date().toISOString();
+		return {
+			scope,
+			id,
+			recomputedRuns: 1,
+			recomputedStages: scope === "pipeline_run" ? 1 : 0,
+			promotedRuns: 0,
+			computedAt,
+		};
+	},
+	async addRunNote(runId, text) {
+		await delay(200);
+		const createdAt = new Date().toISOString();
+		const list = mockNotesLog.get(runId) ?? [];
+		list.unshift({ kind: "human", text, at: createdAt });
+		mockNotesLog.set(runId, list);
+		return {
+			noteId: `mock-note-${list.length}`,
+			runId,
+			kind: "human",
+			text,
+			createdAt,
+		};
+	},
+	async approveGoldenSet(goldenId) {
+		await delay(250);
+		approvedGoldenSetIds.add(goldenId);
+		return { goldenId, status: "approved" };
 	},
 };

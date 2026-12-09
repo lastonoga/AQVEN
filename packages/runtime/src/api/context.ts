@@ -21,11 +21,11 @@ import {
 	loadAqvenConfig,
 	projectEmbedderOf,
 } from "../config";
+import { ControllerClient, ControllerRpcError } from "../controller/client";
 import {
-	type ControllerClient,
-	ControllerRpcError,
-} from "../controller/client";
-import { ensureControllerRunning } from "../controller/ensure-controller";
+	ensureControllerRunning,
+	readControllerStatus,
+} from "../controller/ensure-controller";
 import {
 	type GoldenState,
 	type LifecycleContext,
@@ -386,6 +386,59 @@ export async function withApiController<T>(
 		}
 		const fresh = await reconnect();
 		return await fn(fresh);
+	}
+}
+
+/**
+ * Passively execute an RPC against an ALREADY-RUNNING workspace `aqven controller`
+ * without ever spawning a daemon (`ensureControllerRunning` is NEVER called).
+ * Used by passive Studio polling (`GET /api/controller/health`, `GET /api/controller/jobs`).
+ */
+export async function withPassiveApiController<T>(
+	ctx: ApiContext,
+	fn: (controller: ControllerClient) => Promise<T>,
+): Promise<T | undefined> {
+	if (ctx.controller) {
+		try {
+			return await fn(ctx.controller);
+		} catch (err) {
+			if (!isStaleControllerConnectionError(err)) {
+				throw err;
+			}
+			ctx.controller.close();
+			ctx.controller = undefined;
+		}
+	}
+
+	const status = await readControllerStatus({
+		workspaceRoot: ctx.cwd ?? process.cwd(),
+		dbUrl: ctx.dbUrl,
+	});
+	if (!status.running || !status.info) {
+		return undefined;
+	}
+
+	const client = ControllerClient.fromConnectionInfo(status.info);
+	const keepCached =
+		Boolean(ctx.controllerEnabled) && !ctx.dbUrl.includes("mode=ro");
+	if (keepCached) {
+		ctx.controller = client;
+	}
+	try {
+		return await fn(client);
+	} catch (err) {
+		if (keepCached && isStaleControllerConnectionError(err)) {
+			client.close();
+			if (ctx.controller === client) {
+				ctx.controller = undefined;
+			}
+			return undefined;
+		}
+		throw err;
+	} finally {
+		if (!keepCached) {
+			client.close();
+		}
 	}
 }
 

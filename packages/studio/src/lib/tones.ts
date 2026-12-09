@@ -30,6 +30,7 @@ import {
 	ORCHESTRATOR_DESIRED_STATES,
 	ORCHESTRATOR_JOB_KINDS,
 	ORCHESTRATOR_JOB_PHASES,
+	type OrchestratorJobPhase,
 	PARTITION_REPORT_STATUSES,
 	PIPELINE_RUN_STATUSES,
 	PIPELINE_STAGE_STATUSES,
@@ -330,6 +331,25 @@ export const ACTIVE_BATCH_STATUSES: ReadonlySet<BatchJobStatus> =
 export function isActiveBatchStatus(status: string): status is BatchJobStatus {
 	return (
 		isOneOf(BATCH_JOB_STATUSES, status) && ACTIVE_BATCH_STATUSES.has(status)
+	);
+}
+
+export const TERMINAL_ORCHESTRATOR_JOB_PHASES: ReadonlySet<OrchestratorJobPhase> =
+	new Set<OrchestratorJobPhase>(["succeeded", "failed", "cancelled"]);
+
+export const NON_TERMINAL_ORCHESTRATOR_JOB_PHASES: ReadonlySet<OrchestratorJobPhase> =
+	new Set<OrchestratorJobPhase>(
+		ORCHESTRATOR_JOB_PHASES.filter(
+			(phase) => !TERMINAL_ORCHESTRATOR_JOB_PHASES.has(phase),
+		),
+	);
+
+export function isNonTerminalOrchestratorJobPhase(
+	phase: string,
+): phase is OrchestratorJobPhase {
+	return (
+		isOneOf(ORCHESTRATOR_JOB_PHASES, phase) &&
+		NON_TERMINAL_ORCHESTRATOR_JOB_PHASES.has(phase)
 	);
 }
 

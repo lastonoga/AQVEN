@@ -1,6 +1,7 @@
 import {
 	Card,
 	type Column,
+	ConfirmActionPopover,
 	CopyButton,
 	DataTable,
 	Drawer,
@@ -30,11 +31,15 @@ import { Button } from "@/components/ui/button";
 import { ScreenError } from "@/features/shared/screen";
 import {
 	refreshAll,
+	useApiMode,
 	useBatches,
+	useControllerJobDesiredState,
 	useControllerJobs,
+	useControllerLifecycle,
 	useControllerLogs,
 	useControllerReconcile,
 	useControllerStatus,
+	useRunAction,
 	useRunControl,
 	useSyncBatches,
 } from "@/lib/api";
@@ -44,13 +49,14 @@ import {
 	fmtNumber,
 	fmtRelativeTime,
 } from "@/lib/format";
-import { statusMeta } from "@/lib/tones";
+import { isNonTerminalOrchestratorJobPhase, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import {
 	CONTROLLER_LOG_COMPONENTS,
 	CONTROLLER_LOG_LEVELS,
 	type ControllerLogComponent,
 	type ControllerLogLevel,
+	ORCHESTRATOR_DESIRED_STATES,
 	ORCHESTRATOR_JOB_PHASES,
 	isOneOf,
 } from "@aqven/db/enums";
@@ -60,7 +66,19 @@ import type {
 	OrchestratorJobSummary,
 	RunControlStatus,
 } from "@aqven/shared";
-import { Activity, Download, Layers, RefreshCw } from "lucide-react";
+import {
+	Activity,
+	Ban,
+	Download,
+	Layers,
+	LoaderCircle,
+	Pause,
+	Play,
+	Power,
+	RefreshCw,
+	RotateCw,
+	Square,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
@@ -160,6 +178,10 @@ export default function SystemScreen() {
 
 	const reconciler = useControllerReconcile();
 	const batchSync = useSyncBatches();
+	const controllerLifecycle = useControllerLifecycle();
+	const jobControl = useControllerJobDesiredState();
+	const runAction = useRunAction();
+	const mode = useApiMode();
 
 	const statusData = controllerStatus.data;
 	const jobsList = controllerJobs.data ?? [];
@@ -626,6 +648,68 @@ export default function SystemScreen() {
 				</Tip>
 			),
 		},
+		{
+			key: "actions",
+			label: "Actions",
+			num: true,
+			render: (j) => {
+				if (!isNonTerminalOrchestratorJobPhase(j.phase)) {
+					return <span className="text-xs text-muted-foreground">—</span>;
+				}
+				const [DESIRED_RUNNING, DESIRED_PAUSED, DESIRED_CANCELLED] =
+					ORCHESTRATOR_DESIRED_STATES;
+				const isPaused =
+					j.desiredState === DESIRED_PAUSED ||
+					statusMeta("orchestratorJobPhase", j.phase).icon === "PauseCircle";
+				const isActingOnThis = jobControl.actingJobId === j.jobId;
+				const disabled = jobControl.pending || mode === "mocks";
+
+				return (
+					<div className="inline-flex items-center justify-end gap-1.5">
+						<Button
+							size="xs"
+							variant="outline"
+							disabled={disabled}
+							onClick={() => {
+								void jobControl.setDesiredState(
+									j.jobId,
+									isPaused ? DESIRED_RUNNING : DESIRED_PAUSED,
+								);
+							}}
+						>
+							{isActingOnThis ? (
+								<LoaderCircle aria-hidden className="size-3 animate-spin" />
+							) : isPaused ? (
+								<Play aria-hidden className="size-3" />
+							) : (
+								<Pause aria-hidden className="size-3" />
+							)}
+							{isPaused ? "Resume" : "Pause"}
+						</Button>
+						<ConfirmActionPopover
+							title={`Cancel job ${j.jobId.slice(0, 8)}?`}
+							description={`Sets desiredState to "${DESIRED_CANCELLED}" for ${j.targetId} (cascades across child worker jobs).`}
+							confirmLabel="Cancel job"
+							pending={isActingOnThis}
+							disabled={disabled}
+							disabledReason={
+								mode === "mocks"
+									? "Mock mode — controller job controls require the live API."
+									: undefined
+							}
+							error={jobControl.error?.message ?? null}
+							onConfirm={() =>
+								jobControl.setDesiredState(j.jobId, DESIRED_CANCELLED)
+							}
+						>
+							<Button size="xs" variant="outline">
+								<Ban aria-hidden className="size-3" /> Cancel
+							</Button>
+						</ConfirmActionPopover>
+					</div>
+				);
+			},
+		},
 	];
 
 	const routeColumns: Column<LlmRouteLiveStats>[] = [
@@ -788,6 +872,44 @@ export default function SystemScreen() {
 				</Badge>
 			),
 		},
+		{
+			key: "action",
+			label: "Action",
+			num: true,
+			render: (r) => {
+				const canStop = r.ownership === "ui" && r.alive && !r.orphan;
+				const disabledReason =
+					mode === "mocks"
+						? "Mock mode — live run control requires the live API."
+						: r.orphan
+							? "Orphaned run — owner process is already dead."
+							: r.ownership !== "ui"
+								? "External run — started outside Studio/Controller."
+								: !r.alive
+									? "Owner process is not alive."
+									: undefined;
+				return (
+					<ConfirmActionPopover
+						title={`Stop live run ${r.runId.slice(0, 8)}?`}
+						description={`Signals worker/process ${r.pid != null ? `pid ${r.pid}` : ""} on probe "${r.probeId}" to abort immediately.`}
+						confirmLabel="Stop run"
+						pending={runAction.pending}
+						disabled={!canStop || runAction.pending || mode === "mocks"}
+						disabledReason={disabledReason}
+						error={runAction.error?.message ?? null}
+						onConfirm={async () => {
+							const ok = await runAction.act(r.runId, "stop");
+							if (ok) runControl.reload();
+							return ok;
+						}}
+					>
+						<Button size="xs" variant="outline">
+							<Square aria-hidden className="size-3" /> Stop
+						</Button>
+					</ConfirmActionPopover>
+				);
+			},
+		},
 	];
 
 	const epochs = logsData?.epochs ?? [];
@@ -804,33 +926,104 @@ export default function SystemScreen() {
 				actions={
 					<div className="flex flex-wrap items-center gap-2">
 						<LiveIndicator state={controllerStatus} />
+						{statusData?.ok ? (
+							<>
+								<ConfirmActionPopover
+									title="Restart controller daemon?"
+									description={`Gracefully stops pid ${statusData.pid} (${statusData.activeWorkers} active worker pod(s), ${statusData.activeJobs} active job(s)) and boots a fresh epoch.`}
+									confirmLabel="Restart controller"
+									tone="warning"
+									pending={controllerLifecycle.activeAction === "restart"}
+									disabled={controllerLifecycle.pending || mode === "mocks"}
+									disabledReason={
+										mode === "mocks"
+											? "Mock mode — controller lifecycle controls require the live API."
+											: undefined
+									}
+									error={controllerLifecycle.error?.message ?? null}
+									onConfirm={async () => {
+										const res =
+											await controllerLifecycle.runLifecycle("restart");
+										return Boolean(res);
+									}}
+								>
+									<Button size="sm" variant="outline">
+										<RotateCw
+											aria-hidden
+											className={cn(
+												controllerLifecycle.activeAction === "restart" &&
+													"animate-spin",
+											)}
+										/>
+										Restart
+									</Button>
+								</ConfirmActionPopover>
+								<ConfirmActionPopover
+									title="Stop controller daemon?"
+									description={`Shuts down aqven controller pid ${statusData.pid} (${statusData.activeWorkers} active worker pod(s), ${statusData.activeJobs} active job(s)). Passive Studio polling will not auto-respawn it.`}
+									confirmLabel="Stop controller"
+									pending={controllerLifecycle.activeAction === "stop"}
+									disabled={controllerLifecycle.pending || mode === "mocks"}
+									disabledReason={
+										mode === "mocks"
+											? "Mock mode — controller lifecycle controls require the live API."
+											: undefined
+									}
+									error={controllerLifecycle.error?.message ?? null}
+									onConfirm={async () => {
+										const res = await controllerLifecycle.runLifecycle("stop");
+										return Boolean(res);
+									}}
+								>
+									<Button size="sm" variant="outline">
+										<Power aria-hidden />
+										Stop
+									</Button>
+								</ConfirmActionPopover>
+							</>
+						) : (
+							<Button
+								size="sm"
+								disabled={controllerLifecycle.pending || mode === "mocks"}
+								onClick={() => void controllerLifecycle.runLifecycle("start")}
+							>
+								{controllerLifecycle.activeAction === "start" ? (
+									<LoaderCircle aria-hidden className="animate-spin" />
+								) : (
+									<Play aria-hidden />
+								)}
+								{controllerLifecycle.activeAction === "start"
+									? "Starting…"
+									: "Start controller"}
+							</Button>
+						)}
 						<Button
-							size="xs"
+							size="sm"
 							variant="outline"
-							disabled={reconciler.pending}
+							disabled={reconciler.pending || mode === "mocks"}
 							onClick={() => void reconciler.reconcileNow()}
 						>
 							<Activity
 								aria-hidden
-								className={cn("size-3", reconciler.pending && "animate-spin")}
+								className={cn(reconciler.pending && "animate-spin")}
 							/>
-							{reconciler.pending ? "Checking…" : "Run check now"}
+							{reconciler.pending ? "Checking…" : "Run check"}
 						</Button>
 						<Button
-							size="xs"
+							size="sm"
 							variant="outline"
-							disabled={batchSync.pending}
+							disabled={batchSync.pending || mode === "mocks"}
 							onClick={() => void batchSync.syncBatches({})}
 						>
 							<Layers
 								aria-hidden
-								className={cn("size-3", batchSync.pending && "animate-spin")}
+								className={cn(batchSync.pending && "animate-spin")}
 							/>
 							{batchSync.pending ? "Syncing…" : "Sync batches"}
 						</Button>
 						<Button
-							size="xs"
-							variant="ghost"
+							size="sm"
+							variant="outline"
 							disabled={
 								controllerStatus.refreshing || controllerLogs.refreshing
 							}
@@ -840,7 +1033,6 @@ export default function SystemScreen() {
 							<RefreshCw
 								aria-hidden
 								className={cn(
-									"size-3",
 									(controllerStatus.refreshing || controllerLogs.refreshing) &&
 										"animate-spin",
 								)}
@@ -850,6 +1042,22 @@ export default function SystemScreen() {
 					</div>
 				}
 			/>
+
+			{controllerLifecycle.error && (
+				<ToneAlert tone="error" title="Controller lifecycle action failed">
+					{controllerLifecycle.error.message}
+				</ToneAlert>
+			)}
+			{jobControl.error && (
+				<ToneAlert tone="error" title="Job control failed">
+					{jobControl.error.message}
+				</ToneAlert>
+			)}
+			{runAction.error && (
+				<ToneAlert tone="error" title="Run control failed">
+					{runAction.error.message}
+				</ToneAlert>
+			)}
 
 			{reconciler.error && (
 				<ToneAlert tone="error" title="Controller check failed">
@@ -1043,7 +1251,7 @@ export default function SystemScreen() {
 										}
 										hint={
 											logTotal === 0
-												? "Click “Run check now” above to wake the controller and record an immediate diagnostic inspection."
+												? "Click “Run check” above to wake the controller and record an immediate diagnostic inspection."
 												: "Adjust or reset the level, component, epoch, or search filters."
 										}
 									/>

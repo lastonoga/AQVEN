@@ -399,15 +399,15 @@ export default function PipelinesScreen() {
 					<div className="flex items-center gap-2">
 						<LiveIndicator state={pipelines} />
 						<Button
-							size="xs"
-							variant="ghost"
+							size="sm"
+							variant="outline"
 							disabled={pipelines.refreshing}
 							onClick={pipelines.reload}
 							aria-label="Refresh pipelines"
 						>
 							<RefreshCw
 								aria-hidden
-								className={cn("size-3", pipelines.refreshing && "animate-spin")}
+								className={cn(pipelines.refreshing && "animate-spin")}
 							/>
 							Refresh
 						</Button>
