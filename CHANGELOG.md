@@ -4,6 +4,14 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-09
+
+### Fixed
+
+- **Studio `waiting_barrier` Exclusion Across HITL Workbench, Item Tables & Status Filter Chips (`@aqven/studio`):**
+  - Updated `HitlReviewWorkbench` (`hitl-workbench.tsx`), `PipelineRunScreen` (`pipeline-run-screen.tsx`), and `RunScreen` (`run-screen.tsx`) to exclude automatic `waiting_barrier` cohort-synchronization checkpoints alongside `waiting_batch`, preventing internal barrier items from appearing as human review cards in the `Human-in-the-loop` tab or inline item action strips.
+  - Derived `Items`-tab status filter chips and counts via `resolveRunBadgeTarget(item)` ordered by `@aqven/db` `RUN_STATUSES` + `PIPELINE_STAGE_STATUSES`, surfaced `waitingBarrier` counts in stage funnel summaries and `Items done` KPI subtitles, and added regression coverage in `hitl-workbench.test.ts`.
+
 ## [0.3.4] - 2026-12-09
 
 ### Added

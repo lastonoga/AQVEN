@@ -742,7 +742,10 @@ export function HitlReviewWorkbench({
 	const suspendedItems = useMemo(
 		() =>
 			items.filter(
-				(item) => item.status === "suspended" && !isRunWaitingOnBatch(item),
+				(item) =>
+					item.status === "suspended" &&
+					!isRunWaitingOnBatch(item) &&
+					!isRunWaitingOnBarrier(item),
 			),
 		[items],
 	);

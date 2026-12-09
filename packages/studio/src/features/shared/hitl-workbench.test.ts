@@ -13,7 +13,9 @@ import {
 	computeDisplayedBatchGroupItemKeys,
 	extractSuspendFacts,
 	humanizeHitlAction,
+	isRunWaitingOnBarrier,
 	isRunWaitingOnBatch,
+	isWaitingBarrierSuspension,
 	isWaitingBatchSuspension,
 	reconcilePinnedSuspendedItems,
 	resolveHitlActionSubmission,
@@ -558,9 +560,13 @@ describe("HITL workbench & decision card helpers", () => {
 		assert.ok(draftCardHtml.includes("Keep existing draft across polls"));
 	});
 
-	it("excludes internal waiting_batch checkpoints from HITL and maps badges to Waiting for batch", () => {
+	it("excludes internal waiting_batch and waiting_barrier checkpoints from HITL and maps badges honestly", () => {
 		assert.equal(
 			isWaitingBatchSuspension({ reasonCode: "waiting_batch" }),
+			true,
+		);
+		assert.equal(
+			isWaitingBarrierSuspension({ reasonCode: "waiting_barrier" }),
 			true,
 		);
 		assert.equal(
@@ -574,12 +580,28 @@ describe("HITL workbench & decision card helpers", () => {
 			}),
 			true,
 		);
+		assert.equal(
+			isRunWaitingOnBarrier({
+				status: "suspended",
+				currentStageStatus: "waiting_barrier",
+				suspension: null,
+			}),
+			true,
+		);
 		assert.deepEqual(
 			resolveRunBadgeTarget({
 				status: "suspended",
 				suspension: { reasonCode: "waiting_batch" },
 			}),
 			{ domain: "pipelineStage", value: "waiting_batch" },
+		);
+		assert.deepEqual(
+			resolveRunBadgeTarget({
+				status: "suspended",
+				currentStageStatus: "waiting_barrier",
+				suspension: null,
+			}),
+			{ domain: "pipelineStage", value: "waiting_barrier" },
 		);
 		assert.deepEqual(
 			resolveRunBadgeTarget({
@@ -618,6 +640,22 @@ describe("HITL workbench & decision card helpers", () => {
 								suspendedAt: "2026-12-08T05:56:00.000Z",
 							},
 						},
+						{
+							itemKey: "catalog/item-beta",
+							itemLabel: "Item Beta",
+							runId: "r-wbar",
+							shortRunId: "r-wbar",
+							status: "suspended",
+							currentStageId: "after-collect",
+							currentStageStatus: "waiting_barrier",
+							stagesCompleted: 1,
+							stagesTotal: 8,
+							costUsd: 0.02,
+							durationMs: 500,
+							error: null,
+							stageHeadlines: {},
+							suspension: null,
+						},
 					],
 					onResumeCampaign: async () => null,
 					onResumeSingleRun: async () => null,
@@ -626,6 +664,7 @@ describe("HITL workbench & decision card helpers", () => {
 			),
 		);
 		assert.equal(html.includes("Item Alpha"), false);
+		assert.equal(html.includes("Item Beta"), false);
 		assert.equal(html.includes("No pending human-in-the-loop"), true);
 	});
 });

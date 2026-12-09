@@ -15,10 +15,10 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@aqven/harness": "^0.3.4",
-		"@aqven/matching": "^0.3.4",
-		"@aqven/patterns": "^0.3.4",
-		"@aqven/runtime": "^0.3.4",
+		"@aqven/harness": "^0.3.5",
+		"@aqven/matching": "^0.3.5",
+		"@aqven/patterns": "^0.3.5",
+		"@aqven/runtime": "^0.3.5",
 		"@openrouter/ai-sdk-provider": "^2.9.1",
 		"@voltagent/core": "^2.11.1",
 		"remeda": "^2.62.2",

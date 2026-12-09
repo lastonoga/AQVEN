@@ -35,6 +35,7 @@ import {
 	HitlReviewWorkbench,
 	RETRY_WITH_NOTE_ACTION,
 	humanizeHitlAction,
+	isRunWaitingOnBarrier,
 	isRunWaitingOnBatch,
 	resolveRunBadgeTarget,
 } from "@/features/shared/hitl-workbench";
@@ -65,7 +66,11 @@ import {
 } from "@/lib/format";
 import { isActiveBatchStatus, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
-import { BATCH_JOB_STATUSES, RUN_STATUSES } from "@aqven/db/enums";
+import {
+	BATCH_JOB_STATUSES,
+	PIPELINE_STAGE_STATUSES,
+	RUN_STATUSES,
+} from "@aqven/db/enums";
 import type {
 	BatchJobSummary,
 	PipelineGraphNodeDto,
@@ -213,6 +218,7 @@ function StageRollupCard({
 	const evaluated =
 		st.counts.done +
 		(st.counts.waitingBatch ?? 0) +
+		(st.counts.waitingBarrier ?? 0) +
 		st.counts.suspended +
 		st.counts.blocked +
 		st.counts.error +
@@ -224,6 +230,9 @@ function StageRollupCard({
 		st.counts.running > 0 ? `${st.counts.running} running` : null,
 		(st.counts.waitingBatch ?? 0) > 0
 			? `${st.counts.waitingBatch} waiting batch`
+			: null,
+		(st.counts.waitingBarrier ?? 0) > 0
+			? `${st.counts.waitingBarrier} waiting barrier`
 			: null,
 		st.counts.suspended > 0 ? `${st.counts.suspended} HITL` : null,
 		st.counts.blocked > 0 ? `${st.counts.blocked} blocked` : null,
@@ -555,7 +564,9 @@ export default function PipelineRunScreen() {
 		if (!data) return [];
 		const q = searchQuery.trim().toLowerCase();
 		return data.items.filter((item) => {
-			if (statusFilter && item.status !== statusFilter) return false;
+			if (statusFilter && resolveRunBadgeTarget(item).value !== statusFilter) {
+				return false;
+			}
 			if (selectedStageId && item.currentStageId !== selectedStageId) {
 				if (!(selectedStageId in item.stageHeadlines)) return false;
 			}
@@ -592,9 +603,16 @@ export default function PipelineRunScreen() {
 		itemsPage * ITEMS_PER_PAGE,
 	);
 
-	const observedItemStatuses = RUN_STATUSES.filter((st) =>
-		data.items.some((item) => item.status === st),
+	const observedBadgeValues = new Set(
+		data.items.map((item) => resolveRunBadgeTarget(item).value),
 	);
+	const canonicalOrder = [
+		...new Set<string>([...RUN_STATUSES, ...PIPELINE_STAGE_STATUSES]),
+	];
+	const observedItemStatuses = [
+		...canonicalOrder.filter((st) => observedBadgeValues.has(st)),
+		...[...observedBadgeValues].filter((st) => !canonicalOrder.includes(st)),
+	];
 
 	const retryableItems = data.items.filter(
 		(item) => statusMeta("run", item.status).tone === "error",
@@ -1133,15 +1151,20 @@ export default function PipelineRunScreen() {
 							/>
 						)}
 					</div>
-					{item.suspension?.reason && !isRunWaitingOnBatch(item) && (
-						<Tip content={item.suspension.reason}>
-							<div
-								className={cn("mt-0.5 truncate text-[11px]", TONE_TEXT.warning)}
-							>
-								{item.suspension.reason}
-							</div>
-						</Tip>
-					)}
+					{item.suspension?.reason &&
+						!isRunWaitingOnBatch(item) &&
+						!isRunWaitingOnBarrier(item) && (
+							<Tip content={item.suspension.reason}>
+								<div
+									className={cn(
+										"mt-0.5 truncate text-[11px]",
+										TONE_TEXT.warning,
+									)}
+								>
+									{item.suspension.reason}
+								</div>
+							</Tip>
+						)}
 					{item.error && (
 						<Tip content={item.error}>
 							<div
@@ -1227,6 +1250,7 @@ export default function PipelineRunScreen() {
 				<div className="inline-flex flex-wrap items-center justify-end gap-1.5">
 					{item.status === "suspended" &&
 						!isRunWaitingOnBatch(item) &&
+						!isRunWaitingOnBarrier(item) &&
 						(item.suspension?.availableActions ?? []).map((act) => (
 							<Button
 								key={act}
@@ -1319,9 +1343,14 @@ export default function PipelineRunScreen() {
 						secondary:
 							(data.counts.waitingBatch ?? 0) > 0
 								? `${data.counts.waitingBatch} waiting on batch`
-								: data.counts.running > 0
-									? `${data.counts.running} currently running`
-									: "completed items",
+								: (data.counts.waitingBarrier ?? 0) > 0 &&
+										data.counts.running > 0
+									? `${data.counts.running} running · ${data.counts.waitingBarrier} at barrier`
+									: (data.counts.waitingBarrier ?? 0) > 0
+										? `${data.counts.waitingBarrier} waiting at barrier`
+										: data.counts.running > 0
+											? `${data.counts.running} currently running`
+											: "completed items",
 					},
 					{
 						label: "Suspended (HITL)",
@@ -1631,8 +1660,9 @@ export default function PipelineRunScreen() {
 												items: observedItemStatuses.map((st) => ({
 													id: st,
 													label: st,
-													count: data.items.filter((i) => i.status === st)
-														.length,
+													count: data.items.filter(
+														(i) => resolveRunBadgeTarget(i).value === st,
+													).length,
 												})),
 											},
 										]}

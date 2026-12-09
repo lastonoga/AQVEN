@@ -714,7 +714,8 @@ export default function RunScreen() {
 	const initialHitlSuspended = Boolean(
 		run.data &&
 			run.data.status === "suspended" &&
-			!isRunWaitingOnBatch(run.data),
+			!isRunWaitingOnBatch(run.data) &&
+			!isRunWaitingOnBarrier(run.data),
 	);
 	const [tab, setTab] = useTabParam(
 		TABS,
