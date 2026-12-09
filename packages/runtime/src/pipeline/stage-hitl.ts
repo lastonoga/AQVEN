@@ -157,6 +157,10 @@ export async function handlePendingCheckFailureResume(params: {
 				sql: "DELETE FROM artifacts WHERE run_id = ? AND name LIKE ?",
 				args: [runId, `${stageId}::%`],
 			});
+			await runnerCtx.runtime.journal.supersedeStages?.({
+				runId,
+				stageIds: [stageId],
+			});
 		}
 		return {
 			settled: false,

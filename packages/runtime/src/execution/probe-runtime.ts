@@ -566,7 +566,7 @@ export async function createProbeRuntime(
 						],
 					},
 					{
-						sql: "UPDATE attempts SET status = 'retried' WHERE run_id = ? AND status = 'error'",
+						sql: "UPDATE attempts SET status = 'retried' WHERE run_id = ? AND status = 'error' AND superseded_by_pass_id IS NULL",
 						args: [runId],
 					},
 					{

@@ -93,7 +93,7 @@ export function createBatchStageStepTracker(): BatchStageStepTracker {
 			waitingResolvers = [];
 			for (const resolve of toWake) resolve();
 		}
-		if (activeCalls === 0) {
+		if (activeCalls === 0 && activeSteps.size === 0) {
 			const toDrain = drainResolvers;
 			drainResolvers = [];
 			for (const resolve of toDrain) resolve();
@@ -144,7 +144,7 @@ export function createBatchStageStepTracker(): BatchStageStepTracker {
 		async waitForInFlight(): Promise<void> {
 			if (activeCalls === 0 && activeSteps.size === 0) return;
 			await new Promise<void>((resolve) => {
-				const timer = setTimeout(resolve, 250);
+				const timer = setTimeout(resolve, 2000);
 				timer.unref?.();
 				drainResolvers.push(() => {
 					clearTimeout(timer);

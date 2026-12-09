@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { contentHash, stableStringify } from "@aqven/core";
+import { contentHash, currentScope, stableStringify } from "@aqven/core";
 import type {
 	AttemptStatus,
 	CheckStatus,
@@ -108,6 +108,8 @@ export interface FinishPipelineStageInput extends StartPipelineStageInput {
 export interface StartAttemptInput {
 	runId: string;
 	stepRowId?: string;
+	stageId?: string;
+	passId?: string;
 	stage?: string;
 	itemKey?: string;
 	agentName?: string;
@@ -231,6 +233,40 @@ export interface JournalOptions {
 	mediaBlobWriter?: MediaBlobWriter;
 	blobsDir?: string;
 }
+
+export const UNRECOVERED_RUNAWAY_ATTEMPT_SQL = `
+	attempts.finish_reason = 'length'
+	AND NOT EXISTS (
+		SELECT 1 FROM attempts a2
+		WHERE a2.run_id = attempts.run_id
+		  AND attempts.step_row_id IS NOT NULL
+		  AND a2.step_row_id = attempts.step_row_id
+		  AND a2.superseded_by_pass_id IS NULL
+		  AND a2.attempt_seq > attempts.attempt_seq
+		  AND a2.status = 'ok'
+		  AND COALESCE(a2.finish_reason, '') != 'length'
+	)
+	AND NOT EXISTS (
+		SELECT 1 FROM steps s_cur
+		WHERE s_cur.step_row_id = attempts.step_row_id
+		  AND (
+		    s_cur.superseded_by_pass_id IS NOT NULL
+		    OR EXISTS (
+		      SELECT 1 FROM steps s_win
+		      WHERE s_win.run_id = s_cur.run_id
+		        AND s_win.step_id = s_cur.step_id
+		        AND s_win.superseded_by_pass_id IS NULL
+		        AND s_win.status = 'success'
+		        AND s_win.rowid > s_cur.rowid
+		        AND (
+		          s_cur.status != 'success'
+		          OR s_cur.parent_step_row_id IS NULL
+		          OR COALESCE(s_win.parent_step_row_id, '') != COALESCE(s_cur.parent_step_row_id, '')
+		        )
+		    )
+		  )
+	)
+`;
 
 export class ArtifactExistsError extends Error {
 	constructor(runId: string, name: string) {
@@ -607,16 +643,21 @@ export class Journal {
 		stepType: string;
 		name?: string;
 		parentStepRowId?: string;
+		stageId?: string;
+		passId?: string;
 		input?: unknown;
 	}): Promise<string> {
 		const stepRowId = randomUUID();
+		const scope = currentScope();
+		const resolvedStageId = step.stageId ?? scope?.pipelineStageId ?? null;
+		const resolvedPassId = step.passId ?? scope?.passId ?? null;
 		const storedStepInput =
 			step.input === undefined
 				? undefined
 				: await this.offloadMedia(step.input);
 		await this.client.execute({
-			sql: `INSERT INTO steps (step_row_id, run_id, step_id, step_type, name, parent_step_row_id, status, input_json)
-			      VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`,
+			sql: `INSERT INTO steps (step_row_id, run_id, step_id, step_type, name, parent_step_row_id, stage_id, pass_id, status, input_json)
+			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
 			args: [
 				stepRowId,
 				step.runId,
@@ -624,6 +665,8 @@ export class Journal {
 				step.stepType,
 				step.name ?? null,
 				step.parentStepRowId ?? null,
+				resolvedStageId,
+				resolvedPassId,
 				storedStepInput === undefined
 					? null
 					: await this.capStepPayload(
@@ -638,6 +681,19 @@ export class Journal {
 		return stepRowId;
 	}
 
+	async stampStepLineage(
+		stepRowId: string,
+		lineage: { stageId?: string; passId?: string },
+	): Promise<void> {
+		await this.client.execute({
+			sql: `UPDATE steps
+			      SET stage_id = COALESCE(?, stage_id),
+			          pass_id = COALESCE(?, pass_id)
+			      WHERE step_row_id = ?`,
+			args: [lineage.stageId ?? null, lineage.passId ?? null, stepRowId],
+		});
+	}
+
 	async finishStep(
 		stepRowId: string,
 		status: Exclude<StepStatus, "running">,
@@ -647,11 +703,16 @@ export class Journal {
 			sql: "SELECT run_id FROM steps WHERE step_row_id = ?",
 			args: [stepRowId],
 		});
+		if (stepRow.rows.length === 0) return;
 		const runId = String(stepRow.rows[0]?.run_id ?? "");
 		const storedStepOutput =
 			options.output === undefined
 				? undefined
 				: await this.offloadMedia(options.output);
+		const normalizedError =
+			status === "error"
+				? options.error?.trim() || "step failed"
+				: (options.error ?? null);
 		await this.client.execute({
 			sql: `UPDATE steps SET status = ?, output_json = ?, error = ?, finished_at = ?
 			      WHERE step_row_id = ?`,
@@ -665,10 +726,21 @@ export class Journal {
 							"output",
 							stableStringify(storedStepOutput),
 						),
-				options.error ?? null,
+				normalizedError,
 				nowIso(),
 				stepRowId,
 			],
+		});
+	}
+
+	async deleteStep(stepRowId: string): Promise<void> {
+		await this.client.execute({
+			sql: `DELETE FROM steps
+			      WHERE step_row_id = ?
+			        AND NOT EXISTS (
+			          SELECT 1 FROM attempts a WHERE a.step_row_id = steps.step_row_id
+			        )`,
+			args: [stepRowId],
 		});
 	}
 
@@ -680,6 +752,9 @@ export class Journal {
 	 */
 	async startAttempt(input: StartAttemptInput): Promise<string> {
 		const attemptId = randomUUID();
+		const scope = currentScope();
+		const resolvedStageId = input.stageId ?? scope?.pipelineStageId ?? null;
+		const resolvedPassId = input.passId ?? scope?.passId ?? null;
 		const seq = await this.nextAttemptSeq(input.runId);
 		const [storedInput, storedMessages] = await Promise.all([
 			input.input === undefined
@@ -690,13 +765,15 @@ export class Journal {
 				: this.offloadMedia(input.modelMessages),
 		]);
 		await this.client.execute({
-			sql: `INSERT INTO attempts (attempt_id, run_id, step_row_id, stage, item_key, agent_name,
+			sql: `INSERT INTO attempts (attempt_id, run_id, step_row_id, stage_id, pass_id, stage, item_key, agent_name,
 			        model_requested, attempt_seq, status, input_json, prompt, model_messages, started_at)
-			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
+			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
 			args: [
 				attemptId,
 				input.runId,
 				input.stepRowId ?? null,
+				resolvedStageId,
+				resolvedPassId,
 				input.stage ?? null,
 				input.itemKey ?? null,
 				input.agentName ?? null,
@@ -709,6 +786,148 @@ export class Journal {
 			],
 		});
 		return attemptId;
+	}
+
+	async deleteTransientAttempt(attemptId: string): Promise<void> {
+		await this.client.execute({
+			sql: "DELETE FROM attempts WHERE attempt_id = ?",
+			args: [attemptId],
+		});
+	}
+
+	async rebindHydratedAttempt(
+		attemptId: string,
+		target: { stepRowId?: string; stageId?: string; passId?: string },
+	): Promise<void> {
+		await this.client.execute({
+			sql: `UPDATE attempts
+			      SET step_row_id = COALESCE(?, step_row_id),
+			          stage_id = COALESCE(?, stage_id),
+			          pass_id = COALESCE(?, pass_id),
+			          superseded_by_pass_id = NULL
+			      WHERE attempt_id = ?`,
+			args: [
+				target.stepRowId ?? null,
+				target.stageId ?? null,
+				target.passId ?? null,
+				attemptId,
+			],
+		});
+	}
+
+	/**
+	 * Transition a stage across internal batch wave passes (`next_wave` or detached
+	 * `waiting_batch` resumption): prune zero-attempt transient steps from earlier
+	 * waves and mark any step rows still holding `'ok'` attempts as `wave:<activePassId>`
+	 * until `rebindHydratedAttempt` moves those attempts onto `activePassId`.
+	 */
+	async supersedeWavePass(params: {
+		runId: string;
+		stageId: string;
+		activePassId: string;
+	}): Promise<void> {
+		const waveMarker = `wave:${params.activePassId}`;
+		await this.client.batch(
+			[
+				{
+					sql: `DELETE FROM steps
+					      WHERE run_id = ?
+					        AND stage_id = ?
+					        AND (pass_id IS NULL OR pass_id != ?)
+					        AND (superseded_by_pass_id IS NULL OR superseded_by_pass_id LIKE 'wave:%')
+					        AND NOT EXISTS (
+					          SELECT 1 FROM attempts a WHERE a.step_row_id = steps.step_row_id
+					        )`,
+					args: [params.runId, params.stageId, params.activePassId],
+				},
+				{
+					sql: `UPDATE steps
+					      SET superseded_by_pass_id = ?
+					      WHERE run_id = ?
+					        AND stage_id = ?
+					        AND (pass_id IS NULL OR pass_id != ?)
+					        AND (superseded_by_pass_id IS NULL OR superseded_by_pass_id LIKE 'wave:%')`,
+					args: [waveMarker, params.runId, params.stageId, params.activePassId],
+				},
+			],
+			"write",
+		);
+	}
+
+	/**
+	 * Prune earlier wave `steps` rows whose `'ok'` attempts have now been re-bound
+	 * onto the completed stage pass.
+	 */
+	async pruneCompletedWaveSteps(params: {
+		runId: string;
+		stageId: string;
+	}): Promise<void> {
+		await this.client.execute({
+			sql: `DELETE FROM steps
+			      WHERE run_id = ?
+			        AND stage_id = ?
+			        AND superseded_by_pass_id LIKE 'wave:%'
+			        AND NOT EXISTS (
+			          SELECT 1 FROM attempts a WHERE a.step_row_id = steps.step_row_id
+			        )`,
+			args: [params.runId, params.stageId],
+		});
+	}
+
+	/**
+	 * Atomically supersede prior `steps` and `attempts` belonging to evicted/retried
+	 * pipeline stages so active evaluations (`check.attempts`, `runStats`, `run-finalizer`)
+	 * only reflect the active execution while preserving full audit history.
+	 */
+	async supersedeStages(params: {
+		runId: string;
+		stageIds: readonly string[];
+		replacedByPassId?: string;
+		preserveCompletedAttempts?: boolean;
+	}): Promise<void> {
+		if (params.stageIds.length === 0) return;
+		const marker = `retry:${params.replacedByPassId ?? randomUUID()}`;
+		const ts = nowIso();
+		const placeholders = params.stageIds.map(() => "?").join(", ");
+		const attemptStatusFilter = params.preserveCompletedAttempts
+			? " AND status != 'ok'"
+			: "";
+		await this.client.batch(
+			[
+				{
+					sql: `DELETE FROM steps
+					      WHERE run_id = ?
+					        AND stage_id IN (${placeholders})
+					        AND superseded_by_pass_id LIKE 'wave:%'
+					        AND NOT EXISTS (
+					          SELECT 1 FROM attempts a WHERE a.step_row_id = steps.step_row_id
+					        )`,
+					args: [params.runId, ...params.stageIds],
+				},
+				{
+					sql: `UPDATE steps
+					      SET status = CASE WHEN status = 'running' THEN 'error' ELSE status END,
+					          error = CASE WHEN status = 'running' THEN COALESCE(error, 'superseded by stage retry') ELSE error END,
+					          finished_at = COALESCE(finished_at, ?),
+					          superseded_by_pass_id = COALESCE(superseded_by_pass_id, ?)
+					      WHERE run_id = ?
+					        AND stage_id IN (${placeholders})
+					        AND superseded_by_pass_id IS NULL`,
+					args: [ts, marker, params.runId, ...params.stageIds],
+				},
+				{
+					sql: `UPDATE attempts
+					      SET status = CASE WHEN status = 'running' THEN 'retried' ELSE status END,
+					          error = CASE WHEN status = 'running' THEN COALESCE(error, 'superseded by stage retry') ELSE error END,
+					          superseded_by_pass_id = ?
+					      WHERE run_id = ?
+					        AND stage_id IN (${placeholders})
+					        AND superseded_by_pass_id IS NULL${attemptStatusFilter}`,
+					args: [marker, params.runId, ...params.stageIds],
+				},
+			],
+			"write",
+		);
 	}
 
 	private async nextAttemptSeq(runId: string): Promise<number> {
@@ -1156,11 +1375,15 @@ export class Journal {
 		usage: { inputTokens: number; outputTokens: number; cost: number };
 	}> {
 		const attempts = await this.client.execute({
-			sql: "SELECT status, COUNT(*) AS count FROM attempts WHERE run_id = ? GROUP BY status",
+			sql: "SELECT status, COUNT(*) AS count FROM attempts WHERE run_id = ? AND superseded_by_pass_id IS NULL GROUP BY status",
 			args: [runId],
 		});
 		const runawayRow = await this.client.execute({
-			sql: "SELECT COUNT(*) AS n FROM attempts WHERE run_id = ? AND finish_reason = 'length'",
+			sql: `SELECT COUNT(*) AS n
+			      FROM attempts
+			      WHERE run_id = ?
+			        AND superseded_by_pass_id IS NULL
+			        AND ${UNRECOVERED_RUNAWAY_ATTEMPT_SQL}`,
 			args: [runId],
 		});
 		const runaway = Number(runawayRow.rows[0]?.n ?? 0);
@@ -1171,7 +1394,7 @@ export class Journal {
 			counts.total += Number(row.count);
 		}
 		const usageRows = await this.client.execute({
-			sql: "SELECT usage_json FROM attempts WHERE run_id = ? AND usage_json IS NOT NULL",
+			sql: "SELECT usage_json FROM attempts WHERE run_id = ? AND superseded_by_pass_id IS NULL AND usage_json IS NOT NULL",
 			args: [runId],
 		});
 		let inputTokens = 0;
@@ -1210,7 +1433,7 @@ export class Journal {
 
 	async countAttempts(runId: string, status: AttemptStatus): Promise<number> {
 		const result = await this.client.execute({
-			sql: "SELECT COUNT(*) AS count FROM attempts WHERE run_id = ? AND status = ?",
+			sql: "SELECT COUNT(*) AS count FROM attempts WHERE run_id = ? AND status = ? AND superseded_by_pass_id IS NULL",
 			args: [runId, status],
 		});
 		return Number(result.rows[0]?.count ?? 0);
@@ -1220,7 +1443,17 @@ export class Journal {
 		const [retriedAttempts, retryEvents] = await Promise.all([
 			this.countAttempts(runId, "retried"),
 			this.client.execute({
-				sql: "SELECT COUNT(*) AS count FROM run_events WHERE run_id = ? AND type = 'llm_retry'",
+				sql: `SELECT COUNT(*) AS count
+				      FROM run_events e
+				      WHERE e.run_id = ? AND e.type = 'llm_retry'
+				        AND (
+				          json_extract(e.payload_json, '$.stepRowId') IS NULL
+				          OR EXISTS (
+				            SELECT 1 FROM steps s
+				            WHERE s.step_row_id = json_extract(e.payload_json, '$.stepRowId')
+				              AND s.superseded_by_pass_id IS NULL
+				          )
+				        )`,
 				args: [runId],
 			}),
 		]);

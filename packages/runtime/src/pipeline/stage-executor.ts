@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
 	type ResolvedPolicy,
 	currentScope,
@@ -51,6 +52,7 @@ import {
 	isPlainRecord,
 } from "./types";
 import {
+	type BatchPassJournalControl,
 	cleanupTransientBatchPassSteps,
 	createBatchPassJournalProxy,
 } from "./wave-barrier";
@@ -105,15 +107,24 @@ export async function executeProbeStage(params: {
 		itemToken: activeItemToken,
 	} = resolveStageItemIdentity(runnerCtx, runId);
 
+	const isInternalBatchResume =
+		isPlainRecord(rawCtx.resumeData) &&
+		rawCtx.resumeData.__aqvenBatchResume === true;
+
 	if (wfState.completedStages?.[stageId]) {
 		runnerCtx?.waveCoordinator?.markStagePassed(activeItemToken, stageId);
-		return await hydrateStageFromJournal(
+		const hydrated = await hydrateStageFromJournal(
 			pipeline.id,
 			runnerCtx,
 			runId,
 			wfState,
 			stageId,
 		);
+		const transientHydrationRowId = currentScope()?.stepRowId;
+		if (isInternalBatchResume && transientHydrationRowId && runnerCtx) {
+			await runnerCtx.runtime.journal.deleteStep?.(transientHydrationRowId);
+		}
+		return hydrated;
 	}
 
 	const policy: ResolvedPolicy = resolvePolicy({
@@ -239,6 +250,22 @@ export async function executeProbeStage(params: {
 		probeId: op.probe.id,
 	});
 
+	let activePassId = randomUUID();
+	const outerStageStepRowId = currentScope()?.stepRowId;
+	if (outerStageStepRowId) {
+		await runnerCtx.runtime.journal.stampStepLineage?.(outerStageStepRowId, {
+			stageId,
+			passId: activePassId,
+		});
+	}
+	if (waveSession) {
+		await runnerCtx.runtime.journal.supersedeWavePass?.({
+			runId,
+			stageId,
+			activePassId,
+		});
+	}
+
 	const maxAttemptRow = (
 		await runnerCtx.runtime.client.execute({
 			sql: "SELECT COALESCE(MAX(attempt_seq), 0) AS max_seq FROM attempts WHERE run_id = ?",
@@ -265,9 +292,6 @@ export async function executeProbeStage(params: {
 			: fn();
 
 	type StageExecResult = Awaited<ReturnType<typeof stageWorkflow.run>>;
-	const isInternalBatchResume =
-		isPlainRecord(rawCtx.resumeData) &&
-		rawCtx.resumeData.__aqvenBatchResume === true;
 
 	const runOrResumeChild = async (): Promise<StageExecResult> => {
 		if (
@@ -300,6 +324,8 @@ export async function executeProbeStage(params: {
 		const stageScope = {
 			itemKey: activeItemKey,
 			policy,
+			pipelineStageId: stageId,
+			passId: activePassId,
 			...(runnerCtx.runtime.waitForBackpressure
 				? { waitForBackpressure: runnerCtx.runtime.waitForBackpressure }
 				: {}),
@@ -341,6 +367,7 @@ export async function executeProbeStage(params: {
 		);
 		for (;;) {
 			const passStepRowIds: string[] = [];
+			const passControl: BatchPassJournalControl = { sealed: false };
 			const { waveIndex, batchCtx } = waveSession.beginItemPass(
 				activeItemToken,
 				stageInfo,
@@ -350,6 +377,7 @@ export async function executeProbeStage(params: {
 				baseJournal as Journal,
 				batchCtx,
 				passStepRowIds,
+				passControl,
 			);
 			let caughtError: unknown;
 			let sawPending = false;
@@ -359,6 +387,8 @@ export async function executeProbeStage(params: {
 						{
 							itemKey: activeItemKey,
 							policy,
+							pipelineStageId: stageId,
+							passId: activePassId,
 							journal: passJournal,
 							maxInFlightWindow: batchMaxWindow,
 						},
@@ -374,6 +404,8 @@ export async function executeProbeStage(params: {
 				} else {
 					caughtError = err;
 				}
+			} finally {
+				passControl.sealed = true;
 			}
 			if (caughtError !== undefined) {
 				waveSession.removeParticipantOnAbort(activeItemToken);
@@ -396,8 +428,27 @@ export async function executeProbeStage(params: {
 						{ stageId, reasonCode: "waiting_batch", waveIndex },
 					);
 				}
+				activePassId = randomUUID();
+				if (outerStageStepRowId) {
+					await runnerCtx.runtime.journal.stampStepLineage?.(
+						outerStageStepRowId,
+						{
+							stageId,
+							passId: activePassId,
+						},
+					);
+				}
+				await runnerCtx.runtime.journal.supersedeWavePass?.({
+					runId,
+					stageId,
+					activePassId,
+				});
 				continue;
 			}
+			await runnerCtx.runtime.journal.pruneCompletedWaveSteps?.({
+				runId,
+				stageId,
+			});
 			execRes = await maybeAutoResumeSuspendedChild({
 				execRes,
 				mode,
@@ -410,6 +461,8 @@ export async function executeProbeStage(params: {
 				scope: {
 					itemKey: activeItemKey,
 					policy,
+					pipelineStageId: stageId,
+					passId: activePassId,
 					maxInFlightWindow: batchMaxWindow,
 				},
 				setWorkflowState: rawCtx.setWorkflowState,
@@ -423,6 +476,7 @@ export async function executeProbeStage(params: {
 		runnerCtx.runtime,
 		runId,
 		beforeAttemptSeq,
+		stageId,
 	);
 	const stageTotals: PriorCheckFailureTelemetry = {
 		durationMs: priorCheckFailureAccum.durationMs + (Date.now() - startedAtMs),

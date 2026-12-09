@@ -9,6 +9,8 @@ export interface StepJournal {
 		stepType: string;
 		name?: string;
 		parentStepRowId?: string;
+		stageId?: string;
+		passId?: string;
 		input?: unknown;
 	}): Promise<string>;
 	finishStep(
@@ -16,6 +18,8 @@ export interface StepJournal {
 		status: "success" | "error" | "skipped" | "suspended",
 		options?: { output?: unknown; error?: string },
 	): Promise<void>;
+	/** Delete an uncommitted transient step row (e.g. batch wave collection pass). */
+	deleteStep?(stepRowId: string): Promise<void>;
 	/** Optional event stream (run_events) — best-effort extras like allowed sets. */
 	emit?(runId: string, type: string, payload: unknown): Promise<void>;
 }
@@ -33,6 +37,10 @@ export interface Scope {
 	stage?: string;
 	itemKey?: string;
 	input?: unknown;
+	/** Top-level pipeline stage ID when executing inside a `definePipeline` stage. */
+	pipelineStageId?: string;
+	/** Unique execution pass UUID for pass-scoped wave cleanup and stage supersession. */
+	passId?: string;
 	/** steps.step_row_id of the journaled step this work runs inside — set by
 	 * patterns/step.ts journaled() so agent hooks can link attempts to their
 	 * step (owner §8.7: attempts.step_row_id was NULL, LLM calls orphaned). */

@@ -16,6 +16,11 @@ import type { Client } from "@libsql/client";
 import { loadAqvenConfig, projectEmbedderOf } from "../config";
 import { readStabilityReport, recomputeRunEvaluation } from "../lifecycle";
 import type { PartitionReport } from "../partition";
+import {
+	discoverPipelines,
+	mergeRunnableDefinitions,
+	resolvePipelinesDir,
+} from "../pipeline";
 import { discoverProbes } from "../registry";
 import { reconcilePipelineRunHeaderFromSiblings } from "../repositories/campaign-rollup";
 import {
@@ -293,15 +298,21 @@ async function runReadCommand(
 	if (recompute) {
 		const runRecomputeWrite = async () => {
 			const probesDir = resolveProbesDir(undefined, cwd);
-			const [discovered, config] = await Promise.all([
+			const pipelinesDir = resolvePipelinesDir(probesDir);
+			const [discovered, discoveredPipelines, config] = await Promise.all([
 				discoverProbes(probesDir),
+				discoverPipelines(pipelinesDir, probesDir),
 				loadAqvenConfig(probesDir),
 			]);
+			const runnable = mergeRunnableDefinitions(
+				discovered.probes,
+				discoveredPipelines.pipelines,
+			);
 			const writer = await createPlatformJournalWriteDb(dbUrl);
 			try {
 				const initialRun = await getRun(writer, id);
 				const runId = initialRun.runId;
-				const probeDef = discovered.probes.get(initialRun.probeId)?.definition;
+				const probeDef = runnable.get(initialRun.probeId)?.definition;
 				const hasResultRow = (
 					await writer.execute({
 						sql: "SELECT 1 AS ok FROM artifacts WHERE run_id = ? AND name = 'result' LIMIT 1",
@@ -313,7 +324,8 @@ async function runReadCommand(
 				if (!includeGolden) {
 					await recomputeRunEvaluation(runId, {
 						client: writer,
-						probes: discovered.probes,
+						probes: runnable,
+						pipelines: discoveredPipelines.pipelines,
 						config,
 						...(blobDir ? { blobDir } : {}),
 					});
@@ -322,7 +334,7 @@ async function runReadCommand(
 							client: writer,
 							runId,
 							probeId: initialRun.probeId,
-							probes: discovered.probes,
+							probes: runnable,
 							config,
 							embedder: projectEmbedderOf(config, probeDef.stability?.embedder),
 							recompute: true,
@@ -332,7 +344,8 @@ async function runReadCommand(
 					if (hasResultRow && probeDef?.evaluate) {
 						await recomputeRunEvaluation(runId, {
 							client: writer,
-							probes: discovered.probes,
+							probes: runnable,
+							pipelines: discoveredPipelines.pipelines,
 							config,
 							...(blobDir ? { blobDir } : {}),
 						});
@@ -342,7 +355,7 @@ async function runReadCommand(
 						client: writer,
 						runId,
 						probeId: initialRun.probeId,
-						probes: discovered.probes,
+						probes: runnable,
 						config,
 						embedder: projectEmbedderOf(config, probeDef?.stability?.embedder),
 						recompute: true,

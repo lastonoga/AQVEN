@@ -223,6 +223,23 @@ export function createRunFinalizer(deps: RunFinalizerDeps): {
 				};
 			}
 
+			const resultStatus =
+				result && typeof result === "object" && "status" in result
+					? String((result as { status?: unknown }).status ?? "")
+					: "";
+			const resultError =
+				result && typeof result === "object" && "error" in result
+					? (result as { error?: unknown }).error
+					: undefined;
+			if (
+				(resultStatus === "failed" ||
+					resultStatus === "error" ||
+					resultStatus === "cancelled") &&
+				resultError != null
+			) {
+				return await finalize("error", errorMessage(resultError));
+			}
+
 			const outputPayload =
 				result && typeof result === "object" && "result" in result
 					? (result as { result: unknown }).result
@@ -231,21 +248,35 @@ export function createRunFinalizer(deps: RunFinalizerDeps): {
 				const failedSteps = await client.execute(
 					args.afterStepRowId !== undefined
 						? {
-								sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success' AND rowid > ?",
+								sql: `SELECT step_id, COALESCE(NULLIF(TRIM(error), ''), 'step failed') AS err
+								      FROM steps
+								      WHERE run_id = ?
+								        AND superseded_by_pass_id IS NULL
+								        AND status = 'error'
+								        AND rowid > ?`,
 								args: [runId, args.afterStepRowId],
 							}
 						: args.retryStartedAt
 							? {
-									sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success' AND started_at >= ?",
+									sql: `SELECT step_id, COALESCE(NULLIF(TRIM(error), ''), 'step failed') AS err
+									      FROM steps
+									      WHERE run_id = ?
+									        AND superseded_by_pass_id IS NULL
+									        AND status = 'error'
+									        AND started_at >= ?`,
 									args: [runId, args.retryStartedAt],
 								}
 							: {
-									sql: "SELECT step_id, error FROM steps WHERE run_id = ? AND status != 'success'",
+									sql: `SELECT step_id, COALESCE(NULLIF(TRIM(error), ''), 'step failed') AS err
+									      FROM steps
+									      WHERE run_id = ?
+									        AND superseded_by_pass_id IS NULL
+									        AND status = 'error'`,
 									args: [runId],
 								},
 				);
 				const detail = failedSteps.rows
-					.map((row) => `${row.step_id}: ${row.error}`)
+					.map((row) => `${row.step_id}: ${row.err}`)
 					.join("; ");
 				return await finalize(
 					"error",

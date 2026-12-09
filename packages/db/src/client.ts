@@ -54,6 +54,7 @@ export async function createPlatformDb(
 	await migrateRunsWorkflowLineage(client);
 	await migrateRunsPipelineColumns(client);
 	await migrateEnumCheckConstraints(client);
+	await migrateStepAndAttemptLineageColumns(client);
 	await migrateStabilityReports(client);
 	await migrateStabilityReportInputsColumn(client);
 	await migrateArtifactsResultHash(client);
@@ -413,6 +414,31 @@ async function migrateEnumCheckConstraints(client: Client): Promise<void> {
 	} finally {
 		await client.execute("PRAGMA foreign_keys = ON");
 	}
+}
+
+/** Idempotent additive migration for pass-scoped stage/wave/retry supersession on steps & attempts. */
+async function migrateStepAndAttemptLineageColumns(
+	client: Client,
+): Promise<void> {
+	for (const table of ["steps", "attempts"] as const) {
+		const info = await client.execute(`PRAGMA table_info(${table})`);
+		const columns = new Set(info.rows.map((row) => String(row.name)));
+		for (const column of [
+			"stage_id",
+			"pass_id",
+			"superseded_by_pass_id",
+		] as const) {
+			if (!columns.has(column)) {
+				await client.execute(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+			}
+		}
+	}
+	await client.execute(
+		"CREATE INDEX IF NOT EXISTS idx_steps_run_active ON steps(run_id, stage_id) WHERE superseded_by_pass_id IS NULL",
+	);
+	await client.execute(
+		"CREATE INDEX IF NOT EXISTS idx_attempts_run_active ON attempts(run_id, stage_id) WHERE superseded_by_pass_id IS NULL",
+	);
 }
 
 /** Idempotent lineage migration for runs created before durable replay. */

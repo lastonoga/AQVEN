@@ -11,6 +11,7 @@ import { createPlatformDb } from "@aqven/db";
 import { matchingImplementationHash } from "@aqven/matching";
 import { createClient } from "@libsql/client";
 import type { Client } from "@libsql/client";
+import { check } from "./checks";
 import type { AqvenConfig, EmbeddingAdapterLike } from "./config";
 import {
 	BUILTIN_STABILITY_HOOK_ID,
@@ -34,6 +35,7 @@ import {
 	unmarkMatrixBatchRunning,
 	withCanonicalFlakyCounts,
 } from "./lifecycle";
+import { definePipeline } from "./pipeline";
 import type { ProbeDefinition } from "./runtime";
 import type { StabilityReport } from "./stability";
 
@@ -1521,4 +1523,96 @@ test("CLI aqven evaluate recompute (<run-id>, --probe, --all) and aqven run <id>
 	]);
 	assert.equal(parsedRun.data.checks?.items[0]?.name, "has-values");
 	assert.equal(parsedRun.data.checks?.items[0]?.status, "passed");
+});
+
+test("recomputeRunEvaluation resolves definePipeline runs, clears check-gated error status when recovered truncations pass check.attempts, and reconciles pipeline_runs rollup at $0", async () => {
+	const client = await createPlatformDb(":memory:");
+	try {
+		await client.execute(
+			"INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('h-pipe-1', 'pipeline', 'pipe.eval', '1', '{}')",
+		);
+		await client.execute(`
+			INSERT INTO pipeline_runs (
+				pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref,
+				mode, on_check_fail, concurrency, items_total, stats_json
+			) VALUES (
+				'pr-eval-1', 'h-pipe-1', 'pipe.eval', 'smoke', 'error', 'ds.json',
+				'settle', 'block', 4, 1, '{"counts":{"done":0,"suspended":0,"error":1,"aborted":0,"running":0},"total":1,"costUsd":0.25}'
+			)
+		`);
+		await client.execute(`
+			INSERT INTO runs (
+				run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash,
+				pipeline_run_id, pipeline_id, item_key, resolved_policy_json,
+				stats_json, error
+			) VALUES (
+				'pipe-item-run-1', 'h-pipe-1', 'pipe.eval', 'smoke', 'error', 'ds.json', 'ih-1',
+				'pr-eval-1', 'pipe.eval', 'item-1', '{}',
+				'{"attempts":{"total":2,"ok":2,"retried":0,"error":0,"runaway":1},"usage":{"inputTokens":100,"outputTokens":50,"cost":0.25}}',
+				'checks failed: attempts'
+			)
+		`);
+		await client.execute({
+			sql: "INSERT INTO artifacts (run_id, name, json) VALUES ('pipe-item-run-1', 'result', ?)",
+			args: [JSON.stringify({ ok: true })],
+		});
+		await client.execute(`
+			INSERT INTO steps (step_row_id, run_id, step_id, step_type, status)
+			VALUES ('step-rec-1', 'pipe-item-run-1', 'collect[item-1]', 'agent', 'success')
+		`);
+		await client.execute(`
+			INSERT INTO attempts (attempt_id, run_id, step_row_id, attempt_seq, status, finish_reason, usage_json)
+			VALUES
+				('att-len-1', 'pipe-item-run-1', 'step-rec-1', 1, 'ok', 'length', '{"inputTokens":50,"outputTokens":25,"raw":{"cost":0.1}}'),
+				('att-ok-2', 'pipe-item-run-1', 'step-rec-1', 2, 'ok', 'stop', '{"inputTokens":50,"outputTokens":25,"raw":{"cost":0.15}}')
+		`);
+
+		const childProbe: ProbeDefinition = {
+			id: "child.noop",
+			version: 1,
+			build: (() => ({})) as never,
+		};
+		const pipeline = definePipeline({
+			id: "pipe.eval",
+			version: 1,
+			build: ({ chain }) => chain.andProbe(childProbe),
+			evaluate: {
+				checks: [check.attempts({ maxFailed: 0, maxRunaway: 0 })],
+			},
+		});
+
+		const res = await recomputeRunEvaluation("pipe-item-run-1", {
+			client,
+			probes: new Map(),
+			pipelines: new Map([["pipe.eval", { definition: pipeline }]]),
+		});
+		assert.equal(res.status, "done");
+		assert.equal(res.checksCount, 1);
+
+		const runRow = (
+			await client.execute(
+				"SELECT status, error, stats_json FROM runs WHERE run_id = 'pipe-item-run-1'",
+			)
+		).rows[0];
+		assert.equal(runRow?.status, "done");
+		assert.equal(runRow?.error, null);
+		const stats = JSON.parse(String(runRow?.stats_json)) as {
+			attempts: { runaway: number };
+		};
+		assert.equal(stats.attempts.runaway, 0);
+
+		const prRow = (
+			await client.execute(
+				"SELECT status, stats_json FROM pipeline_runs WHERE pipeline_run_id = 'pr-eval-1'",
+			)
+		).rows[0];
+		assert.equal(prRow?.status, "done");
+		const prStats = JSON.parse(String(prRow?.stats_json)) as {
+			counts: { done: number; error: number };
+		};
+		assert.equal(prStats.counts.done, 1);
+		assert.equal(prStats.counts.error, 0);
+	} finally {
+		client.close();
+	}
 });

@@ -1,4 +1,4 @@
-<!-- aqven:begin 0.3.1 -->
+<!-- aqven:begin 0.3.2 -->
 # Rules for Coding Agents (AQVEN)
 
 This project runs on **AQVEN** (TypeScript + Zod v4 + VoltAgent).
@@ -44,6 +44,11 @@ Never guess `@aqven/*` APIs, provider/model contracts, or diagnostic codes from 
 - **Immutable Golden benchmarks:** Golden datasets are evaluation-only (never inference input) and never edited in place — always `aqven golden fork` with owner sign-off.
 - **Respect scope & process boundaries:** Never kill shared Studio/API processes with `pkill`. When the owner says *"discuss options"*, *"keep it simple"*, or *"do not edit yet"*, make zero edits and run zero paid calls until approved.
 <!-- aqven:end -->
+
+## Owner's rules
+
+Document project-specific constraints here as soon as the owner states them (target languages, allowed providers/models, max cost per run, latency SLA, domain invariants). Keep this section intact when syncing skills.
+
 
 ## Owner's rules
 

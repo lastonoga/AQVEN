@@ -487,6 +487,8 @@ export type Step = {
 	/** Correlated tool_call + tool_result / tool_error events for this step in start order.
 	 *  Additive: only steps with journaled tool events carry it. */
 	toolCalls?: StepToolCallTrace[];
+	/** True when this step belongs to an evicted/retried pass (additive: omitted on active steps). */
+	superseded?: boolean;
 	/** Per-step Replay guard (R76) — the SAME replayDisabledReason the
 	 *  UiRunController.replay guard computes (graph/top-level/failed/durable/
 	 *  run-status). Additive: projected ONLY for error/aborted runs; absent

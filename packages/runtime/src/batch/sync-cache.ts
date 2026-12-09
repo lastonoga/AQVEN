@@ -171,6 +171,7 @@ export function isCacheableSyncGenerateResult(
 
 export function serializeSyncGenerateResult(
 	outcome: Record<string, unknown>,
+	sourceAttemptId?: string,
 ): string {
 	const rawResp = isPlainRecord(outcome.response)
 		? outcome.response
@@ -188,15 +189,27 @@ export function serializeSyncGenerateResult(
 			}
 		: undefined;
 
+	const existingMeta = isPlainRecord(outcome.providerMetadata)
+		? outcome.providerMetadata
+		: undefined;
+	const mergedMeta =
+		sourceAttemptId !== undefined
+			? {
+					...(existingMeta ?? {}),
+					aqven: {
+						...(isPlainRecord(existingMeta?.aqven) ? existingMeta.aqven : {}),
+						sourceAttemptId,
+					},
+				}
+			: existingMeta;
+
 	return JSON.stringify({
 		content: outcome.content,
 		finishReason: outcome.finishReason ?? { unified: "stop", raw: "stop" },
 		...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
 		warnings: Array.isArray(outcome.warnings) ? outcome.warnings : [],
 		...(slimResponse !== undefined ? { response: slimResponse } : {}),
-		...(isPlainRecord(outcome.providerMetadata)
-			? { providerMetadata: outcome.providerMetadata }
-			: {}),
+		...(mergedMeta !== undefined ? { providerMetadata: mergedMeta } : {}),
 	});
 }
 
@@ -243,6 +256,7 @@ export interface BatchSyncCacheToken {
 	readonly runId: string;
 	readonly itemKey: string;
 	readonly stageId: string;
+	readonly stepRowId?: string;
 	readonly callHash: string;
 	readonly agentName?: string;
 	readonly modelRequested: string;
@@ -295,7 +309,24 @@ export async function storeCachedBatchSyncCall(
 	if (!isCacheableSyncGenerateResult(outcome)) {
 		return;
 	}
-	const resultJson = serializeSyncGenerateResult(outcome);
+	let sourceAttemptId: string | undefined;
+	if (token.stepRowId) {
+		try {
+			const attRes = await token.client.execute({
+				sql: `SELECT attempt_id FROM attempts
+				      WHERE run_id = ? AND step_row_id = ?
+				      ORDER BY attempt_seq DESC LIMIT 1`,
+				args: [token.runId, token.stepRowId],
+			});
+			const rawAttId = attRes.rows[0]?.attempt_id;
+			if (typeof rawAttId === "string" && rawAttId.length > 0) {
+				sourceAttemptId = rawAttId;
+			}
+		} catch {
+			// Best-effort attempt lookup
+		}
+	}
+	const resultJson = serializeSyncGenerateResult(outcome, sourceAttemptId);
 	const insertStmt = {
 		sql: `INSERT OR REPLACE INTO batch_sync_calls (
 		        run_id, stage_id, call_hash, pipeline_run_id, item_key,

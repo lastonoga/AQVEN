@@ -546,6 +546,7 @@ interface StepMetaRow {
 	name: string | null;
 	status: string;
 	error: string | null;
+	superseded: boolean;
 	startedAt: string;
 	finishedAt: string | null;
 	inputBytes: number;
@@ -554,17 +555,44 @@ interface StepMetaRow {
 	outputAbsent: boolean;
 }
 
+const stepSupersededColumnCache = new WeakMap<Client, Promise<boolean>>();
+const attemptSupersededColumnCache = new WeakMap<Client, Promise<boolean>>();
+
+function hasTableColumn(
+	cache: WeakMap<Client, Promise<boolean>>,
+	client: Client,
+	table: "steps" | "attempts",
+	column: string,
+): Promise<boolean> {
+	let cached = cache.get(client);
+	if (!cached) {
+		cached = client
+			.execute(`PRAGMA table_info(${table})`)
+			.then((res) => res.rows.some((r) => String(r.name) === column))
+			.catch(() => false);
+		cache.set(client, cached);
+	}
+	return cached;
+}
+
 /** Lightweight step rows: metadata + body SIZES only. The stored body of a
  *  capped step is an external marker {truncated,sizeBytes,head,file}; its true
  *  full size is marker.sizeBytes (json_extract), else the stored byte length.
  *  No readFullStepBody here — the full bodies live behind the lazy io endpoint. */
 async function stepMeta(client: Client, runId: string): Promise<StepMetaRow[]> {
+	const hasSuperseded = await hasTableColumn(
+		stepSupersededColumnCache,
+		client,
+		"steps",
+		"superseded_by_pass_id",
+	);
 	const rows = (
 		await client.execute({
 			sql: `SELECT step_row_id, step_id, step_type, parent_step_row_id,
 			             CAST(name AS BLOB) AS name, typeof(name) AS name_storage,
 			             CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
 			             status, started_at, finished_at,
+			             ${hasSuperseded ? "superseded_by_pass_id," : "NULL AS superseded_by_pass_id,"}
 			             (input_json IS NULL) AS input_absent,
 			             COALESCE(octet_length(input_json), 0) AS input_stored_bytes,
 			             CASE WHEN octet_length(input_json) < 16384 AND json_extract(input_json, '$.truncated') = 1
@@ -573,7 +601,9 @@ async function stepMeta(client: Client, runId: string): Promise<StepMetaRow[]> {
 			             COALESCE(octet_length(output_json), 0) AS output_stored_bytes,
 			             CASE WHEN octet_length(output_json) < 16384 AND json_extract(output_json, '$.truncated') = 1
 			                  THEN json_extract(output_json, '$.sizeBytes') END AS output_full_bytes
-			      FROM steps WHERE run_id = ? ORDER BY started_at, step_row_id`,
+			      FROM steps
+			      WHERE run_id = ?${hasSuperseded ? " AND (superseded_by_pass_id IS NULL OR superseded_by_pass_id NOT LIKE 'wave:%')" : ""}
+			      ORDER BY started_at, step_row_id`,
 			args: [runId],
 		})
 	).rows as unknown as Row[];
@@ -593,6 +623,9 @@ async function stepMeta(client: Client, runId: string): Promise<StepMetaRow[]> {
 			name: nameDecoded == null ? null : String(nameDecoded),
 			status: String(row.status),
 			error: errorDecoded == null ? null : String(errorDecoded),
+			superseded:
+				row.superseded_by_pass_id != null &&
+				String(row.superseded_by_pass_id).length > 0,
 			startedAt: String(row.started_at),
 			finishedAt: row.finished_at == null ? null : String(row.finished_at),
 			inputAbsent: Number(row.input_absent) === 1,
@@ -610,6 +643,7 @@ interface AttemptMetaRow {
 	attemptSeq: number;
 	status: string;
 	stepRowId: string | null;
+	superseded: boolean;
 	stage: string | null;
 	itemKey: string | null;
 	agentName: string | null;
@@ -639,9 +673,16 @@ async function attemptMeta(
 	client: Client,
 	runId: string,
 ): Promise<AttemptMetaRow[]> {
+	const hasSuperseded = await hasTableColumn(
+		attemptSupersededColumnCache,
+		client,
+		"attempts",
+		"superseded_by_pass_id",
+	);
 	const rows = (
 		await client.execute({
 			sql: `SELECT attempt_id, attempt_seq, status, step_row_id, stage, item_key,
+			             ${hasSuperseded ? "superseded_by_pass_id," : "NULL AS superseded_by_pass_id,"}
 			             agent_name, model_observed, model_requested, provider_observed,
 			             finish_reason, duration_ms,
 			             CAST(error AS BLOB) AS error, typeof(error) AS error_storage,
@@ -667,6 +708,9 @@ async function attemptMeta(
 			attemptSeq: Number(row.attempt_seq),
 			status: String(row.status),
 			stepRowId: row.step_row_id == null ? null : String(row.step_row_id),
+			superseded:
+				row.superseded_by_pass_id != null &&
+				String(row.superseded_by_pass_id).length > 0,
 			stage: row.stage == null ? null : String(row.stage),
 			itemKey: row.item_key == null ? null : String(row.item_key),
 			agentName:
@@ -870,7 +914,9 @@ function progressOf(
 	if (record.status !== "running" && record.status !== "evaluating") {
 		return undefined;
 	}
-	const flat = steps.flatMap((s) => [s, ...(s.children ?? [])]);
+	const flat = steps
+		.filter((s) => !s.superseded)
+		.flatMap((s) => [s, ...(s.children ?? []).filter((c) => !c.superseded)]);
 	const total = flat.length;
 	const done = flat.filter((s) => s.status !== "running").length;
 	const active = flat.find((s) => s.status === "running");
@@ -1252,14 +1298,36 @@ export async function runDetailOf(
 		name: String(row.name),
 		bytes: Number(row.bytes ?? 0),
 	}));
-	const bodies = orderStepsByParentRowTree(
+	const rawBodies = orderStepsByParentRowTree(
 		await stepMeta(ctx.client, record.id),
 	);
+	const attemptRows = await attemptMeta(ctx.client, record.id);
+	const stepRowIdsWithAttempts = new Set<string>();
+	for (const a of attemptRows) {
+		if (a.stepRowId) stepRowIdsWithAttempts.add(a.stepRowId);
+	}
+	const bodies = rawBodies.filter((step, idx) => {
+		if (
+			step.status === "error" &&
+			step.error === "WORKFLOW_CANCELLED" &&
+			!stepRowIdsWithAttempts.has(step.stepRowId)
+		) {
+			const hasLaterSuccessInScope = rawBodies.some(
+				(other, otherIdx) =>
+					otherIdx > idx &&
+					other.status === "success" &&
+					(other.stepId === step.stepId ||
+						(step.parentStepRowId !== null &&
+							other.parentStepRowId === step.parentStepRowId)),
+			);
+			if (hasLaterSuccessInScope) return false;
+		}
+		return true;
+	});
 	const idCounts = new Map<string, number>();
 	for (const step of bodies) {
 		idCounts.set(step.stepId, (idCounts.get(step.stepId) ?? 0) + 1);
 	}
-	const attemptRows = await attemptMeta(ctx.client, record.id);
 	const attemptsByStepRow = new Map<string, Attempt[]>();
 	const attemptsByStepId = new Map<string, Attempt[]>();
 	const stepRowIds = new Set(bodies.map((step) => step.stepRowId));
@@ -1273,7 +1341,7 @@ export async function runDetailOf(
 					...(attemptsByStepRow.get(meta.stepRowId) ?? []),
 					attempt,
 				]);
-			} else {
+			} else if (!meta.superseded) {
 				unassigned.push(attempt);
 			}
 			continue;
@@ -1387,6 +1455,7 @@ export async function runDetailOf(
 				: lazyRef(href, step.outputBytes, "output"),
 			...hierarchy,
 			...(step.error ? { error: step.error } : {}),
+			...(step.superseded ? { superseded: true } : {}),
 			...(trace ? { retryTrace: trace } : {}),
 			...(stepToolCalls && stepToolCalls.length > 0
 				? { toolCalls: stepToolCalls }

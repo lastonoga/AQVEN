@@ -109,6 +109,32 @@ export function isWorkflowSuspendedSignal(error: unknown): boolean {
 	return error instanceof Error && error.message === "WORKFLOW_SUSPENDED";
 }
 
+/** True when `error` is an async batch wave collection signal (`BatchPendingSignal`), not a real step failure. */
+export function isBatchPendingControlSignal(error: unknown): boolean {
+	let current: unknown = error;
+	for (
+		let depth = 0;
+		depth < 8 && current !== null && typeof current === "object";
+		depth += 1
+	) {
+		if (
+			(current as { isAqvenBatchPending?: unknown }).isAqvenBatchPending ===
+			true
+		) {
+			return true;
+		}
+		const rec = current as {
+			originalError?: unknown;
+			cause?: unknown;
+			error?: unknown;
+		};
+		const next = rec.originalError ?? rec.cause ?? rec.error;
+		if (next === current) break;
+		current = next;
+	}
+	return false;
+}
+
 /**
  * True when `error` is a VoltAgent workflow control-flow signal (`suspend`,
  * cancellation, `bail`, or `abort`) that must NEVER be swallowed by
@@ -192,6 +218,14 @@ export async function journaled<OUT>(
 		}
 		return output;
 	} catch (error) {
+		if (isBatchPendingControlSignal(error)) {
+			if (scope.journal.deleteStep) {
+				await scope.journal.deleteStep(stepRowId);
+			} else {
+				await scope.journal.finishStep(stepRowId, "suspended");
+			}
+			throw error;
+		}
 		if (isWorkflowSuspendedSignal(error)) {
 			await scope.journal.finishStep(stepRowId, "suspended");
 			throw error;

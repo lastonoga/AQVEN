@@ -1,6 +1,10 @@
 import { currentScope } from "@aqven/core";
 import type { CheckStatus, StageCheckPolicy } from "@aqven/db";
-import type { AttemptStatus, Journal } from "@aqven/journal";
+import {
+	type AttemptStatus,
+	type Journal,
+	UNRECOVERED_RUNAWAY_ATTEMPT_SQL,
+} from "@aqven/journal";
 import { createWorkflowChain, isWorkflowControlSignal } from "@aqven/patterns";
 import { z } from "zod";
 import type { ProbeRuntime } from "../runtime";
@@ -16,6 +20,7 @@ export async function computeStageTelemetrySlice(
 	runtime: ProbeRuntime,
 	runId: string,
 	afterAttemptSeq: number,
+	stageId?: string,
 ): Promise<{
 	attempts: {
 		total: number;
@@ -28,12 +33,30 @@ export async function computeStageTelemetrySlice(
 	retries: number;
 }> {
 	const rows = (
-		await runtime.client.execute({
-			sql: `SELECT status, finish_reason, usage_json
-			      FROM attempts
-			      WHERE run_id = ? AND attempt_seq > ?`,
-			args: [runId, afterAttemptSeq],
-		})
+		await runtime.client.execute(
+			stageId
+				? {
+						sql: `SELECT status, finish_reason, usage_json,
+						             (CASE WHEN ${UNRECOVERED_RUNAWAY_ATTEMPT_SQL} THEN 1 ELSE 0 END) AS is_unrecovered_runaway
+						      FROM attempts
+						      WHERE run_id = ?
+						        AND superseded_by_pass_id IS NULL
+						        AND (
+						          stage_id = ?
+						          OR (stage_id IS NULL AND attempt_seq > ?)
+						        )`,
+						args: [runId, stageId, afterAttemptSeq],
+					}
+				: {
+						sql: `SELECT status, finish_reason, usage_json,
+						             (CASE WHEN ${UNRECOVERED_RUNAWAY_ATTEMPT_SQL} THEN 1 ELSE 0 END) AS is_unrecovered_runaway
+						      FROM attempts
+						      WHERE run_id = ?
+						        AND superseded_by_pass_id IS NULL
+						        AND attempt_seq > ?`,
+						args: [runId, afterAttemptSeq],
+					},
+		)
 	).rows;
 	let ok = 0;
 	let retried = 0;
@@ -47,7 +70,7 @@ export async function computeStageTelemetrySlice(
 		if (status === "ok") ok += 1;
 		else if (status === "retried") retried += 1;
 		else if (status === "error") error += 1;
-		if (row.finish_reason === "length") runaway += 1;
+		if (Number(row.is_unrecovered_runaway) === 1) runaway += 1;
 		if (row.usage_json) {
 			try {
 				const usage = JSON.parse(String(row.usage_json)) as Record<
@@ -180,14 +203,54 @@ export async function executeAndAllStage(params: {
 		rawCtx.state?.workflowState ?? {};
 	const allRunId =
 		currentScope()?.runId ?? rawCtx.state?.executionId ?? "unknown-run";
+	const allStepRowId = currentScope()?.stepRowId;
+	const isInternalBatchResume =
+		Boolean(rawCtx.resumeData) &&
+		typeof rawCtx.resumeData === "object" &&
+		!Array.isArray(rawCtx.resumeData) &&
+		(rawCtx.resumeData as Record<string, unknown>).__aqvenBatchResume === true;
 	if (liveWorkflowState.completedStages?.[stageId]) {
-		return await hydrateStageFromJournal(
+		const hydrated = await hydrateStageFromJournal(
 			pipelineId,
 			runnerCtx,
 			allRunId,
 			liveWorkflowState,
 			stageId,
 		);
+		if (isInternalBatchResume && allStepRowId && runnerCtx) {
+			await runnerCtx.runtime.journal.deleteStep?.(allStepRowId);
+		}
+		return hydrated;
+	}
+	if (allStepRowId && runnerCtx) {
+		await runnerCtx.runtime.journal.stampStepLineage?.(allStepRowId, {
+			stageId,
+		});
+		if (isInternalBatchResume) {
+			await runnerCtx.runtime.client.batch(
+				[
+					{
+						sql: `UPDATE steps
+						      SET parent_step_row_id = ?
+						      WHERE run_id = ?
+						        AND parent_step_row_id IN (
+						          SELECT step_row_id FROM steps
+						          WHERE run_id = ? AND step_id = ? AND status = 'suspended' AND step_row_id != ?
+						        )`,
+						args: [allStepRowId, allRunId, allRunId, stageId, allStepRowId],
+					},
+					{
+						sql: `DELETE FROM steps
+						      WHERE run_id = ? AND step_id = ? AND status = 'suspended' AND step_row_id != ?
+						        AND NOT EXISTS (
+						          SELECT 1 FROM attempts a WHERE a.step_row_id = steps.step_row_id
+						        )`,
+						args: [allRunId, stageId, allStepRowId],
+					},
+				],
+				"write",
+			);
+		}
 	}
 	const updateLiveWorkflowState = (
 		updater: (
@@ -222,61 +285,16 @@ export async function executeAndAllStage(params: {
 				).steps;
 				let cursor = rawCtx.data;
 				for (const s of rawSteps) {
-					const alreadyDone = Boolean(
-						liveWorkflowState.completedStages?.[s.id],
-					);
-					const branchStepRowId =
-						!alreadyDone && runnerCtx
-							? await runnerCtx.runtime.journal.startStep({
-									runId: allRunId,
-									stepId: s.id,
-									stepType: "probe",
-									input: null,
-								})
-							: undefined;
-					try {
-						cursor = await s.execute({
-							...rawCtx,
-							state: {
-								...(rawCtx.state ?? {}),
-								workflowState: liveWorkflowState,
-							},
-							setWorkflowState: updateLiveWorkflowState,
-							data: cursor,
-							getInitData: () => rawCtx.initialInput,
-						});
-						if (branchStepRowId && runnerCtx) {
-							const wasSkipped = Boolean(
-								liveWorkflowState.completedStages?.[s.id]?.skipped,
-							);
-							await runnerCtx.runtime.journal.finishStep(
-								branchStepRowId,
-								wasSkipped ? "skipped" : "success",
-								wasSkipped ? undefined : { output: cursor },
-							);
-						}
-					} catch (stepErr) {
-						if (branchStepRowId && runnerCtx) {
-							if (isWorkflowControlSignal(stepErr)) {
-								await runnerCtx.runtime.journal.finishStep(
-									branchStepRowId,
-									"suspended",
-								);
-							} else {
-								await runnerCtx.runtime.journal.finishStep(
-									branchStepRowId,
-									"error",
-									{
-										error:
-											stepErr instanceof Error
-												? stepErr.message
-												: String(stepErr),
-									},
-								);
-							}
-						}
-						throw stepErr;
-					}
+					cursor = await s.execute({
+						...rawCtx,
+						state: {
+							...(rawCtx.state ?? {}),
+							workflowState: liveWorkflowState,
+						},
+						setWorkflowState: updateLiveWorkflowState,
+						data: cursor,
+						getInitData: () => rawCtx.initialInput,
+					});
 				}
 				branchOutputs[branchKey] = cursor;
 			} catch (err) {

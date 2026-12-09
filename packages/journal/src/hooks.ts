@@ -392,6 +392,8 @@ export function createJournalHooks(
 		state.currentAttemptId = await journal.startAttempt({
 			runId: scope.runId,
 			stepRowId: scope.stepRowId,
+			stageId: scope.pipelineStageId,
+			passId: scope.passId,
 			stage: scope.stage,
 			itemKey: scope.itemKey,
 			agentName: agentInfo.agentName,
@@ -409,6 +411,10 @@ export function createJournalHooks(
 		const attemptId = state.currentAttemptId;
 		if (!attemptId) return;
 		state.currentAttemptId = null;
+		if (typeof journal.deleteTransientAttempt === "function") {
+			await journal.deleteTransientAttempt(attemptId);
+			return;
+		}
 		const rawClient = (
 			journal as unknown as {
 				client?: {
@@ -653,6 +659,21 @@ export function createJournalHooks(
 				(aqvenMeta as { dedupAttempt?: unknown }).dedupAttempt === true
 			) {
 				await deleteTransientAttempt(state);
+				const sourceAttemptId = (aqvenMeta as { sourceAttemptId?: unknown })
+					.sourceAttemptId;
+				const scope = currentScope();
+				if (
+					typeof sourceAttemptId === "string" &&
+					sourceAttemptId.length > 0 &&
+					scope &&
+					typeof journal.rebindHydratedAttempt === "function"
+				) {
+					await journal.rebindHydratedAttempt(sourceAttemptId, {
+						stepRowId: scope.stepRowId,
+						stageId: scope.pipelineStageId,
+						passId: scope.passId,
+					});
+				}
 				return;
 			}
 			if (!state.currentAttemptId) {

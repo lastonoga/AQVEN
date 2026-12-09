@@ -252,15 +252,32 @@ export function compilePipelineItemProbe(
 										activeStepItemToken,
 										stageId,
 									);
-									return await hydrateStageFromJournal(
+									const hydrated = await hydrateStageFromJournal(
 										pipeline.id,
 										runnerCtx,
 										runId,
 										wfState,
 										stageId,
 									);
+									const rawResume = (rawCtx as { resumeData?: unknown })
+										.resumeData;
+									const isBatchResume =
+										isPlainRecord(rawResume) &&
+										rawResume.__aqvenBatchResume === true;
+									const stepRowId = currentScope()?.stepRowId;
+									if (isBatchResume && stepRowId && runnerCtx) {
+										await runnerCtx.runtime.journal.deleteStep?.(stepRowId);
+									}
+									return hydrated;
 								}
 								const startedAtMs = Date.now();
+								const stepRowId = currentScope()?.stepRowId;
+								if (stepRowId && runnerCtx) {
+									await runnerCtx.runtime.journal.stampStepLineage?.(
+										stepRowId,
+										{ stageId },
+									);
+								}
 								if (runnerCtx) {
 									await runnerCtx.runtime.journal.startPipelineStage({
 										pipelineRunId: runnerCtx.pipelineRunId,

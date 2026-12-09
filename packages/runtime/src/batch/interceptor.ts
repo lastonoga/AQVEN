@@ -167,6 +167,7 @@ export function createAmbientBatchCallInterceptor(
 					runId,
 					itemKey: batchCtx.itemKey,
 					stageId: batchCtx.stageId,
+					...(scope?.stepRowId ? { stepRowId: scope.stepRowId } : {}),
 					callHash,
 					...(input.agentName ? { agentName: input.agentName } : {}),
 					modelRequested: input.modelId,

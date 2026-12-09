@@ -1426,3 +1426,110 @@ test("StepsTab renders Show prior retries toggle and StepDetails switches betwee
 	assert.ok(pass1DetailHtml.includes("vendor/model-v1"));
 	assert.ok(pass1DetailHtml.includes("Viewing superseded execution #1 of 2"));
 });
+
+test("resolveStepsView folds 1-item partial batch fragment into later multi-item group pass and honors explicit step.superseded", () => {
+	const lazyIo = (id: string, row: string, field = "input") => ({
+		__blob: {
+			href: `/api/runs/r1/steps/${encodeURIComponent(id)}/io?row=${row}`,
+			sizeBytes: 16,
+			field,
+		},
+	});
+	const steps: Step[] = [
+		{
+			id: "stage.prepare",
+			pattern: "probe",
+			status: "success",
+			purpose: "stage.prepare",
+			durationMs: 1200,
+			costUsd: 0.01,
+			attempts: [],
+			inputJson: lazyIo("stage.prepare", "row-stage"),
+			outputJson: lazyIo("stage.prepare", "row-stage", "output"),
+		},
+		// Partial 1-item pass before retry / wave replay:
+		{
+			id: "prepare-shards[shard-0004]",
+			pattern: "foreach-item",
+			status: "error",
+			purpose: "prepare-shards[shard-0004]",
+			parentStepRowId: "row-stage",
+			parentStepId: "stage.prepare",
+			error: "WORKFLOW_CANCELLED",
+			durationMs: 448,
+			costUsd: 0,
+			attempts: [],
+			inputJson: lazyIo("prepare-shards[shard-0004]", "row-s4-cancelled"),
+			outputJson: null,
+		},
+		{
+			id: "cluster-prepare",
+			pattern: "func",
+			status: "success",
+			purpose: "cluster-prepare",
+			parentStepRowId: "row-stage",
+			parentStepId: "stage.prepare",
+			durationMs: 20,
+			costUsd: 0,
+			attempts: [],
+			inputJson: lazyIo("cluster-prepare", "row-cp"),
+			outputJson: lazyIo("cluster-prepare", "row-cp", "output"),
+		},
+		// Winning 2-shard pass:
+		{
+			id: "prepare-shards[shard-0001]",
+			pattern: "foreach-item",
+			status: "success",
+			purpose: "prepare-shards[shard-0001]",
+			parentStepRowId: "row-stage",
+			parentStepId: "stage.prepare",
+			durationMs: 500,
+			costUsd: 0.005,
+			attempts: [],
+			inputJson: lazyIo("prepare-shards[shard-0001]", "row-s1-ok"),
+			outputJson: lazyIo("prepare-shards[shard-0001]", "row-s1-ok", "output"),
+		},
+		{
+			id: "prepare-shards[shard-0004]",
+			pattern: "foreach-item",
+			status: "success",
+			purpose: "prepare-shards[shard-0004]",
+			parentStepRowId: "row-stage",
+			parentStepId: "stage.prepare",
+			durationMs: 600,
+			costUsd: 0.005,
+			attempts: [],
+			inputJson: lazyIo("prepare-shards[shard-0004]", "row-s4-ok"),
+			outputJson: lazyIo("prepare-shards[shard-0004]", "row-s4-ok", "output"),
+		},
+		// Stale downstream stage marked superseded in DB after upstream `--stage` retry:
+		{
+			id: "stage.downstream",
+			pattern: "probe",
+			status: "error",
+			superseded: true,
+			error: "old downstream crash",
+			purpose: "stage.downstream",
+			durationMs: 100,
+			costUsd: 0,
+			attempts: [],
+			inputJson: lazyIo("stage.downstream", "row-old-down"),
+			outputJson: null,
+		},
+	];
+
+	const view = resolveStepsView(steps);
+	assert.deepEqual(
+		view.activeRows.map((r) => `${r.step.id}:${r.step.status}`),
+		[
+			"stage.prepare:success",
+			"cluster-prepare:success",
+			"prepare-shards[shard-0001]:success",
+			"prepare-shards[shard-0004]:success",
+		],
+	);
+	assert.equal(view.supersededRowCount, 2);
+	const stageNode = view.tree[0];
+	assert.equal(stageNode?.kind, "step");
+	assert.equal(stageNode?.rollup.hasActiveIssue, false);
+});

@@ -13,6 +13,11 @@ import {
 	type RecomputeEvaluationResult,
 	recomputeRunEvaluation,
 } from "../../lifecycle";
+import {
+	discoverPipelines,
+	mergeRunnableDefinitions,
+	resolvePipelinesDir,
+} from "../../pipeline";
 import { discoverProbes } from "../../registry";
 import {
 	type ParsedArgs,
@@ -47,11 +52,17 @@ export async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
 	}
 
 	const probesDir = resolveProbesDir();
-	const [discovered, config] = await Promise.all([
+	const pipelinesDir = resolvePipelinesDir(probesDir);
+	const [discovered, discoveredPipelines, config] = await Promise.all([
 		discoverProbes(probesDir),
+		discoverPipelines(pipelinesDir, probesDir),
 		loadAqvenConfig(probesDir),
 	]);
-	if (probeFlag && !discovered.probes.has(probeFlag)) {
+	const runnable = mergeRunnableDefinitions(
+		discovered.probes,
+		discoveredPipelines.pipelines,
+	);
+	if (probeFlag && !runnable.has(probeFlag)) {
 		console.error(`Unknown probe "${probeFlag}".`);
 		return 1;
 	}
@@ -61,7 +72,8 @@ export async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
 		if (runIdArg) {
 			const res = await recomputeRunEvaluation(runIdArg, {
 				client,
-				probes: discovered.probes,
+				probes: runnable,
+				pipelines: discoveredPipelines.pipelines,
 				config,
 			});
 			if (jsonFlag) {
@@ -77,9 +89,7 @@ export async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
 			return 0;
 		}
 
-		const targetProbes = probeFlag
-			? [probeFlag]
-			: [...discovered.probes.keys()];
+		const targetProbes = probeFlag ? [probeFlag] : [...runnable.keys()];
 		if (targetProbes.length === 0) {
 			if (jsonFlag) {
 				console.log(
@@ -100,7 +110,8 @@ export async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
 				               WHERE a.run_id = r.run_id AND a.name = 'result'
 				             ) AS has_result
 				      FROM runs r
-				      WHERE r.status = 'done' AND r.probe_id IN (${placeholders})
+				      WHERE (r.status = 'done' OR (r.status = 'error' AND r.error LIKE 'checks failed:%'))
+				        AND r.probe_id IN (${placeholders})
 				      ORDER BY r.started_at ASC, r.run_id ASC`,
 				args: targetProbes,
 			})
@@ -115,7 +126,8 @@ export async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
 			}
 			const res = await recomputeRunEvaluation(String(row.run_id), {
 				client,
-				probes: discovered.probes,
+				probes: runnable,
+				pipelines: discoveredPipelines.pipelines,
 				config,
 			});
 			recomputed.push(res);

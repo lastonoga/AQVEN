@@ -1,6 +1,7 @@
 export {
 	ArtifactExistsError,
 	Journal,
+	UNRECOVERED_RUNAWAY_ATTEMPT_SQL,
 } from "./journal";
 export type {
 	AcceptanceInput,

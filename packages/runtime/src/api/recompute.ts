@@ -44,6 +44,7 @@ import {
 	embedderOf,
 	probeOf,
 	refreshApiProbeState,
+	runnableDefinitionsOf,
 } from "./context";
 import { recomputeAvailability, runRecomputeAvailability } from "./freshness";
 import { loadRunIndex } from "./journal";
@@ -94,7 +95,8 @@ export async function recomputeReportViaApi(
 		resolvedId = id;
 		probeId = String(row.probe_id);
 	} else {
-		const index = await loadRunIndex(ctx.client, ctx.probes);
+		const runnable = runnableDefinitionsOf(ctx);
+		const index = await loadRunIndex(ctx.client, runnable);
 		const exact = index.find((run) => run.id === id);
 		const matches = exact
 			? [exact]
@@ -174,7 +176,8 @@ export async function recomputeReportViaApi(
 
 	// Embedder gate: a matrix or golden-bound spec that needs embeddings cannot
 	// recompute without a configured embedder — refuse BEFORE opening a write connection.
-	const definition = probeOf(ctx, probeId);
+	const runnable = runnableDefinitionsOf(ctx);
+	const definition = probeOf(ctx, probeId) ?? runnable.get(probeId)?.definition;
 	const availability =
 		reportKind === "matrix"
 			? recomputeAvailability(ctx, definition?.stability)
@@ -252,7 +255,8 @@ export async function recomputeReportViaApi(
 			if (hasResultRow && definition?.evaluate) {
 				evalResult = await recomputeRunEvaluation(resolvedId, {
 					client,
-					probes: ctx.probes,
+					probes: runnableDefinitionsOf(ctx),
+					...(ctx.pipelines ? { pipelines: ctx.pipelines } : {}),
 					config: ctx.config,
 					...(ctx.cwd
 						? { blobDir: path.join(ctx.cwd, ".aqven", "blobs") }
@@ -263,7 +267,7 @@ export async function recomputeReportViaApi(
 				client,
 				runId: resolvedId,
 				probeId,
-				probes: ctx.probes,
+				probes: runnableDefinitionsOf(ctx),
 				config: ctx.config,
 				embedder: embedderOf(ctx, definition),
 				recompute: true,

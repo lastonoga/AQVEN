@@ -7,6 +7,8 @@ import {
 	isProbeIgnoredSourceDir,
 	isProbeRuntimeSourceFile,
 } from "../registry";
+import type { ProbeDefinition } from "../runtime";
+import { compilePipelineItemProbe } from "./compiler";
 import {
 	type DiscoveredPipelines,
 	type LoadedPipeline,
@@ -57,6 +59,30 @@ export async function hashPipelineFolderSources(dir: string): Promise<string> {
 }
 
 /** Resolve default `pipelines/` directory next to `probes/` (or `PIPELINE_DIR`). */
+export function mergeRunnableDefinitions(
+	probes: ReadonlyMap<string, { definition: ProbeDefinition; dir?: string }>,
+	pipelines?: ReadonlyMap<string, LoadedPipeline>,
+): Map<string, { definition: ProbeDefinition; dir: string }> {
+	const merged = new Map<
+		string,
+		{ definition: ProbeDefinition; dir: string }
+	>();
+	for (const [id, entry] of probes) {
+		merged.set(id, { definition: entry.definition, dir: entry.dir ?? "" });
+	}
+	if (pipelines) {
+		for (const [id, loaded] of pipelines) {
+			if (!merged.has(id)) {
+				merged.set(id, {
+					definition: compilePipelineItemProbe(loaded.definition),
+					dir: loaded.dir,
+				});
+			}
+		}
+	}
+	return merged;
+}
+
 export function resolvePipelinesDir(
 	probesDir?: string,
 	explicitPipelinesDir?: string,

@@ -160,12 +160,38 @@ export async function getRun(
 	return runDetail(row);
 }
 
+const stepsSupersededColCache = new WeakMap<Client, Promise<boolean>>();
+const attemptsSupersededColCache = new WeakMap<Client, Promise<boolean>>();
+
+function hasSupersededColumn(
+	cache: WeakMap<Client, Promise<boolean>>,
+	client: Client,
+	table: "steps" | "attempts",
+): Promise<boolean> {
+	let cached = cache.get(client);
+	if (!cached) {
+		cached = client
+			.execute(`PRAGMA table_info(${table})`)
+			.then((res) =>
+				res.rows.some((r) => String(r.name) === "superseded_by_pass_id"),
+			)
+			.catch(() => false);
+		cache.set(client, cached);
+	}
+	return cached;
+}
+
 export async function listSteps(
 	client: Client,
 	runId: string,
 	limit: number,
 	offset = 0,
 ): Promise<CollectionDto<StepDto>> {
+	const hasSuperseded = await hasSupersededColumn(
+		stepsSupersededColCache,
+		client,
+		"steps",
+	);
 	const result = await client.execute({
 		sql: `SELECT step_row_id, step_id, step_type,
 		             CAST(name AS BLOB) AS name, typeof(name) AS name_storage,
@@ -178,7 +204,8 @@ export async function listSteps(
 		             (output_json IS NULL) AS output_absent,
 		             COALESCE(octet_length(output_json), 0) AS output_bytes,
 		             CASE WHEN output_json IS NULL THEN NULL ELSE json_valid(output_json) END AS output_json_valid
-		      FROM steps WHERE run_id = ?
+		      FROM steps
+		      WHERE run_id = ?${hasSuperseded ? " AND superseded_by_pass_id IS NULL" : ""}
 		      ORDER BY started_at, step_row_id LIMIT ? OFFSET ?`,
 		args: [runId, limit + 1, offset],
 	});
@@ -285,6 +312,11 @@ export async function listRunStepAttempts(
 	client: Client,
 	runId: string,
 ): Promise<StepAttemptDto[]> {
+	const hasSuperseded = await hasSupersededColumn(
+		attemptsSupersededColCache,
+		client,
+		"attempts",
+	);
 	const result = await client.execute({
 		sql: `SELECT ${ATTEMPT_METADATA_COLUMNS},
 		             CAST(error_details_json AS BLOB) AS error_details_json,
@@ -296,7 +328,8 @@ export async function listRunStepAttempts(
 		             (parsed_output IS NULL) AS parsed_absent,
 		             COALESCE(octet_length(parsed_output), 0) AS parsed_bytes,
 		             CASE WHEN parsed_output IS NULL THEN NULL ELSE json_valid(parsed_output) END AS parsed_json_valid
-		      FROM attempts WHERE run_id = ?
+		      FROM attempts
+		      WHERE run_id = ?${hasSuperseded ? " AND superseded_by_pass_id IS NULL" : ""}
 		      ORDER BY started_at, attempt_seq, attempt_id`,
 		args: [runId],
 	});

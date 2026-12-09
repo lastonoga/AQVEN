@@ -73,6 +73,11 @@ export async function deleteEvictedStageRecords(
 			args: [params.runId, `${sid}::%`],
 		});
 	}
+	await runtime.journal.supersedeStages?.({
+		runId: params.runId,
+		stageIds: evictedList,
+		preserveCompletedAttempts: Boolean(params.preserveWaitingBatch),
+	});
 	if (!params.preserveWaitingBatch) {
 		try {
 			await runtime.client.execute({

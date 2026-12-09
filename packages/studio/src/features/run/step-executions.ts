@@ -396,6 +396,21 @@ function computeSiblingGroupIds(
 		}
 		idx = end;
 	}
+
+	// Promote 1-item partial passes (e.g. a 1-shard cancelled/failed pass followed by
+	// a full multi-shard pass of the same group) into that same virtual group so they
+	// collapse cleanly into `priorGroupTrees` rather than rendering as stray active errors.
+	const activeMultiItemGroups = new Set<string>(
+		finalGroupIds.filter((g): g is string => g !== undefined),
+	);
+	if (activeMultiItemGroups.size > 0) {
+		for (let k = 0; k < rawCandidates.length; k++) {
+			const cand = rawCandidates[k];
+			if (cand && activeMultiItemGroups.has(cand)) {
+				finalGroupIds[k] = cand;
+			}
+		}
+	}
 	return finalGroupIds;
 }
 
@@ -797,8 +812,15 @@ function buildScopeTreeNodes(
 						u.kind === "single",
 				)
 				.map((u) => u.node);
+			const explicitlySuperseded = Boolean(unit.node.step.superseded);
 			result.push(
-				buildStepTreeNode(localNodes, prior, concreteIds, false, pathPrefix),
+				buildStepTreeNode(
+					localNodes,
+					prior,
+					concreteIds,
+					explicitlySuperseded,
+					pathPrefix,
+				),
 			);
 			return;
 		}
@@ -838,6 +860,9 @@ function buildScopeTreeNodes(
 			),
 		);
 
+		const groupExplicitlySuperseded = unit.nodes.every((n) =>
+			Boolean(n.step.superseded),
+		);
 		result.push(
 			buildVirtualGroupPassNode(
 				unit.groupId,
@@ -846,7 +871,7 @@ function buildScopeTreeNodes(
 				allGroupPasses.length,
 				concreteIds,
 				groupPriorByStepKey,
-				false,
+				groupExplicitlySuperseded,
 				pathPrefix,
 				priorGroupTrees,
 			),
@@ -872,6 +897,7 @@ function collectExpandSets(roots: readonly StepTreeNode[]): {
 			allPriorHolderIds.add(node.nodeId);
 		}
 
+		if (node.superseded) return;
 		if (node.children.length === 0) return;
 		allExpandableIds.add(node.nodeId);
 		// All active (latest) containers & groups start expanded by default;
@@ -924,6 +950,7 @@ export function resolveStepsView(steps: readonly Step[]): ResolvedStepsView {
 
 	const flattenActive = (items: readonly StepTreeNode[]) => {
 		for (const item of items) {
+			if (item.superseded) continue;
 			if (item.kind === "group") {
 				flattenActive(item.children);
 				continue;

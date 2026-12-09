@@ -488,6 +488,126 @@ test("check.attempts enforces maxFailed, maxRunaway, and maxRetries against jour
 	}
 });
 
+test("check.attempts excludes recovered intra-step and superseded-step truncations while still flagging unrecovered runaways", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "check-attempts-recovered-"));
+	const client = await createPlatformDb(`file:${path.join(dir, "test.db")}`);
+	try {
+		const journal = new Journal(client);
+		await journal.registerDefinition({
+			hash: "h-rec",
+			kind: "probe",
+			id: "p-rec",
+			version: "1",
+			content: {},
+		});
+		const runId = await journal.startRun({
+			probeHash: "h-rec",
+			probeId: "p-rec",
+			kind: "smoke",
+			datasetRef: "ds",
+			input: {},
+			resolvedPolicy: resolvePolicy({}),
+		});
+
+		// 1. Earlier failed stage pass whose child step hit finishReason = 'length'
+		const oldParent = await journal.startStep({
+			runId,
+			stepId: "stage.one",
+			stepType: "probe",
+		});
+		const oldChild = await journal.startStep({
+			runId,
+			stepId: "collect[item-1]",
+			stepType: "agent",
+			parentStepRowId: oldParent,
+		});
+		const aOldLen = await journal.startAttempt({
+			runId,
+			stepRowId: oldChild,
+		});
+		await journal.completeAttempt(aOldLen, {
+			rawOutput: "truncated",
+			finishReason: "length",
+		});
+		await journal.finishStep(oldChild, "success");
+		await journal.finishStep(oldParent, "error", { error: "stage failed" });
+
+		// 2. Winning stage pass: intra-step truncation recovered by subsequent clean 'ok' stop
+		const winParent = await journal.startStep({
+			runId,
+			stepId: "stage.one",
+			stepType: "probe",
+		});
+		const winChild = await journal.startStep({
+			runId,
+			stepId: "collect[item-1]",
+			stepType: "agent",
+			parentStepRowId: winParent,
+		});
+		const aMidLen = await journal.startAttempt({
+			runId,
+			stepRowId: winChild,
+		});
+		await journal.completeAttempt(aMidLen, {
+			rawOutput: "truncated tool turn",
+			finishReason: "length",
+		});
+		const aMidRetry = await journal.startAttempt({
+			runId,
+			stepRowId: winChild,
+		});
+		await journal.failAttempt(aMidRetry, "retried", "output truncated");
+		const aClean = await journal.startAttempt({
+			runId,
+			stepRowId: winChild,
+		});
+		await journal.completeAttempt(aClean, {
+			rawOutput: '{"ok":true}',
+			finishReason: "stop",
+		});
+		await journal.finishStep(winChild, "success");
+		await journal.finishStep(winParent, "success");
+
+		const gate = check.attempts({ maxFailed: 0, maxRunaway: 0 });
+		const recoveredOutcome = (await gate.run(
+			makeCtx(null, null, journal, runId),
+		)) as CheckOutcome;
+		assert.equal(recoveredOutcome.status, "passed");
+		assert.equal(
+			(recoveredOutcome.details as { runawayAttempts: number }).runawayAttempts,
+			0,
+		);
+
+		// 3. Unrecovered truncation on an active step still fails maxRunaway: 0
+		const tailStep = await journal.startStep({
+			runId,
+			stepId: "stage.two",
+			stepType: "agent",
+		});
+		const aUnrecovered = await journal.startAttempt({
+			runId,
+			stepRowId: tailStep,
+		});
+		await journal.completeAttempt(aUnrecovered, {
+			rawOutput: "cut off at end",
+			finishReason: "length",
+		});
+		await journal.finishStep(tailStep, "success");
+
+		const failedOutcome = (await gate.run(
+			makeCtx(null, null, journal, runId),
+		)) as CheckOutcome;
+		assert.equal(failedOutcome.status, "failed");
+		assert.equal(
+			(failedOutcome.details as { runawayAttempts: number }).runawayAttempts,
+			1,
+		);
+	} finally {
+		client.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("check.* auto-derives readable field expressions in rule and desc across all built-in checks", () => {
 	type Out = {
 		decisions: Array<{

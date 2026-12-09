@@ -4,6 +4,24 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-09
+
+### Added
+
+- **Unified Pass-Scoped Step & Attempt Lifecycle Lineage (`@aqven/core`, `@aqven/db`, `@aqven/shared`, `@aqven/journal`, `@aqven/patterns`, `@aqven/runtime`, `@aqven/studio`):**
+  - Added additive lineage columns (`stage_id`, `pass_id`, `superseded_by_pass_id`) and active partial indexes (`idx_steps_run_active`, `idx_attempts_run_active`) on `steps` and `attempts` so multi-wave `waiting_batch` barrier pauses, in-place `pipeline retry` evictions, and HITL `retry_with_note` re-executions deterministically supersede prior wave/stage trees without leaving phantom `WORKFLOW_CANCELLED` errors, duplicate `.andAll` stage rows, or stale telemetry.
+  - Added `BatchPassJournalControl` (`sealed: boolean`) and `isBatchPendingControlSignal` cleanup so steps interrupted by internal batch wave barriers remove transient zero-attempt rows (`deleteStep`) and drop late post-abort cancellation writes.
+- **Pipeline Item Run Support & Check-Gated Status Reconciliation in `$0` `evaluate recompute` (`@aqven/runtime`):**
+  - `recomputeRunEvaluation`, CLI `aqven evaluate recompute` / `aqven run <id> --recompute`, and Studio's `POST /api/recompute` now discover and compile `definePipeline` item runs alongside standalone probes (`mergeRunnableDefinitions` / `runnableDefinitionsOf`).
+  - Runs that persisted a `result` artifact and failed solely on `checks failed: ...` automatically promote to `status = 'done'` (refreshing `stats_json` and parent `pipeline_runs` campaign rollups) when all recomputed checks pass, while historical `done` runs never downgrade to `error`.
+
+### Fixed
+
+- **Unrecovered-Only `runaway` Attempt Semantics (`@aqven/journal`, `@aqven/runtime`):**
+  - `Journal.runStats` and `computeStageTelemetrySlice` (`UNRECOVERED_RUNAWAY_ATTEMPT_SQL`) now count `finish_reason = 'length'` as a `runaway` only when unrecovered — excluding intermediate truncations recovered by a subsequent clean `'ok'` attempt in the same step or belonging to a superseded/retried stage execution.
+- **Batch Wave Barrier Step Drain & Hydrated Attempt Re-Binding (`@aqven/journal`, `@aqven/runtime`):**
+  - `BatchStageStepTracker` now drains both `activeCalls` and `activeSteps` (with a bounded `waitForInFlight` timeout) before aborting a suspended wave pass, and `dedupAttempt` hydration re-binds cached `batch_job_items` / `batch_sync_calls` attempts (`sourceAttemptId`) onto the winning wave's `step_row_id`.
+
 ## [0.3.1] - 2026-12-08
 
 ### Fixed

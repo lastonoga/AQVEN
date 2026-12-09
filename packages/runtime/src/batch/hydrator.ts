@@ -54,6 +54,7 @@ export function hydrateBatchResultToGenerateResult(
 		batchModelId: string;
 		providerPin?: string;
 		dedupAttempt?: boolean;
+		sourceAttemptId?: string;
 	},
 ): Record<string, unknown> {
 	const inTotal = item.usage?.inputTokens ?? 0;
@@ -109,6 +110,9 @@ export function hydrateBatchResultToGenerateResult(
 					: {}),
 				customId: meta.customId,
 				...(meta.dedupAttempt ? { dedupAttempt: true } : {}),
+				...(meta.sourceAttemptId
+					? { sourceAttemptId: meta.sourceAttemptId }
+					: {}),
 			},
 		},
 	};
@@ -199,17 +203,23 @@ export async function findCompletedBatchItem(
 
 		const passKey = `${batchJobId}::${customId}`;
 		let dedupAttempt = false;
+		let sourceAttemptId: string | undefined;
 		if (!input.consumedBatchItemsInPass?.has(passKey)) {
 			const existingAttempt = await client.execute({
-				sql: `SELECT 1 FROM attempts
+				sql: `SELECT attempt_id FROM attempts
 				      WHERE run_id = ? AND status IN ('ok', 'retried', 'error')
 				        AND json_extract(usage_json, '$.raw.batchJobId') = ?
 				        AND json_extract(usage_json, '$.raw.customId') = ?
+				      ORDER BY attempt_seq DESC
 				      LIMIT 1`,
 				args: [input.runId, batchJobId, customId],
 			});
 			if (existingAttempt.rows.length > 0) {
 				dedupAttempt = true;
+				const rawId = existingAttempt.rows[0]?.attempt_id;
+				if (typeof rawId === "string" && rawId.length > 0) {
+					sourceAttemptId = rawId;
+				}
 			}
 			input.consumedBatchItemsInPass?.add(passKey);
 		}
@@ -225,6 +235,7 @@ export async function findCompletedBatchItem(
 				batchModelId,
 				providerPin,
 				dedupAttempt,
+				sourceAttemptId,
 			}),
 		};
 	}

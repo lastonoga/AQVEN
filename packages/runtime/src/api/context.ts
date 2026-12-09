@@ -226,7 +226,7 @@ export function probeOf(
  */
 export function runnableDefinitionsOf(
 	ctx: ApiContext,
-): ReadonlyMap<string, { definition: ProbeDefinition }> {
+): Map<string, { definition: ProbeDefinition }> {
 	if (!ctx.pipelines || ctx.pipelines.size === 0) {
 		return ctx.probes;
 	}

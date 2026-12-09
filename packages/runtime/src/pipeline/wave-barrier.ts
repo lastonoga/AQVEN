@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Journal } from "@aqven/journal";
 import {
 	type BatchStageContext,
@@ -14,15 +15,28 @@ import {
 	isPlainRecord,
 } from "./types";
 
+const SEALED_TRANSIENT_STEP_PREFIX = "__transient_sealed_";
+
+export interface BatchPassJournalControl {
+	sealed: boolean;
+}
+
 export function createBatchPassJournalProxy(
 	baseJournal: Journal,
 	batchCtx: BatchStageContext,
 	passStepRowIds: string[],
+	passControl?: BatchPassJournalControl,
 ): Journal {
+	const isPassAbortedForBatch = () =>
+		batchCtx.sawPendingSignal || Boolean(passControl?.sealed);
+
 	return new Proxy(baseJournal, {
 		get(target, prop, receiver) {
 			if (prop === "startStep") {
 				return async (step: Parameters<Journal["startStep"]>[0]) => {
+					if (isPassAbortedForBatch()) {
+						return `${SEALED_TRANSIENT_STEP_PREFIX}${randomUUID()}`;
+					}
 					const stepRowId = await target.startStep(step);
 					passStepRowIds.push(stepRowId);
 					batchCtx.tracker.onStepStart(stepRowId, step.parentStepRowId);
@@ -35,8 +49,41 @@ export function createBatchPassJournalProxy(
 					status: Parameters<Journal["finishStep"]>[1],
 					opts?: Parameters<Journal["finishStep"]>[2],
 				) => {
+					if (stepRowId.startsWith(SEALED_TRANSIENT_STEP_PREFIX)) {
+						return;
+					}
 					try {
+						if (
+							isPassAbortedForBatch() &&
+							(status === "suspended" ||
+								(status === "error" &&
+									(!opts?.error ||
+										opts.error === "WORKFLOW_CANCELLED" ||
+										opts.error.includes("WORKFLOW_CANCELLED"))))
+						) {
+							if (typeof target.deleteStep === "function") {
+								await target.deleteStep(stepRowId);
+								return;
+							}
+						}
+						if (passControl?.sealed) {
+							return;
+						}
 						return await target.finishStep(stepRowId, status, opts);
+					} finally {
+						batchCtx.tracker.onStepFinish(stepRowId);
+					}
+				};
+			}
+			if (prop === "deleteStep") {
+				return async (stepRowId: string) => {
+					if (stepRowId.startsWith(SEALED_TRANSIENT_STEP_PREFIX)) {
+						return;
+					}
+					try {
+						if (typeof target.deleteStep === "function") {
+							await target.deleteStep(stepRowId);
+						}
 					} finally {
 						batchCtx.tracker.onStepFinish(stepRowId);
 					}
@@ -44,6 +91,7 @@ export function createBatchPassJournalProxy(
 			}
 			if (prop === "emit") {
 				return async (runId: string, type: string, payload: unknown) => {
+					if (passControl?.sealed) return;
 					if (
 						type === "llm_retry" &&
 						isPlainRecord(payload) &&

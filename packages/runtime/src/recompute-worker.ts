@@ -21,6 +21,11 @@ import {
 	recomputeRunEvaluation,
 	recomputeStabilityReport,
 } from "./lifecycle";
+import {
+	discoverPipelines,
+	mergeRunnableDefinitions,
+	resolvePipelinesDir,
+} from "./pipeline";
 import type { RecomputeJob, RecomputeOutcome } from "./recompute-executor";
 import { discoverProbes } from "./registry";
 import { deriveRunGoldenComparison } from "./run-golden";
@@ -28,8 +33,15 @@ import { deriveRunGoldenComparison } from "./run-golden";
 const job = workerData as RecomputeJob;
 
 async function run(): Promise<RecomputeOutcome> {
-	const discovered = await discoverProbes(job.probeDir);
-	const config = await loadAqvenConfig(job.probeDir);
+	const [discovered, discoveredPipelines, config] = await Promise.all([
+		discoverProbes(job.probeDir),
+		discoverPipelines(resolvePipelinesDir(job.probeDir), job.probeDir),
+		loadAqvenConfig(job.probeDir),
+	]);
+	const runnable = mergeRunnableDefinitions(
+		discovered.probes,
+		discoveredPipelines.pipelines,
+	);
 	const client = await createPlatformDb(job.dbUrl);
 	try {
 		if (job.reportKind === "matrix") {
@@ -47,7 +59,7 @@ async function run(): Promise<RecomputeOutcome> {
 				message: "run_golden recompute job is missing probeId",
 			};
 		}
-		const definition = discovered.probes.get(job.probeId)?.definition;
+		const definition = runnable.get(job.probeId)?.definition;
 		if (!definition) {
 			return {
 				ok: false,
@@ -65,7 +77,8 @@ async function run(): Promise<RecomputeOutcome> {
 		if (job.recompute && hasResultRow && definition.evaluate) {
 			evalResult = await recomputeRunEvaluation(job.id, {
 				client,
-				probes: discovered.probes,
+				probes: runnable,
+				pipelines: discoveredPipelines.pipelines,
 				config,
 			});
 		}
@@ -73,7 +86,7 @@ async function run(): Promise<RecomputeOutcome> {
 			client,
 			runId: job.id,
 			probeId: job.probeId,
-			probes: discovered.probes,
+			probes: runnable,
 			config,
 			embedder: projectEmbedderOf(config, definition.stability?.embedder),
 			recompute: job.recompute,

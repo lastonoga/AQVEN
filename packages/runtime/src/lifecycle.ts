@@ -40,7 +40,9 @@ import {
 } from "./embedding-cache";
 import { decodeStoredBody, storedJson } from "./journal-read/dto";
 import { resolveJournalId } from "./journal-read/prefix";
+import { type PipelineDefinition, compilePipelineItemProbe } from "./pipeline";
 import { createWorkerRecomputeExecutor } from "./recompute-executor";
+import { reconcilePipelineRunHeaderFromSiblings } from "./repositories/campaign-rollup";
 import type { RunGoldenComparisonDto } from "./run-golden";
 import type { ProbeDefinition } from "./runtime";
 import {
@@ -2357,6 +2359,7 @@ export interface RecomputeEvaluationResult {
 	probeId: string;
 	checksCount: number;
 	metricsCount: number;
+	status?: string;
 	computedAt: string;
 }
 
@@ -2541,13 +2544,19 @@ async function resolveEvaluateInput(args: {
 	return undefined;
 }
 
-/** Recompute `probe.evaluate` (`checks` + `metrics`) at $0 from the persisted
- *  `result` artifact without re-executing workflow steps or altering `runs.status`. */
+/** Recompute `probe.evaluate` / `pipeline.evaluate` (`checks` + `metrics`) at $0
+ *  from the persisted `result` artifact without re-executing workflow steps.
+ *  Historical `done` runs never flip to `error`; check-gated `error` runs
+ *  (`error LIKE 'checks failed:%'`) promote cleanly to `done` when all checks pass. */
 export async function recomputeRunEvaluation(
 	runId: string,
 	options: {
 		client: Client;
 		probes: ReadonlyMap<string, DiscoveredProbe>;
+		pipelines?: ReadonlyMap<
+			string,
+			{ definition: PipelineDefinition; dir?: string }
+		>;
 		config?: AqvenConfig;
 		blobDir?: string;
 	},
@@ -2555,7 +2564,8 @@ export async function recomputeRunEvaluation(
 	const resolvedRunId = await resolveJournalId(options.client, "run", runId);
 	const runRow = (
 		await options.client.execute({
-			sql: `SELECT run_id, probe_id, status, dataset_ref, workflow_execution_id
+			sql: `SELECT run_id, probe_id, status, error, stats_json, pipeline_run_id,
+			             dataset_ref, workflow_execution_id
 			      FROM runs WHERE run_id = ?`,
 			args: [resolvedRunId],
 		})
@@ -2599,7 +2609,14 @@ export async function recomputeRunEvaluation(
 	}
 
 	const discovered = options.probes.get(probeId);
-	const definition = discovered?.definition;
+	const pipelineEntry = !discovered
+		? options.pipelines?.get(probeId)
+		: undefined;
+	const definition =
+		discovered?.definition ??
+		(pipelineEntry
+			? compilePipelineItemProbe(pipelineEntry.definition)
+			: undefined);
 	if (!definition) {
 		throw new Error(`Probe "${probeId}" not found in registry`);
 	}
@@ -2644,10 +2661,11 @@ export async function recomputeRunEvaluation(
 					});
 			await journal.registerDefinition({
 				hash: liveHash,
-				kind: "probe",
+				kind: definition.definitionKind ?? "probe",
 				id: definition.id,
 				version: String(definition.version),
 				content: {
+					...(definition.content ? (definition.content() as object) : {}),
 					id: definition.id,
 					version: definition.version,
 					...(definition.description
@@ -2655,6 +2673,7 @@ export async function recomputeRunEvaluation(
 						: {}),
 					contract,
 				},
+				...(definition.customGraph ? { graph: definition.customGraph } : {}),
 			});
 		}
 		await options.client.batch(
@@ -2670,6 +2689,60 @@ export async function recomputeRunEvaluation(
 			result,
 			...(input !== undefined ? { input } : {}),
 			...(embedder ? { embedder } : {}),
+		});
+	}
+
+	const prevStatus = String(runRow.status);
+	const prevError =
+		runRow.error === null || runRow.error === undefined
+			? null
+			: String(runRow.error);
+	const pipelineRunId =
+		runRow.pipeline_run_id === null || runRow.pipeline_run_id === undefined
+			? null
+			: String(runRow.pipeline_run_id);
+	const hadStatsJson =
+		runRow.stats_json !== null && runRow.stats_json !== undefined;
+	let nextStatus = prevStatus;
+
+	if (
+		prevStatus === "error" &&
+		prevError !== null &&
+		prevError.startsWith("checks failed:")
+	) {
+		const [stats, checks] = await Promise.all([
+			journal.runStats(resolvedRunId),
+			journal.listChecks(resolvedRunId),
+		]);
+		const failedChecks = checks.filter((c) => c.status !== "passed");
+		if (failedChecks.length === 0) {
+			nextStatus = "done";
+			await options.client.execute({
+				sql: "UPDATE runs SET status = 'done', error = NULL, stats_json = ? WHERE run_id = ?",
+				args: [stableStringify(stats), resolvedRunId],
+			});
+			await journal.emit(resolvedRunId, "run_status", {
+				status: "done",
+				recomputed: true,
+			});
+			if (pipelineRunId) {
+				await reconcilePipelineRunHeaderFromSiblings(
+					options.client,
+					pipelineRunId,
+				);
+			}
+		} else {
+			const updatedError = `checks failed: ${failedChecks.map((c) => c.name).join(", ")}`;
+			await options.client.execute({
+				sql: "UPDATE runs SET error = ?, stats_json = ? WHERE run_id = ?",
+				args: [updatedError, stableStringify(stats), resolvedRunId],
+			});
+		}
+	} else if (hadStatsJson) {
+		const stats = await journal.runStats(resolvedRunId);
+		await options.client.execute({
+			sql: "UPDATE runs SET stats_json = ? WHERE run_id = ?",
+			args: [stableStringify(stats), resolvedRunId],
 		});
 	}
 
@@ -2689,6 +2762,7 @@ export async function recomputeRunEvaluation(
 		probeId,
 		checksCount: Number(checksRow.rows[0]?.count ?? 0),
 		metricsCount: Number(metricsRow.rows[0]?.count ?? 0),
+		status: nextStatus,
 		computedAt: new Date().toISOString(),
 	};
 }
