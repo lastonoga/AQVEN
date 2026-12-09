@@ -302,6 +302,7 @@ export async function executeJobSpec(
 				...(specWithPolicy.onCheckFail
 					? { onCheckFail: specWithPolicy.onCheckFail }
 					: {}),
+				...(spec.skipBreakpoints ? { skipBreakpoints: true } : {}),
 				...(resumePipelineRunId ? { resumePipelineRunId } : {}),
 				...(batchOpt !== undefined ? { batch: batchOpt } : {}),
 				modelOverride: spec.modelOverride,

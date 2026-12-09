@@ -77,6 +77,7 @@ export const pipelineRunJobSpecSchema = z
 		batchMode: z.enum(["none", "attached", "detach"]).optional(),
 		mode: z.enum(PIPELINE_EXECUTION_MODES).optional(),
 		onCheckFail: z.enum(STAGE_CHECK_POLICIES).optional(),
+		skipBreakpoints: z.boolean().optional(),
 		resumePipelineRunId: z.string().min(1).optional(),
 		modelOverride: z.string().optional(),
 		policyOverride: policyOverrideWireSchema.optional(),

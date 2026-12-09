@@ -1,6 +1,11 @@
 import { resolvePolicy } from "@aqven/core";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
 import { type ProbeRuntime, SmokeGateError } from "../runtime";
+import {
+	type ResolvedCampaignBatchMode,
+	advancePipelineBarriers,
+	shouldUseBoundedPreBarrierWindow,
+} from "./barrier-coordinator";
 import { compilePipelineItemProbe } from "./compiler";
 import { retryPipelineRun } from "./retry";
 import {
@@ -32,6 +37,7 @@ export async function runPipeline(
 			...pipeline.execution,
 			...(options.mode ? { mode: options.mode } : {}),
 			...(options.onCheckFail ? { onCheckFail: options.onCheckFail } : {}),
+			...(options.stageBarrier ? { stageBarrier: options.stageBarrier } : {}),
 		},
 	};
 	const mode = effectivePipeline.execution?.mode ?? "settle";
@@ -92,9 +98,25 @@ export async function runPipeline(
 			rawBatchMode === "detach") &&
 		hasAnyBatchTransport;
 	const isDetachBatch = rawBatchMode === "detach";
-	const maxInFlight = batchActive
-		? (effectiveBatchConfig.waveMaxItems ?? Math.max(baseMaxInFlight, 256))
-		: baseMaxInFlight;
+	const batchMode: ResolvedCampaignBatchMode = !batchActive
+		? "none"
+		: isDetachBatch
+			? "detach"
+			: "attached";
+	const stageBarrier =
+		effectivePipeline.execution?.stageBarrier ??
+		(batchActive ? "batch" : "none");
+	const boundedPreBarrier =
+		batchActive &&
+		shouldUseBoundedPreBarrierWindow(
+			effectivePipeline,
+			projectConfig,
+			effectiveBatchConfig,
+		);
+	const maxInFlight =
+		batchActive && !boundedPreBarrier
+			? (effectiveBatchConfig.waveMaxItems ?? Math.max(baseMaxInFlight, 256))
+			: baseMaxInFlight;
 	const pollIntervalMs = Math.max(
 		10,
 		effectiveBatchConfig.pollIntervalMs ?? 15_000,
@@ -115,6 +137,14 @@ export async function runPipeline(
 		).rows[0];
 		if (existingRow) {
 			pipelineRunId = options.resumePipelineRunId;
+			try {
+				await runtime.client.execute({
+					sql: "UPDATE pipeline_runs SET batch_mode = COALESCE(batch_mode, ?) WHERE pipeline_run_id = ?",
+					args: [batchMode, pipelineRunId],
+				});
+			} catch {
+				// Ignore pre-migration DBs without batch_mode
+			}
 			// 1. Settle any dead-lease `running` items and recover `aborted` / `error` items from stage checkpoints
 			const retried = await retryPipelineRun(
 				runtime,
@@ -123,7 +153,14 @@ export async function runPipeline(
 					pipelineRunId,
 					forceDanger: true,
 					unclaimedGraceMs: 0,
+					deferBarrierRelease: true,
 					...(options.batch !== undefined ? { batch: options.batch } : {}),
+					...(options.batchTransportOverride
+						? { batchTransportOverride: options.batchTransportOverride }
+						: {}),
+					...(options.skipBreakpoints !== undefined
+						? { skipBreakpoints: options.skipBreakpoints }
+						: {}),
 					modelOverride: options.modelOverride,
 					policyOverride: options.policyOverride,
 				},
@@ -154,6 +191,7 @@ export async function runPipeline(
 				onCheckFail,
 				concurrency: Math.min(maxInFlight, items.length),
 				itemsTotal: items.length,
+				batchMode,
 				parentPipelineRunId: options.fromPipelineRunId,
 				gitSha: gitSha(),
 			});
@@ -168,6 +206,7 @@ export async function runPipeline(
 			onCheckFail,
 			concurrency: Math.min(maxInFlight, items.length),
 			itemsTotal: items.length,
+			batchMode,
 			parentPipelineRunId: options.fromPipelineRunId,
 			gitSha: gitSha(),
 		});
@@ -178,10 +217,10 @@ export async function runPipeline(
 	);
 	let stopLaunching = false;
 
-	if (!batchActive) {
+	if (!batchActive || boundedPreBarrier) {
 		await runAdaptiveItemWindow({
 			items: executionItems,
-			maxInFlight,
+			maxInFlight: baseMaxInFlight,
 			shouldStopLaunching: () => stopLaunching,
 			executeItem: async (item, idx) => {
 				const itemProbe = compilePipelineItemProbe(effectivePipeline, {
@@ -190,6 +229,8 @@ export async function runPipeline(
 					pipelineRunId,
 					datasetRef: options.datasetRef,
 					kind: options.kind,
+					itemsTotal: items.length,
+					skipBreakpoints: options.skipBreakpoints,
 					itemKey: item.key,
 					itemLabel: item.label ?? item.key,
 					modelOverride: options.modelOverride,
@@ -210,9 +251,7 @@ export async function runPipeline(
 					modelOverride: options.modelOverride,
 					policyOverride: options.policyOverride,
 				});
-				if (summary.status !== "suspended") {
-					runtime.releaseExecution?.(summary.runId);
-				}
+				runtime.releaseExecution?.(summary.runId);
 				results[idx] = {
 					itemKey: item.key,
 					itemLabel: item.label ?? item.key,
@@ -224,11 +263,19 @@ export async function runPipeline(
 				if (summary.status === "error" && mode === "fail_fast") {
 					stopLaunching = true;
 				}
-				if (summary.status === "suspended" && haltOnSuspend) {
+				if (
+					summary.status === "suspended" &&
+					summary.suspension?.reasonCode !== "waiting_batch" &&
+					summary.suspension?.reasonCode !== "waiting_barrier" &&
+					haltOnSuspend
+				) {
 					stopLaunching = true;
 				}
 				return {
-					status: summary.status,
+					status:
+						summary.suspension?.reasonCode === "waiting_barrier"
+							? "done"
+							: summary.status,
 					error: summary.error,
 					rateLimitedRetries: summary.rateLimitedRetries,
 				};
@@ -253,6 +300,8 @@ export async function runPipeline(
 				transportOverride: options.batchTransportOverride,
 				detach: isDetachBatch,
 				pollIntervalMs,
+				graph: effectivePipeline.graph,
+				stageBarrier,
 			});
 			const tokens = slice.map(
 				(item, relIdx) => `${offset + relIdx}::${item.key}`,
@@ -272,6 +321,8 @@ export async function runPipeline(
 							pipelineRunId,
 							datasetRef: options.datasetRef,
 							kind: options.kind,
+							itemsTotal: items.length,
+							skipBreakpoints: options.skipBreakpoints,
 							itemKey: item.key,
 							itemLabel: item.label ?? item.key,
 							itemToken,
@@ -294,9 +345,7 @@ export async function runPipeline(
 							modelOverride: options.modelOverride,
 							policyOverride: options.policyOverride,
 						});
-						if (summary.status !== "suspended") {
-							runtime.releaseExecution?.(summary.runId);
-						}
+						runtime.releaseExecution?.(summary.runId);
 						results[idx] = {
 							itemKey: item.key,
 							itemLabel: item.label ?? item.key,
@@ -311,6 +360,7 @@ export async function runPipeline(
 						if (
 							summary.status === "suspended" &&
 							summary.suspension?.reasonCode !== "waiting_batch" &&
+							summary.suspension?.reasonCode !== "waiting_barrier" &&
 							haltOnSuspend
 						) {
 							stopLaunching = true;
@@ -321,6 +371,36 @@ export async function runPipeline(
 				}),
 			);
 		}
+	}
+
+	const barrierResumed = await advancePipelineBarriers({
+		runtime,
+		pipeline: effectivePipeline,
+		pipelineRunId,
+		datasetRef: options.datasetRef,
+		kind: options.kind,
+		itemsTotal: items.length,
+		projectConfig,
+		effectiveBatchConfig,
+		batchMode,
+		baseMaxInFlight,
+		pollIntervalMs,
+		stageBarrier,
+		skipBreakpoints: options.skipBreakpoints,
+		batchTransportOverride: options.batchTransportOverride,
+		modelOverride: options.modelOverride,
+		policyOverride: options.policyOverride,
+		evaluateEmbedder,
+	});
+	const summaryByItemKey = new Map<string, PipelineCampaignItemSummary>();
+	for (const rec of recoveredResults) {
+		summaryByItemKey.set(rec.itemKey, rec);
+	}
+	for (const entry of results) {
+		if (entry) summaryByItemKey.set(entry.itemKey, entry);
+	}
+	for (const adv of barrierResumed) {
+		summaryByItemKey.set(adv.itemKey, adv);
 	}
 
 	const { status, counts } = await computeAndPersistCampaignRollup(
@@ -337,11 +417,6 @@ export async function runPipeline(
 		onCheckFail,
 		itemsTotal: items.length,
 		counts,
-		items: [
-			...recoveredResults,
-			...results.filter(
-				(entry): entry is PipelineCampaignItemSummary => entry !== undefined,
-			),
-		],
+		items: [...summaryByItemKey.values()],
 	};
 }

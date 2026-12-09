@@ -1,5 +1,8 @@
 import {
+	PIPELINE_BARRIER_ERROR_POLICIES,
+	PIPELINE_BARRIER_MODES,
 	PIPELINE_EXECUTION_MODES,
+	PIPELINE_STAGE_BARRIER_MODES,
 	STAGE_CHECK_POLICIES,
 } from "@aqven/db/enums";
 import { inspectZodMediaFields } from "../batch-validate";
@@ -70,6 +73,16 @@ export function validatePipelineDefinition(
 			code: "PIPELINE_INVALID_CHECK_POLICY",
 			severity: "error",
 			message: `Unsupported execution.onCheckFail "${String(pipeline.execution.onCheckFail)}"`,
+		});
+	}
+	if (
+		pipeline.execution?.stageBarrier !== undefined &&
+		!PIPELINE_STAGE_BARRIER_MODES.includes(pipeline.execution.stageBarrier)
+	) {
+		diagnostics.push({
+			code: "PIPELINE_INVALID_STAGE_BARRIER",
+			severity: "error",
+			message: `Unsupported execution.stageBarrier "${String(pipeline.execution.stageBarrier)}"`,
 		});
 	}
 	const seenIds = new Set<string>();
@@ -152,6 +165,30 @@ export function validatePipelineDefinition(
 				}
 				for (const branchOps of Object.values(op.branches)) {
 					checkOps(branchOps, prefix);
+				}
+			} else if (op.op === "barrier") {
+				if (!op.id.trim()) {
+					diagnostics.push({
+						code: "PIPELINE_EMPTY_BARRIER_ID",
+						severity: "error",
+						message: "Barrier id must be non-empty",
+					});
+				}
+				if (!PIPELINE_BARRIER_MODES.includes(op.mode)) {
+					diagnostics.push({
+						code: "PIPELINE_INVALID_BARRIER_MODE",
+						severity: "error",
+						stageId,
+						message: `Unsupported barrier mode "${String(op.mode)}" on "${stageId}"`,
+					});
+				}
+				if (!PIPELINE_BARRIER_ERROR_POLICIES.includes(op.onErrors)) {
+					diagnostics.push({
+						code: "PIPELINE_INVALID_BARRIER_ERROR_POLICY",
+						severity: "error",
+						stageId,
+						message: `Unsupported barrier onErrors "${String(op.onErrors)}" on "${stageId}"`,
+					});
 				}
 			}
 		}

@@ -45,6 +45,13 @@ export function isWaitingBatchSuspension(
 	return suspension?.reasonCode === "waiting_batch";
 }
 
+/** True when a VoltAgent suspension checkpoint is an internal automatic stage barrier (`waiting_barrier`), NOT a human-in-the-loop pause. */
+export function isWaitingBarrierSuspension(
+	suspension: { reasonCode?: string | null } | null | undefined,
+): boolean {
+	return suspension?.reasonCode === "waiting_barrier";
+}
+
 /** True when a run or pipeline item row is parked on an async provider batch rather than awaiting a human decision. */
 export function isRunWaitingOnBatch(run: {
 	status: string;
@@ -55,7 +62,19 @@ export function isRunWaitingOnBatch(run: {
 	return run.status === "suspended" && isWaitingBatchSuspension(run.suspension);
 }
 
-/** Derives the honest StatusBadge `(domain, value)` pair so internal `waiting_batch` checkpoints render as `Waiting for batch` instead of HITL `Suspended`. */
+/** True when a run or pipeline item row is parked at an automatic stage barrier waiting for sibling items to catch up. */
+export function isRunWaitingOnBarrier(run: {
+	status: string;
+	currentStageStatus?: string | null;
+	suspension?: { reasonCode?: string | null } | null;
+}): boolean {
+	if (run.currentStageStatus === "waiting_barrier") return true;
+	return (
+		run.status === "suspended" && isWaitingBarrierSuspension(run.suspension)
+	);
+}
+
+/** Derives the honest StatusBadge `(domain, value)` pair so internal `waiting_batch` / `waiting_barrier` checkpoints render honestly instead of HITL `Suspended`. */
 export function resolveRunBadgeTarget(run: {
 	status: string;
 	currentStageStatus?: string | null;
@@ -63,6 +82,9 @@ export function resolveRunBadgeTarget(run: {
 }): { domain: "run" | "pipelineStage"; value: string } {
 	if (isRunWaitingOnBatch(run)) {
 		return { domain: "pipelineStage", value: "waiting_batch" };
+	}
+	if (isRunWaitingOnBarrier(run)) {
+		return { domain: "pipelineStage", value: "waiting_barrier" };
 	}
 	return { domain: "run", value: run.status };
 }

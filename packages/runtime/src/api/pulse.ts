@@ -75,6 +75,9 @@ const SUSPENDED_STAGE_STATUS: PipelineStageStatus =
 const WAITING_BATCH_STAGE_STATUS: PipelineStageStatus =
 	PIPELINE_STAGE_STATUSES.find((status) => status === "waiting_batch") ??
 	"waiting_batch";
+const WAITING_BARRIER_STAGE_STATUS: PipelineStageStatus =
+	PIPELINE_STAGE_STATUSES.find((status) => status === "waiting_barrier") ??
+	"waiting_barrier";
 
 const IGNORED_DEFINITION_DIRS = new Set([
 	"node_modules",
@@ -570,10 +573,10 @@ export async function readApiPulse(
 
 	const notWaitingBatchClause = [
 		hasSuspendJsonCol
-			? `COALESCE(CASE WHEN json_valid(suspend_json) THEN json_extract(suspend_json, '$.reasonCode') END, '') != '${WAITING_BATCH_STAGE_STATUS}'`
+			? `COALESCE(CASE WHEN json_valid(suspend_json) THEN json_extract(suspend_json, '$.reasonCode') END, '') NOT IN ('${WAITING_BATCH_STAGE_STATUS}', '${WAITING_BARRIER_STAGE_STATUS}')`
 			: "1=1",
 		tables.has("pipeline_stage_results")
-			? `NOT EXISTS (SELECT 1 FROM pipeline_stage_results psr WHERE psr.run_id = runs.run_id AND psr.status = '${WAITING_BATCH_STAGE_STATUS}')`
+			? `NOT EXISTS (SELECT 1 FROM pipeline_stage_results psr WHERE psr.run_id = runs.run_id AND psr.status IN ('${WAITING_BATCH_STAGE_STATUS}', '${WAITING_BARRIER_STAGE_STATUS}'))`
 			: "1=1",
 	].join(" AND ");
 

@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
   on_check_fail          TEXT NOT NULL ${checkIn("on_check_fail", STAGE_CHECK_POLICIES)},
   concurrency            INTEGER NOT NULL,
   items_total            INTEGER NOT NULL,
+  batch_mode             TEXT,
   parent_pipeline_run_id TEXT,
   stats_json             TEXT,
   error                  TEXT,

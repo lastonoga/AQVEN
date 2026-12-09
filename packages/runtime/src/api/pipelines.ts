@@ -124,6 +124,12 @@ function toGraphDto(graph: PipelineGraph | unknown): PipelineGraphDto {
 				...(typeof n.onCheckFail === "string"
 					? { onCheckFail: n.onCheckFail as StageCheckPolicy }
 					: {}),
+				...(n.barrierMode === "auto" || n.barrierMode === "pause"
+					? { barrierMode: n.barrierMode }
+					: {}),
+				...(n.onErrors === "continue" || n.onErrors === "pause"
+					? { onErrors: n.onErrors }
+					: {}),
 				dependsOn: Array.isArray(n.dependsOn) ? n.dependsOn.map(String) : [],
 				...(checks ? { checks } : {}),
 				...(metrics ? { metrics } : {}),
@@ -193,13 +199,38 @@ function quantiles(values: number[]): {
 	};
 }
 
+const GENERIC_VOLTAGENT_SUSPEND_REASON = "Step suspended during execution";
+
+function isGenericSuspendReason(reason: unknown): boolean {
+	return (
+		typeof reason !== "string" ||
+		reason.trim().length === 0 ||
+		reason.trim() === GENERIC_VOLTAGENT_SUSPEND_REASON
+	);
+}
+
 function parseSuspensionView(raw: unknown): RunSuspensionView | null {
 	const parsed = typeof raw === "string" ? storedJson(raw) : raw;
 	if (!isPlainRecord(parsed)) return null;
+	const dataRec = isPlainRecord(parsed.suspendData) ? parsed.suspendData : null;
+	const dataReason =
+		typeof dataRec?.suspendReason === "string" &&
+		dataRec.suspendReason.trim().length > 0
+			? dataRec.suspendReason.trim()
+			: typeof dataRec?.reason === "string" && dataRec.reason.trim().length > 0
+				? dataRec.reason.trim()
+				: typeof dataRec?.rationale === "string" &&
+						dataRec.rationale.trim().length > 0
+					? dataRec.rationale.trim()
+					: undefined;
+	const resolvedReason = !isGenericSuspendReason(parsed.reason)
+		? String(parsed.reason)
+		: (dataReason ??
+			(typeof parsed.reason === "string" ? parsed.reason : undefined));
 	return {
 		...(typeof parsed.stepId === "string" ? { stepId: parsed.stepId } : {}),
 		...(typeof parsed.stageId === "string" ? { stageId: parsed.stageId } : {}),
-		...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
+		...(resolvedReason ? { reason: resolvedReason } : {}),
 		...(typeof parsed.reasonCode === "string"
 			? { reasonCode: parsed.reasonCode }
 			: {}),
@@ -234,16 +265,20 @@ async function loadPipelineRunListItems(
 		 FROM pipeline_stage_results psr
 		 WHERE psr.pipeline_run_id = pr.pipeline_run_id
 		   AND psr.status = 'waiting_batch') AS waiting_batch_items,
+		(SELECT COUNT(DISTINCT psr.run_id)
+		 FROM pipeline_stage_results psr
+		 WHERE psr.pipeline_run_id = pr.pipeline_run_id
+		   AND psr.status = 'waiting_barrier') AS waiting_barrier_items,
 		(SELECT COUNT(*) FROM runs r WHERE r.pipeline_run_id = pr.pipeline_run_id AND r.status = 'done') AS live_done,
 		(SELECT COUNT(*) FROM runs r
 		 WHERE r.pipeline_run_id = pr.pipeline_run_id
 		   AND r.status = 'suspended'
-		   AND COALESCE(json_extract(r.suspend_json, '$.reasonCode'), '') != 'waiting_batch'
+		   AND COALESCE(json_extract(r.suspend_json, '$.reasonCode'), '') NOT IN ('waiting_batch', 'waiting_barrier')
 		   AND NOT EXISTS (
 		     SELECT 1 FROM pipeline_stage_results psr
 		     WHERE psr.pipeline_run_id = r.pipeline_run_id
 		       AND psr.run_id = r.run_id
-		       AND psr.status = 'waiting_batch'
+		       AND psr.status IN ('waiting_batch', 'waiting_barrier')
 		   )) AS live_suspended,
 		(SELECT COUNT(*) FROM runs r WHERE r.pipeline_run_id = pr.pipeline_run_id AND r.status = 'error') AS live_error,
 		(SELECT COUNT(*) FROM runs r WHERE r.pipeline_run_id = pr.pipeline_run_id AND r.status = 'aborted') AS live_aborted,
@@ -291,15 +326,18 @@ async function loadPipelineRunListItems(
 			onCheckFail: String(row.on_check_fail) as StageCheckPolicy,
 			itemsTotal: Number(row.items_total ?? 0),
 			counts: {
-				done: Number(countsRaw?.done ?? row.live_done ?? 0),
+				done: Number(row.live_done ?? countsRaw?.done ?? 0),
 				suspended: Number(row.live_suspended ?? countsRaw?.suspended ?? 0),
 				waitingBatch: Number(
 					row.waiting_batch_items ?? countsRaw?.waitingBatch ?? 0,
 				),
-				error: Number(countsRaw?.error ?? row.live_error ?? 0),
+				waitingBarrier: Number(
+					row.waiting_barrier_items ?? countsRaw?.waitingBarrier ?? 0,
+				),
+				error: Number(row.live_error ?? countsRaw?.error ?? 0),
 				blocked: Number(row.blocked_items ?? 0),
-				aborted: Number(countsRaw?.aborted ?? row.live_aborted ?? 0),
-				running: Number(countsRaw?.running ?? row.live_running ?? 0),
+				aborted: Number(row.live_aborted ?? countsRaw?.aborted ?? 0),
+				running: Number(row.live_running ?? countsRaw?.running ?? 0),
 			},
 			costUsd: round4(
 				Number(
@@ -604,6 +642,7 @@ export async function pipelineRunDetailOf(
 			done: 0,
 			suspended: 0,
 			waitingBatch: 0,
+			waitingBarrier: 0,
 			blocked: 0,
 			skipped: 0,
 			error: 0,
@@ -643,6 +682,8 @@ export async function pipelineRunDetailOf(
 			const st = String(sr.status) as PipelineStageStatus;
 			if (st === "waiting_batch") {
 				counts.waitingBatch += 1;
+			} else if (st === "waiting_barrier") {
+				counts.waitingBarrier += 1;
 			} else if (st in counts) {
 				counts[st] += 1;
 			}
@@ -811,7 +852,7 @@ export async function pipelineRunDetailOf(
 		const errorRaw = decodeStoredBody(r.error, r.error_storage);
 		const error =
 			typeof errorRaw === "string" && errorRaw.length > 0 ? errorRaw : null;
-		const suspension = parseSuspensionView(
+		const runSuspension = parseSuspensionView(
 			decodeStoredBody(r.suspend_json, r.suspend_json_storage),
 		);
 		const stats = storedJson(
@@ -830,11 +871,37 @@ export async function pipelineRunDetailOf(
 			runStages.find(
 				(s) =>
 					s.status === "waiting_batch" ||
+					s.status === "waiting_barrier" ||
 					s.status === "suspended" ||
 					s.status === "blocked" ||
 					s.status === "error" ||
 					s.status === "running",
 			) ?? runStages[runStages.length - 1];
+
+		const stageSuspension = nonTerminalOrStopped
+			? parseSuspensionView(
+					decodeStoredBody(
+						nonTerminalOrStopped.suspend_json,
+						nonTerminalOrStopped.suspend_json_storage,
+					),
+				)
+			: null;
+		const suspension: RunSuspensionView | null =
+			stageSuspension && runSuspension
+				? {
+						...runSuspension,
+						...stageSuspension,
+						reason: !isGenericSuspendReason(stageSuspension.reason)
+							? stageSuspension.reason
+							: runSuspension.reason,
+						stageId:
+							stageSuspension.stageId ??
+							runSuspension.stageId ??
+							(nonTerminalOrStopped
+								? String(nonTerminalOrStopped.stage_id)
+								: undefined),
+					}
+				: (stageSuspension ?? runSuspension);
 
 		const currentStageId = nonTerminalOrStopped
 			? String(nonTerminalOrStopped.stage_id)
@@ -860,7 +927,10 @@ export async function pipelineRunDetailOf(
 		const isWaitingOnBatch =
 			currentStageStatus === "waiting_batch" ||
 			suspension?.reasonCode === "waiting_batch";
-		if (status === "suspended" && !isWaitingOnBatch) {
+		const isWaitingOnBarrier =
+			currentStageStatus === "waiting_barrier" ||
+			suspension?.reasonCode === "waiting_barrier";
+		if (status === "suspended" && !isWaitingOnBatch && !isWaitingOnBarrier) {
 			const stageId = suspension?.stageId ?? currentStageId ?? "unknown_stage";
 			const reasonCode = suspension?.reasonCode ?? "suspended";
 			const bucketKey = `${stageId}::${reasonCode}`;
@@ -876,7 +946,9 @@ export async function pipelineRunDetailOf(
 			for (const act of suspension?.availableActions ?? []) {
 				bucket.actions.add(act);
 			}
-			bucket.actions.add("skip_item");
+			if (nodeMeta?.kind !== "barrier") {
+				bucket.actions.add("skip_item");
+			}
 			bucket.items.push({
 				itemKey,
 				itemLabel,
@@ -909,7 +981,7 @@ export async function pipelineRunDetailOf(
 				currentStageStatus === "blocked"
 					? error
 					: null,
-			suspension: isWaitingOnBatch ? null : suspension,
+			suspension: isWaitingOnBatch || isWaitingOnBarrier ? null : suspension,
 			stageHeadlines,
 		});
 	}
@@ -1002,6 +1074,8 @@ export async function retryPipelineRunViaApi(
 					itemKeys: body.itemKeys,
 					forceDanger: body.forceDanger === true,
 					...(modelOverride ? { modelOverride } : {}),
+					probesDir: ctx.probeDir,
+					pipelinesDir: ctx.pipelineDir,
 				}),
 			);
 			if (retried) return retried;
@@ -1023,7 +1097,14 @@ export async function retryPipelineRunViaApi(
 			) {
 				throw new ApiError(400, message);
 			}
-			throw err;
+			// If a long-lived controller daemon holds a pre-edit ESM cache while
+			// `loaded` is already valid in the hot-reloaded API server, fall back
+			// cleanly to in-process execution below instead of returning HTTP 500.
+			if (
+				!message.includes(`Pipeline "${detail.pipelineId}" not found on disk`)
+			) {
+				throw err;
+			}
 		}
 	}
 	const runtime = await createProbeRuntime({
@@ -1098,10 +1179,25 @@ export async function resumePipelineHitlViaApi(
 			"HITL resume requires `action` or `resumeData` in JSON body",
 		);
 	}
-	const resumedViaCtl = await withApiController(ctx, (ctl) =>
-		ctl.resumeHitl("pipeline_run", detail.id, body),
-	);
-	if (resumedViaCtl) return resumedViaCtl;
+	try {
+		const resumedViaCtl = await withApiController(ctx, (ctl) =>
+			ctl.resumeHitl("pipeline_run", detail.id, {
+				...body,
+				probesDir: ctx.probeDir,
+				pipelinesDir: ctx.pipelineDir,
+			}),
+		);
+		if (resumedViaCtl) return resumedViaCtl;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		// Fall through to hot-reloaded in-process execution when an older running
+		// controller daemon holds a pre-edit module cache for `detail.pipelineId`.
+		if (
+			!message.includes(`Pipeline "${detail.pipelineId}" not found on disk`)
+		) {
+			throw err;
+		}
+	}
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -1175,10 +1271,15 @@ export async function resumeSingleRunHitlViaApi(
 	const parsedSusp = parseSuspensionView(
 		decodeStoredBody(row.suspend_json, row.suspend_json_storage),
 	);
-	if (parsedSusp?.reasonCode === "waiting_batch") {
+	if (
+		parsedSusp?.reasonCode === "waiting_batch" ||
+		parsedSusp?.reasonCode === "waiting_barrier"
+	) {
 		throw new ApiError(
 			409,
-			`Run "${String(row.run_id)}" is parked waiting on an asynchronous provider batch (waiting_batch), not a human-in-the-loop decision. Use Poll & Sync or POST /api/batches/sync instead.`,
+			parsedSusp.reasonCode === "waiting_barrier"
+				? `Run "${String(row.run_id)}" is synchronizing at an internal stage barrier (waiting_barrier), not awaiting human action.`
+				: `Run "${String(row.run_id)}" is parked waiting on an asynchronous provider batch (waiting_batch), not a human-in-the-loop decision. Use Poll & Sync or POST /api/batches/sync instead.`,
 		);
 	}
 	if (row.pipeline_run_id && row.item_key) {
@@ -1195,10 +1296,22 @@ export async function resumeSingleRunHitlViaApi(
 			`Probe "${String(row.probe_id)}" is not loaded on disk`,
 		);
 	}
-	const singleResumedViaCtl = await withApiController(ctx, (ctl) =>
-		ctl.resumeHitl("run", String(row.run_id), body),
-	);
-	if (singleResumedViaCtl) return singleResumedViaCtl;
+	try {
+		const singleResumedViaCtl = await withApiController(ctx, (ctl) =>
+			ctl.resumeHitl("run", String(row.run_id), {
+				...body,
+				probesDir: ctx.probeDir,
+			}),
+		);
+		if (singleResumedViaCtl) return singleResumedViaCtl;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		if (
+			!message.includes(`Probe "${String(row.probe_id)}" not found on disk`)
+		) {
+			throw err;
+		}
+	}
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -1260,7 +1373,7 @@ export async function hitlNotificationsOf(
 
 	const stageSuspendByRun = new Map<string, RunSuspensionView>();
 
-	const waitingBatchRunIds = new Set<string>();
+	const internalWaitingRunIds = new Set<string>();
 
 	if (hasPipelineCols && (await hasPipelineTables(ctx.client))) {
 		const runIds = runsRes.rows.map((r) => String(r.run_id));
@@ -1270,13 +1383,15 @@ export async function hitlNotificationsOf(
 			             CAST(suspend_json AS BLOB) AS suspend_json,
 			             typeof(suspend_json) AS suspend_json_storage
 			      FROM pipeline_stage_results
-			      WHERE run_id IN (${placeholders}) AND status IN ('suspended', 'waiting_batch')`,
+			      WHERE run_id IN (${placeholders})
+			        AND status IN ('suspended', 'waiting_batch', 'waiting_barrier')`,
 			args: runIds,
 		});
 		for (const sRow of stageRes.rows as unknown as Row[]) {
 			const rId = String(sRow.run_id);
-			if (String(sRow.status) === "waiting_batch") {
-				waitingBatchRunIds.add(rId);
+			const sStatus = String(sRow.status);
+			if (sStatus === "waiting_batch" || sStatus === "waiting_barrier") {
+				internalWaitingRunIds.add(rId);
 				continue;
 			}
 			if (!stageSuspendByRun.has(rId)) {
@@ -1296,12 +1411,27 @@ export async function hitlNotificationsOf(
 	const items: HitlNotificationItem[] = [];
 	for (const r of runsRes.rows as unknown as Row[]) {
 		const runId = String(r.run_id);
-		if (waitingBatchRunIds.has(runId)) continue;
+		if (internalWaitingRunIds.has(runId)) continue;
 		const runSusp = parseSuspensionView(
 			decodeStoredBody(r.suspend_json, r.suspend_json_storage),
 		);
-		const susp = stageSuspendByRun.get(runId) ?? runSusp;
-		if (susp?.reasonCode === "waiting_batch") continue;
+		const stageSusp = stageSuspendByRun.get(runId);
+		const susp: RunSuspensionView | null =
+			stageSusp && runSusp
+				? {
+						...runSusp,
+						...stageSusp,
+						reason: !isGenericSuspendReason(stageSusp.reason)
+							? stageSusp.reason
+							: runSusp.reason,
+					}
+				: (stageSusp ?? runSusp);
+		if (
+			susp?.reasonCode === "waiting_batch" ||
+			susp?.reasonCode === "waiting_barrier"
+		) {
+			continue;
+		}
 		const pipelineRunId =
 			typeof r.pipeline_run_id === "string" && r.pipeline_run_id.length > 0
 				? r.pipeline_run_id

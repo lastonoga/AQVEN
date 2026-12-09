@@ -67,7 +67,7 @@ export async function computeCampaignRollupSnapshot(
 		? executor.execute({
 				sql: `SELECT DISTINCT run_id, status
 				      FROM pipeline_stage_results
-				      WHERE pipeline_run_id = ? AND status IN ('waiting_batch', 'blocked')`,
+				      WHERE pipeline_run_id = ? AND status IN ('waiting_batch', 'waiting_barrier', 'blocked')`,
 				args: [pipelineRunId],
 			})
 		: Promise.resolve({ rows: [] as Array<Record<string, unknown>> });
@@ -90,11 +90,13 @@ export async function computeCampaignRollupSnapshot(
 		]);
 
 	const waitingRunIds = new Set<string>();
+	const waitingBarrierRunIds = new Set<string>();
 	const blockedRunIds = new Set<string>();
 	for (const row of stageFlagsRes.rows) {
 		const rid = String(row.run_id ?? "");
 		const st = String(row.status ?? "");
 		if (st === "waiting_batch") waitingRunIds.add(rid);
+		else if (st === "waiting_barrier") waitingBarrierRunIds.add(rid);
 		else if (st === "blocked") blockedRunIds.add(rid);
 	}
 	const openBatchJobs = Number(openBatchRes.rows[0]?.open_jobs ?? 0);
@@ -103,6 +105,7 @@ export async function computeCampaignRollupSnapshot(
 		done: 0,
 		suspended: 0,
 		waitingBatch: 0,
+		waitingBarrier: 0,
 		error: 0,
 		blocked: blockedRunIds.size,
 		aborted: 0,
@@ -114,13 +117,21 @@ export async function computeCampaignRollupSnapshot(
 		const rid = String(row.run_id ?? "");
 		const st = String(row.status ?? "");
 		let isWaitingBatchItem = waitingRunIds.has(rid);
-		if (!isWaitingBatchItem && st === "suspended" && row.suspend_json) {
+		let isWaitingBarrierItem = waitingBarrierRunIds.has(rid);
+		if (
+			!isWaitingBatchItem &&
+			!isWaitingBarrierItem &&
+			st === "suspended" &&
+			row.suspend_json
+		) {
 			try {
 				const snap = JSON.parse(String(row.suspend_json)) as {
 					reasonCode?: unknown;
 				};
 				if (snap.reasonCode === "waiting_batch") {
 					isWaitingBatchItem = true;
+				} else if (snap.reasonCode === "waiting_barrier") {
+					isWaitingBarrierItem = true;
 				}
 			} catch {
 				// ignore malformed suspend_json
@@ -129,6 +140,8 @@ export async function computeCampaignRollupSnapshot(
 
 		if (st === "done") counts.done += 1;
 		else if (isWaitingBatchItem) counts.waitingBatch += 1;
+		else if (isWaitingBarrierItem)
+			counts.waitingBarrier = (counts.waitingBarrier ?? 0) + 1;
 		else if (st === "suspended") counts.suspended += 1;
 		else if (st === "error") counts.error += 1;
 		else if (st === "aborted") counts.aborted += 1;
@@ -151,18 +164,23 @@ export async function computeCampaignRollupSnapshot(
 	const stageCost = Number(stageCostRes.rows[0]?.stage_cost ?? 0);
 	const costUsd = stageCost > 0 ? stageCost : runStatsCost;
 
+	const waitingBarrierCount = counts.waitingBarrier ?? 0;
 	const status: PipelineRunStatus =
 		counts.running > 0
 			? "running"
 			: counts.waitingBatch > 0 || openBatchJobs > 0
 				? "waiting_batch"
-				: counts.suspended > 0
-					? "suspended"
-					: counts.error > 0
-						? "error"
-						: counts.aborted > 0
-							? "aborted"
-							: "done";
+				: counts.aborted > 0 && waitingBarrierCount > 0
+					? "aborted"
+					: counts.suspended > 0
+						? "suspended"
+						: counts.error > 0
+							? "error"
+							: counts.aborted > 0
+								? "aborted"
+								: waitingBarrierCount > 0
+									? "running"
+									: "done";
 
 	const isTerminal =
 		status !== "running" &&

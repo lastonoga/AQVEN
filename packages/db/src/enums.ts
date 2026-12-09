@@ -55,9 +55,21 @@ export type PipelineExecutionMode = (typeof PIPELINE_EXECUTION_MODES)[number];
 export const STAGE_CHECK_POLICIES = list("block", "continue", "suspend");
 export type StageCheckPolicy = (typeof STAGE_CHECK_POLICIES)[number];
 
+export const PIPELINE_BARRIER_MODES = list("auto", "pause");
+export type PipelineBarrierMode = (typeof PIPELINE_BARRIER_MODES)[number];
+
+export const PIPELINE_BARRIER_ERROR_POLICIES = list("continue", "pause");
+export type PipelineBarrierErrorPolicy =
+	(typeof PIPELINE_BARRIER_ERROR_POLICIES)[number];
+
+export const PIPELINE_STAGE_BARRIER_MODES = list("batch", "all", "none");
+export type PipelineStageBarrierMode =
+	(typeof PIPELINE_STAGE_BARRIER_MODES)[number];
+
 export const PIPELINE_STAGE_STATUSES = list(
 	"running",
 	"waiting_batch",
+	"waiting_barrier",
 	"suspended",
 	"done",
 	"blocked",
@@ -99,7 +111,7 @@ export const BATCH_STAGE_MODES = list(
 );
 export type BatchStageMode = (typeof BATCH_STAGE_MODES)[number];
 
-export const PIPELINE_NODE_KINDS = list("probe", "pipeline", "step");
+export const PIPELINE_NODE_KINDS = list("probe", "pipeline", "step", "barrier");
 export type PipelineNodeKind = (typeof PIPELINE_NODE_KINDS)[number];
 
 export const ATTEMPT_STATUSES = list("running", "ok", "error", "retried");

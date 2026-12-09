@@ -26,9 +26,12 @@ import type {
 	OrchestratorJobPhase,
 	PartitionErrorCode,
 	PartitionReportStatus,
+	PipelineBarrierErrorPolicy,
+	PipelineBarrierMode,
 	PipelineExecutionMode,
 	PipelineNodeKind,
 	PipelineRunStatus,
+	PipelineStageBarrierMode,
 	PipelineStageStatus,
 	RunKind,
 	RunStatus,
@@ -63,9 +66,12 @@ export type {
 	OrchestratorJobPhase,
 	PartitionErrorCode,
 	PartitionReportStatus,
+	PipelineBarrierErrorPolicy,
+	PipelineBarrierMode,
 	PipelineExecutionMode,
 	PipelineNodeKind,
 	PipelineRunStatus,
+	PipelineStageBarrierMode,
 	PipelineStageStatus,
 	RunKind,
 	RunStatus,
@@ -1165,6 +1171,8 @@ export type PipelineGraphNodeDto = {
 	branchKey?: string;
 	conditional?: boolean;
 	onCheckFail?: StageCheckPolicy;
+	barrierMode?: PipelineBarrierMode;
+	onErrors?: PipelineBarrierErrorPolicy;
 	dependsOn: string[];
 	checks?: {
 		name: string;
@@ -1202,6 +1210,7 @@ export type PipelineRunListItem = {
 		done: number;
 		suspended: number;
 		waitingBatch?: number;
+		waitingBarrier?: number;
 		error: number;
 		blocked: number;
 		aborted: number;
@@ -1283,6 +1292,7 @@ export type PipelineStageRollup = {
 		done: number;
 		suspended: number;
 		waitingBatch?: number;
+		waitingBarrier?: number;
 		blocked: number;
 		skipped: number;
 		error: number;
@@ -1345,6 +1355,8 @@ export type PipelineRetryRequest = {
 	itemKeys?: string[];
 	forceDanger?: boolean;
 	modelOverride?: string;
+	probesDir?: string;
+	pipelinesDir?: string;
 };
 
 export type PipelineAcceptanceRecordView = {
@@ -1434,6 +1446,8 @@ export type HitlResumeRequest = {
 	stageId?: string;
 	reasonCode?: string;
 	itemKeys?: string[];
+	probesDir?: string;
+	pipelinesDir?: string;
 };
 
 export type HitlResumeResult = {

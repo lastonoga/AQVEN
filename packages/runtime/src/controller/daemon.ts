@@ -356,10 +356,14 @@ export async function startControllerDaemon(
 				return { batchJobId: cancelled.batchJobId, status: cancelled.status };
 			},
 			retryPipeline: async (pipelineRunId, req) => {
-				const effectiveProbesDir =
-					probesDir ?? path.join(paths.workspaceRoot, "probes");
+				const effectiveProbesDir = req.probesDir
+					? path.resolve(paths.workspaceRoot, req.probesDir)
+					: (probesDir ?? path.join(paths.workspaceRoot, "probes"));
+				const effectivePipelinesDir = req.pipelinesDir
+					? path.resolve(paths.workspaceRoot, req.pipelinesDir)
+					: resolvePipelinesDir(effectiveProbesDir);
 				const discovered = await discoverPipelines(
-					resolvePipelinesDir(effectiveProbesDir),
+					effectivePipelinesDir,
 					effectiveProbesDir,
 				);
 				const rows = await client.execute({
@@ -375,13 +379,21 @@ export async function startControllerDaemon(
 				const pipeId = String(rows.rows[0]?.pipeline_id);
 				const loaded = discovered.pipelines.get(pipeId);
 				if (!loaded) {
-					throw new Error(`Pipeline "${pipeId}" not found on disk`);
+					const errDetail =
+						discovered.errors.length > 0
+							? ` (${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
+							: "";
+					throw new Error(`Pipeline "${pipeId}" not found on disk${errDetail}`);
 				}
+				const reqConfig =
+					effectiveProbesDir !== probesDir
+						? await loadAqvenConfig(effectiveProbesDir).catch(() => config)
+						: config;
 				const runtime = await createProbeRuntime({
 					dbUrl: paths.dbUrl,
 					probesDir: effectiveProbesDir,
 					llmQueue: llmBroker.queue,
-					...(config ? { config } : {}),
+					...(reqConfig ? { config: reqConfig } : {}),
 				});
 				try {
 					const summary = await retryPipelineRun(
@@ -392,6 +404,9 @@ export async function startControllerDaemon(
 							stageId: req.stageId,
 							itemKeys: req.itemKeys,
 							forceDanger: req.forceDanger === true,
+							...(req.modelOverride
+								? { modelOverride: req.modelOverride }
+								: {}),
 						},
 						effectiveProbesDir,
 					);
@@ -407,13 +422,21 @@ export async function startControllerDaemon(
 				}
 			},
 			resumeHitl: async (targetType, targetId, req) => {
-				const effectiveProbesDir =
-					probesDir ?? path.join(paths.workspaceRoot, "probes");
+				const effectiveProbesDir = req.probesDir
+					? path.resolve(paths.workspaceRoot, req.probesDir)
+					: (probesDir ?? path.join(paths.workspaceRoot, "probes"));
+				const effectivePipelinesDir = req.pipelinesDir
+					? path.resolve(paths.workspaceRoot, req.pipelinesDir)
+					: resolvePipelinesDir(effectiveProbesDir);
+				const reqConfig =
+					effectiveProbesDir !== probesDir
+						? await loadAqvenConfig(effectiveProbesDir).catch(() => config)
+						: config;
 				const runtime = await createProbeRuntime({
 					dbUrl: paths.dbUrl,
 					probesDir: effectiveProbesDir,
 					llmQueue: llmBroker.queue,
-					...(config ? { config } : {}),
+					...(reqConfig ? { config: reqConfig } : {}),
 				});
 				try {
 					if (targetType === "pipeline_run") {
@@ -429,12 +452,18 @@ export async function startControllerDaemon(
 						const fullId = String(rows.rows[0]?.pipeline_run_id);
 						const pipeId = String(rows.rows[0]?.pipeline_id);
 						const discovered = await discoverPipelines(
-							resolvePipelinesDir(effectiveProbesDir),
+							effectivePipelinesDir,
 							effectiveProbesDir,
 						);
 						const loaded = discovered.pipelines.get(pipeId);
 						if (!loaded) {
-							throw new Error(`Pipeline "${pipeId}" not found on disk`);
+							const errDetail =
+								discovered.errors.length > 0
+									? ` (${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
+									: "";
+							throw new Error(
+								`Pipeline "${pipeId}" not found on disk${errDetail}`,
+							);
 						}
 						const summary = await resumePipelineHitl(
 							runtime,
@@ -470,7 +499,11 @@ export async function startControllerDaemon(
 					const discoveredProbes = await discoverProbes(effectiveProbesDir);
 					const loadedProbe = discoveredProbes.probes.get(probeId);
 					if (!loadedProbe) {
-						throw new Error(`Probe "${probeId}" not found on disk`);
+						const errDetail =
+							discoveredProbes.errors.length > 0
+								? ` (${discoveredProbes.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
+								: "";
+						throw new Error(`Probe "${probeId}" not found on disk${errDetail}`);
 					}
 					const summary = await runtime.resumeHitlProbe(
 						loadedProbe.definition,

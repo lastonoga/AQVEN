@@ -37,6 +37,7 @@ export interface PipelineCampaignCounts {
 	done: number;
 	suspended: number;
 	waitingBatch: number;
+	waitingBarrier?: number;
 	error: number;
 	blocked: number;
 	aborted: number;

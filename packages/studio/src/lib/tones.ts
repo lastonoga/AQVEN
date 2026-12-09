@@ -192,6 +192,14 @@ const PIPELINE_STAGE_STATUS: Record<
 		label: "Waiting batch",
 		tip: "Stage queued in asynchronous provider batch",
 	},
+	waiting_barrier: {
+		tone: "info",
+		glyph: "◷",
+		icon: "Clock",
+		live: true,
+		label: "Waiting barrier",
+		tip: "Synchronizing cohort at stage barrier until sibling items finish upstream",
+	},
 	suspended: {
 		tone: "warning",
 		glyph: "⏸",

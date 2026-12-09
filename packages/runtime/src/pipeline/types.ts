@@ -1,8 +1,11 @@
 import type {
 	CheckStatus,
+	PipelineBarrierErrorPolicy,
+	PipelineBarrierMode,
 	PipelineExecutionMode,
 	PipelineNodeKind,
 	PipelineRunStatus,
+	PipelineStageBarrierMode,
 	PipelineStageStatus,
 	RunKind,
 	StageCheckPolicy,
@@ -61,6 +64,34 @@ export interface PipelineExecutionConfig {
 	 * - `false` (default): run all stages synchronously through `LlmQueue`
 	 */
 	batch?: boolean | "auto" | "detach";
+	/**
+	 * Inter-stage cohort barrier policy across items:
+	 * - `"batch"` (default when batching is active): align all active items before opening each
+	 *   downstream batch stage so multi-round upstream stragglers (e.g. round-2 critic items)
+	 *   never fragment downstream batch waves or fall below `minBatchSize`.
+	 * - `"all"`: align all active items before every probe stage.
+	 * - `"none"`: allow fast items to advance into downstream batch stages without waiting for
+	 *   sibling items still parked on upstream multi-round batch waves.
+	 */
+	stageBarrier?: PipelineStageBarrierMode;
+}
+
+export interface PipelineBarrierOptions<Id extends string = string> {
+	id: Id;
+	name?: string;
+	/**
+	 * - `"auto"` (default for `andBarrier`): wait for all active items to settle upstream stages
+	 *   and converge here, then automatically release the full cohort together.
+	 * - `"pause"` (default for `andBreakpoint`): wait for all active items to converge here, then
+	 *   park the campaign at `$0` (`reasonCode: "breakpoint"`) until resumed via Studio or CLI.
+	 */
+	mode?: PipelineBarrierMode;
+	/**
+	 * Behavior when `mode === "auto"` and 1+ sibling items failed (`error` or `blocked`) upstream:
+	 * - `"continue"` (default): release all healthy items that converged at the barrier.
+	 * - `"pause"`: pause at `"breakpoint"` so failed upstream items can be inspected/retried first.
+	 */
+	onErrors?: PipelineBarrierErrorPolicy;
 }
 
 export interface PipelineProbeStageOptions {
@@ -300,6 +331,14 @@ export interface PipelineChainBuilder<
 			ctx: PipelineStepContext<TInitial, TCurrent, TSteps>,
 		) => TNext | Promise<TNext>;
 	}): PipelineChainBuilder<TInitial, TNext, TSteps & { [K in Id]: TNext }>;
+
+	andBarrier<const Id extends string>(
+		config: PipelineBarrierOptions<Id>,
+	): PipelineChainBuilder<TInitial, TCurrent, TSteps & { [K in Id]: TCurrent }>;
+
+	andBreakpoint<const Id extends string>(
+		config: Omit<PipelineBarrierOptions<Id>, "mode">,
+	): PipelineChainBuilder<TInitial, TCurrent, TSteps & { [K in Id]: TCurrent }>;
 }
 
 export interface PipelineGraphNode {
@@ -314,6 +353,8 @@ export interface PipelineGraphNode {
 	conditional?: boolean;
 	onCheckFail?: StageCheckPolicy;
 	batch?: boolean;
+	barrierMode?: PipelineBarrierMode;
+	onErrors?: PipelineBarrierErrorPolicy;
 	dependsOn: string[];
 	contract?: ProbeContractSnapshot;
 }
@@ -360,6 +401,13 @@ export type InternalStageOp =
 			id: string;
 			name?: string;
 			execute: (ctx: PipelineStepContext) => unknown | Promise<unknown>;
+	  }
+	| {
+			op: "barrier";
+			id: string;
+			name?: string;
+			mode: PipelineBarrierMode;
+			onErrors: PipelineBarrierErrorPolicy;
 	  };
 
 export interface PipelineDefinition<TInput = unknown, TResult = unknown> {
@@ -453,6 +501,8 @@ export interface StageRunnerContext {
 	pipelineRunId: string;
 	datasetRef: string;
 	kind: RunKind;
+	itemsTotal?: number;
+	skipBreakpoints?: boolean;
 	itemKey: string;
 	itemLabel?: string;
 	itemToken?: string;
@@ -476,6 +526,10 @@ export interface RunPipelineOptions {
 	onCheckFail?: StageCheckPolicy;
 	modelOverride?: string;
 	policyOverride?: RunOptions["policyOverride"];
+	/** Override `execution.stageBarrier` for this run (`"batch" | "all" | "none"`). */
+	stageBarrier?: PipelineStageBarrierMode;
+	/** Treat `"pause"` breakpoints as `"auto"` barriers for unattended execution. */
+	skipBreakpoints?: boolean;
 	/** Enable async batch execution (`true`) or detach after submitting the first wave (`"detach"`). */
 	batch?: boolean | "detach";
 	/** Optional explicit `BatchTransport` override (e.g. `$0` `createMockBatchTransport()` in tests/selftests). */
@@ -509,6 +563,7 @@ export interface PipelineRunSummary {
 	counts: {
 		done: number;
 		waitingBatch?: number;
+		waitingBarrier?: number;
 		suspended: number;
 		error: number;
 		aborted: number;
@@ -526,6 +581,9 @@ export interface ResumePipelineHitlOptions {
 	stageId?: string;
 	reasonCode?: string;
 	itemKeys?: string[];
+	batch?: boolean | "detach";
+	batchTransportOverride?: BatchTransport;
+	skipBreakpoints?: boolean;
 	modelOverride?: string;
 	policyOverride?: RunOptions["policyOverride"];
 }
@@ -545,6 +603,10 @@ export interface RetryPipelineRunOptions {
 	itemKeys?: string[];
 	forceDanger?: boolean;
 	batch?: boolean | "detach";
+	batchTransportOverride?: BatchTransport;
+	skipBreakpoints?: boolean;
+	/** Internal flag used by `runPipeline({ resumePipelineRunId })` to defer barrier release until unstarted items catch up. */
+	deferBarrierRelease?: boolean;
 	unclaimedGraceMs?: number;
 	modelOverride?: string;
 	policyOverride?: RunOptions["policyOverride"];
@@ -594,6 +656,7 @@ export interface SyncPipelineBatchesOptions {
 	pipelineRunId?: string;
 	batchJobId?: string;
 	resumeWaitingPipelines?: boolean;
+	skipBreakpoints?: boolean;
 	probesDir?: string;
 	batchTransportOverride?: BatchTransport;
 	signal?: AbortSignal;

@@ -366,7 +366,7 @@ export function validatePipelineBatchReadiness(
 			const opBatchDisabled =
 				inheritedBatchDisabled || (op as { batch?: unknown }).batch === false;
 
-			if (op.op === "step") {
+			if (op.op === "step" || op.op === "barrier") {
 				stages.push({
 					stageId,
 					mode: "non_llm_step",

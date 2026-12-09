@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/core",
-	"version": "0.3.3",
+	"version": "0.3.4",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Core hashing, canonical serialization, scope, and policy primitives for AQVEN.",

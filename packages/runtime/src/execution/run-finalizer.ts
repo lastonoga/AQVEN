@@ -190,15 +190,26 @@ export function createRunFinalizer(deps: RunFinalizerDeps): {
 							(item): item is string => typeof item === "string",
 						)
 					: undefined;
+				const rawReason = result.suspension?.reason;
+				const payloadReason =
+					typeof dataRecord?.suspendReason === "string" &&
+					dataRecord.suspendReason.trim().length > 0
+						? dataRecord.suspendReason.trim()
+						: typeof dataRecord?.reason === "string" &&
+								dataRecord.reason.trim().length > 0
+							? dataRecord.reason.trim()
+							: undefined;
+				const effectiveReason =
+					rawReason && rawReason !== "Step suspended during execution"
+						? rawReason
+						: (payloadReason ?? rawReason);
 				const stats = await journal.runStats(runId);
 				const suspension = await journal.suspendRun(
 					runId,
 					{
 						...(stepId ? { stepId } : {}),
 						...(stageId ? { stageId } : {}),
-						...(result.suspension?.reason
-							? { reason: result.suspension.reason }
-							: {}),
+						...(effectiveReason ? { reason: effectiveReason } : {}),
 						...(reasonCode ? { reasonCode } : {}),
 						...(suspendData !== undefined ? { suspendData } : {}),
 						...(availableActions ? { availableActions } : {}),

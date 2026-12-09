@@ -163,6 +163,9 @@ export async function computeAndPersistCampaignRollup(
 				...(snapshot.rollup.counts.waitingBatch > 0
 					? { waitingBatch: snapshot.rollup.counts.waitingBatch }
 					: {}),
+				...((snapshot.rollup.counts.waitingBarrier ?? 0) > 0
+					? { waitingBarrier: snapshot.rollup.counts.waitingBarrier }
+					: {}),
 			}
 		: {
 				done: 0,
@@ -312,7 +315,7 @@ export function buildWaitingBatchCampaignWhereSql(pipelineRunId?: string): {
 							OR EXISTS (
 								SELECT 1 FROM pipeline_stage_results psr4
 								WHERE psr4.pipeline_run_id = pipeline_runs.pipeline_run_id
-								  AND psr4.status = 'running'
+								  AND psr4.status IN ('running', 'waiting_barrier')
 							)
 						)
 					)

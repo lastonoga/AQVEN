@@ -170,6 +170,7 @@ function StageStatCell({
 function dominantStageStatus(st: PipelineStageRollup): string {
 	if (st.counts.running > 0) return "running";
 	if ((st.counts.waitingBatch ?? 0) > 0) return "waiting_batch";
+	if ((st.counts.waitingBarrier ?? 0) > 0) return "waiting_barrier";
 	if (st.counts.suspended > 0) return "suspended";
 	if (st.counts.error > 0) return "error";
 	if (st.counts.blocked > 0) return "blocked";

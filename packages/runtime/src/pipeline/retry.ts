@@ -11,6 +11,12 @@ import {
 } from "../restart-lease";
 import type { ProbeRuntime, RunSummary } from "../runtime";
 import {
+	advancePipelineBarriers,
+	queryExternalWaitingBatchStages,
+	resolveCampaignBatchMode,
+	shouldUseBoundedPreBarrierWindow,
+} from "./barrier-coordinator";
+import {
 	collectTopLevelStepStageMap,
 	expandTransitiveDownstreamStages,
 } from "./builder";
@@ -23,6 +29,7 @@ import {
 import { compilePipelineItemProbe } from "./compiler";
 import {
 	computeAndPersistCampaignRollup,
+	resolveEffectiveBatchConfig,
 	resolveEvaluateEmbedder,
 	runAdaptiveItemWindow,
 } from "./rollup";
@@ -48,7 +55,7 @@ export async function retryPipelineRun(
 	const campaignRow = (
 		await runtime.client.execute({
 			sql: `SELECT pipeline_run_id, pipeline_id, pipeline_hash, dataset_ref,
-			             kind, status, mode, on_check_fail
+			             kind, status, mode, on_check_fail, items_total
 			      FROM pipeline_runs WHERE pipeline_run_id = ?`,
 			args: [options.pipelineRunId],
 		})
@@ -185,6 +192,48 @@ export async function retryPipelineRun(
 	});
 
 	if (matching.length === 0) {
+		if (!options.deferBarrierRelease) {
+			const fallbackProjectConfig =
+				runtime.config ?? (await loadAqvenConfig(probesDir)) ?? undefined;
+			const fallbackBatchCfg = resolveEffectiveBatchConfig(
+				fallbackProjectConfig?.batch,
+				options.batchTransportOverride,
+			);
+			const hasTransport =
+				Boolean(options.batchTransportOverride) ||
+				Object.keys(fallbackBatchCfg.transports ?? {}).length > 0;
+			const fallbackBatchMode = await resolveCampaignBatchMode({
+				client: runtime.client,
+				pipelineRunId: options.pipelineRunId,
+				pipeline: effectivePipeline,
+				explicitBatch: options.batch,
+				hasAnyBatchTransport: hasTransport,
+			});
+			await advancePipelineBarriers({
+				runtime,
+				pipeline: effectivePipeline,
+				pipelineRunId: options.pipelineRunId,
+				datasetRef: String(campaignRow.dataset_ref ?? ""),
+				kind: String(campaignRow.kind ?? "smoke") as RunKind,
+				itemsTotal: allItemRows.length,
+				projectConfig: fallbackProjectConfig,
+				effectiveBatchConfig: fallbackBatchCfg,
+				batchMode: fallbackBatchMode,
+				baseMaxInFlight: resolveWorkflowMaxInFlight(fallbackProjectConfig),
+				pollIntervalMs: Math.max(10, fallbackBatchCfg.pollIntervalMs ?? 15_000),
+				stageBarrier:
+					effectivePipeline.execution?.stageBarrier ??
+					(fallbackBatchMode !== "none" ? "batch" : "none"),
+				skipBreakpoints: options.skipBreakpoints,
+				batchTransportOverride: options.batchTransportOverride,
+				modelOverride: options.modelOverride,
+				policyOverride: options.policyOverride,
+				evaluateEmbedder: resolveEvaluateEmbedder(
+					runtime,
+					fallbackProjectConfig,
+				),
+			});
+		}
 		const rollup = await computeAndPersistCampaignRollup(
 			runtime,
 			options.pipelineRunId,
@@ -226,78 +275,121 @@ export async function retryPipelineRun(
 	const maxInFlight = resolveWorkflowMaxInFlight(projectConfig);
 	const evaluateEmbedder = resolveEvaluateEmbedder(runtime, projectConfig);
 
-	let isBatchCampaign = false;
-	const batchTableCheck = await runtime.client.execute(
-		"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'batch_jobs'",
+	const effectiveBatchConfig = resolveEffectiveBatchConfig(
+		projectConfig?.batch,
+		options.batchTransportOverride,
 	);
-	if (Number(batchTableCheck.rows[0]?.n ?? 0) > 0) {
-		const bjRes = await runtime.client.execute({
-			sql: "SELECT COUNT(*) AS n FROM batch_jobs WHERE pipeline_run_id = ?",
-			args: [options.pipelineRunId],
+	const hasAnyBatchTransport =
+		Boolean(options.batchTransportOverride) ||
+		Object.keys(effectiveBatchConfig.transports ?? {}).length > 0;
+	const batchMode = await resolveCampaignBatchMode({
+		client: runtime.client,
+		pipelineRunId: options.pipelineRunId,
+		pipeline: effectivePipeline,
+		explicitBatch: options.batch,
+		hasAnyBatchTransport,
+	});
+	const stageBarrier =
+		effectivePipeline.execution?.stageBarrier ??
+		(batchMode !== "none" ? "batch" : "none");
+	const pollIntervalMs = Math.max(
+		10,
+		effectiveBatchConfig.pollIntervalMs ?? 15_000,
+	);
+	const boundedPreBarrier =
+		batchMode !== "none" &&
+		shouldUseBoundedPreBarrierWindow(
+			effectivePipeline,
+			projectConfig,
+			effectiveBatchConfig,
+		);
+	const firstBarrierId = effectivePipeline.graph.nodes.find(
+		(n) => n.kind === "barrier",
+	)?.id;
+
+	const matchIds = matching.map((r) => String(r.run_id));
+	const ph = matchIds.map(() => "?").join(", ");
+	const existingStages = (
+		await runtime.client.execute({
+			sql: `SELECT run_id, stage_id, status FROM pipeline_stage_results
+			      WHERE pipeline_run_id = ? AND run_id IN (${ph})`,
+			args: [options.pipelineRunId, ...matchIds],
+		})
+	).rows;
+	const byRun = new Map<string, Array<{ stageId: string; status: string }>>();
+	for (const sr of existingStages) {
+		const rid = String(sr.run_id);
+		const list = byRun.get(rid) ?? [];
+		list.push({
+			stageId: String(sr.stage_id),
+			status: String(sr.status),
 		});
-		isBatchCampaign = Number(bjRes.rows[0]?.n ?? 0) > 0;
+		byRun.set(rid, list);
 	}
-	const batchConfig = projectConfig?.batch;
-	const explicitBatch = options.batch === true || options.batch === "detach";
-	const useBatchWaveOnRetry =
-		(explicitBatch || isBatchCampaign) &&
-		Boolean(batchConfig) &&
-		Object.keys(batchConfig?.transports ?? {}).length > 0;
+	const preservedByRun = new Map<string, string[]>();
+	for (const row of matching) {
+		const rid = String(row.run_id);
+		const rowsForItem = byRun.get(rid) ?? [];
+		const failedSeeds = rowsForItem
+			.filter(
+				(s) =>
+					s.status === "error" ||
+					s.status === "blocked" ||
+					s.status === "running",
+			)
+			.map((s) => s.stageId);
+		const evicted = expandTransitiveDownstreamStages(effectivePipeline.graph, [
+			...explicitStageEvicted,
+			...failedSeeds,
+		]);
+		const preserved = rowsForItem
+			.filter(
+				(s) =>
+					(s.status === "done" || s.status === "skipped") &&
+					!evicted.has(s.stageId),
+			)
+			.map((s) => s.stageId);
+		preservedByRun.set(rid, preserved);
+	}
+
+	const allBeforePreBarrier =
+		boundedPreBarrier &&
+		Boolean(firstBarrierId) &&
+		matching.every(
+			(r) =>
+				!(
+					preservedByRun
+						.get(String(r.run_id))
+						?.includes(firstBarrierId as string) ?? false
+				),
+		);
+	const useBatchWaveOnRetry = batchMode !== "none" && !allBeforePreBarrier;
 
 	let retryWaveCoordinator: CampaignWaveCoordinator | undefined;
-	if (useBatchWaveOnRetry && batchConfig) {
+	if (useBatchWaveOnRetry) {
+		const externalWaitingBatchStages = await queryExternalWaitingBatchStages(
+			runtime.client,
+			options.pipelineRunId,
+			new Set(matchIds),
+		);
 		retryWaveCoordinator = new CampaignWaveCoordinator({
 			runtime,
 			pipelineRunId: options.pipelineRunId,
 			pipelineId: effectivePipeline.id,
-			batchConfig,
-			detach:
-				options.batch === "detach" ||
-				(options.batch === undefined && isBatchCampaign),
-			pollIntervalMs: Math.max(10, batchConfig.pollIntervalMs ?? 15_000),
+			batchConfig: effectiveBatchConfig,
+			transportOverride: options.batchTransportOverride,
+			detach: batchMode === "detach",
+			pollIntervalMs,
+			graph: effectivePipeline.graph,
+			stageBarrier,
+			externalWaitingBatchStages,
 		});
-		const matchIds = matching.map((r) => String(r.run_id));
-		const ph = matchIds.map(() => "?").join(", ");
-		const existingStages = (
-			await runtime.client.execute({
-				sql: `SELECT run_id, stage_id, status FROM pipeline_stage_results
-				      WHERE pipeline_run_id = ? AND run_id IN (${ph})`,
-				args: [options.pipelineRunId, ...matchIds],
-			})
-		).rows;
-		const byRun = new Map<string, Array<{ stageId: string; status: string }>>();
-		for (const sr of existingStages) {
-			const rid = String(sr.run_id);
-			const list = byRun.get(rid) ?? [];
-			list.push({
-				stageId: String(sr.stage_id),
-				status: String(sr.status),
-			});
-			byRun.set(rid, list);
-		}
 		for (const row of matching) {
 			const rid = String(row.run_id);
-			const rowsForItem = byRun.get(rid) ?? [];
-			const failedSeeds = rowsForItem
-				.filter(
-					(s) =>
-						s.status === "error" ||
-						s.status === "blocked" ||
-						s.status === "running",
-				)
-				.map((s) => s.stageId);
-			const evicted = expandTransitiveDownstreamStages(
-				effectivePipeline.graph,
-				[...explicitStageEvicted, ...failedSeeds],
+			retryWaveCoordinator.registerActiveItem(
+				rid,
+				preservedByRun.get(rid) ?? [],
 			);
-			const preserved = rowsForItem
-				.filter(
-					(s) =>
-						(s.status === "done" || s.status === "skipped") &&
-						!evicted.has(s.stageId),
-				)
-				.map((s) => s.stageId);
-			retryWaveCoordinator.registerActiveItem(rid, preserved);
 		}
 	}
 
@@ -373,6 +465,11 @@ export async function retryPipelineRun(
 					pipelineRunId: options.pipelineRunId,
 					datasetRef: String(campaignRow.dataset_ref ?? ""),
 					kind: String(campaignRow.kind ?? "smoke") as RunKind,
+					itemsTotal: Math.max(
+						allItemRows.length,
+						Number(campaignRow.items_total ?? allItemRows.length),
+					),
+					skipBreakpoints: options.skipBreakpoints,
 					itemKey,
 					itemLabel,
 					itemToken: runId,
@@ -408,9 +505,7 @@ export async function retryPipelineRun(
 					retryWaveCoordinator?.removeActiveItem(runId);
 				}
 
-				if (summary.status !== "suspended") {
-					runtime.releaseExecution?.(summary.runId);
-				}
+				runtime.releaseExecution?.(summary.runId);
 				retriedItems[idx] = {
 					itemKey,
 					itemLabel,
@@ -425,17 +520,52 @@ export async function retryPipelineRun(
 				if (
 					summary.status === "suspended" &&
 					summary.suspension?.reasonCode !== "waiting_batch" &&
+					summary.suspension?.reasonCode !== "waiting_barrier" &&
 					haltOnSuspend
 				) {
 					stopLaunching = true;
 				}
 				return {
-					status: summary.status,
+					status:
+						summary.suspension?.reasonCode === "waiting_barrier"
+							? "done"
+							: summary.status,
 					error: summary.error,
 					rateLimitedRetries: summary.rateLimitedRetries,
 				};
 			},
 		});
+		if (!options.deferBarrierRelease) {
+			const barrierResumed = await advancePipelineBarriers({
+				runtime,
+				pipeline: effectivePipeline,
+				pipelineRunId: options.pipelineRunId,
+				datasetRef: String(campaignRow.dataset_ref ?? ""),
+				kind: String(campaignRow.kind ?? "smoke") as RunKind,
+				itemsTotal: allItemRows.length,
+				projectConfig,
+				effectiveBatchConfig,
+				batchMode,
+				baseMaxInFlight: maxInFlight,
+				pollIntervalMs,
+				stageBarrier,
+				skipBreakpoints: options.skipBreakpoints,
+				batchTransportOverride: options.batchTransportOverride,
+				modelOverride: options.modelOverride,
+				policyOverride: options.policyOverride,
+				evaluateEmbedder,
+			});
+			const byKey = new Map<string, number>();
+			retriedItems.forEach((entry, idx) => {
+				if (entry) byKey.set(entry.itemKey, idx);
+			});
+			for (const adv of barrierResumed) {
+				const existingIdx = byKey.get(adv.itemKey);
+				if (existingIdx !== undefined) {
+					retriedItems[existingIdx] = adv;
+				}
+			}
+		}
 	} finally {
 		rollup = await computeAndPersistCampaignRollup(
 			runtime,

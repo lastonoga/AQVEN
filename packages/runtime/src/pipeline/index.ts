@@ -5,6 +5,7 @@ export * from "./discovery";
 export * from "./checkpoint-helper";
 export * from "./rollup";
 export * from "./wave-barrier";
+export * from "./barrier-coordinator";
 export * from "./stage-executor";
 export * from "./compiler";
 export * from "./runner";

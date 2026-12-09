@@ -1,6 +1,6 @@
 {
 	"name": "@aqven/docs",
-	"version": "0.3.3",
+	"version": "0.3.4",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"description": "Single-file LLM-ready API reference (llm.txt) for AQVEN.",

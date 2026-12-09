@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PipelineStageBarrierMode } from "@aqven/db";
 import type { Journal } from "@aqven/journal";
 import {
 	type BatchStageContext,
@@ -9,7 +10,9 @@ import {
 } from "../batch-engine";
 import type { AqvenBatchConfig, BatchTransport } from "../batch-types";
 import type { ProbeRuntime } from "../runtime";
+import { buildStageAncestorMap } from "./builder";
 import {
+	type PipelineGraph,
 	type StageWaveItemInfo,
 	type WavePassDirective,
 	isPlainRecord,
@@ -152,12 +155,15 @@ export class StageWaveSession {
 	private readonly waitingInWave = new Map<string, StageWaveItemInfo>();
 	private waveResolvers: Array<(directive: WavePassDirective) => void> = [];
 	private flushing = false;
+	readonly deferForUpstreamBatch: boolean;
 
 	constructor(
 		private readonly coordinator: CampaignWaveCoordinator,
 		readonly stageId: string,
 		participantTokens: readonly string[],
+		options?: { deferForUpstreamBatch?: boolean },
 	) {
+		this.deferForUpstreamBatch = Boolean(options?.deferForUpstreamBatch);
 		this.activeParticipants = new Set(participantTokens);
 		this.expectedInWave = this.activeParticipants.size;
 	}
@@ -304,6 +310,9 @@ export class StageWaveSession {
 			);
 
 			if (detach) {
+				for (const tok of this.waitingInWave.keys()) {
+					this.coordinator.markItemDetachedAtStage(tok, this.stageId);
+				}
 				this.activeParticipants.clear();
 				this.waitingInWave.clear();
 				this.flushing = false;
@@ -343,6 +352,9 @@ export class StageWaveSession {
 					stageId: this.stageId,
 				}))
 			) {
+				for (const tok of this.waitingInWave.keys()) {
+					this.coordinator.markItemDetachedAtStage(tok, this.stageId);
+				}
 				this.activeParticipants.clear();
 				this.waitingInWave.clear();
 				this.flushing = false;
@@ -384,11 +396,14 @@ export class StageWaveSession {
 export class CampaignWaveCoordinator {
 	private readonly activeTokens = new Set<string>();
 	private readonly passedStagesByToken = new Map<string, Set<string>>();
+	private readonly detachedStagesByToken = new Map<string, string>();
 	private readonly arrivedByStage = new Map<
 		string,
 		Map<string, (session: StageWaveSession) => void>
 	>();
 	private readonly openSessions = new Set<StageWaveSession>();
+	private readonly ancestorsByStage: Map<string, Set<string>>;
+	private readonly externalUpstreamBatchStages: ReadonlySet<string>;
 
 	constructor(
 		readonly options: {
@@ -399,14 +414,24 @@ export class CampaignWaveCoordinator {
 			transportOverride?: BatchTransport;
 			detach: boolean;
 			pollIntervalMs: number;
+			graph?: PipelineGraph;
+			stageBarrier?: PipelineStageBarrierMode;
+			externalWaitingBatchStages?: ReadonlySet<string>;
 		},
-	) {}
+	) {
+		this.ancestorsByStage = options.graph
+			? buildStageAncestorMap(options.graph)
+			: new Map();
+		this.externalUpstreamBatchStages =
+			options.externalWaitingBatchStages ?? new Set();
+	}
 
 	registerActiveItem(
 		itemToken: string,
 		alreadyPassedStages?: Iterable<string>,
 	): void {
 		this.activeTokens.add(itemToken);
+		this.detachedStagesByToken.delete(itemToken);
 		const passed = new Set<string>(alreadyPassedStages ?? []);
 		this.passedStagesByToken.set(itemToken, passed);
 	}
@@ -418,7 +443,14 @@ export class CampaignWaveCoordinator {
 			this.passedStagesByToken.set(itemToken, passed);
 		}
 		passed.add(stageId);
+		if (this.detachedStagesByToken.get(itemToken) === stageId) {
+			this.detachedStagesByToken.delete(itemToken);
+		}
 		this.recheckAllStageBarriers();
+	}
+
+	markItemDetachedAtStage(itemToken: string, stageId: string): void {
+		this.detachedStagesByToken.set(itemToken, stageId);
 	}
 
 	removeActiveItem(itemToken: string): void {
@@ -447,6 +479,20 @@ export class CampaignWaveCoordinator {
 		});
 	}
 
+	private hasDetachedUpstreamSibling(stageId: string): boolean {
+		const mode = this.options.stageBarrier ?? "batch";
+		if (mode === "none") return false;
+		const ancestors = this.ancestorsByStage.get(stageId);
+		if (!ancestors || ancestors.size === 0) return false;
+		for (const detachedStage of this.detachedStagesByToken.values()) {
+			if (ancestors.has(detachedStage)) return true;
+		}
+		for (const extStage of this.externalUpstreamBatchStages) {
+			if (ancestors.has(extStage)) return true;
+		}
+		return false;
+	}
+
 	private recheckAllStageBarriers(): void {
 		for (const stageId of [...this.arrivedByStage.keys()]) {
 			this.tryOpenStageBarrier(stageId);
@@ -466,7 +512,16 @@ export class CampaignWaveCoordinator {
 		this.arrivedByStage.delete(stageId);
 		const participants = [...arrived.keys()];
 		const resolvers = [...arrived.values()];
-		const session = new StageWaveSession(this, stageId, participants);
+		const deferForUpstreamBatch =
+			this.options.detach && this.hasDetachedUpstreamSibling(stageId);
+		if (deferForUpstreamBatch) {
+			for (const tok of participants) {
+				this.markItemDetachedAtStage(tok, stageId);
+			}
+		}
+		const session = new StageWaveSession(this, stageId, participants, {
+			deferForUpstreamBatch,
+		});
 		this.openSessions.add(session);
 		for (const resolve of resolvers) {
 			resolve(session);

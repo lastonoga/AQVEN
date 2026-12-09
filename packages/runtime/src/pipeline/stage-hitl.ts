@@ -388,6 +388,7 @@ export async function suspendForChildWorkflow(params: {
 	return await rawCtx.suspend(snapshot.reason, {
 		...(rawRec ?? (rawSuspend !== undefined ? { value: rawSuspend } : {})),
 		stageId,
+		suspendReason: snapshot.reason,
 		childWorkflowId: stageWorkflow.id,
 		childExecutionId: execRes.executionId,
 		...(reasonCode ? { reasonCode } : {}),
@@ -451,6 +452,7 @@ export async function suspendForStageCheckFailure(params: {
 	const suspendPayload = {
 		stageId,
 		reasonCode: "stage_check_failed",
+		suspendReason: reason,
 		failedChecks,
 		availableActions: checkFailedActions,
 	};

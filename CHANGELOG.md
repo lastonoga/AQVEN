@@ -4,6 +4,21 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-09
+
+### Added
+
+- **Durable Pipeline Cohort Barriers, Interactive Breakpoints & Default Inter-Stage Batch Sync (`@aqven/runtime`, `@aqven/db`, `@aqven/journal`, `@aqven/shared`, `@aqven/studio`):**
+  - Added `chain.andBarrier({ id, name?, mode?: "auto" | "pause", onErrors?: "continue" | "pause" })` and `chain.andBreakpoint({ id, name? })` on `definePipeline` (`"barrier"` DAG node kind, `"waiting_barrier"` stage status, persisted `batch_mode` on `pipeline_runs`, and automatic SQLite 3.26+-safe table-rebuild migration): fast items completing variable-latency upstream stages (such as tool-calling crawlers) park durably at `$0` idle RAM/tokens until the full cohort arrives, then unleash together as one unified downstream batch cohort (or pause for human inspection and `Continue` release at breakpoints, with `--skip-breakpoints` override support).
+  - Added `execution.stageBarrier: "batch" | "all" | "none"` (defaulting to `"batch"` whenever batching is active) so items completing multi-wave upstream batch stages (e.g. 1-iteration vs 2-iteration `andCriticLoop` items) automatically wait for remaining upstream waves before submitting one unified batch job for the next probe stage, plus `workflows.maxInFlight` in `aqven.config.ts` for bounded sliding-window pre-barrier concurrency.
+
+### Fixed
+
+- **Human-in-the-Loop (HITL) Reason Preservation, Barrier Notification Filtering & Live Controller Resume Fallback (`@aqven/runtime`, `@aqven/shared`):**
+  - Excluded internal `waiting_barrier` synchronization items from `/api/pulse` pending HITL counters, `GET /api/hitl/notifications`, and single-run HITL resume (`409 Conflict`), and preserved true child-workflow / stage human suspension reasons across `stage-hitl.ts`, `barrier-coordinator.ts`, `run-finalizer.ts`, `pipelines.ts`, and `journal.ts` instead of VoltAgent's generic `"Step suspended during execution"` wrapper string.
+  - Forwarded explicit `probesDir` and `pipelinesDir` across `HitlResumeRequest` and `PipelineRetryRequest` controller RPCs, surfaced detailed pipeline/probe discovery errors in `aqven controller`, and added a seamless in-process hot-reloaded fallback in `resumePipelineHitlViaApi` and `retryPipelineRunViaApi` when a long-lived controller daemon holds a pre-edit ESM cache during an active campaign.
+  - Updated `loadPipelineRunListItems` (`GET /api/pipeline-runs`) to prioritize live SQL item/stage status counts over stale cached `counts_json` rollups while campaigns are actively running.
+
 ## [0.3.3] - 2026-12-09
 
 ### Added

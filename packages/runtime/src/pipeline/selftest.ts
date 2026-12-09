@@ -75,6 +75,7 @@ export async function selfTestPipeline(
 					datasetRef: options.datasetRef,
 					kind: "smoke",
 					limit: options.limit ?? 1,
+					...(options.autoAction ? { skipBreakpoints: true } : {}),
 					...(options.batch ? { batch: true } : {}),
 					...(mockBatchTransport
 						? { batchTransportOverride: mockBatchTransport }

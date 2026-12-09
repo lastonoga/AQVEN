@@ -1185,6 +1185,31 @@ async function computeRunIndex(
 		const suspendRaw = storedJson(
 			decodeStoredBody(row.suspend_json, row.suspend_json_storage),
 		);
+		const suspendDataRec =
+			isPlainRecord(suspendRaw) && isPlainRecord(suspendRaw.suspendData)
+				? suspendRaw.suspendData
+				: null;
+		const fallbackSuspendReason =
+			typeof suspendDataRec?.suspendReason === "string" &&
+			suspendDataRec.suspendReason.trim().length > 0
+				? suspendDataRec.suspendReason.trim()
+				: typeof suspendDataRec?.reason === "string" &&
+						suspendDataRec.reason.trim().length > 0
+					? suspendDataRec.reason.trim()
+					: typeof suspendDataRec?.rationale === "string" &&
+							suspendDataRec.rationale.trim().length > 0
+						? suspendDataRec.rationale.trim()
+						: undefined;
+		const resolvedSuspendReason =
+			isPlainRecord(suspendRaw) &&
+			typeof suspendRaw.reason === "string" &&
+			suspendRaw.reason.trim().length > 0 &&
+			suspendRaw.reason.trim() !== "Step suspended during execution"
+				? suspendRaw.reason
+				: (fallbackSuspendReason ??
+					(isPlainRecord(suspendRaw) && typeof suspendRaw.reason === "string"
+						? suspendRaw.reason
+						: undefined));
 		const suspension: RunSuspensionView | null = isPlainRecord(suspendRaw)
 			? {
 					...(typeof suspendRaw.stepId === "string"
@@ -1193,9 +1218,7 @@ async function computeRunIndex(
 					...(typeof suspendRaw.stageId === "string"
 						? { stageId: suspendRaw.stageId }
 						: {}),
-					...(typeof suspendRaw.reason === "string"
-						? { reason: suspendRaw.reason }
-						: {}),
+					...(resolvedSuspendReason ? { reason: resolvedSuspendReason } : {}),
 					...(typeof suspendRaw.reasonCode === "string"
 						? { reasonCode: suspendRaw.reasonCode }
 						: {}),

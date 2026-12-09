@@ -233,13 +233,38 @@ export async function executeProbeStage(params: {
 		retryOperatorGuidance === undefined &&
 		op.batch !== false &&
 		Boolean(runnerCtx.waveCoordinator);
+	const stageSyncBarrierOnly =
+		!stageBatchEnabled &&
+		retryOperatorGuidance === undefined &&
+		runnerCtx.waveCoordinator?.options.stageBarrier === "all";
 	const waveSession =
-		stageBatchEnabled && runnerCtx.waveCoordinator
+		(stageBatchEnabled || stageSyncBarrierOnly) && runnerCtx.waveCoordinator
 			? await runnerCtx.waveCoordinator.acquireStageSession(
 					stageId,
 					activeItemToken,
 				)
 			: undefined;
+
+	if (waveSession?.deferForUpstreamBatch) {
+		await runnerCtx.runtime.journal.finishPipelineStage({
+			pipelineRunId: runnerCtx.pipelineRunId,
+			runId,
+			itemKey: activeItemKey,
+			stageId,
+			nodeKind: "probe",
+			probeId: op.probe.id,
+			status: "waiting_batch",
+		});
+		return await rawCtx.suspend(
+			`Stage "${stageId}" waiting for sibling items to complete upstream batch wave`,
+			{
+				stageId,
+				reasonCode: "waiting_batch",
+				deferredForUpstreamBarrier: true,
+			},
+		);
+	}
+	const batchWaveSession = stageBatchEnabled ? waveSession : undefined;
 
 	await runnerCtx.runtime.journal.startPipelineStage({
 		pipelineRunId: runnerCtx.pipelineRunId,
@@ -258,7 +283,7 @@ export async function executeProbeStage(params: {
 			passId: activePassId,
 		});
 	}
-	if (waveSession) {
+	if (batchWaveSession) {
 		await runnerCtx.runtime.journal.supersedeWavePass?.({
 			runId,
 			stageId,
@@ -320,7 +345,7 @@ export async function executeProbeStage(params: {
 	};
 
 	let execRes!: StageExecResult;
-	if (!waveSession) {
+	if (!batchWaveSession) {
 		const stageScope = {
 			itemKey: activeItemKey,
 			policy,
@@ -368,7 +393,7 @@ export async function executeProbeStage(params: {
 		for (;;) {
 			const passStepRowIds: string[] = [];
 			const passControl: BatchPassJournalControl = { sealed: false };
-			const { waveIndex, batchCtx } = waveSession.beginItemPass(
+			const { waveIndex, batchCtx } = batchWaveSession.beginItemPass(
 				activeItemToken,
 				stageInfo,
 			);
@@ -408,7 +433,7 @@ export async function executeProbeStage(params: {
 				passControl.sealed = true;
 			}
 			if (caughtError !== undefined) {
-				waveSession.removeParticipantOnAbort(activeItemToken);
+				batchWaveSession.removeParticipantOnAbort(activeItemToken);
 				if (!isWorkflowControlSignal(caughtError)) {
 					runnerCtx.runtime.releaseExecution?.(childExecutionId);
 				}
@@ -417,7 +442,7 @@ export async function executeProbeStage(params: {
 			if (sawPending) {
 				await cleanupTransientBatchPassSteps(runnerCtx.runtime, passStepRowIds);
 				runnerCtx.runtime.releaseExecution?.(childExecutionId);
-				const directive = await waveSession.completeItemPass(
+				const directive = await batchWaveSession.completeItemPass(
 					activeItemToken,
 					"needs_batch",
 					stageInfo,
@@ -467,7 +492,7 @@ export async function executeProbeStage(params: {
 				},
 				setWorkflowState: rawCtx.setWorkflowState,
 			});
-			await waveSession.completeItemPass(activeItemToken, "settled");
+			await batchWaveSession.completeItemPass(activeItemToken, "settled");
 			break;
 		}
 	}

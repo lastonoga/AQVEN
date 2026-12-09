@@ -3,6 +3,7 @@ import type { StageCheckPolicy } from "@aqven/db";
 import { defineWorkflow, isWorkflowControlSignal } from "@aqven/patterns";
 import { z } from "zod";
 import type { ProbeDefinition } from "../runtime";
+import { executeBarrierStage } from "./barrier-coordinator";
 import { stripLegacyCompletedOutputs } from "./checkpoint-helper";
 import {
 	type ProbeStageRawContext,
@@ -345,6 +346,26 @@ export function compilePipelineItemProbe(
 								}
 							},
 						});
+						continue;
+					}
+
+					if (op.op === "barrier") {
+						const stageId = prefix ? `${prefix}/${op.id}` : op.id;
+						const localId = op.id;
+						targetChain.andThen({
+							id: stageId,
+							name: op.name ?? stageId,
+							stepType: "barrier",
+							execute: (rawCtx: ProbeStageRawContext) =>
+								executeBarrierStage({
+									pipeline,
+									runnerCtx,
+									op,
+									stageId,
+									localId,
+									rawCtx,
+								}),
+						});
 					}
 				}
 			};
@@ -423,6 +444,9 @@ export function compilePipelineItemProbe(
 			execution: {
 				mode: pipeline.execution?.mode ?? "settle",
 				onCheckFail: pipeline.execution?.onCheckFail ?? "block",
+				...(pipeline.execution?.stageBarrier
+					? { stageBarrier: pipeline.execution.stageBarrier }
+					: {}),
 				...(pipeline.execution?.haltOnSuspend ? { haltOnSuspend: true } : {}),
 			},
 			graph: pipeline.graph,

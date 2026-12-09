@@ -79,6 +79,7 @@ export interface StartPipelineRunInput {
 	onCheckFail: StageCheckPolicy;
 	concurrency: number;
 	itemsTotal: number;
+	batchMode?: "none" | "attached" | "detach";
 	parentPipelineRunId?: string;
 	gitSha?: string;
 }
@@ -470,9 +471,9 @@ export class Journal {
 			sql: `INSERT INTO pipeline_runs (
 			        pipeline_run_id, pipeline_hash, pipeline_id, kind, status,
 			        dataset_ref, mode, on_check_fail, concurrency, items_total,
-			        parent_pipeline_run_id, git_sha
+			        batch_mode, parent_pipeline_run_id, git_sha
 			      )
-			      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+			      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
 			args: [
 				pipelineRunId,
 				input.pipelineHash,
@@ -483,6 +484,7 @@ export class Journal {
 				input.onCheckFail,
 				input.concurrency,
 				input.itemsTotal,
+				input.batchMode ?? null,
 				input.parentPipelineRunId ?? null,
 				input.gitSha ?? null,
 			],
@@ -586,7 +588,11 @@ export class Journal {
 				input.outputTokens ?? null,
 				input.costUsd ?? null,
 				nowIso(),
-				input.status === "suspended" ? null : nowIso(),
+				input.status === "suspended" ||
+				input.status === "waiting_batch" ||
+				input.status === "waiting_barrier"
+					? null
+					: nowIso(),
 			],
 		});
 	}

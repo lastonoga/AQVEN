@@ -224,6 +224,9 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 					limit,
 					only,
 					force: parsed.flags.has("--force"),
+					...(parsed.flags.has("--skip-breakpoints")
+						? { skipBreakpoints: true }
+						: {}),
 					...(batchMode !== undefined ? { batch: batchMode } : {}),
 					mode: parsed.flags.get("--mode") as PipelineExecutionMode | undefined,
 					onCheckFail: parsed.flags.get("--on-check-fail") as
@@ -264,14 +267,10 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 			);
 			return 1;
 		}
-		const action = parsed.flags.get("--action");
+		const rawAction = parsed.flags.get("--action");
 		const resumeDataRaw = parsed.flags.get("--resume-data");
-		if (!action && resumeDataRaw === undefined) {
-			console.error(
-				"pipeline resume requires --action <name> or --resume-data <json>",
-			);
-			return 1;
-		}
+		const action =
+			rawAction ?? (resumeDataRaw === undefined ? "continue" : undefined);
 		const client = await createPlatformDb(dbUrl);
 		let fullPipelineRunId: string;
 		let pipelineId: string;

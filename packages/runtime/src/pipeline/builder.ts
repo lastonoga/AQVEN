@@ -1,4 +1,8 @@
-import type { StageCheckPolicy } from "@aqven/db";
+import type {
+	PipelineBarrierErrorPolicy,
+	PipelineBarrierMode,
+	StageCheckPolicy,
+} from "@aqven/db";
 import type { DatasetRef } from "@aqven/patterns";
 import type { z } from "zod";
 import { resolveProbeEvaluate } from "../builder";
@@ -104,6 +108,33 @@ export class StageChainRecordingBuilder {
 			execute: config.execute,
 		});
 		return this;
+	}
+
+	andBarrier(config: {
+		id: string;
+		name?: string;
+		mode?: PipelineBarrierMode;
+		onErrors?: PipelineBarrierErrorPolicy;
+	}): this {
+		this.ops.push({
+			op: "barrier",
+			id: config.id,
+			name: config.name,
+			mode: config.mode ?? "auto",
+			onErrors: config.onErrors ?? "continue",
+		});
+		return this;
+	}
+
+	andBreakpoint(config: {
+		id: string;
+		name?: string;
+		onErrors?: PipelineBarrierErrorPolicy;
+	}): this {
+		return this.andBarrier({
+			...config,
+			mode: "pause",
+		});
 	}
 }
 
@@ -237,6 +268,28 @@ export function buildPipelineGraph(
 					edges.push({ from, to: stageId });
 				}
 				frontier = [stageId];
+				continue;
+			}
+
+			if (item.op === "barrier") {
+				const stageId = `${prefix}${item.id}`;
+				nodes.push({
+					id: stageId,
+					kind: "barrier",
+					label: item.name ?? item.id,
+					barrierMode: item.mode,
+					onErrors: item.onErrors,
+					...(meta?.parentPipelineStageId
+						? { parentPipelineStageId: meta.parentPipelineStageId }
+						: {}),
+					...(meta?.branchGroup ? { branchGroup: meta.branchGroup } : {}),
+					...(meta?.branchKey ? { branchKey: meta.branchKey } : {}),
+					dependsOn: [...frontier],
+				});
+				for (const from of frontier) {
+					edges.push({ from, to: stageId });
+				}
+				frontier = [stageId];
 			}
 		}
 
@@ -359,7 +412,7 @@ export function collectLeafStageIds(
 	const out: string[] = [];
 	for (const op of ops) {
 		const sid = prefix ? `${prefix}/${op.id}` : op.id;
-		if (op.op === "probe" || op.op === "step") {
+		if (op.op === "probe" || op.op === "step" || op.op === "barrier") {
 			out.push(sid);
 		} else if (op.op === "all") {
 			for (const branchOps of Object.values(op.branches)) {
@@ -383,7 +436,7 @@ export function collectTopLevelStepStageMap(
 	const out: TopLevelStepStageMapping[] = [];
 	for (const op of ops) {
 		const sid = prefix ? `${prefix}/${op.id}` : op.id;
-		if (op.op === "probe" || op.op === "step") {
+		if (op.op === "probe" || op.op === "step" || op.op === "barrier") {
 			out.push({ stepId: sid, stageIds: [sid] });
 		} else if (op.op === "all") {
 			out.push({
@@ -438,4 +491,34 @@ export function expandTransitiveDownstreamStages(
 		}
 	}
 	return visited;
+}
+
+/** Precompute transitive DAG ancestors for every stage node in `graph`. */
+export function buildStageAncestorMap(
+	graph: PipelineGraph,
+): Map<string, Set<string>> {
+	const incoming = new Map<string, string[]>();
+	for (const node of graph.nodes) {
+		incoming.set(node.id, []);
+	}
+	for (const edge of graph.edges) {
+		const list = incoming.get(edge.to) ?? [];
+		list.push(edge.from);
+		incoming.set(edge.to, list);
+	}
+	const ancestorsByStage = new Map<string, Set<string>>();
+	for (const node of graph.nodes) {
+		const visited = new Set<string>();
+		const queue = [...(incoming.get(node.id) ?? [])];
+		while (queue.length > 0) {
+			const prev = queue.shift() as string;
+			if (visited.has(prev)) continue;
+			visited.add(prev);
+			for (const parent of incoming.get(prev) ?? []) {
+				if (!visited.has(parent)) queue.push(parent);
+			}
+		}
+		ancestorsByStage.set(node.id, visited);
+	}
+	return ancestorsByStage;
 }

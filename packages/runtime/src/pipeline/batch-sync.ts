@@ -14,6 +14,10 @@ import {
 } from "../restart-lease";
 import type { ProbeRuntime } from "../runtime";
 import {
+	advancePipelineBarriers,
+	queryExternalWaitingBatchStages,
+} from "./barrier-coordinator";
+import {
 	collectTopLevelStepStageMap,
 	expandTransitiveDownstreamStages,
 } from "./builder";
@@ -82,7 +86,7 @@ export async function syncPipelineBatches(
 	);
 	const waitingCampaigns = (
 		await runtime.client.execute({
-			sql: `SELECT pipeline_run_id, pipeline_id, dataset_ref, kind, mode, on_check_fail
+			sql: `SELECT pipeline_run_id, pipeline_id, dataset_ref, kind, mode, on_check_fail, items_total
 			      FROM pipeline_runs
 			      WHERE ${whereSql}
 			      ORDER BY started_at`,
@@ -202,6 +206,27 @@ export async function syncPipelineBatches(
 		).rows;
 
 		if (waitingItemRows.length === 0) {
+			const baseMax = resolveWorkflowMaxInFlight(projectConfig);
+			await advancePipelineBarriers({
+				runtime,
+				pipeline: effectivePipeline,
+				pipelineRunId,
+				datasetRef: String(campaignRow.dataset_ref ?? ""),
+				kind: String(campaignRow.kind ?? "smoke") as RunKind,
+				itemsTotal: Number(campaignRow.items_total ?? 0) || undefined,
+				projectConfig,
+				effectiveBatchConfig,
+				batchMode: "detach",
+				baseMaxInFlight: baseMax,
+				pollIntervalMs: Math.max(
+					10,
+					effectiveBatchConfig.pollIntervalMs ?? 15_000,
+				),
+				stageBarrier: effectivePipeline.execution?.stageBarrier ?? "batch",
+				skipBreakpoints: options.skipBreakpoints,
+				batchTransportOverride: options.batchTransportOverride,
+				evaluateEmbedder,
+			});
 			const rollup = await computeAndPersistCampaignRollup(
 				runtime,
 				pipelineRunId,
@@ -271,14 +296,24 @@ export async function syncPipelineBatches(
 			const nodeById = new Map(
 				effectivePipeline.graph.nodes.map((node) => [node.id, node]),
 			);
+			const baseMaxInFlight = resolveWorkflowMaxInFlight(projectConfig);
+			const stageBarrier = effectivePipeline.execution?.stageBarrier ?? "batch";
 			const sliceSize = Math.max(
 				1,
 				effectiveBatchConfig.waveMaxItems ??
-					Math.max(resolveWorkflowMaxInFlight(projectConfig), 256),
+					Math.max(baseMaxInFlight, waitingItemRows.length, 512),
 			);
 			const pollIntervalMs = Math.max(
 				10,
 				effectiveBatchConfig.pollIntervalMs ?? 15_000,
+			);
+			const activeWaitingIds = new Set(
+				waitingItemRows.map((r) => String(r.run_id)),
+			);
+			const externalWaitingBatchStages = await queryExternalWaitingBatchStages(
+				runtime.client,
+				pipelineRunId,
+				activeWaitingIds,
 			);
 
 			for (
@@ -295,6 +330,9 @@ export async function syncPipelineBatches(
 					transportOverride: options.batchTransportOverride,
 					detach: true,
 					pollIntervalMs,
+					graph: effectivePipeline.graph,
+					stageBarrier,
+					externalWaitingBatchStages,
 				});
 				for (const row of slice) {
 					const rid = String(row.run_id);
@@ -310,6 +348,10 @@ export async function syncPipelineBatches(
 					pipelineRunId,
 					datasetRef: String(campaignRow.dataset_ref ?? ""),
 					kind: String(campaignRow.kind ?? "smoke") as RunKind,
+					itemsTotal:
+						Number(campaignRow.items_total ?? waitingItemRows.length) ||
+						waitingItemRows.length,
+					skipBreakpoints: options.skipBreakpoints,
 					itemKey: firstKey,
 					itemLabel: String(firstRow?.item_label ?? firstKey),
 					itemMetaByRunId,
@@ -417,6 +459,26 @@ export async function syncPipelineBatches(
 					}),
 				);
 			}
+
+			await advancePipelineBarriers({
+				runtime,
+				pipeline: effectivePipeline,
+				pipelineRunId,
+				datasetRef: String(campaignRow.dataset_ref ?? ""),
+				kind: String(campaignRow.kind ?? "smoke") as RunKind,
+				itemsTotal:
+					Number(campaignRow.items_total ?? waitingItemRows.length) ||
+					waitingItemRows.length,
+				projectConfig,
+				effectiveBatchConfig,
+				batchMode: "detach",
+				baseMaxInFlight,
+				pollIntervalMs,
+				stageBarrier,
+				skipBreakpoints: options.skipBreakpoints,
+				batchTransportOverride: options.batchTransportOverride,
+				evaluateEmbedder,
+			});
 		} finally {
 			activeBatchSyncCampaignIds.delete(pipelineRunId);
 			rollup = await computeAndPersistCampaignRollup(runtime, pipelineRunId);

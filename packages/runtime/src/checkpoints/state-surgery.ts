@@ -189,12 +189,17 @@ export function hasHistoricalSnapshot(
 		if (!isRecord(candidate) || candidate.type !== "step-complete") {
 			return false;
 		}
-		return (
-			eventStepIndexOf(candidate) === stepIndex ||
-			eventStepIdOf(candidate) === stepId ||
-			candidate.from === stepId ||
-			candidate.name === stepId
-		);
+		const candId =
+			eventStepIdOf(candidate) ??
+			(typeof candidate.from === "string" && candidate.from.length > 0
+				? candidate.from
+				: typeof candidate.name === "string" && candidate.name.length > 0
+					? candidate.name
+					: undefined);
+		if (candId !== undefined) {
+			return candId === stepId;
+		}
+		return eventStepIndexOf(candidate) === stepIndex;
 	});
 }
 

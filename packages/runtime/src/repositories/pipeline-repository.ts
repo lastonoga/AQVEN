@@ -170,7 +170,7 @@ export const WAITING_BATCH_CAMPAIGN_WHERE_SQL = `(
 					OR EXISTS (
 						SELECT 1 FROM pipeline_stage_results psr4
 						WHERE psr4.pipeline_run_id = pr.pipeline_run_id
-						  AND psr4.status = 'running'
+						  AND psr4.status IN ('running', 'waiting_barrier')
 					)
 				)
 			)

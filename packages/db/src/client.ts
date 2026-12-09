@@ -417,8 +417,21 @@ async function migratePipelineWaitingBatchCheckConstraints(
 		tableSql("pipeline_stage_results"),
 	]);
 
+	if (prSql) {
+		const prInfo = await client.execute("PRAGMA table_info(pipeline_runs)");
+		if (!prInfo.rows.some((r) => String(r.name) === "batch_mode")) {
+			await client.execute(
+				"ALTER TABLE pipeline_runs ADD COLUMN batch_mode TEXT",
+			);
+		}
+	}
+
 	const needPr = Boolean(prSql) && !prSql.includes("'waiting_batch'");
-	const needPsr = Boolean(psrSql) && !psrSql.includes("'waiting_batch'");
+	const needPsr =
+		Boolean(psrSql) &&
+		(!psrSql.includes("'waiting_batch'") ||
+			!psrSql.includes("'waiting_barrier'") ||
+			!psrSql.includes("'barrier'"));
 	if (!needPr && !needPsr) return;
 
 	const ts = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -438,6 +451,7 @@ async function migratePipelineWaitingBatchCheckConstraints(
 					on_check_fail          TEXT NOT NULL ${checkIn("on_check_fail", STAGE_CHECK_POLICIES)},
 					concurrency            INTEGER NOT NULL,
 					items_total            INTEGER NOT NULL,
+					batch_mode             TEXT,
 					parent_pipeline_run_id TEXT,
 					stats_json             TEXT,
 					error                  TEXT,
@@ -447,12 +461,12 @@ async function migratePipelineWaitingBatchCheckConstraints(
 				);
 				INSERT INTO pipeline_runs_rebuild_new (
 					pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref,
-					mode, on_check_fail, concurrency, items_total, parent_pipeline_run_id,
+					mode, on_check_fail, concurrency, items_total, batch_mode, parent_pipeline_run_id,
 					stats_json, error, git_sha, started_at, finished_at
 				)
 				SELECT
 					pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref,
-					mode, on_check_fail, concurrency, items_total, parent_pipeline_run_id,
+					mode, on_check_fail, concurrency, items_total, batch_mode, parent_pipeline_run_id,
 					stats_json, error, git_sha, started_at, finished_at
 				FROM pipeline_runs;
 				DROP TABLE pipeline_runs;

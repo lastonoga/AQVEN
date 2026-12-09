@@ -1,9 +1,14 @@
 import type { RunKind } from "@aqven/db";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
 import type { ProbeRuntime } from "../runtime";
+import {
+	advancePipelineBarriers,
+	resolveCampaignBatchMode,
+} from "./barrier-coordinator";
 import { compilePipelineItemProbe } from "./compiler";
 import {
 	computeAndPersistCampaignRollup,
+	resolveEffectiveBatchConfig,
 	resolveEvaluateEmbedder,
 	runAdaptiveItemWindow,
 } from "./rollup";
@@ -26,7 +31,7 @@ export async function resumePipelineHitl(
 ): Promise<ResumePipelineHitlSummary> {
 	const campaignRow = (
 		await runtime.client.execute({
-			sql: `SELECT pipeline_run_id, pipeline_id, dataset_ref, kind, concurrency
+			sql: `SELECT pipeline_run_id, pipeline_id, dataset_ref, kind, concurrency, items_total
 			      FROM pipeline_runs WHERE pipeline_run_id = ?`,
 			args: [options.pipelineRunId],
 		})
@@ -67,6 +72,7 @@ export async function resumePipelineHitl(
 			}
 		}
 		if (snap.reasonCode === "waiting_batch") return false;
+		if (snap.reasonCode === "waiting_barrier") return false;
 		if (!options.stageId && !options.reasonCode) return true;
 		if (options.stageId && snap.stageId !== options.stageId) return false;
 		if (options.reasonCode && snap.reasonCode !== options.reasonCode) {
@@ -86,12 +92,55 @@ export async function resumePipelineHitl(
 		runtime.config ?? (await loadAqvenConfig(probesDir)) ?? undefined;
 	const maxInFlight = resolveWorkflowMaxInFlight(projectConfig);
 	const evaluateEmbedder = resolveEvaluateEmbedder(runtime, projectConfig);
+	const effectiveBatchConfig = resolveEffectiveBatchConfig(
+		projectConfig?.batch,
+		options.batchTransportOverride,
+	);
+	const hasAnyBatchTransport =
+		Boolean(options.batchTransportOverride) ||
+		Object.keys(effectiveBatchConfig.transports ?? {}).length > 0;
+	const batchMode = await resolveCampaignBatchMode({
+		client: runtime.client,
+		pipelineRunId: options.pipelineRunId,
+		pipeline,
+		explicitBatch: options.batch,
+		hasAnyBatchTransport,
+	});
+	const stageBarrier =
+		pipeline.execution?.stageBarrier ??
+		(batchMode !== "none" ? "batch" : "none");
+	const pollIntervalMs = Math.max(
+		10,
+		effectiveBatchConfig.pollIntervalMs ?? 15_000,
+	);
+
+	const barrierNodeIds = new Set(
+		pipeline.graph.nodes.filter((n) => n.kind === "barrier").map((n) => n.id),
+	);
+	const breakpointStageIds = new Set<string>();
+	const nonBarrierMatching: typeof matching = [];
+	for (const row of matching) {
+		let snap: Record<string, unknown> = {};
+		if (row.suspend_json) {
+			try {
+				snap = JSON.parse(String(row.suspend_json)) as Record<string, unknown>;
+			} catch {
+				snap = {};
+			}
+		}
+		const sid = typeof snap.stageId === "string" ? snap.stageId : undefined;
+		if (snap.reasonCode === "breakpoint" && sid && barrierNodeIds.has(sid)) {
+			breakpointStageIds.add(sid);
+		} else {
+			nonBarrierMatching.push(row);
+		}
+	}
 
 	const itemMetaByRunId = new Map<
 		string,
 		{ itemKey: string; itemLabel?: string }
 	>();
-	for (const row of matching) {
+	for (const row of nonBarrierMatching) {
 		const rid = String(row.run_id);
 		const ik = String(row.item_key ?? rid);
 		itemMetaByRunId.set(rid, {
@@ -100,13 +149,39 @@ export async function resumePipelineHitl(
 		});
 	}
 
-	const resumedItems: Array<PipelineCampaignItemSummary | undefined> =
-		new Array(matching.length);
+	const resumedByKey = new Map<string, PipelineCampaignItemSummary>();
+
+	for (const barrierStageId of breakpointStageIds) {
+		const barrierReleased = await advancePipelineBarriers({
+			runtime,
+			pipeline,
+			pipelineRunId: options.pipelineRunId,
+			datasetRef: String(campaignRow.dataset_ref ?? ""),
+			kind: String(campaignRow.kind ?? "smoke") as RunKind,
+			itemsTotal: Number(campaignRow.items_total ?? 0) || undefined,
+			projectConfig,
+			effectiveBatchConfig,
+			batchMode,
+			baseMaxInFlight: maxInFlight,
+			pollIntervalMs,
+			stageBarrier,
+			skipBreakpoints: options.skipBreakpoints,
+			forceReleaseBarrierId: barrierStageId,
+			onlyItemKeys: itemKeyFilter,
+			batchTransportOverride: options.batchTransportOverride,
+			modelOverride: options.modelOverride,
+			policyOverride: options.policyOverride,
+			evaluateEmbedder,
+		});
+		for (const item of barrierReleased) {
+			resumedByKey.set(item.itemKey, item);
+		}
+	}
 
 	await runAdaptiveItemWindow({
-		items: matching,
+		items: nonBarrierMatching,
 		maxInFlight,
-		executeItem: async (row, idx) => {
+		executeItem: async (row) => {
 			const runId = String(row.run_id);
 			const itemKey = String(row.item_key ?? runId);
 			const itemLabel = String(row.item_label ?? itemKey);
@@ -117,6 +192,8 @@ export async function resumePipelineHitl(
 				pipelineRunId: options.pipelineRunId,
 				datasetRef: String(campaignRow.dataset_ref ?? ""),
 				kind: String(campaignRow.kind ?? "smoke") as RunKind,
+				itemsTotal: Number(campaignRow.items_total ?? 0) || undefined,
+				skipBreakpoints: options.skipBreakpoints,
 				itemKey,
 				itemLabel,
 				itemMetaByRunId,
@@ -134,25 +211,51 @@ export async function resumePipelineHitl(
 				policyOverride: options.policyOverride,
 			});
 
-			if (summary.status !== "suspended") {
-				runtime.releaseExecution?.(summary.runId);
-			}
-			resumedItems[idx] = {
+			runtime.releaseExecution?.(summary.runId);
+			resumedByKey.set(itemKey, {
 				itemKey,
 				itemLabel,
 				runId: summary.runId,
 				status: summary.status,
 				...(summary.error ? { error: summary.error } : {}),
 				...(summary.suspension ? { suspension: summary.suspension } : {}),
-			};
+			});
 
 			return {
-				status: summary.status,
+				status:
+					summary.suspension?.reasonCode === "waiting_barrier"
+						? "done"
+						: summary.status,
 				error: summary.error,
 				rateLimitedRetries: summary.rateLimitedRetries,
 			};
 		},
 	});
+
+	if (nonBarrierMatching.length > 0) {
+		const autoBarrierReleased = await advancePipelineBarriers({
+			runtime,
+			pipeline,
+			pipelineRunId: options.pipelineRunId,
+			datasetRef: String(campaignRow.dataset_ref ?? ""),
+			kind: String(campaignRow.kind ?? "smoke") as RunKind,
+			itemsTotal: Number(campaignRow.items_total ?? 0) || undefined,
+			projectConfig,
+			effectiveBatchConfig,
+			batchMode,
+			baseMaxInFlight: maxInFlight,
+			pollIntervalMs,
+			stageBarrier,
+			skipBreakpoints: options.skipBreakpoints,
+			batchTransportOverride: options.batchTransportOverride,
+			modelOverride: options.modelOverride,
+			policyOverride: options.policyOverride,
+			evaluateEmbedder,
+		});
+		for (const item of autoBarrierReleased) {
+			resumedByKey.set(item.itemKey, item);
+		}
+	}
 
 	const { status, counts } = await computeAndPersistCampaignRollup(
 		runtime,
@@ -165,8 +268,6 @@ export async function resumePipelineHitl(
 		matchedCount: matching.length,
 		status,
 		counts,
-		resumedItems: resumedItems.filter(
-			(item): item is PipelineCampaignItemSummary => item !== undefined,
-		),
+		resumedItems: [...resumedByKey.values()],
 	};
 }

@@ -29,6 +29,7 @@ import { ChecksTable } from "@/features/shared/checks-table";
 import {
 	HitlDecisionCard,
 	buildSingleRunHitlResumeBody,
+	isRunWaitingOnBarrier,
 	isRunWaitingOnBatch,
 } from "@/features/shared/hitl-workbench";
 import {
@@ -761,7 +762,9 @@ export default function RunScreen() {
 	if (!r) return <NotFound what="Run" />;
 
 	const isWaitingBatch = isRunWaitingOnBatch(r);
-	const isHitlSuspended = r.status === "suspended" && !isWaitingBatch;
+	const isWaitingBarrier = isRunWaitingOnBarrier(r);
+	const isHitlSuspended =
+		r.status === "suspended" && !isWaitingBatch && !isWaitingBarrier;
 	const activeTab = !isHitlSuspended && tab === "hitl" ? "steps" : tab;
 	const rawBatchSuspendData =
 		isWaitingBatch &&
@@ -1088,8 +1091,16 @@ export default function RunScreen() {
 							]
 				}
 				dataset={{ name: dsCard.name, source: dsCard.source, ref: dsCard.ref }}
-				status={isWaitingBatch ? "waiting_batch" : r.status}
-				statusDomain={isWaitingBatch ? "pipelineStage" : "run"}
+				status={
+					isWaitingBatch
+						? "waiting_batch"
+						: isWaitingBarrier
+							? "waiting_barrier"
+							: r.status
+				}
+				statusDomain={
+					isWaitingBatch || isWaitingBarrier ? "pipelineStage" : "run"
+				}
 				kind={r.kind}
 				freshness={r.pipeline ? null : r.freshness}
 				onRecompute={r.pipeline ? undefined : doRecompute}
