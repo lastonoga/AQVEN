@@ -4,6 +4,7 @@ import { type ProbeRuntime, SmokeGateError } from "../runtime";
 import {
 	type ResolvedCampaignBatchMode,
 	advancePipelineBarriers,
+	shouldReleaseItemExecution,
 	shouldUseBoundedPreBarrierWindow,
 } from "./barrier-coordinator";
 import { compilePipelineItemProbe } from "./compiler";
@@ -251,7 +252,9 @@ export async function runPipeline(
 					modelOverride: options.modelOverride,
 					policyOverride: options.policyOverride,
 				});
-				runtime.releaseExecution?.(summary.runId);
+				if (shouldReleaseItemExecution(summary)) {
+					runtime.releaseExecution?.(summary.runId);
+				}
 				results[idx] = {
 					itemKey: item.key,
 					itemLabel: item.label ?? item.key,
@@ -345,7 +348,9 @@ export async function runPipeline(
 							modelOverride: options.modelOverride,
 							policyOverride: options.policyOverride,
 						});
-						runtime.releaseExecution?.(summary.runId);
+						if (shouldReleaseItemExecution(summary)) {
+							runtime.releaseExecution?.(summary.runId);
+						}
 						results[idx] = {
 							itemKey: item.key,
 							itemLabel: item.label ?? item.key,

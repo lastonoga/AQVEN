@@ -4,6 +4,7 @@ import type { ProbeRuntime } from "../runtime";
 import {
 	advancePipelineBarriers,
 	resolveCampaignBatchMode,
+	shouldReleaseItemExecution,
 } from "./barrier-coordinator";
 import { compilePipelineItemProbe } from "./compiler";
 import {
@@ -211,7 +212,9 @@ export async function resumePipelineHitl(
 				policyOverride: options.policyOverride,
 			});
 
-			runtime.releaseExecution?.(summary.runId);
+			if (shouldReleaseItemExecution(summary)) {
+				runtime.releaseExecution?.(summary.runId);
+			}
 			resumedByKey.set(itemKey, {
 				itemKey,
 				itemLabel,

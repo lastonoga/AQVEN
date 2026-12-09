@@ -16,6 +16,7 @@ import type { ProbeRuntime } from "../runtime";
 import {
 	advancePipelineBarriers,
 	queryExternalWaitingBatchStages,
+	shouldReleaseItemExecution,
 } from "./barrier-coordinator";
 import {
 	collectTopLevelStepStageMap,
@@ -371,6 +372,7 @@ export async function syncPipelineBatches(
 				await Promise.all(
 					slice.map(async (row) => {
 						const runId = String(row.run_id);
+						let shouldRelease = true;
 						try {
 							if (String(row.status) === "suspended") {
 								const summary = await runtime.resumeHitlProbe(sharedItemProbe, {
@@ -378,7 +380,7 @@ export async function syncPipelineBatches(
 									resumeData: { __aqvenBatchResume: true },
 									skipLifecycleHooks: true,
 								});
-								runtime.releaseExecution?.(summary.runId);
+								shouldRelease = shouldReleaseItemExecution(summary);
 							} else {
 								const stageRows = (
 									await runtime.client.execute({
@@ -450,10 +452,12 @@ export async function syncPipelineBatches(
 											),
 									},
 								);
-								runtime.releaseExecution?.(summary.runId);
+								shouldRelease = shouldReleaseItemExecution(summary);
 							}
 						} finally {
-							runtime.releaseExecution?.(runId);
+							if (shouldRelease) {
+								runtime.releaseExecution?.(runId);
+							}
 							waveCoordinator.removeActiveItem(runId);
 						}
 					}),

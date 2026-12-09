@@ -14,6 +14,7 @@ import {
 	advancePipelineBarriers,
 	queryExternalWaitingBatchStages,
 	resolveCampaignBatchMode,
+	shouldReleaseItemExecution,
 	shouldUseBoundedPreBarrierWindow,
 } from "./barrier-coordinator";
 import {
@@ -505,7 +506,9 @@ export async function retryPipelineRun(
 					retryWaveCoordinator?.removeActiveItem(runId);
 				}
 
-				runtime.releaseExecution?.(summary.runId);
+				if (shouldReleaseItemExecution(summary)) {
+					runtime.releaseExecution?.(summary.runId);
+				}
 				retriedItems[idx] = {
 					itemKey,
 					itemLabel,

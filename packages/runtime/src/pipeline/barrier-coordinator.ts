@@ -32,6 +32,20 @@ import { CampaignWaveCoordinator } from "./wave-barrier";
 
 export type ResolvedCampaignBatchMode = "none" | "attached" | "detach";
 
+/**
+ * Release the parent item workflow execution handle once the item settles OR
+ * parks on an internal detached batch/barrier state (`waiting_batch` / `waiting_barrier`),
+ * while preserving live human-in-the-loop (`suspended` / `breakpoint`) executions in memory.
+ */
+export function shouldReleaseItemExecution(summary: {
+	status: string;
+	suspension?: { reasonCode?: string } | null;
+}): boolean {
+	if (summary.status !== "suspended") return true;
+	const code = summary.suspension?.reasonCode;
+	return code === "waiting_barrier" || code === "waiting_batch";
+}
+
 export function isBarrierReleaseResumeData(resumeData: unknown): boolean {
 	if (resumeData === undefined) return false;
 	if (!isPlainRecord(resumeData)) return true;
@@ -740,7 +754,7 @@ export async function advancePipelineBarriers(
 							modelOverride,
 							policyOverride,
 						});
-						if (summary.status !== "suspended") {
+						if (shouldReleaseItemExecution(summary)) {
 							runtime.releaseExecution?.(summary.runId);
 						}
 						latestSummaryByItemKey.set(w.itemKey, {
@@ -818,6 +832,7 @@ export async function advancePipelineBarriers(
 
 					await Promise.all(
 						slice.map(async (w) => {
+							let shouldRelease = true;
 							try {
 								const summary = await runtime.resumeHitlProbe(sharedItemProbe, {
 									runId: w.runId,
@@ -830,9 +845,7 @@ export async function advancePipelineBarriers(
 									modelOverride,
 									policyOverride,
 								});
-								if (summary.status !== "suspended") {
-									runtime.releaseExecution?.(summary.runId);
-								}
+								shouldRelease = shouldReleaseItemExecution(summary);
 								latestSummaryByItemKey.set(w.itemKey, {
 									itemKey: w.itemKey,
 									itemLabel: w.itemLabel,
@@ -844,7 +857,9 @@ export async function advancePipelineBarriers(
 										: {}),
 								});
 							} finally {
-								runtime.releaseExecution?.(w.runId);
+								if (shouldRelease) {
+									runtime.releaseExecution?.(w.runId);
+								}
 								waveCoordinator.removeActiveItem(w.runId);
 							}
 						}),
