@@ -4,6 +4,14 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-20
+
+### Fixed
+
+- **Admission-Queue Awareness in Studio Batch Recovery & Poll-Stale Heuristics (`@aqven/studio`):**
+  - Updated `detectRecoverableBatchState` (`pipeline-run-screen.tsx`) so queued `'collecting'` chunks waiting behind an active remote (`validating` / `in_progress` / `finalizing`) or fresh `'submitting'` wave under `maxConcurrentBatches` admission limits are recognized as healthy queued waves rather than falsely triggering the `Provider batch wave stuck` recovery alert (unless the backend watchdog explicitly raises `batch_collecting_starved`).
+  - Updated `summarizeRunBatches` (`pipeline-run-screen.tsx`) to distinguish in-flight remote waves from queued `'collecting'` waves (`Wave #N in progress · K queued (#M)`) while including settled chunks of the active stage in cumulative request progress, and restricted `isBatchPollStale` (`system-screen.tsx`) strictly to remote pollable statuses (`validating` | `in_progress` | `finalizing`).
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

@@ -141,6 +141,11 @@ export function detectRecoverableBatchState(params: {
 }): RecoverableBatchDiagnostics {
 	const now = params.nowMs ?? Date.now();
 	const activeAlerts = activeAlertsOf(params.alerts);
+	const starvedBatchIds = new Set(
+		activeAlerts
+			.filter((a) => a.code === "batch_collecting_starved" && a.batchJobId)
+			.map((a) => a.batchJobId as string),
+	);
 	const failedBatches = params.batches.filter(
 		(b) =>
 			b.canRetry === true ||
@@ -148,15 +153,26 @@ export function detectRecoverableBatchState(params: {
 				statusMeta("batchJob", b.status).tone !== "success" &&
 				b.canRetry !== false),
 	);
+	const isSubmittingStale = (b: BatchJobSummary): boolean => {
+		if (b.status !== "submitting") return false;
+		const ts = Date.parse(b.submittedAt ?? b.createdAt);
+		if (!Number.isFinite(ts)) return b.externalBatchId === null;
+		return now - ts >= BATCH_STUCK_SUBMITTING_MS;
+	};
+	const hasInFlightRemoteOrFreshSubmit = params.batches.some(
+		(b) =>
+			b.status === "validating" ||
+			b.status === "in_progress" ||
+			b.status === "finalizing" ||
+			(b.status === "submitting" && !isSubmittingStale(b)),
+	);
 	const stuckBatches = params.batches.filter((b) => {
 		if (b.status === "submitting") {
-			const ts = Date.parse(b.submittedAt ?? b.createdAt);
-			return (
-				b.externalBatchId === null ||
-				(Number.isFinite(ts) && now - ts >= BATCH_STUCK_SUBMITTING_MS)
-			);
+			return isSubmittingStale(b);
 		}
 		if (b.status === "collecting") {
+			if (starvedBatchIds.has(b.batchJobId)) return true;
+			if (hasInFlightRemoteOrFreshSubmit) return false;
 			const ts = Date.parse(b.createdAt);
 			return Number.isFinite(ts) && now - ts >= BATCH_STUCK_COLLECTING_MS;
 		}
@@ -574,10 +590,20 @@ export function summarizeRunBatches(batches: readonly BatchJobSummary[]): {
 	pct: number;
 	settledPct: number;
 	activeWaves: number[];
+	inFlightWaves: number[];
+	queuedWaves: number[];
 	activeStages: string[];
 } {
 	const activeBatches = batches.filter((b) => isActiveBatchStatus(b.status));
-	const scope = activeBatches.length > 0 ? activeBatches : batches;
+	const activeStageSet = new Set(activeBatches.map((b) => b.stageId));
+	const scope =
+		activeBatches.length > 0
+			? batches.filter(
+					(b) =>
+						isActiveBatchStatus(b.status) ||
+						(b.status === "completed" && activeStageSet.has(b.stageId)),
+				)
+			: batches;
 	let totalRequests = 0;
 	let completedRequests = 0;
 	let failedRequests = 0;
@@ -594,7 +620,21 @@ export function summarizeRunBatches(batches: readonly BatchJobSummary[]): {
 	const activeWaves = [...new Set(activeBatches.map((b) => b.waveIndex))].sort(
 		(a, b) => a - b,
 	);
-	const activeStages = [...new Set(activeBatches.map((b) => b.stageId))];
+	const inFlightWaves = [
+		...new Set(
+			activeBatches
+				.filter((b) => b.status !== "collecting")
+				.map((b) => b.waveIndex),
+		),
+	].sort((a, b) => a - b);
+	const queuedWaves = [
+		...new Set(
+			activeBatches
+				.filter((b) => b.status === "collecting")
+				.map((b) => b.waveIndex),
+		),
+	].sort((a, b) => a - b);
+	const activeStages = [...activeStageSet];
 	return {
 		totalBatches: batches.length,
 		activeBatches,
@@ -604,6 +644,8 @@ export function summarizeRunBatches(batches: readonly BatchJobSummary[]): {
 		pct: progress.pct,
 		settledPct: progress.settledPct,
 		activeWaves,
+		inFlightWaves,
+		queuedWaves,
 		activeStages,
 	};
 }
@@ -1326,8 +1368,13 @@ export default function PipelineRunScreen() {
 			title="Waiting on Provider Batch"
 			pct={batchRollup.totalRequests > 0 ? batchRollup.settledPct : null}
 			partial={[
-				batchRollup.activeWaves.length > 0
-					? `Wave #${batchRollup.activeWaves.join(", #")}`
+				batchRollup.inFlightWaves.length > 0
+					? `Wave #${batchRollup.inFlightWaves.join(", #")} in progress`
+					: batchRollup.activeWaves.length > 0
+						? `Wave #${batchRollup.activeWaves.join(", #")}`
+						: null,
+				batchRollup.queuedWaves.length > 0
+					? `${batchRollup.queuedWaves.length} queued (#${batchRollup.queuedWaves.join(", #")})`
 					: null,
 				batchRollup.activeStages.length > 0
 					? `Stage ${batchRollup.activeStages.join(", ")}`

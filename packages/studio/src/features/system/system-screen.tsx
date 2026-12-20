@@ -247,7 +247,13 @@ export function isBatchPollStale(
 	>,
 	nowMs: number = Date.now(),
 ): boolean {
-	if (!isActiveBatchStatus(batch.status)) return false;
+	if (
+		batch.status !== "validating" &&
+		batch.status !== "in_progress" &&
+		batch.status !== "finalizing"
+	) {
+		return false;
+	}
 	const anchor = Date.parse(
 		batch.lastPolledAt ?? batch.submittedAt ?? batch.createdAt,
 	);

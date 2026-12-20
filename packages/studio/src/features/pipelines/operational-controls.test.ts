@@ -910,4 +910,48 @@ test("BatchRecoveryAlertView, CriticalIncidentBannerView, and BatchNotifications
 	);
 	assert.ok(bellBatchesHtml.includes(exactBalanceError));
 	assert.ok(bellBatchesHtml.includes("pin:ambient/fp4"));
+
+	// 5. Queued 'collecting' chunks behind an active 'in_progress' wave (maxConcurrentBatches queue) are NOT flagged as stuck!
+	const activeWave23: BatchJobSummary = {
+		...w18,
+		batchJobId: "bjob_23232323cccc",
+		shortBatchJobId: "bjob_23232323",
+		waveIndex: 23,
+		status: "in_progress",
+		externalBatchId: "batch-23",
+		canRetry: false,
+		error: null,
+		createdAt: "2026-12-20T14:40:00.000Z",
+		submittedAt: "2026-12-20T14:55:00.000Z",
+		completedAt: null,
+	};
+	const queuedWave24: BatchJobSummary = {
+		...w18,
+		batchJobId: "bjob_24242424dddd",
+		shortBatchJobId: "bjob_24242424",
+		waveIndex: 24,
+		status: "collecting",
+		externalBatchId: null,
+		canRetry: false,
+		error: null,
+		createdAt: "2026-12-20T14:40:00.000Z",
+		submittedAt: null,
+		completedAt: null,
+	};
+	const queuedDiag = detectRecoverableBatchState({
+		status: "waiting_batch",
+		batches: [activeWave23, queuedWave24],
+		nowMs: Date.parse("2026-12-20T15:00:00.000Z"),
+	});
+	assert.equal(queuedDiag.stuckBatches.length, 0);
+	assert.equal(queuedDiag.needsBatchRecovery, false);
+
+	// Whereas if NO remote/fresh-submitting wave is active and 'collecting' has been idle > 3m, it IS flagged as stuck:
+	const starvedDiag = detectRecoverableBatchState({
+		status: "waiting_batch",
+		batches: [queuedWave24],
+		nowMs: Date.parse("2026-12-20T15:00:00.000Z"),
+	});
+	assert.equal(starvedDiag.stuckBatches.length, 1);
+	assert.equal(starvedDiag.needsBatchRecovery, true);
 });
