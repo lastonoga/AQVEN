@@ -8,6 +8,7 @@ import {
 	ORCHESTRATOR_JOB_PHASES,
 	PIPELINE_EXECUTION_MODES,
 	STAGE_CHECK_POLICIES,
+	type WorkerHeartbeatDirective,
 } from "@aqven/db/enums";
 import type {
 	BatchRetryRequest,
@@ -139,6 +140,17 @@ export const checkpointRetryJobSpecSchema = z
 	})
 	.strict();
 
+export const batchSyncJobSpecSchema = z
+	.object({
+		kind: z.literal("batch_sync"),
+		pipelineRunId: z.string().optional(),
+		batchJobId: z.string().optional(),
+		resumeWaitingPipelines: z.boolean().optional(),
+		probesDir: z.string().optional(),
+		pipelinesDir: z.string().optional(),
+	})
+	.strict();
+
 export const orchestratorJobSpecSchema = z.discriminatedUnion("kind", [
 	probeRunJobSpecSchema,
 	matrixRunJobSpecSchema,
@@ -146,6 +158,7 @@ export const orchestratorJobSpecSchema = z.discriminatedUnion("kind", [
 	pipelineItemStageJobSpecSchema,
 	hitlResumeJobSpecSchema,
 	checkpointRetryJobSpecSchema,
+	batchSyncJobSpecSchema,
 ]);
 
 export type OrchestratorJobSpec = z.infer<typeof orchestratorJobSpecSchema>;
@@ -203,13 +216,18 @@ export type WorkerToControllerIpcMessage =
 			type: "heartbeat";
 			workerId: string;
 			jobId: string;
+			attemptSeq?: number;
 			activeRunIds: string[];
 			progressMade?: boolean;
+			progressSeq?: number;
+			mainThreadLagMs?: number;
+			phaseHint?: string;
 	  }
 	| {
 			type: "run_bound";
 			workerId: string;
 			jobId: string;
+			attemptSeq?: number;
 			runId?: string;
 			pipelineRunId?: string;
 			matrixId?: string;
@@ -218,15 +236,24 @@ export type WorkerToControllerIpcMessage =
 			type: "completed";
 			workerId: string;
 			jobId: string;
+			attemptSeq?: number;
 			phase: "succeeded" | "waiting_batch" | "failed" | "cancelled";
 			result?: unknown;
 			error?: string;
+			errorCode?: string;
+			transientInfraError?: boolean;
 	  };
 
 export type ControllerToWorkerIpcMessage =
-	| { type: "pause"; jobId: string }
-	| { type: "unpause"; jobId: string }
-	| { type: "abort"; jobId: string; reason?: string };
+	| { type: "pause"; jobId: string; specGeneration?: number }
+	| { type: "unpause"; jobId: string; specGeneration?: number }
+	| { type: "abort"; jobId: string; reason?: string; specGeneration?: number };
+
+export interface WorkerEventAck {
+	ok: true;
+	directive?: WorkerHeartbeatDirective;
+	specGeneration?: number;
+}
 
 /* ---------- High-Level Controller Client Port ---------- */
 
@@ -257,8 +284,13 @@ export interface ControllerClientPort {
 	setDesiredState(
 		jobIdOrTargetId: string,
 		desiredState: "running" | "paused" | "cancelled",
-		options?: { byRunId?: boolean; byPipelineRunId?: boolean },
+		options?: {
+			byRunId?: boolean;
+			byPipelineRunId?: boolean;
+			byMatrixId?: boolean;
+		},
 	): Promise<{ updatedJobIds: string[] }>;
+	retryJob?(jobIdOrPrefix: string): Promise<OrchestratorJobSummary>;
 	waitForJob(
 		jobId: string,
 		options?: {

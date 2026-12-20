@@ -9,14 +9,15 @@
  * In-progress detection derives from the enum presentation maps (lib/tones,
  * keyed by @aqven/db/enums) — never hardcoded status literals here.
  */
-import type {
-	CompareResult,
-	DatasetDetail,
-	OverviewData,
-	ProbeDetail,
-	RunDetail,
-	StabilityReport,
-	Step,
+import {
+	type CompareResult,
+	type DatasetDetail,
+	type OverviewData,
+	type ProbeDetail,
+	type RunDetail,
+	type StabilityReport,
+	type Step,
+	StudioStreamError,
 } from "@aqven/shared";
 import { statusMeta } from "./tones";
 
@@ -175,7 +176,9 @@ export function initialSnapshot<T>(): LiveSnapshot<T> {
 }
 
 const toError = (err: unknown): Error =>
-	err instanceof Error ? err : new Error(String(err));
+	err instanceof Error
+		? err
+		: new StudioStreamError(String(err), { cause: err });
 
 /**
  * One poller per hook instance. Guarantees:
@@ -404,7 +407,9 @@ export class SharedLivePoller<T> {
 				for (const sub of this.subscribers) latest = sub;
 				if (!latest) {
 					return Promise.reject(
-						new Error(`No active subscribers for query ${this.depsKey}`),
+						new StudioStreamError(
+							`No active subscribers for query ${this.depsKey}`,
+						),
 					);
 				}
 				return latest.load();
@@ -596,7 +601,15 @@ export class LiveQueryRegistry {
 	/** Explicit refresh once per matching active depsKey for the requested key families. */
 	invalidateQueries(keys: readonly string[]): void {
 		if (keys.length === 0) return;
-		const wanted = new Set(keys);
+		const wanted = new Set<string>();
+		for (const key of keys) {
+			wanted.add(key);
+			if (key.includes("-")) {
+				wanted.add(
+					key.replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase()),
+				);
+			}
+		}
 		for (const entry of this.entries.values()) {
 			if (wanted.has(entry.keyFamily)) {
 				entry.refresh(true);

@@ -1,3 +1,4 @@
+import { PatternExecutionError } from "./errors";
 import type { InferenceDefinition } from "./inference";
 
 /**
@@ -43,7 +44,7 @@ export function stepOutput<T>(
 ): T {
 	const output = getStepData?.(stepId)?.output;
 	if (output === undefined) {
-		throw new Error(`step "${stepId}" produced no output`);
+		throw new PatternExecutionError(`step "${stepId}" produced no output`);
 	}
 	return output as T;
 }

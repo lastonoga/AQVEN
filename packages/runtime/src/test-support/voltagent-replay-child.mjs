@@ -10,7 +10,10 @@ import { z } from "zod";
 
 const [mode, dbUrl, callsPath, executionsPath] = process.argv.slice(2);
 if (!mode || !dbUrl || !callsPath || !executionsPath) {
-	throw new Error("usage: child <run|replay> <db-url> <calls> <executions>");
+	process.stderr.write(
+		"usage: child <run|replay> <db-url> <calls> <executions>\n",
+	);
+	process.exit(1);
 }
 
 const observability = createVoltAgentObservability({

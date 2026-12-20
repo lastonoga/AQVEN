@@ -26,6 +26,7 @@ import {
 	ensureControllerRunning,
 	readControllerStatus,
 } from "../controller/ensure-controller";
+import { RuntimeConfigError } from "../errors";
 import {
 	type GoldenState,
 	type LifecycleContext,
@@ -90,7 +91,7 @@ export function resolveApiProbeDir(explicit?: string): string {
 				: DEFAULT_API_PROBE_DIR);
 	const dir = path.resolve(raw);
 	if (!existsSync(dir)) {
-		throw new Error(
+		throw new RuntimeConfigError(
 			`PROBE_DIR "${dir}" does not exist. Set PROBE_DIR explicitly (project convention: ${DEFAULT_API_PROBE_DIR}). The API never falls back to the legacy src/probes silently (backend-gaps #12).`,
 		);
 	}
@@ -118,7 +119,7 @@ export async function createApiContext(options?: {
 			discovered.errors.length > 0
 				? `Load errors: ${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")}`
 				: "The directory contains no <name>/probe.ts with a `probe` export.";
-		throw new Error(
+		throw new RuntimeConfigError(
 			`No probes loaded from PROBE_DIR "${probeDir}" — cannot serve probe/golden reads. ${detail}`,
 		);
 	}

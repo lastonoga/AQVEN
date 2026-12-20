@@ -3,12 +3,17 @@
  * Talks to Central `LlmBroker` over Unix domain socket, Windows Named Pipe, or
  * loopback HTTP(S) (`/internal/llm/{acquire,rate-limit,release,backpressure,stats}`).
  *
- * Also provides `wrapQueueForEmbedder(embedder, queue, routeKey?)`, an async-aware
- * embedder wrapper compatible with any `LlmQueuePort` (`LlmQueue` or `BrokeredLlmQueue`).
+ * Also provides `wrapQueueForEmbedder(embedder, queue, routeKey?, options?)`, an
+ * async-aware embedder wrapper with `60s` per-attempt `AbortController` timeout
+ * and `429` + `network`/`timeout`/`5xx` transient retries.
  */
 import http from "node:http";
 import https from "node:https";
-import { classifyError } from "@aqven/core";
+import {
+	AttemptTimeoutError,
+	classifyError,
+	computeJitteredBackoffMs,
+} from "@aqven/core";
 import {
 	type Embedder,
 	type EmbedderInput,
@@ -16,6 +21,7 @@ import {
 	isEmbeddingAdapterLike,
 	resolveEmbedder,
 } from "@aqven/matching";
+import { ControllerTransportError, RuntimeStateError } from "../errors";
 import { llmAcquireResponseSchema } from "../ports/controller-port";
 import type {
 	AcquireOptions,
@@ -25,8 +31,19 @@ import type {
 	RateLimitSignal,
 	RouteDetailedStats,
 } from "../ports/llm-port";
-import { JobCancelledError } from "./broker";
+import { JobCancelledError, isJobCancelledError } from "./broker";
 import { resolveRouteLimit } from "./route-config";
+
+const DEFAULT_FAST_BROKER_RPC_TIMEOUT_MS = 15_000;
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 60_000;
+const DEFAULT_EMBEDDER_FAULT_RETRIES = 3;
+const QUEUE_WRAPPED_EMBEDDER_SYMBOL = Symbol.for(
+	"aqven.matching.queueWrappedEmbedder",
+);
+
+export interface EmbedderCallOptions {
+	abortSignal?: AbortSignal;
+}
 
 export interface BrokeredLlmQueueOptions {
 	/** Unix socket path (`/tmp/aqven.sock` or `unix:///tmp/aqven.sock`), Named Pipe (`\\.\pipe\...`), or `http(s)://...` URL. */
@@ -37,6 +54,11 @@ export interface BrokeredLlmQueueOptions {
 	/** Optional fallback route configuration used for synchronous `maxQuotaWaitMsOf` before first acquire. */
 	queueOptions?: LlmQueueOptions;
 	maxSockets?: number;
+}
+
+export interface WrapEmbedderQueueOptions {
+	timeoutMs?: number;
+	maxRetries?: number;
 }
 
 interface ParsedEndpoint {
@@ -100,6 +122,7 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 		routePath: string,
 		body?: Record<string, unknown>,
 		signal?: AbortSignal,
+		timeoutMs?: number,
 	): Promise<T> {
 		if (signal?.aborted) {
 			return Promise.reject(
@@ -138,9 +161,11 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 		return new Promise<T>((resolve, reject) => {
 			let settled = false;
 			let cleanupAbort: (() => void) | undefined;
+			let timeoutTimer: NodeJS.Timeout | undefined;
 			const finish = (fn: () => void) => {
 				if (settled) return;
 				settled = true;
+				if (timeoutTimer) clearTimeout(timeoutTimer);
 				cleanupAbort?.();
 				fn();
 			};
@@ -181,12 +206,17 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 						finish(() => reject(new JobCancelledError(jobId, message)));
 						return;
 					}
-					const err = Object.assign(new Error(message), {
-						statusCode: status,
-						...(typeof errRecord.code === "string"
-							? { code: errRecord.code }
-							: {}),
-					});
+					const err = Object.assign(
+						new RuntimeStateError(message, {
+							httpStatus: status,
+							...(typeof errRecord.code === "string"
+								? { code: errRecord.code }
+								: {}),
+						}),
+						{
+							statusCode: status,
+						},
+					);
 					finish(() => reject(err));
 				});
 			});
@@ -216,6 +246,20 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 				};
 				signal.addEventListener("abort", onAbort, { once: true });
 				cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+			}
+
+			if (timeoutMs && timeoutMs > 0) {
+				timeoutTimer = setTimeout(() => {
+					req.destroy();
+					finish(() =>
+						reject(
+							new ControllerTransportError(
+								`LlmBroker RPC ${method} ${routePath} timed out after ${timeoutMs}ms`,
+							),
+						),
+					);
+				}, timeoutMs);
+				timeoutTimer.unref?.();
 			}
 
 			if (payload !== undefined) {
@@ -268,6 +312,8 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 								? { responseHeaders: outcome.responseHeaders }
 								: {}),
 						},
+						undefined,
+						DEFAULT_FAST_BROKER_RPC_TIMEOUT_MS,
 					).then(() => undefined);
 				}
 				return releasePromise;
@@ -294,6 +340,8 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 					? { responseHeaders: signal.responseHeaders }
 					: {}),
 			},
+			undefined,
+			DEFAULT_FAST_BROKER_RPC_TIMEOUT_MS,
 		);
 		return resp.waitMs;
 	}
@@ -318,7 +366,13 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 	async detailedStats(): Promise<RouteDetailedStats[]> {
 		const resp = await this.requestJson<{
 			detailedStats: RouteDetailedStats[];
-		}>("GET", "/internal/llm/stats");
+		}>(
+			"GET",
+			"/internal/llm/stats",
+			undefined,
+			undefined,
+			DEFAULT_FAST_BROKER_RPC_TIMEOUT_MS,
+		);
 		return resp.detailedStats;
 	}
 
@@ -328,8 +382,11 @@ export class BrokeredLlmQueue implements LlmQueuePort {
 }
 
 export interface BatchEmbedderObjectLike {
-	embed?: (text: string) => Promise<number[]>;
-	embedBatch: (texts: string[]) => Promise<number[][]>;
+	embed?: (text: string, options?: EmbedderCallOptions) => Promise<number[]>;
+	embedBatch: (
+		texts: string[],
+		options?: EmbedderCallOptions,
+	) => Promise<number[][]>;
 	id?: string;
 	dimensions?: number;
 	[key: string]: unknown;
@@ -345,10 +402,47 @@ const SKIPPED_FUNCTION_PROPS = new Set([
 	"embedBatch",
 ]);
 
+const RETRYABLE_EMBEDDER_FAULT_CLASSES = new Set([
+	"network",
+	"timeout",
+	"upstream_error",
+	"provider_unavailable",
+]);
+
+function abortableBackoffSleep(
+	ms: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (signal?.aborted) {
+		return Promise.reject(
+			signal.reason ??
+				new DOMException("The operation was aborted.", "AbortError"),
+		);
+	}
+	return new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(() => {
+			if (signal) signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(
+				signal?.reason ??
+					new DOMException("The operation was aborted.", "AbortError"),
+			);
+		};
+		if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+	});
+}
+
 /**
  * Async-aware `LlmQueuePort` embedder wrapper supporting both in-process `LlmQueue`
  * and Worker Pod `BrokeredLlmQueue`. Preserves embedder identity/metadata, skips
- * empty batches without acquiring a slot, and replays `429` head-of-line (`priority: 1`).
+ * empty batches without acquiring a slot, enforces a `60s` per-attempt `AbortController`
+ * timeout, replays `429` head-of-line (`priority: 1`), and retries transient
+ * `network` / `timeout` / `5xx` faults with jittered backoff.
  */
 export function wrapQueueForEmbedder<
 	T extends EmbedderInput | BatchEmbedderObjectLike,
@@ -356,82 +450,188 @@ export function wrapQueueForEmbedder<
 	embedder: T,
 	queue: LlmQueuePort,
 	routeKey?: string,
+	options?: WrapEmbedderQueueOptions,
 ): T &
 	Embedder & {
-		embed(text: string): Promise<number[]>;
-		embedBatch(texts: string[]): Promise<number[][]>;
+		embed(text: string, callOpts?: EmbedderCallOptions): Promise<number[]>;
+		embedBatch(
+			texts: string[],
+			callOpts?: EmbedderCallOptions,
+		): Promise<number[][]>;
 	};
 export function wrapQueueForEmbedder(
 	embedder: Embedder,
 	queue: LlmQueuePort,
 	routeKey?: string,
+	options?: WrapEmbedderQueueOptions,
 ): Embedder & {
-	embed(text: string): Promise<number[]>;
-	embedBatch(texts: string[]): Promise<number[][]>;
+	embed(text: string, callOpts?: EmbedderCallOptions): Promise<number[]>;
+	embedBatch(
+		texts: string[],
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[][]>;
 };
 export function wrapQueueForEmbedder(
 	embedder: EmbedderInput | BatchEmbedderObjectLike,
 	queue: LlmQueuePort,
 	routeKey = "embedder|default",
+	options?: WrapEmbedderQueueOptions,
 ): Embedder & {
-	embed(text: string): Promise<number[]>;
-	embedBatch(texts: string[]): Promise<number[][]>;
+	embed(text: string, callOpts?: EmbedderCallOptions): Promise<number[]>;
+	embedBatch(
+		texts: string[],
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[][]>;
 } {
+	const timeoutMs = options?.timeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
+	const maxFaultRetries = Math.max(
+		0,
+		options?.maxRetries ?? DEFAULT_EMBEDDER_FAULT_RETRIES,
+	);
+
 	const rawRecord = embedder as unknown as Record<string, unknown>;
 	const rawEmbedBatch =
 		typeof rawRecord.embedBatch === "function"
-			? (rawRecord.embedBatch as (texts: string[]) => Promise<number[][]>).bind(
-					embedder,
-				)
+			? (
+					rawRecord.embedBatch as (
+						texts: string[],
+						opts?: EmbedderCallOptions,
+					) => Promise<number[][]>
+				).bind(embedder)
 			: undefined;
 	const rawEmbedSingle =
 		typeof rawRecord.embed === "function"
-			? (rawRecord.embed as (text: string) => Promise<number[]>).bind(embedder)
+			? (
+					rawRecord.embed as (
+						text: string,
+						opts?: EmbedderCallOptions,
+					) => Promise<number[]>
+				).bind(embedder)
 			: undefined;
-	const fallbackBatch: ((texts: string[]) => Promise<number[][]>) | undefined =
+	const fallbackBatch:
+		| ((texts: string[], opts?: EmbedderCallOptions) => Promise<number[][]>)
+		| undefined =
 		typeof embedder === "function"
 			? embedder
 			: isEmbeddingAdapterLike(embedder) || isAiSdkEmbeddingModelLike(embedder)
 				? resolveEmbedder(embedder)
 				: undefined;
 
-	const invokeBatch = async (texts: string[]): Promise<number[][]> => {
-		if (rawEmbedBatch) return rawEmbedBatch(texts);
-		if (fallbackBatch) return fallbackBatch(texts);
+	const invokeBatch = async (
+		texts: string[],
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[][]> => {
+		if (rawEmbedBatch) return rawEmbedBatch(texts, callOpts);
+		if (fallbackBatch) return fallbackBatch(texts, callOpts);
 		if (rawEmbedSingle) {
-			return Promise.all(texts.map((text) => rawEmbedSingle(text)));
+			return Promise.all(texts.map((text) => rawEmbedSingle(text, callOpts)));
 		}
-		throw new Error(
+		throw new RuntimeStateError(
 			"wrapQueueForEmbedder requires a callable Embedder or embedBatch/embed method",
 		);
 	};
 
-	const invokeSingle = async (text: string): Promise<number[]> => {
-		if (rawEmbedSingle) return rawEmbedSingle(text);
-		const batch = await invokeBatch([text]);
+	const invokeSingle = async (
+		text: string,
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[]> => {
+		if (rawEmbedSingle) return rawEmbedSingle(text, callOpts);
+		const batch = await invokeBatch([text], callOpts);
 		return batch[0] ?? [];
 	};
 
-	const executeQueued = async <R>(invoke: () => Promise<R>): Promise<R> => {
+	const executeQueued = async <R>(
+		invoke: (signal: AbortSignal) => Promise<R>,
+		callerSignal?: AbortSignal,
+	): Promise<R> => {
 		let attempt = 0;
+		let faultRetries = 0;
 		let cumulativeWaitMs = 0;
+
 		for (;;) {
+			if (callerSignal?.aborted) {
+				throw (
+					callerSignal.reason ??
+					new DOMException("The operation was aborted.", "AbortError")
+				);
+			}
+
 			const slot = await queue.acquireSlot(routeKey, {
 				priority: attempt > 0 ? 1 : 0,
+				...(callerSignal ? { signal: callerSignal } : {}),
 			});
-			let shouldRetry = false;
+
+			const attemptAbort = new AbortController();
+			let cleanupCallerAbort: (() => void) | undefined;
+			if (callerSignal) {
+				if (callerSignal.aborted) {
+					await slot.release({ failureClass: "abort" });
+					throw (
+						callerSignal.reason ??
+						new DOMException("The operation was aborted.", "AbortError")
+					);
+				}
+				const onCallerAbort = () => {
+					attemptAbort.abort(
+						callerSignal.reason ??
+							new DOMException("The operation was aborted.", "AbortError"),
+					);
+				};
+				callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+				cleanupCallerAbort = () =>
+					callerSignal.removeEventListener("abort", onCallerAbort);
+			}
+
+			let timedOutError: AttemptTimeoutError | undefined;
+			let rejectTimeout: (err: Error) => void = () => {};
+			const timeoutPromise = new Promise<never>((_resolve, reject) => {
+				rejectTimeout = reject;
+			});
+			const timer = setTimeout(() => {
+				timedOutError = new AttemptTimeoutError({
+					class: "timeout",
+					retryable: true,
+					message: `Embedder call on "${routeKey}" timed out after ${timeoutMs}ms`,
+					causeChain: [],
+				});
+				attemptAbort.abort(timedOutError);
+				rejectTimeout(timedOutError);
+			}, timeoutMs);
+			timer.unref?.();
+
+			let shouldRetryRateLimit = false;
+			let transientFaultBackoffMs: number | undefined;
 			let releaseOutcome:
 				| {
 						failureClass?: string;
 						responseHeaders?: Record<string, string>;
 				  }
 				| undefined;
+			let caughtError: unknown;
+
+			const callPromise = Promise.resolve(invoke(attemptAbort.signal));
+			callPromise.catch(() => {});
+
 			try {
-				const result = await invoke();
+				const result = await Promise.race([
+					callPromise,
+					timeoutPromise,
+				]).finally(() => {
+					clearTimeout(timer);
+					cleanupCallerAbort?.();
+				});
 				releaseOutcome = {};
 				return result;
 			} catch (err) {
-				const classified = classifyError(err);
+				if (isJobCancelledError(err) || callerSignal?.aborted) {
+					releaseOutcome = { failureClass: "abort" };
+					throw err;
+				}
+				const effectiveError =
+					timedOutError && !callerSignal?.aborted ? timedOutError : err;
+				caughtError = effectiveError;
+				const classified = classifyError(effectiveError);
+
 				if (classified.class === "rate_limited") {
 					const maxWaitMs = queue.maxQuotaWaitMsOf(routeKey);
 					const waitMs = await queue.reportRateLimit(
@@ -446,31 +646,67 @@ export function wrapQueueForEmbedder(
 					cumulativeWaitMs += waitMs;
 					if (cumulativeWaitMs <= maxWaitMs) {
 						attempt += 1;
-						shouldRetry = true;
+						shouldRetryRateLimit = true;
 					}
+				} else if (
+					RETRYABLE_EMBEDDER_FAULT_CLASSES.has(classified.class) &&
+					faultRetries < maxFaultRetries
+				) {
+					releaseOutcome = {
+						failureClass: classified.class,
+						responseHeaders: classified.responseHeaders,
+					};
+					faultRetries += 1;
+					attempt += 1;
+					transientFaultBackoffMs = computeJitteredBackoffMs(faultRetries, {
+						baseMs: 400,
+						maxMs: 15_000,
+					});
 				} else {
 					releaseOutcome = {
 						failureClass: classified.class,
 						responseHeaders: classified.responseHeaders,
 					};
 				}
-				if (!shouldRetry) throw err;
 			} finally {
 				await slot.release(releaseOutcome);
 			}
+
+			if (shouldRetryRateLimit) {
+				continue;
+			}
+			if (transientFaultBackoffMs !== undefined) {
+				await abortableBackoffSleep(transientFaultBackoffMs, callerSignal);
+				continue;
+			}
+			throw caughtError;
 		}
 	};
 
-	const wrappedBatch = async (texts: string[]): Promise<number[][]> => {
-		if (texts.length === 0) return invokeBatch(texts);
-		return executeQueued(() => invokeBatch(texts));
+	const wrappedBatch = async (
+		texts: string[],
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[][]> => {
+		if (texts.length === 0) return invokeBatch(texts, callOpts);
+		return executeQueued(
+			(signal) => invokeBatch(texts, { abortSignal: signal }),
+			callOpts?.abortSignal,
+		);
 	};
 
-	const wrappedSingle = async (text: string): Promise<number[]> =>
-		executeQueued(() => invokeSingle(text));
+	const wrappedSingle = async (
+		text: string,
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[]> =>
+		executeQueued(
+			(signal) => invokeSingle(text, { abortSignal: signal }),
+			callOpts?.abortSignal,
+		);
 
-	const wrappedCallable = async (texts: string[]): Promise<number[][]> =>
-		wrappedBatch(texts);
+	const wrappedCallable = async (
+		texts: string[],
+		callOpts?: EmbedderCallOptions,
+	): Promise<number[][]> => wrappedBatch(texts, callOpts);
 
 	let canonicalIdentity: string | undefined;
 	let canonicalModel: unknown;
@@ -516,6 +752,11 @@ export function wrapQueueForEmbedder(
 			configurable: true,
 		});
 	}
+	Object.defineProperty(wrappedCallable, QUEUE_WRAPPED_EMBEDDER_SYMBOL, {
+		value: true,
+		enumerable: false,
+		configurable: true,
+	});
 
 	return Object.assign(wrappedCallable, {
 		embed: wrappedSingle,

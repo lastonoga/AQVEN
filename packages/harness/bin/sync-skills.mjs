@@ -18,6 +18,15 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+export class SkillSyncDirectoryNotFoundError extends Error {
+	constructor(targetDir) {
+		super(`Target directory does not exist: ${targetDir}`);
+		this.name = "SkillSyncDirectoryNotFoundError";
+		this.code = "skill_sync_directory_not_found";
+		this.targetDir = targetDir;
+	}
+}
+
 export const SKILLS_SOURCE_DIR = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
 	"../skills",
@@ -33,7 +42,7 @@ export function listAqvenSkills() {
 export function syncAqvenSkills(targetDir, options = {}) {
 	const resolvedTarget = path.resolve(targetDir);
 	if (!existsSync(resolvedTarget)) {
-		throw new Error(`Target directory does not exist: ${resolvedTarget}`);
+		throw new SkillSyncDirectoryNotFoundError(resolvedTarget);
 	}
 
 	const skillNames = listAqvenSkills();

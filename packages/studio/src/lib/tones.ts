@@ -18,6 +18,9 @@ import {
 	BATCH_STAGE_MODES,
 	type BatchJobStatus,
 	CHECK_STATUSES,
+	CONTROLLER_ALERT_CODES,
+	CONTROLLER_ALERT_SEVERITIES,
+	CONTROLLER_HEALTH_STATES,
 	CONTROLLER_LOG_COMPONENTS,
 	CONTROLLER_LOG_LEVELS,
 	GOLDEN_SET_STATUSES,
@@ -66,7 +69,9 @@ export type StatusDomain =
 	| "orchestratorDesiredState"
 	| "controllerLogLevel"
 	| "controllerLogComponent"
-	| "llmRouteState";
+	| "llmRouteState"
+	| "controllerHealth"
+	| "controllerAlertSeverity";
 
 export type StatusMeta = {
 	tone: Tone;
@@ -361,6 +366,23 @@ export function isNonTerminalOrchestratorJobPhase(
 	);
 }
 
+export const RETRYABLE_ORCHESTRATOR_JOB_PHASES: ReadonlySet<OrchestratorJobPhase> =
+	new Set<OrchestratorJobPhase>([
+		"failed",
+		"cancelled",
+		"crash_loop_backoff",
+		"network_wait",
+	]);
+
+export function isRetryableOrchestratorJobPhase(
+	phase: string,
+): phase is OrchestratorJobPhase {
+	return (
+		isOneOf(ORCHESTRATOR_JOB_PHASES, phase) &&
+		RETRYABLE_ORCHESTRATOR_JOB_PHASES.has(phase)
+	);
+}
+
 const ATTEMPT_STATUS: Record<(typeof ATTEMPT_STATUSES)[number], StatusMeta> = {
 	running: {
 		tone: "info",
@@ -537,6 +559,14 @@ const ORCHESTRATOR_JOB_PHASE: Record<
 		live: true,
 		label: "Waiting children",
 	},
+	network_wait: {
+		tone: "warning",
+		glyph: "◷",
+		icon: "WifiOff",
+		live: true,
+		label: "Network Wait",
+		tip: "Held safely while waiting for upstream network connectivity",
+	},
 	crash_loop_backoff: {
 		tone: "warning",
 		glyph: "↻",
@@ -603,6 +633,12 @@ const ORCHESTRATOR_JOB_KIND: Record<
 		glyph: "↻",
 		icon: "RotateCw",
 		label: "Checkpoint retry",
+	},
+	batch_sync: {
+		tone: "info",
+		glyph: "↻",
+		icon: "Layers",
+		label: "Batch Sync",
 	},
 };
 
@@ -737,6 +773,60 @@ const LLM_ROUTE_STATE: Record<(typeof LLM_ROUTE_STATES)[number], StatusMeta> = {
 	},
 };
 
+const CONTROLLER_HEALTH_STATE: Record<
+	(typeof CONTROLLER_HEALTH_STATES)[number],
+	StatusMeta
+> = {
+	healthy: {
+		tone: "success",
+		glyph: "✓",
+		icon: "CircleCheck",
+		label: "Healthy",
+	},
+	degraded: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "Degraded",
+	},
+	critical: {
+		tone: "error",
+		glyph: "×",
+		icon: "ShieldAlert",
+		label: "Critical",
+	},
+	stopped: {
+		tone: "neutral",
+		glyph: "○",
+		icon: "Power",
+		label: "Stopped",
+	},
+};
+
+const CONTROLLER_ALERT_SEVERITY: Record<
+	(typeof CONTROLLER_ALERT_SEVERITIES)[number],
+	StatusMeta
+> = {
+	critical: {
+		tone: "error",
+		glyph: "×",
+		icon: "ShieldAlert",
+		label: "Critical",
+	},
+	warning: {
+		tone: "warning",
+		glyph: "!",
+		icon: "TriangleAlert",
+		label: "Warning",
+	},
+	info: {
+		tone: "info",
+		glyph: "●",
+		icon: "Info",
+		label: "Info",
+	},
+};
+
 export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	run: RUN_STATUS,
 	runKind: RUN_KIND,
@@ -760,6 +850,8 @@ export const DOMAINS: Record<StatusDomain, Record<string, StatusMeta>> = {
 	controllerLogLevel: CONTROLLER_LOG_LEVEL,
 	controllerLogComponent: CONTROLLER_LOG_COMPONENT,
 	llmRouteState: LLM_ROUTE_STATE,
+	controllerHealth: CONTROLLER_HEALTH_STATE,
+	controllerAlertSeverity: CONTROLLER_ALERT_SEVERITY,
 };
 
 /** Enum list per domain — the guard source for unknown values. */
@@ -786,6 +878,8 @@ export const DOMAIN_ENUMS: Record<StatusDomain, readonly string[]> = {
 	controllerLogLevel: CONTROLLER_LOG_LEVELS,
 	controllerLogComponent: CONTROLLER_LOG_COMPONENTS,
 	llmRouteState: LLM_ROUTE_STATES,
+	controllerHealth: CONTROLLER_HEALTH_STATES,
+	controllerAlertSeverity: CONTROLLER_ALERT_SEVERITIES,
 };
 
 /**
@@ -805,6 +899,103 @@ export function statusMeta(domain: StatusDomain, value: string): StatusMeta {
 		label: value,
 		tip: `Unknown value in domain ${domain}`,
 	};
+}
+
+export function controllerHealthMeta(value: string): StatusMeta {
+	return statusMeta("controllerHealth", value);
+}
+
+export function controllerHealthTone(value: string | null | undefined): Tone {
+	if (!value) return "neutral";
+	return statusMeta("controllerHealth", value).tone;
+}
+
+export function controllerAlertSeverityMeta(value: string): StatusMeta {
+	return statusMeta("controllerAlertSeverity", value);
+}
+
+export function controllerAlertSeverityTone(
+	value: string | null | undefined,
+): Tone {
+	if (!value) return "neutral";
+	return statusMeta("controllerAlertSeverity", value).tone;
+}
+
+const CONTROLLER_ALERT_CODE_MAP: Record<
+	(typeof CONTROLLER_ALERT_CODES)[number],
+	{ label: string; tone: Tone }
+> = {
+	waiting_batch_deadlock: {
+		label: "Waiting-batch deadlock",
+		tone: "error",
+	},
+	batch_stuck_submitting: {
+		label: "Batch stuck submitting",
+		tone: "error",
+	},
+	batch_collecting_starved: {
+		label: "Batch queue starved",
+		tone: "warning",
+	},
+	campaign_parked_batch_failure: {
+		label: "Campaign parked on failed batch",
+		tone: "error",
+	},
+	batch_expired_unsettled: {
+		label: "Expired batch unsettled",
+		tone: "warning",
+	},
+	batch_poll_stale: {
+		label: "Batch polling stale",
+		tone: "warning",
+	},
+	worker_progress_stalled: {
+		label: "Worker progress stalled",
+		tone: "error",
+	},
+	job_spawn_stalled: {
+		label: "Job spawn stalled",
+		tone: "warning",
+	},
+	job_crash_loop_backoff: {
+		label: "CrashLoopBackOff",
+		tone: "warning",
+	},
+	network_outage_hold: {
+		label: "Network outage hold",
+		tone: "warning",
+	},
+	pipeline_job_status_divergence: {
+		label: "Pipeline / job state divergence",
+		tone: "error",
+	},
+	waiting_barrier_deadlock: {
+		label: "Barrier cohort deadlock",
+		tone: "error",
+	},
+	llm_route_circuit_open: {
+		label: "LLM circuit breaker open",
+		tone: "error",
+	},
+	llm_route_rate_limited: {
+		label: "LLM route rate-limited",
+		tone: "warning",
+	},
+	controller_stopped_with_active_work: {
+		label: "Controller stopped with active work",
+		tone: "error",
+	},
+};
+
+export function controllerAlertCodeMeta(value: string): {
+	label: string;
+	tone: Tone;
+	known: boolean;
+} {
+	if (isOneOf(CONTROLLER_ALERT_CODES, value)) {
+		return { ...CONTROLLER_ALERT_CODE_MAP[value], known: true };
+	}
+	return { label: value, tone: "neutral", known: false };
 }
 
 /* ---------- llm_retry class presentation (R74) ---------- */

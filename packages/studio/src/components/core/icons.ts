@@ -4,6 +4,7 @@
  * Unknown name → CircleHelp (neutral, never dropped).
  */
 import {
+	Activity,
 	Ban,
 	Bot,
 	Check,
@@ -12,19 +13,25 @@ import {
 	CircleDashed,
 	CircleHelp,
 	CircleX,
+	Clock,
 	FlaskConical,
+	Info,
 	Layers,
 	LoaderCircle,
 	type LucideIcon,
 	MessageSquare,
 	Minus,
 	PauseCircle,
+	Power,
 	RotateCw,
+	ShieldAlert,
 	TriangleAlert,
+	WifiOff,
 	Wrench,
 } from "lucide-react";
 
 export const STATUS_ICONS: Record<string, LucideIcon> = {
+	Activity,
 	LoaderCircle,
 	CircleCheck,
 	CircleX,
@@ -34,6 +41,8 @@ export const STATUS_ICONS: Record<string, LucideIcon> = {
 	TriangleAlert,
 	CircleDashed,
 	Check,
+	Clock,
+	Info,
 	Wrench,
 	Circle,
 	CircleHelp,
@@ -42,6 +51,9 @@ export const STATUS_ICONS: Record<string, LucideIcon> = {
 	Bot,
 	MessageSquare,
 	PauseCircle,
+	Power,
+	ShieldAlert,
+	WifiOff,
 };
 
 export function statusIcon(name: string): LucideIcon {

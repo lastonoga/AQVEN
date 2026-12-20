@@ -1,3 +1,4 @@
+export * from "./clock-guard";
 export * from "./paths";
 export * from "./lease";
 export * from "./event-log";

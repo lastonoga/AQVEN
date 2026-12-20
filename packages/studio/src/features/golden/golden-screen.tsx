@@ -34,7 +34,7 @@ import {
 } from "@/lib/api";
 import { fmtDateTime, fmtRatio } from "@/lib/format";
 import { VERDICTS, isOneOf } from "@aqven/db/enums";
-import type { GoldenSetItem } from "@aqven/shared";
+import { type GoldenSetItem, StudioApiError } from "@aqven/shared";
 import { ArrowRight, CircleCheck } from "lucide-react";
 /**
  * Golden binding (/golden/:id) — unified reference header: present/absent,
@@ -166,7 +166,7 @@ export default function GoldenScreen() {
 	if (!b)
 		return (
 			<ScreenError
-				error={new Error("Golden binding unavailable")}
+				error={new StudioApiError(503, "Golden binding unavailable")}
 				reload={binding.reload}
 			/>
 		);

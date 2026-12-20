@@ -4,6 +4,7 @@
  */
 import { RUN_STATUSES } from "@aqven/db";
 import type { Client } from "@libsql/client";
+import { CheckpointStateError } from "../errors";
 
 export const DEFAULT_CHECKPOINT_RETENTION_DAYS = 7;
 export const WORKFLOW_STATES_TABLE = "voltagent_memory_workflow_states";
@@ -67,7 +68,9 @@ type SqlExecutor = Pick<Client, "execute">;
 
 function assertRetentionDays(value: number, source: string): number {
 	if (!Number.isSafeInteger(value) || value < 1) {
-		throw new Error(`${source} must be a positive integer number of days`);
+		throw new CheckpointStateError(
+			`${source} must be a positive integer number of days`,
+		);
 	}
 	return value;
 }
@@ -85,7 +88,9 @@ export function resolveCheckpointRetentionDays(
 	}
 	const match = /^([1-9]\d*)d$/.exec(raw);
 	if (!match) {
-		throw new Error("--older-than must use Nd format, for example 7d");
+		throw new CheckpointStateError(
+			"--older-than must use Nd format, for example 7d",
+		);
 	}
 	return assertRetentionDays(Number(match[1]), "--older-than");
 }
@@ -221,7 +226,7 @@ export async function pruneWorkflowCheckpoints(
 			});
 			deleted = result.rowsAffected;
 			if (deleted !== plan.candidates) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`Checkpoint prune plan changed: planned ${plan.candidates}, deleted ${deleted}; rolling back`,
 				);
 			}

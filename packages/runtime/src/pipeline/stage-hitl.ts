@@ -2,6 +2,7 @@ import { withScope } from "@aqven/core";
 import type { CheckStatus, PipelineExecutionMode } from "@aqven/db";
 import type { RunSuspensionSnapshot } from "@aqven/journal";
 import { WorkflowRegistry } from "@voltagent/core";
+import { RuntimeStateError } from "../errors";
 import type { OperatorGuidance } from "../operator-guidance";
 import {
 	type DurablePendingCheckFailure,
@@ -307,7 +308,7 @@ export async function maybeAutoResumeSuspendedChild<
 				autoPayload ?? {},
 			);
 		if (!resumed) {
-			throw new Error(
+			throw new RuntimeStateError(
 				`Failed to auto-resume suspended stage "${stageId}" (${execRes.executionId})`,
 			);
 		}

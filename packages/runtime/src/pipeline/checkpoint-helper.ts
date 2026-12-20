@@ -8,6 +8,7 @@ import {
 	resolveReplayTargetStepId as resolvePipelineReplayStepId,
 	stripLegacyCompletedOutputs,
 } from "../checkpoints/state-surgery";
+import { CheckpointStateError } from "../errors";
 import type { StageCheckpointEvictionPlan } from "../ports/checkpoint-port";
 import type { ProbeRuntime } from "../runtime";
 import {
@@ -79,6 +80,7 @@ export async function deleteEvictedStageRecords(
 		preserveCompletedAttempts: Boolean(params.preserveWaitingBatch),
 	});
 	if (!params.preserveWaitingBatch) {
+		const now = new Date().toISOString();
 		try {
 			await runtime.client.execute({
 				sql: `DELETE FROM batch_sync_calls
@@ -87,6 +89,35 @@ export async function deleteEvictedStageRecords(
 			});
 		} catch {
 			// Legacy DBs without batch_sync_calls
+		}
+		try {
+			await runtime.client.execute({
+				sql: `UPDATE batch_job_items
+				      SET status = 'cancelled',
+				          error_code = COALESCE(error_code, 'stage_evicted'),
+				          completed_at = COALESCE(completed_at, ?)
+				      WHERE run_id = ?
+				        AND stage_id IN (${placeholders})
+				        AND status IN ('pending', 'failed')`,
+				args: [now, params.runId, ...evictedList],
+			});
+			await runtime.client.execute({
+				sql: `UPDATE batch_jobs
+				      SET status = 'cancelled',
+				          superseded_at = COALESCE(superseded_at, ?),
+				          completed_at = COALESCE(completed_at, ?)
+				      WHERE pipeline_run_id = ?
+				        AND stage_id IN (${placeholders})
+				        AND status = 'collecting'
+				        AND NOT EXISTS (
+				          SELECT 1 FROM batch_job_items bji
+				          WHERE bji.batch_job_id = batch_jobs.batch_job_id
+				            AND bji.status != 'cancelled'
+				        )`,
+				args: [now, now, params.pipelineRunId, ...evictedList],
+			});
+		} catch {
+			// Legacy DBs without batch_jobs / batch_job_items
 		}
 	}
 }
@@ -150,7 +181,7 @@ export async function readHydratedStepOutput(
 				// try next candidate
 			}
 		}
-		throw new Error(
+		throw new CheckpointStateError(
 			`Cannot hydrate stage "${stepId}" for run ${runId}: external step output file "${relFile}" not found`,
 		);
 	}

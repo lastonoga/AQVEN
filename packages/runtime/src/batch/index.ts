@@ -79,6 +79,8 @@ export {
 } from "./sync-cache";
 
 export {
+	buildDeterministicBatchCustomIds,
+	computeBatchIdempotencyKey,
 	BatchWaveCollector,
 	extractOffendingCustomId,
 	persistAndSubmitBatchChunk,
@@ -123,6 +125,7 @@ export {
 export {
 	createHttpBatchTransport,
 	normalizeRawBatchResultRow,
+	normalizeRemoteBatchStatus,
 	serializeOrderedBatchSubmitBody,
 	type HttpBatchTransportOptions,
 } from "./transports/http-transport";

@@ -10,6 +10,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { ensureControllerRunning } from "../controller/ensure-controller";
+import { RuntimeConfigError } from "../errors";
 import { createWorkerRecomputeExecutor } from "../recompute-executor";
 import {
 	closeApiContext,
@@ -59,12 +60,12 @@ export async function startStudioServer(options?: {
 	const port =
 		options?.port ?? Number(process.env.STUDIO_PORT ?? DEFAULT_API_PORT);
 	if (!Number.isInteger(port) || port < 0 || port > 65535) {
-		throw new Error(`Invalid Studio port: ${port}`);
+		throw new RuntimeConfigError(`Invalid Studio port: ${port}`);
 	}
 
 	const studioDist = resolveStudioDistDir();
 	if (!studioDist) {
-		throw new Error(
+		throw new RuntimeConfigError(
 			"AQVEN Studio static bundle not found (build @aqven/studio first, or run `aqven ui` for the built-in SSR inspector).",
 		);
 	}

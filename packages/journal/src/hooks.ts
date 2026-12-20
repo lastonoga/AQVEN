@@ -7,6 +7,7 @@ import {
 } from "@aqven/core";
 import type { AgentHooks } from "@voltagent/core";
 import { type MediaBlobWriter, offloadMediaInValue } from "./blobs";
+import { JournalAttemptStateError } from "./errors";
 import type { Journal } from "./journal";
 
 export const EVENT_PREVIEW_MAX_CHARS = 4096;
@@ -790,7 +791,8 @@ export function createJournalHooks(
 					await closeOpenAttempt(
 						state,
 						"error",
-						error ?? new Error("operation ended without a step"),
+						error ??
+							new JournalAttemptStateError("operation ended without a step"),
 					);
 				}
 			}

@@ -7,61 +7,79 @@ import {
 	type RunStatus,
 	isOneOf,
 } from "@aqven/db/enums";
-import type {
-	AcceptPipelineSmokeInput,
-	AcceptSmokeInput,
-	AcceptanceRecordView,
-	AcceptanceView,
-	ApiPulseSnapshot,
-	BatchJobSummary,
-	BatchNotificationsSummary,
-	BatchRetryRequest,
-	BatchRetryResult,
-	BatchSyncRequest,
-	BatchSyncResult,
-	CompareResult,
-	ControllerLifecycleAction,
-	ControllerLifecycleResult,
-	ControllerLogsQuery,
-	ControllerLogsResponse,
-	ControllerReconcileCheckResult,
-	ControllerStatusView,
-	DatasetDetail,
-	DatasetSummary,
-	EvaluationRecomputeResult,
-	GoldenBinding,
-	GoldenSetData,
-	HitlNotificationsSummary,
-	HitlResumeRequest,
-	HitlResumeResult,
-	LaunchResult,
-	MatrixConfigOptions,
-	OrchestratorJobDesiredStateResult,
-	OrchestratorJobSummary,
-	OverviewData,
-	Paginated,
-	PipelineAcceptanceRecordView,
-	PipelineAcceptanceView,
-	PipelineBatchReadinessReport,
-	PipelineDetail,
-	PipelineLaunchRequest,
-	PipelineLaunchResult,
-	PipelineRetryRequest,
-	PipelineRetryResult,
-	PipelineRunDetail,
-	PipelineStopRequest,
-	PipelineStopResult,
-	PipelineSummary,
-	ProbeDetail,
-	ProbeVersion,
-	RunActionName,
-	RunConfigOptions,
-	RunControlStatus,
-	RunDetail,
-	RunSummary,
-	StabilityReport,
-	VersionDiff,
+import {
+	type AcceptPipelineSmokeInput,
+	type AcceptSmokeInput,
+	type AcceptanceRecordView,
+	type AcceptanceView,
+	type ApiPulseSnapshot,
+	type BatchJobSummary,
+	type BatchNotificationsSummary,
+	type BatchRetryRequest,
+	type BatchRetryResult,
+	type BatchSyncRequest,
+	type BatchSyncResult,
+	type CompareResult,
+	type ControllerAlertAction,
+	type ControllerAlertActionKind,
+	type ControllerAlertItem,
+	type ControllerLifecycleAction,
+	type ControllerLifecycleResult,
+	type ControllerLogsQuery,
+	type ControllerLogsResponse,
+	type ControllerReconcileCheckResult,
+	type ControllerStatusView,
+	type DatasetDetail,
+	type DatasetSummary,
+	type EvaluationRecomputeResult,
+	type GoldenBinding,
+	type GoldenSetData,
+	type HitlNotificationsSummary,
+	type HitlResumeRequest,
+	type HitlResumeResult,
+	type LaunchResult,
+	type MatrixConfigOptions,
+	type OrchestratorJobDesiredStateResult,
+	type OrchestratorJobSummary,
+	type OverviewData,
+	type Paginated,
+	type PipelineAcceptanceRecordView,
+	type PipelineAcceptanceView,
+	type PipelineBatchReadinessReport,
+	type PipelineBatchRecoverRequest,
+	type PipelineBatchRecoverResult,
+	type PipelineDetail,
+	type PipelineLaunchRequest,
+	type PipelineLaunchResult,
+	type PipelineRetryRequest,
+	type PipelineRetryResult,
+	type PipelineRunDetail,
+	type PipelineStopRequest,
+	type PipelineStopResult,
+	type PipelineSummary,
+	type ProbeDetail,
+	type ProbeVersion,
+	type RunActionName,
+	type RunConfigOptions,
+	type RunControlStatus,
+	type RunDetail,
+	type RunSummary,
+	type StabilityReport,
+	StudioApiError,
+	StudioError,
+	StudioMountError,
+	StudioStreamError,
+	StudioValidationError,
+	type VersionDiff,
 } from "@aqven/shared";
+
+export {
+	StudioApiError,
+	StudioError,
+	StudioMountError,
+	StudioStreamError,
+	StudioValidationError,
+};
 /**
  * Live Studio API client + reactive polling hooks.
  *
@@ -264,6 +282,17 @@ export interface StudioApi {
 		jobId: string,
 		desiredState: OrchestratorDesiredState,
 	): Promise<OrchestratorJobDesiredStateResult>;
+	retryControllerJob(jobId: string): Promise<OrchestratorJobSummary>;
+	pausePipelineRun(
+		pipelineRunId: string,
+	): Promise<OrchestratorJobDesiredStateResult>;
+	resumePausedPipelineRun(
+		pipelineRunId: string,
+	): Promise<OrchestratorJobDesiredStateResult>;
+	recoverPipelineBatches(
+		pipelineRunId: string,
+		body?: PipelineBatchRecoverRequest,
+	): Promise<PipelineBatchRecoverResult>;
 	getPipelineAcceptance?(
 		pipelineId: string,
 		query: { dataset: string; pipelineHash?: string },
@@ -320,12 +349,25 @@ function apiUrl(path: string, params?: QueryParams): string {
 	return url.toString();
 }
 
-async function apiError(response: Response, path: string): Promise<Error> {
+function toStudioError(err: unknown, endpoint?: string): Error {
+	if (err instanceof Error) return err;
+	return new StudioApiError(500, String(err), {
+		...(endpoint ? { endpoint } : {}),
+		cause: err,
+	});
+}
+
+async function apiError(
+	response: Response,
+	path: string,
+): Promise<StudioApiError> {
 	const body = (await response.json().catch(() => null)) as {
 		error?: string;
 	} | null;
-	return new Error(
+	return new StudioApiError(
+		response.status,
 		`API ${response.status} ${path}: ${body?.error ?? response.statusText}`,
+		{ endpoint: path },
 	);
 }
 
@@ -392,10 +434,13 @@ async function liveAcceptanceFor(probeId: string): Promise<{
 	probeHash: string;
 	view: AcceptanceView;
 }> {
-	const probe = await apiGetNullable<ProbeDetail>(
-		`/api/probes/${encodeURIComponent(probeId)}`,
-	);
-	if (!probe) throw new Error(`API 404: probe "${probeId}" not found`);
+	const probePath = `/api/probes/${encodeURIComponent(probeId)}`;
+	const probe = await apiGetNullable<ProbeDetail>(probePath);
+	if (!probe) {
+		throw new StudioApiError(404, `API 404: probe "${probeId}" not found`, {
+			endpoint: probePath,
+		});
+	}
 	const view = await apiGet<AcceptanceView>(
 		`/api/probes/${encodeURIComponent(probeId)}/acceptance`,
 		{ dataset: probe.dataset.ref, probeHash: probe.hash },
@@ -610,6 +655,29 @@ export const httpApi: StudioApi = {
 			`/api/controller/jobs/${encodeURIComponent(jobId)}/desired-state`,
 			{ desiredState },
 		),
+	retryControllerJob: async (jobId) => {
+		const res = await apiPost<
+			OrchestratorJobSummary | { job: OrchestratorJobSummary }
+		>(`/api/controller/jobs/${encodeURIComponent(jobId)}/retry`, {});
+		return "job" in res && res.job && typeof res.job === "object"
+			? res.job
+			: (res as OrchestratorJobSummary);
+	},
+	pausePipelineRun: (pipelineRunId) =>
+		apiPost<OrchestratorJobDesiredStateResult>(
+			`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/pause`,
+			{},
+		),
+	resumePausedPipelineRun: (pipelineRunId) =>
+		apiPost<OrchestratorJobDesiredStateResult>(
+			`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/resume`,
+			{},
+		),
+	recoverPipelineBatches: (pipelineRunId, body) =>
+		apiPost<PipelineBatchRecoverResult>(
+			`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/batches/recover`,
+			body ?? {},
+		),
 	getPipelineAcceptance: (pipelineId, query) =>
 		apiGet<PipelineAcceptanceView>(
 			`/api/pipelines/${encodeURIComponent(pipelineId)}/acceptance`,
@@ -819,6 +887,7 @@ export type UseLiveDataOptions = {
 	fastMs?: number;
 	slowMs?: number;
 	silenceMs?: number;
+	enabled?: boolean;
 };
 
 const liveQueryRegistry = new LiveQueryRegistry();
@@ -844,8 +913,13 @@ function useLiveData<T>(
 ): AsyncState<T> {
 	const depsKey = JSON.stringify(deps);
 	const keyFamily = typeof deps[0] === "string" ? deps[0] : "";
+	const enabled = options?.enabled ?? true;
 	const [snap, setSnap] = useState<LiveSnapshot<T>>(
-		() => liveQueryRegistry.peekSnapshot<T>(depsKey) ?? initialSnapshot<T>(),
+		() =>
+			liveQueryRegistry.peekSnapshot<T>(depsKey) ??
+			(enabled
+				? initialSnapshot<T>()
+				: { ...initialSnapshot<T>(), loading: false }),
 	);
 	const loaderRef = useRef(loader);
 	loaderRef.current = loader;
@@ -856,6 +930,17 @@ function useLiveData<T>(
 	const entryRef = useRef<SharedLivePoller<T> | null>(null);
 
 	useEffect(() => {
+		if (!enabled) {
+			entryRef.current = null;
+			setSnap(
+				(prev) =>
+					liveQueryRegistry.peekSnapshot<T>(depsKey) ??
+					(prev.data !== null
+						? { ...prev, loading: false, refreshing: false, live: false }
+						: { ...initialSnapshot<T>(), loading: false }),
+			);
+			return;
+		}
 		const { entry, unsubscribe } = liveQueryRegistry.subscribe<T>(
 			depsKey,
 			keyFamily,
@@ -879,7 +964,7 @@ function useLiveData<T>(
 			entryRef.current = null;
 			unsubscribe();
 		};
-	}, [depsKey, keyFamily]);
+	}, [depsKey, keyFamily, enabled]);
 
 	const reload = useCallback(() => entryRef.current?.refresh(true), []);
 	return { ...snap, reload };
@@ -1141,7 +1226,7 @@ export function useRecompute(): {
 			refreshAll();
 			return true;
 		} catch (err) {
-			setError(err instanceof Error ? err : new Error(String(err)));
+			setError(toStudioError(err));
 			return false;
 		} finally {
 			setPending(false);
@@ -1167,7 +1252,7 @@ export function useAcceptSmoke(): {
 				refreshAll();
 				return true;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return false;
 			} finally {
 				setPending(false);
@@ -1195,7 +1280,7 @@ export function useLaunchRun(): {
 				refreshAll();
 				return true;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return false;
 			} finally {
 				setPending(false);
@@ -1226,7 +1311,7 @@ export function useLaunchMatrix(): {
 				refreshAll();
 				return true;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return false;
 			} finally {
 				setPending(false);
@@ -1281,7 +1366,7 @@ export function useRunAction(): {
 				refreshAll();
 				return true;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return false;
 			} finally {
 				setPending(false);
@@ -1332,7 +1417,12 @@ export function usePipelineRun(
 		(r) =>
 			r != null &&
 			(statusMeta("pipelineRun", r.status).live === true ||
-				Boolean(r.batches?.some((b) => isActiveBatchStatus(b.status)))),
+				Boolean(r.batches?.some((b) => isActiveBatchStatus(b.status))) ||
+				Boolean(
+					r.orchestratorJob &&
+						statusMeta("orchestratorJobPhase", r.orchestratorJob.phase).live ===
+							true,
+				)),
 		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
 	);
 }
@@ -1483,8 +1573,10 @@ export function useSyncBatches(): {
 		try {
 			const api = await resolveApi();
 			if (!api.syncBatches) {
-				throw new Error(
+				throw new StudioApiError(
+					501,
 					"Mock mode — batch sync requires the live API (no remote batches are polled in mocks).",
+					{ code: "studio_mock_unsupported", endpoint: "/api/batches/sync" },
 				);
 			}
 			const res = await api.syncBatches(body);
@@ -1492,7 +1584,7 @@ export function useSyncBatches(): {
 			refreshAll();
 			return res;
 		} catch (err) {
-			setError(err instanceof Error ? err : new Error(String(err)));
+			setError(toStudioError(err));
 			return null;
 		} finally {
 			setPending(false);
@@ -1519,15 +1611,17 @@ export function useCancelBatch(): {
 		try {
 			const api = await resolveApi();
 			if (!api.cancelBatch) {
-				throw new Error(
+				throw new StudioApiError(
+					501,
 					"Mock mode — batch cancellation requires the live API.",
+					{ code: "studio_mock_unsupported" },
 				);
 			}
 			await api.cancelBatch(batchJobId);
 			refreshAll();
 			return true;
 		} catch (err) {
-			setError(err instanceof Error ? err : new Error(String(err)));
+			setError(toStudioError(err));
 			return false;
 		} finally {
 			setPending(false);
@@ -1561,13 +1655,17 @@ export function useRetryBatch(): {
 			try {
 				const api = await resolveApi();
 				if (!api.retryBatch) {
-					throw new Error("Mock mode — batch retry requires the live API.");
+					throw new StudioApiError(
+						501,
+						"Mock mode — batch retry requires the live API.",
+						{ code: "studio_mock_unsupported" },
+					);
 				}
 				const res = await api.retryBatch(batchJobId, body);
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -1616,7 +1714,7 @@ export function useHitlResume(): {
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -1635,7 +1733,7 @@ export function useHitlResume(): {
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -1674,18 +1772,22 @@ export function usePipelineRetry(): {
 			try {
 				const api = await resolveApi();
 				if (!api.retryPipelineRun) {
-					throw new Error(
+					throw new StudioApiError(
+						501,
 						"Mock mode — pipeline retry requires the live API (no workflow is retried in mocks).",
+						{ code: "studio_mock_unsupported" },
 					);
 				}
 				const res = await api.retryPipelineRun(pipelineRunId, body);
 				refreshAll();
 				return res;
 			} catch (err) {
-				const normalized = err instanceof Error ? err : new Error(String(err));
+				const normalized = toStudioError(err);
 				setError(normalized);
 				if (
-					normalized.message.includes("API 409") &&
+					((normalized instanceof StudioApiError &&
+						normalized.status === 409) ||
+						normalized.message.includes("API 409")) &&
 					(normalized.message.includes("pipeline_hash mismatch") ||
 						normalized.message.includes("probe_hash mismatch"))
 				) {
@@ -1715,10 +1817,11 @@ export function useControllerStatus(
 		["controllerStatus"],
 		(s) =>
 			Boolean(
-				s?.ok &&
-					(s.activeWorkers > 0 ||
-						s.activeJobs > 0 ||
-						s.llmRoutes?.some((r) => r.inFlight > 0 || r.queued > 0)),
+				(s?.alerts ?? []).some((a) => a.status !== "resolved") ||
+					(s?.ok &&
+						(s.activeWorkers > 0 ||
+							s.activeJobs > 0 ||
+							s.llmRoutes?.some((r) => r.inFlight > 0 || r.queued > 0))),
 			),
 		{ silenceMs: Number.POSITIVE_INFINITY, ...options },
 	);
@@ -1815,8 +1918,13 @@ export function useControllerReconcile(): {
 		try {
 			const api = await resolveApi();
 			if (!api.reconcileController) {
-				throw new Error(
+				throw new StudioApiError(
+					501,
 					"Mock mode — controller reconciliation requires the live API.",
+					{
+						code: "studio_mock_unsupported",
+						endpoint: "/api/controller/reconcile",
+					},
 				);
 			}
 			const res = await api.reconcileController();
@@ -1824,7 +1932,7 @@ export function useControllerReconcile(): {
 			refreshAll();
 			return res;
 		} catch (err) {
-			setError(err instanceof Error ? err : new Error(String(err)));
+			setError(toStudioError(err));
 			return null;
 		} finally {
 			setPending(false);
@@ -1855,15 +1963,17 @@ export function useControllerLifecycle(): {
 			try {
 				const api = await resolveApi();
 				if (!api.controllerLifecycle) {
-					throw new Error(
+					throw new StudioApiError(
+						501,
 						"Mock mode — controller lifecycle controls require the live API.",
+						{ code: "studio_mock_unsupported" },
 					);
 				}
 				const res = await api.controllerLifecycle(action);
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -1897,15 +2007,17 @@ export function useControllerJobDesiredState(): {
 			try {
 				const api = await resolveApi();
 				if (!api.setControllerJobDesiredState) {
-					throw new Error(
+					throw new StudioApiError(
+						501,
 						"Mock mode — controller job controls require the live API.",
+						{ code: "studio_mock_unsupported" },
 					);
 				}
 				await api.setControllerJobDesiredState(jobId, desiredState);
 				refreshAll();
 				return true;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return false;
 			} finally {
 				setPending(false);
@@ -1916,6 +2028,416 @@ export function useControllerJobDesiredState(): {
 	);
 
 	return { pending, actingJobId, error, setDesiredState };
+}
+
+export function useRetryControllerJob(): {
+	pending: boolean;
+	retryingJobId: string | null;
+	error: Error | null;
+	retryJob: (jobId: string) => Promise<OrchestratorJobSummary | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+	const [error, setError] = useState<Error | null>(null);
+
+	const retryJob = useCallback(async (jobId: string) => {
+		setPending(true);
+		setRetryingJobId(jobId);
+		setError(null);
+		try {
+			const api = await resolveApi();
+			const res = await api.retryControllerJob(jobId);
+			refreshAll();
+			return res;
+		} catch (err) {
+			setError(toStudioError(err));
+			return null;
+		} finally {
+			setPending(false);
+			setRetryingJobId(null);
+		}
+	}, []);
+
+	return { pending, retryingJobId, error, retryJob };
+}
+
+export function usePipelineRunPauseResume(): {
+	pending: boolean;
+	activeAction: "pause" | "resume" | null;
+	error: Error | null;
+	pauseCampaign: (
+		pipelineRunId: string,
+	) => Promise<OrchestratorJobDesiredStateResult | null>;
+	resumeCampaign: (
+		pipelineRunId: string,
+	) => Promise<OrchestratorJobDesiredStateResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [activeAction, setActiveAction] = useState<"pause" | "resume" | null>(
+		null,
+	);
+	const [error, setError] = useState<Error | null>(null);
+
+	const pauseCampaign = useCallback(async (pipelineRunId: string) => {
+		setPending(true);
+		setActiveAction("pause");
+		setError(null);
+		try {
+			const api = await resolveApi();
+			const res = await api.pausePipelineRun(pipelineRunId);
+			refreshAll();
+			return res;
+		} catch (err) {
+			setError(toStudioError(err));
+			return null;
+		} finally {
+			setPending(false);
+			setActiveAction(null);
+		}
+	}, []);
+
+	const resumeCampaign = useCallback(async (pipelineRunId: string) => {
+		setPending(true);
+		setActiveAction("resume");
+		setError(null);
+		try {
+			const api = await resolveApi();
+			const res = await api.resumePausedPipelineRun(pipelineRunId);
+			refreshAll();
+			return res;
+		} catch (err) {
+			setError(toStudioError(err));
+			return null;
+		} finally {
+			setPending(false);
+			setActiveAction(null);
+		}
+	}, []);
+
+	return { pending, activeAction, error, pauseCampaign, resumeCampaign };
+}
+
+export function useRecoverPipelineBatches(): {
+	pending: boolean;
+	activeMode: "retry_batch" | "fallback_sync" | null;
+	lastResult: PipelineBatchRecoverResult | null;
+	error: Error | null;
+	recoverBatches: (
+		pipelineRunId: string,
+		body?: PipelineBatchRecoverRequest,
+	) => Promise<PipelineBatchRecoverResult | null>;
+} {
+	const [pending, setPending] = useState(false);
+	const [activeMode, setActiveMode] = useState<
+		"retry_batch" | "fallback_sync" | null
+	>(null);
+	const [lastResult, setLastResult] =
+		useState<PipelineBatchRecoverResult | null>(null);
+	const [error, setError] = useState<Error | null>(null);
+
+	const recoverBatches = useCallback(
+		async (pipelineRunId: string, body?: PipelineBatchRecoverRequest) => {
+			const mode = body?.mode ?? "retry_batch";
+			setPending(true);
+			setActiveMode(mode);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				const res = await api.recoverPipelineBatches(pipelineRunId, body);
+				setLastResult(res);
+				refreshAll();
+				return res;
+			} catch (err) {
+				setError(toStudioError(err));
+				return null;
+			} finally {
+				setPending(false);
+				setActiveMode(null);
+			}
+		},
+		[],
+	);
+
+	return { pending, activeMode, lastResult, error, recoverBatches };
+}
+
+const ALERT_SEVERITY_RANK: Record<string, number> = {
+	critical: 0,
+	warning: 1,
+	info: 2,
+};
+
+export function activeAlertsOf(
+	...sources: (readonly ControllerAlertItem[] | null | undefined)[]
+): ControllerAlertItem[] {
+	const byKey = new Map<string, ControllerAlertItem>();
+	for (const list of sources) {
+		if (!list) continue;
+		for (const item of list) {
+			if (item.status === "resolved") continue;
+			byKey.set(item.incidentKey, item);
+		}
+	}
+	return [...byKey.values()].sort((a, b) => {
+		const ra = ALERT_SEVERITY_RANK[a.severity] ?? 3;
+		const rb = ALERT_SEVERITY_RANK[b.severity] ?? 3;
+		if (ra !== rb) return ra - rb;
+		return b.updatedAt.localeCompare(a.updatedAt);
+	});
+}
+
+export function resolveAlertTargetHref(alert: ControllerAlertItem): {
+	to: string;
+	label: string;
+} {
+	if (alert.pipelineRunId) {
+		const isBatchScoped =
+			Boolean(alert.batchJobId) ||
+			alert.targetType === "batch_job" ||
+			alert.code.includes("batch");
+		return {
+			to: `/pipeline-runs/${encodeURIComponent(alert.pipelineRunId)}${isBatchScoped ? "?tab=batches" : ""}`,
+			label: `Campaign ${alert.pipelineRunId.slice(0, 8)}`,
+		};
+	}
+	if (alert.runId || alert.targetType === "run") {
+		const runId = alert.runId ?? alert.targetId;
+		return {
+			to: `/runs/${encodeURIComponent(runId)}`,
+			label: `Run ${runId.slice(0, 8)}`,
+		};
+	}
+	if (alert.batchJobId || alert.targetType === "batch_job") {
+		const batchId = alert.batchJobId ?? alert.targetId;
+		return {
+			to: "/system?tab=batches",
+			label: `Batch ${batchId.slice(0, 8)}`,
+		};
+	}
+	if (alert.jobId || alert.targetType === "orchestrator_job") {
+		const jobId = alert.jobId ?? alert.targetId;
+		return {
+			to: "/system?tab=jobs",
+			label: `Job ${jobId.slice(0, 8)}`,
+		};
+	}
+	if (alert.targetType === "llm_route") {
+		return {
+			to: "/system?tab=broker",
+			label: `Route ${alert.targetId}`,
+		};
+	}
+	return { to: "/system", label: "System & Controller" };
+}
+
+export function resolveAlertActionDescriptor(alert: ControllerAlertItem): {
+	kind: ControllerAlertActionKind;
+	label: string;
+	action?: ControllerAlertAction;
+} | null {
+	if (alert.primaryAction) {
+		return {
+			kind: alert.primaryAction.kind,
+			label: alert.primaryAction.label,
+			action: alert.primaryAction,
+		};
+	}
+	if (alert.code === "controller_stopped_with_active_work") {
+		return { kind: "start_controller", label: "Start controller" };
+	}
+	if (
+		(alert.code === "waiting_batch_deadlock" ||
+			alert.code === "batch_stuck_submitting" ||
+			alert.code === "campaign_parked_batch_failure" ||
+			alert.code === "batch_expired_unsettled") &&
+		alert.pipelineRunId
+	) {
+		return {
+			kind: "recover_stuck_batches",
+			label: "Recover failed & stuck batches",
+		};
+	}
+	if (
+		alert.code === "batch_collecting_starved" ||
+		alert.code === "batch_poll_stale"
+	) {
+		return { kind: "sync_batches", label: "Poll & sync batches" };
+	}
+	if (
+		(alert.code === "job_crash_loop_backoff" ||
+			alert.code === "network_outage_hold" ||
+			alert.code === "worker_progress_stalled" ||
+			alert.code === "job_spawn_stalled") &&
+		alert.jobId
+	) {
+		return { kind: "restart_job_now", label: "Retry job now" };
+	}
+	if (
+		(alert.code === "pipeline_job_status_divergence" ||
+			alert.code === "waiting_barrier_deadlock") &&
+		alert.pipelineRunId
+	) {
+		return { kind: "retry_pipeline", label: "Retry pipeline" };
+	}
+	return null;
+}
+
+export function useExecuteControllerAlertAction(): {
+	pending: boolean;
+	actingIncidentKey: string | null;
+	error: Error | null;
+	executeAlertAction: (alert: ControllerAlertItem) => Promise<boolean>;
+} {
+	const [pending, setPending] = useState(false);
+	const [actingIncidentKey, setActingIncidentKey] = useState<string | null>(
+		null,
+	);
+	const [error, setError] = useState<Error | null>(null);
+
+	const executeAlertAction = useCallback(
+		async (alert: ControllerAlertItem): Promise<boolean> => {
+			const desc = resolveAlertActionDescriptor(alert);
+			if (!desc) return false;
+			setPending(true);
+			setActingIncidentKey(alert.incidentKey);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				const body = desc.action?.body ?? {};
+				switch (desc.kind) {
+					case "start_controller": {
+						if (!api.controllerLifecycle) {
+							throw new StudioApiError(
+								501,
+								"Mock mode — controller lifecycle controls require the live API.",
+								{ code: "studio_mock_unsupported" },
+							);
+						}
+						await api.controllerLifecycle("start");
+						break;
+					}
+					case "sync_batches": {
+						if (!api.syncBatches) {
+							throw new StudioApiError(
+								501,
+								"Mock mode — batch sync requires the live API.",
+								{ code: "studio_mock_unsupported" },
+							);
+						}
+						await api.syncBatches({
+							...(alert.pipelineRunId
+								? { pipelineRunId: alert.pipelineRunId }
+								: {}),
+							resumeWaitingPipelines: true,
+							...(body as BatchSyncRequest),
+						});
+						break;
+					}
+					case "retry_failed_batches":
+					case "recover_stuck_batches": {
+						const pipeId =
+							alert.pipelineRunId ??
+							(alert.targetType === "pipeline_run" ? alert.targetId : null);
+						if (pipeId) {
+							await api.recoverPipelineBatches(pipeId, {
+								mode: "retry_batch",
+								includeStuckSubmitting: true,
+								...(body as PipelineBatchRecoverRequest),
+							});
+						} else if (alert.batchJobId && api.retryBatch) {
+							await api.retryBatch(alert.batchJobId, body as BatchRetryRequest);
+						} else if (desc.action?.endpoint) {
+							await apiPost(desc.action.endpoint, body);
+						}
+						break;
+					}
+					case "fallback_batches_to_sync": {
+						const pipeId =
+							alert.pipelineRunId ??
+							(alert.targetType === "pipeline_run" ? alert.targetId : null);
+						if (pipeId) {
+							await api.recoverPipelineBatches(pipeId, {
+								mode: "fallback_sync",
+								includeStuckSubmitting: true,
+								...(body as PipelineBatchRecoverRequest),
+							});
+						} else if (alert.batchJobId && api.retryBatch) {
+							await api.retryBatch(alert.batchJobId, {
+								fallbackToSync: true,
+								resumeWaitingPipelines: true,
+							});
+						} else if (desc.action?.endpoint) {
+							await apiPost(desc.action.endpoint, body);
+						}
+						break;
+					}
+					case "retry_pipeline": {
+						const pipeId =
+							alert.pipelineRunId ??
+							(alert.targetType === "pipeline_run" ? alert.targetId : null);
+						if (!pipeId || !api.retryPipelineRun) {
+							throw new StudioApiError(
+								501,
+								"Mock mode — pipeline retry requires the live API.",
+								{ code: "studio_mock_unsupported" },
+							);
+						}
+						await api.retryPipelineRun(pipeId, body as PipelineRetryRequest);
+						break;
+					}
+					case "unpause_job": {
+						if (alert.pipelineRunId) {
+							await api.resumePausedPipelineRun(alert.pipelineRunId);
+						} else if (
+							(alert.jobId || alert.targetType === "orchestrator_job") &&
+							api.setControllerJobDesiredState
+						) {
+							await api.setControllerJobDesiredState(
+								alert.jobId ?? alert.targetId,
+								"running",
+							);
+						} else if (desc.action?.endpoint) {
+							await apiPost(desc.action.endpoint, body);
+						}
+						break;
+					}
+					case "restart_job_now": {
+						const jobId =
+							alert.jobId ??
+							(alert.targetType === "orchestrator_job" ? alert.targetId : null);
+						if (jobId) {
+							await api.retryControllerJob(jobId);
+						} else if (desc.action?.endpoint) {
+							await apiPost(desc.action.endpoint, body);
+						}
+						break;
+					}
+					case "cancel_job": {
+						const jobId =
+							alert.jobId ??
+							(alert.targetType === "orchestrator_job" ? alert.targetId : null);
+						if (jobId && api.setControllerJobDesiredState) {
+							await api.setControllerJobDesiredState(jobId, "cancelled");
+						} else if (desc.action?.endpoint) {
+							await apiPost(desc.action.endpoint, body);
+						}
+						break;
+					}
+				}
+				refreshAll();
+				return true;
+			} catch (err) {
+				setError(toStudioError(err));
+				return false;
+			} finally {
+				setPending(false);
+				setActingIncidentKey(null);
+			}
+		},
+		[],
+	);
+
+	return { pending, actingIncidentKey, error, executeAlertAction };
 }
 
 export function usePipelineAcceptance(
@@ -1960,15 +2482,17 @@ export function useAcceptPipelineSmoke(): {
 			try {
 				const api = await resolveApi();
 				if (!api.acceptPipelineSmoke) {
-					throw new Error(
+					throw new StudioApiError(
+						501,
 						"Mock mode — pipeline smoke acceptance requires the live API.",
+						{ code: "studio_mock_unsupported" },
 					);
 				}
 				await api.acceptPipelineSmoke(pipelineId, input);
 				refreshAll();
 				return true;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return false;
 			} finally {
 				setPending(false);
@@ -1998,13 +2522,17 @@ export function useLaunchPipeline(): {
 			try {
 				const api = await resolveApi();
 				if (!api.launchPipeline) {
-					throw new Error("Mock mode — pipeline launch requires the live API.");
+					throw new StudioApiError(
+						501,
+						"Mock mode — pipeline launch requires the live API.",
+						{ code: "studio_mock_unsupported" },
+					);
 				}
 				const res = await api.launchPipeline(pipelineId, body);
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -2032,15 +2560,17 @@ export function useStopPipelineRun(): {
 			try {
 				const api = await resolveApi();
 				if (!api.stopPipelineRun) {
-					throw new Error(
+					throw new StudioApiError(
+						501,
 						"Mock mode — stopping a pipeline campaign requires the live API.",
+						{ code: "studio_mock_unsupported" },
 					);
 				}
 				const res = await api.stopPipelineRun(pipelineRunId, body);
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -2072,8 +2602,10 @@ export function useRecomputeEvaluation(): {
 			try {
 				const api = await resolveApi();
 				if (!api.recomputeEvaluation) {
-					throw new Error(
+					throw new StudioApiError(
+						501,
 						"Mock mode — evaluation recompute requires the live API.",
+						{ code: "studio_mock_unsupported" },
 					);
 				}
 				const res = await api.recomputeEvaluation(scope, id);
@@ -2081,7 +2613,7 @@ export function useRecomputeEvaluation(): {
 				refreshAll();
 				return res;
 			} catch (err) {
-				setError(err instanceof Error ? err : new Error(String(err)));
+				setError(toStudioError(err));
 				return null;
 			} finally {
 				setPending(false);
@@ -2106,13 +2638,17 @@ export function useAddRunNote(): {
 		try {
 			const api = await resolveApi();
 			if (!api.addRunNote) {
-				throw new Error("Mock mode — adding run notes requires the live API.");
+				throw new StudioApiError(
+					501,
+					"Mock mode — adding run notes requires the live API.",
+					{ code: "studio_mock_unsupported" },
+				);
 			}
 			await api.addRunNote(runId, text);
 			refreshAll();
 			return true;
 		} catch (err) {
-			setError(err instanceof Error ? err : new Error(String(err)));
+			setError(toStudioError(err));
 			return false;
 		} finally {
 			setPending(false);
@@ -2134,15 +2670,17 @@ export function useApproveGoldenSet(): {
 		try {
 			const api = await resolveApi();
 			if (!api.approveGoldenSet) {
-				throw new Error(
+				throw new StudioApiError(
+					501,
 					"Mock mode — golden set approval requires the live API.",
+					{ code: "studio_mock_unsupported" },
 				);
 			}
 			await api.approveGoldenSet(goldenId);
 			refreshAll();
 			return true;
 		} catch (err) {
-			setError(err instanceof Error ? err : new Error(String(err)));
+			setError(toStudioError(err));
 			return false;
 		} finally {
 			setPending(false);

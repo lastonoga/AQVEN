@@ -7,6 +7,7 @@ import { wrapSqliteResilientClient } from "@aqven/db";
 import type { Client } from "@libsql/client";
 import type { WorkflowStateEntry } from "@voltagent/core";
 import { LibSQLMemoryAdapter } from "@voltagent/libsql";
+import { CheckpointStateError } from "../errors";
 import {
 	CHECKPOINT_PAYLOADS_TABLE,
 	CheckpointPayloadCompactor,
@@ -131,7 +132,7 @@ export class PlatformMemoryAdapter extends LibSQLMemoryAdapter {
 	): Promise<void> {
 		const existing = await super.getWorkflowState(executionId);
 		if (!existing) {
-			throw new Error(`Workflow state ${executionId} not found`);
+			throw new CheckpointStateError(`Workflow state ${executionId} not found`);
 		}
 		const merged = {
 			...existing,

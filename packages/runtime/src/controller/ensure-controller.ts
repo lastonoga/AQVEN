@@ -3,11 +3,13 @@
  * Status Inspection (`readControllerStatus`), and Graceful Shutdown
  * (`stopControllerIfRunning`).
  *
- * Stampede-safe startup:
- * 1. Fast-path `/internal/health` check (~0.5 ms when warm).
- * 2. Exclusive `openSync(controller.boot.lock, "wx")` spinlock with stale /
- *    dead-PID lock breaking so an N-way concurrent stampede spawns **exactly 1**
- *    detached daemon process.
+ * Stampede-safe & OS-sleep-resilient startup:
+ * 1. Fast-path `/internal/health` check (`4_000 ms` timeout with retry when PID is alive).
+ * 2. Monotonic `performance.now()` deadlines so macOS lid-close sleep never aborts boot.
+ * 3. PID + OS `startSignature` verification so post-sleep clock jumps never kill a live
+ *    Controller PID and recycled OS PIDs are never signaled.
+ * 4. Exclusive `openSync(controller.boot.lock, "wx")` spinlock with stale / dead-PID
+ *    lock breaking so an N-way concurrent stampede spawns **exactly 1** daemon.
  */
 import { spawn } from "node:child_process";
 import {
@@ -21,9 +23,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ControllerTransport } from "@aqven/db/enums";
 import type { ControllerHealthSummary } from "@aqven/shared";
+import { ControllerTransportError } from "../errors";
 import { isProcessAlive } from "../repositories/run-leases";
 import { ControllerClient } from "./client";
 import { DEFAULT_IDLE_TTL_MS } from "./daemon";
+import {
+	LEASE_HEALTH_CHECK_TIMEOUT_MS,
+	doesHolderSignatureMatch,
+	readProcessStartSignature,
+} from "./lease";
 import {
 	type ControllerConnectionInfo,
 	ensureSecureDir,
@@ -34,7 +42,7 @@ import {
 import { resolveChildTsxExecArgs } from "./worker-host";
 
 const BOOT_LOCK_STALE_MS = 15_000;
-const DEFAULT_SPAWN_TIMEOUT_MS = 15_000;
+const DEFAULT_SPAWN_TIMEOUT_MS = 20_000;
 
 export interface EnsureControllerOptions {
 	workspaceRoot?: string;
@@ -56,6 +64,12 @@ export interface ControllerStatusReport {
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isSameLiveControllerProcess(info: ControllerConnectionInfo): boolean {
+	if (!isProcessAlive(info.pid)) return false;
+	if (!info.startSignature) return true;
+	return doesHolderSignatureMatch(info.pid, info.startSignature);
 }
 
 function resolveDaemonScriptPath(): string {
@@ -88,7 +102,8 @@ function resolveDaemonScriptPath(): string {
 
 async function tryConnectHealthy(
 	infoFile: string,
-	timeoutMs = 750,
+	timeoutMs = LEASE_HEALTH_CHECK_TIMEOUT_MS,
+	options?: { retries?: number; retryDelayMs?: number },
 ): Promise<{
 	client: ControllerClient;
 	info: ControllerConnectionInfo;
@@ -96,15 +111,34 @@ async function tryConnectHealthy(
 } | null> {
 	const info = readControllerInfo(infoFile);
 	if (!info) return null;
-	const client = ControllerClient.fromConnectionInfo(info);
-	try {
-		const health = await client.health(timeoutMs);
-		if (health.ok) {
-			return { client, info, health };
+	if (info.startSignature && isProcessAlive(info.pid)) {
+		const liveSig = readProcessStartSignature(info.pid);
+		if (liveSig !== null && liveSig !== info.startSignature) {
+			// OS recycled the PID after an unclean shutdown — do not connect to a foreign PID.
+			return null;
 		}
-	} catch {
-		// Unreachable or stale socket
 	}
+
+	const maxAttempts = 1 + Math.max(0, options?.retries ?? 1);
+	const retryDelayMs = options?.retryDelayMs ?? 150;
+	const client = ControllerClient.fromConnectionInfo(info);
+
+	for (let attempt = 0; attempt < maxAttempts; attempt++) {
+		try {
+			const health = await client.health(timeoutMs);
+			if (health.controllerId === info.controllerId) {
+				return { client, info, health };
+			}
+		} catch {
+			// Retry only while the recorded controller PID is still alive on the OS
+			if (attempt + 1 < maxAttempts && isSameLiveControllerProcess(info)) {
+				await sleep(retryDelayMs);
+				continue;
+			}
+		}
+		break;
+	}
+
 	client.close();
 	return null;
 }
@@ -118,7 +152,11 @@ function tryAcquireBootLock(lockFile: string): {
 		try {
 			writeSync(
 				fd,
-				JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+				JSON.stringify({
+					pid: process.pid,
+					startSignature: readProcessStartSignature(process.pid),
+					createdAt: Date.now(),
+				}),
 			);
 		} finally {
 			closeSync(fd);
@@ -131,14 +169,19 @@ function tryAcquireBootLock(lockFile: string): {
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code !== "EEXIST") throw err;
 
-		// Check if the existing boot lock belongs to a dead PID or is stale.
+		// Check if the existing boot lock belongs to a dead/recycled PID or is stale.
 		try {
 			const raw = JSON.parse(readFileSync(lockFile, "utf8")) as {
 				pid?: number;
+				startSignature?: string | null;
 				createdAt?: number;
 			};
 			const holderAlive =
-				typeof raw.pid === "number" ? isProcessAlive(raw.pid) : false;
+				typeof raw.pid === "number"
+					? isProcessAlive(raw.pid) &&
+						(!raw.startSignature ||
+							doesHolderSignatureMatch(raw.pid, raw.startSignature))
+					: false;
 			const ageMs =
 				typeof raw.createdAt === "number"
 					? Date.now() - raw.createdAt
@@ -159,6 +202,7 @@ function spawnDetachedControllerProcess(options: {
 	logFile: string;
 	idleTtlMs: number;
 	probesDir?: string;
+	forceTakeover?: boolean;
 }): void {
 	const daemonPath = resolveDaemonScriptPath();
 	const execArgs = resolveChildTsxExecArgs(daemonPath);
@@ -172,6 +216,7 @@ function spawnDetachedControllerProcess(options: {
 		"--idle-ttl-ms",
 		String(options.idleTtlMs),
 		...(options.probesDir ? ["--probes-dir", options.probesDir] : []),
+		...(options.forceTakeover ? ["--force-takeover"] : []),
 	];
 
 	ensureSecureDir(path.dirname(options.logFile));
@@ -207,23 +252,59 @@ export async function ensureControllerRunning(
 		transport: options.transport,
 	});
 
-	// 1. Fast path (~0.5 ms when warm)
-	const fast = await tryConnectHealthy(paths.infoFile);
+	// 1. Fast path (~0.5 ms when warm; 4_000 ms timeout + retry across sleep/wake)
+	const fast = await tryConnectHealthy(
+		paths.infoFile,
+		LEASE_HEALTH_CHECK_TIMEOUT_MS,
+		{ retries: 1, retryDelayMs: 150 },
+	);
 	if (fast) return fast.client;
 
 	ensureSecureDir(paths.aqvenDir);
-	const deadline =
-		Date.now() + (options.spawnTimeoutMs ?? DEFAULT_SPAWN_TIMEOUT_MS);
+	const deadlineMono =
+		performance.now() + (options.spawnTimeoutMs ?? DEFAULT_SPAWN_TIMEOUT_MS);
 
-	while (Date.now() < deadline) {
-		const recheck = await tryConnectHealthy(paths.infoFile);
+	while (performance.now() < deadlineMono) {
+		const recheck = await tryConnectHealthy(
+			paths.infoFile,
+			LEASE_HEALTH_CHECK_TIMEOUT_MS,
+			{ retries: 1, retryDelayMs: 150 },
+		);
 		if (recheck) return recheck.client;
 
 		const lock = tryAcquireBootLock(paths.bootLockFile);
 		if (lock.acquired) {
 			try {
-				const underLock = await tryConnectHealthy(paths.infoFile);
+				const underLock = await tryConnectHealthy(
+					paths.infoFile,
+					LEASE_HEALTH_CHECK_TIMEOUT_MS,
+					{ retries: 2, retryDelayMs: 250 },
+				);
 				if (underLock) return underLock.client;
+
+				const staleInfo = readControllerInfo(paths.infoFile);
+				let forceTakeover = false;
+				if (staleInfo) {
+					if (!isSameLiveControllerProcess(staleInfo)) {
+						// Dead or OS-recycled PID: never signal a recycled PID, just unlink stale files
+						removeFileQuietly(paths.infoFile);
+						if (staleInfo.transport === "unix") {
+							removeFileQuietly(staleInfo.endpoint);
+						}
+					} else {
+						// Matching live Controller PID survived OS sleep: give it one more 4s grace check
+						// before concluding its transport socket is permanently wedged.
+						const postWakeCheck = await tryConnectHealthy(
+							paths.infoFile,
+							LEASE_HEALTH_CHECK_TIMEOUT_MS,
+							{ retries: 1, retryDelayMs: 250 },
+						);
+						if (postWakeCheck) return postWakeCheck.client;
+						// Socket genuinely wedged after 4 consecutive 4_000 ms health checks:
+						forceTakeover = true;
+						await stopControllerIfRunning(options);
+					}
+				}
 
 				spawnDetachedControllerProcess({
 					workspaceRoot: paths.workspaceRoot,
@@ -231,11 +312,16 @@ export async function ensureControllerRunning(
 					logFile: paths.logFile,
 					idleTtlMs: options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
 					probesDir: options.probesDir,
+					forceTakeover,
 				});
 
-				while (Date.now() < deadline) {
+				while (performance.now() < deadlineMono) {
 					await sleep(25);
-					const booted = await tryConnectHealthy(paths.infoFile, 1_000);
+					const booted = await tryConnectHealthy(
+						paths.infoFile,
+						LEASE_HEALTH_CHECK_TIMEOUT_MS,
+						{ retries: 0 },
+					);
 					if (booted) return booted.client;
 				}
 			} finally {
@@ -248,7 +334,7 @@ export async function ensureControllerRunning(
 		await sleep(30);
 	}
 
-	throw new Error(
+	throw new ControllerTransportError(
 		`Timed out waiting for AQVEN controller daemon to start at ${paths.aqvenDir} (check ${paths.logFile})`,
 	);
 }
@@ -273,7 +359,11 @@ export async function readControllerStatus(
 		};
 	}
 
-	const connected = await tryConnectHealthy(paths.infoFile, 1_500);
+	const connected = await tryConnectHealthy(
+		paths.infoFile,
+		LEASE_HEALTH_CHECK_TIMEOUT_MS,
+		{ retries: 1, retryDelayMs: 150 },
+	);
 	if (connected) {
 		connected.client.close();
 		return {
@@ -315,13 +405,13 @@ export async function stopControllerIfRunning(
 		await client.shutdown();
 		rpcAccepted = true;
 	} catch {
-		// Unreachable socket — check if PID is still alive
+		// Unreachable socket — check if PID is still the same live controller process
 	} finally {
 		client.close();
 	}
 
 	if (!rpcAccepted) {
-		if (isProcessAlive(info.pid)) {
+		if (isSameLiveControllerProcess(info)) {
 			try {
 				process.kill(info.pid, "SIGTERM");
 			} catch {
@@ -334,12 +424,13 @@ export async function stopControllerIfRunning(
 		}
 	}
 
-	const deadline = Date.now() + (options.timeoutMs ?? 5_000);
-	while (Date.now() < deadline) {
-		if (!isProcessAlive(info.pid) && !existsSync(paths.infoFile)) {
+	const deadlineMono = performance.now() + (options.timeoutMs ?? 5_000);
+	while (performance.now() < deadlineMono) {
+		const alive = isSameLiveControllerProcess(info);
+		if (!alive && !existsSync(paths.infoFile)) {
 			return { stopped: true, pid: info.pid, wasStale: false };
 		}
-		if (!isProcessAlive(info.pid)) {
+		if (!alive) {
 			removeFileQuietly(paths.infoFile);
 			if (info.transport === "unix") removeFileQuietly(info.endpoint);
 			return { stopped: true, pid: info.pid, wasStale: false };
@@ -347,11 +438,18 @@ export async function stopControllerIfRunning(
 		await sleep(25);
 	}
 
-	if (isProcessAlive(info.pid)) {
+	if (isSameLiveControllerProcess(info)) {
 		try {
 			process.kill(info.pid, "SIGKILL");
 		} catch {
 			// Ignore
+		}
+		const killDeadlineMono = performance.now() + 1_000;
+		while (
+			performance.now() < killDeadlineMono &&
+			isSameLiveControllerProcess(info)
+		) {
+			await sleep(20);
 		}
 	}
 	removeFileQuietly(paths.infoFile);

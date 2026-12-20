@@ -4,6 +4,7 @@
  */
 import type { Client } from "@libsql/client";
 import type { WorkflowStateEntry } from "@voltagent/core";
+import { CheckpointStateError } from "../errors";
 import type {
 	CheckpointSurgeryPort,
 	DurableCompletedStageMeta,
@@ -356,7 +357,9 @@ export function resolveReplayTargetStepId(
 
 	const lastStep = workflowSteps[workflowSteps.length - 1];
 	if (!lastStep) {
-		throw new Error(`Pipeline "${pipelineId}" compiled 0 workflow steps`);
+		throw new CheckpointStateError(
+			`Pipeline "${pipelineId}" compiled 0 workflow steps`,
+		);
 	}
 	return lastStep.id;
 }

@@ -484,34 +484,60 @@ export async function advancePipelineBarriers(
 	for (let pass = 0; pass < barrierNodes.length + 2; pass += 1) {
 		let releasedAnyInPass = false;
 
-		const [runRowsRes, stageRowsRes, openBatchesRes] = await Promise.all([
-			runtime.client.execute({
-				sql: `SELECT run_id, item_key, item_label, status, error, suspend_json, workflow_execution_id
-				      FROM runs
-				      WHERE pipeline_run_id = ? AND probe_id = ?
-				      ORDER BY started_at, item_key`,
-				args: [pipelineRunId, pipeline.id],
-			}),
-			runtime.client.execute({
-				sql: `SELECT run_id, stage_id, status
-				      FROM pipeline_stage_results
-				      WHERE pipeline_run_id = ?`,
-				args: [pipelineRunId],
-			}),
-			batchMode !== "none"
-				? runtime.client
-						.execute({
-							sql: `SELECT DISTINCT stage_id FROM batch_jobs
-							      WHERE pipeline_run_id = ?
-							        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
-							args: [pipelineRunId],
-						})
-						.catch(() => ({ rows: [] as Array<Record<string, unknown>> }))
-				: Promise.resolve({ rows: [] as Array<Record<string, unknown>> }),
-		]);
+		const [runRowsRes, stageRowsRes, openBatchesRes, campaignHeaderRes] =
+			await Promise.all([
+				runtime.client.execute({
+					sql: `SELECT run_id, item_key, item_label, status, error, suspend_json, workflow_execution_id
+					      FROM runs
+					      WHERE pipeline_run_id = ? AND probe_id = ?
+					      ORDER BY started_at, item_key`,
+					args: [pipelineRunId, pipeline.id],
+				}),
+				runtime.client.execute({
+					sql: `SELECT run_id, stage_id, status
+					      FROM pipeline_stage_results
+					      WHERE pipeline_run_id = ?`,
+					args: [pipelineRunId],
+				}),
+				batchMode !== "none"
+					? runtime.client
+							.execute({
+								sql: `SELECT DISTINCT stage_id FROM batch_jobs
+								      WHERE pipeline_run_id = ?
+								        AND superseded_at IS NULL
+								        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
+								args: [pipelineRunId],
+							})
+							.catch(() => ({ rows: [] as Array<Record<string, unknown>> }))
+					: Promise.resolve({ rows: [] as Array<Record<string, unknown>> }),
+				runtime.client
+					.execute({
+						sql: "SELECT mode FROM pipeline_runs WHERE pipeline_run_id = ? LIMIT 1",
+						args: [pipelineRunId],
+					})
+					.catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+			]);
 
 		const runRows = runRowsRes.rows;
 		if (runRows.length === 0) break;
+
+		const effectiveCampaignMode = String(
+			campaignHeaderRes.rows[0]?.mode ?? pipeline.execution?.mode ?? "settle",
+		);
+		const hasActiveWorkerRun = runRows.some((r) => {
+			const s = String(r.status);
+			return s === "running" || s === "evaluating";
+		});
+		const hasAnyErrorOrBlocked =
+			runRows.some((r) => String(r.status) === "error") ||
+			stageRowsRes.rows.some((sr) => {
+				const s = String(sr.status);
+				return s === "error" || s === "blocked";
+			});
+		const haltedEarlyOnFailFast =
+			effectiveCampaignMode === "fail_fast" &&
+			!hasActiveWorkerRun &&
+			hasAnyErrorOrBlocked;
 
 		const openBatchStages = new Set(
 			openBatchesRes.rows.map((r) => String(r.stage_id ?? "")),
@@ -553,6 +579,7 @@ export async function advancePipelineBarriers(
 			}> = [];
 			let hasUpstreamInFlight =
 				!isForcedRelease &&
+				!haltedEarlyOnFailFast &&
 				typeof itemsTotal === "number" &&
 				itemsTotal > 0 &&
 				runRows.length < itemsTotal;
@@ -639,8 +666,30 @@ export async function advancePipelineBarriers(
 					continue;
 				}
 
-				if (st === "suspended" && snapReasonCode === "waiting_batch") {
-					if (!snapStageId || ancestors.has(snapStageId)) {
+				if (st === "suspended") {
+					if (snapReasonCode === "waiting_batch") {
+						if (!snapStageId || ancestors.has(snapStageId)) {
+							hasUpstreamInFlight = true;
+						}
+						continue;
+					}
+					const suspendedOnUpstreamAncestor =
+						(snapStageId !== undefined && ancestors.has(snapStageId)) ||
+						[...perRunStages.entries()].some(
+							([sid, sst]) =>
+								ancestors.has(sid) &&
+								(sst === "suspended" ||
+									sst === "waiting_barrier" ||
+									sst === "waiting_batch" ||
+									sst === "running"),
+						) ||
+						(snapStageId === undefined &&
+							ancestors.size > 0 &&
+							![...ancestors].every((anc) => {
+								const ast = perRunStages.get(anc);
+								return ast === "done" || ast === "skipped";
+							}));
+					if (suspendedOnUpstreamAncestor) {
 						hasUpstreamInFlight = true;
 					}
 					continue;

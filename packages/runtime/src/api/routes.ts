@@ -9,6 +9,7 @@
  * a 400, never silently dropped.
  */
 import { existsSync, readFileSync } from "node:fs";
+import { AqvenError } from "@aqven/core";
 import {
 	BATCH_JOB_STATUSES,
 	type BatchJobStatus,
@@ -38,10 +39,13 @@ import type {
 	HitlNotificationsSummary,
 	HitlResumeRequest,
 	OrchestratorJobDesiredStateResult,
+	OrchestratorJobSummary,
 	OverviewData,
 	Paginated,
 	PipelineAcceptanceView,
 	PipelineBatchReadinessReport,
+	PipelineBatchRecoverRequest,
+	PipelineBatchRecoverResult,
 	PipelineDetail,
 	PipelineLaunchResult,
 	PipelineRetryRequest,
@@ -62,16 +66,26 @@ import type {
 import type { Client } from "@libsql/client";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { ControllerRpcError } from "../controller/client";
 import { queryControllerLogs } from "../controller/event-log";
 import { JobStore } from "../controller/job-store";
 import { resolveControllerPaths } from "../controller/paths";
+import { NonRetryableJobError } from "../errors";
 import type { RecomputeExecutor } from "../recompute-executor";
+import {
+	AmbiguousEntityIdError,
+	EntityNotFoundError,
+	InvalidEntityIdError,
+	TerminalRunError,
+	evaluateControllerWatchdog,
+} from "../repositories";
 import { acceptanceOf, recordAcceptanceViaApi } from "./acceptance";
 import {
 	batchNotificationsOf,
 	cancelBatchViaApi,
 	listBatchJobsOf,
 	pipelineBatchReadinessOf,
+	recoverPipelineBatchesViaApi,
 	retryBatchViaApi,
 	syncBatchesViaApi,
 } from "./batches";
@@ -87,6 +101,7 @@ import { runControlStatuses, settleOrphanedRuns } from "./control";
 import {
 	readPassiveControllerStatusView,
 	restartControllerViaApi,
+	retryControllerJobViaApi,
 	setControllerJobDesiredStateViaApi,
 	startControllerViaApi,
 	stopControllerViaApi,
@@ -112,12 +127,14 @@ import { mountMediaRoutes } from "./media";
 import {
 	hitlNotificationsOf,
 	launchPipelineViaApi,
+	pausePipelineRunViaApi,
 	pipelineAcceptanceOf,
 	pipelineDetailOf,
 	pipelineRunDetailOf,
 	pipelineRunsOf,
 	pipelineSummariesOf,
 	recordPipelineAcceptanceViaApi,
+	resumePausedPipelineRunViaApi,
 	resumePipelineHitlViaApi,
 	resumeSingleRunHitlViaApi,
 	retryPipelineRunViaApi,
@@ -151,14 +168,26 @@ import {
 } from "./runs";
 import { versionDiffOf } from "./versions";
 
-export class ApiError extends Error {
+export class ApiError extends AqvenError {
+	readonly status: 400 | 403 | 404 | 409 | 500;
+	readonly extra?: Record<string, unknown>;
+
 	constructor(
-		public readonly status: 400 | 403 | 404 | 409 | 500,
+		status: 400 | 403 | 404 | 409 | 500,
 		message: string,
-		public readonly extra?: Record<string, unknown>,
+		extra?: Record<string, unknown>,
 	) {
-		super(message);
+		const extraCode =
+			typeof extra?.code === "string" && extra.code.length > 0
+				? extra.code
+				: "api_error";
+		super(extraCode, message, {
+			httpStatus: status,
+			...(extra ? { details: extra } : {}),
+		});
 		this.name = "ApiError";
+		this.status = status;
+		this.extra = extra;
 	}
 }
 
@@ -381,6 +410,39 @@ export function createApiApp(
 				error.status,
 			);
 		}
+		if (error instanceof NonRetryableJobError) {
+			return c.json(
+				{ error: error.message, code: error.code },
+				error.httpStatus,
+			);
+		}
+		if (error instanceof EntityNotFoundError) {
+			return c.json({ error: error.message, code: error.code }, 404);
+		}
+		if (
+			error instanceof InvalidEntityIdError ||
+			error instanceof AmbiguousEntityIdError
+		) {
+			return c.json({ error: error.message, code: error.code }, 400);
+		}
+		if (error instanceof TerminalRunError) {
+			return c.json({ error: error.message, code: error.code }, 409);
+		}
+		if (
+			error instanceof ControllerRpcError &&
+			(error.status === 400 ||
+				error.status === 403 ||
+				error.status === 404 ||
+				error.status === 409)
+		) {
+			return c.json(
+				{
+					error: error.message,
+					...(error.code ? { code: error.code } : {}),
+				},
+				error.status,
+			);
+		}
 		console.error("[api] unhandled error:", error);
 		return c.json({ error: error.message || String(error) }, 500);
 	});
@@ -515,6 +577,24 @@ export function createApiApp(
 				"Unified controller is disabled on this read-only API instance",
 			);
 		}
+		if (!check.healthState || !Array.isArray(check.alerts)) {
+			try {
+				const wd = await evaluateControllerWatchdog(ctx.client, {
+					controllerRunning: true,
+					maxConcurrentBatches: ctx.config?.batch?.maxConcurrentBatches,
+					persist: false,
+				});
+				const enriched: ControllerReconcileCheckResult = {
+					...check,
+					ok: check.ok && wd.ok,
+					healthState: check.healthState ?? wd.healthState,
+					alerts: check.alerts ?? wd.alerts,
+				};
+				return c.json(enriched satisfies ControllerReconcileCheckResult);
+			} catch {
+				// Return raw check if optional tables are absent
+			}
+		}
 		return c.json(check satisfies ControllerReconcileCheckResult);
 	});
 
@@ -560,6 +640,11 @@ export function createApiApp(
 			body,
 		);
 		return c.json(res satisfies OrchestratorJobDesiredStateResult);
+	});
+
+	app.post("/api/controller/jobs/:id/retry", async (c) => {
+		const job = await retryControllerJobViaApi(ctx, c.req.param("id"));
+		return c.json(job satisfies OrchestratorJobSummary);
 	});
 
 	app.get("/api/pulse", async (c) => {
@@ -711,6 +796,28 @@ export function createApiApp(
 		const body = (await c.req.json().catch(() => ({}))) as PipelineRetryRequest;
 		const res = await retryPipelineRunViaApi(ctx, c.req.param("id"), body);
 		return c.json(res satisfies PipelineRetryResult);
+	});
+
+	app.post("/api/pipeline-runs/:id/batches/recover", async (c) => {
+		const body = (await c.req
+			.json()
+			.catch(() => ({}))) as PipelineBatchRecoverRequest;
+		const res = await recoverPipelineBatchesViaApi(
+			ctx,
+			c.req.param("id"),
+			body ?? {},
+		);
+		return c.json(res satisfies PipelineBatchRecoverResult);
+	});
+
+	app.post("/api/pipeline-runs/:id/pause", async (c) => {
+		const res = await pausePipelineRunViaApi(ctx, c.req.param("id"));
+		return c.json(res);
+	});
+
+	app.post("/api/pipeline-runs/:id/resume", async (c) => {
+		const res = await resumePausedPipelineRunViaApi(ctx, c.req.param("id"));
+		return c.json(res);
 	});
 
 	app.post("/api/pipeline-runs/:id/stop", async (c) => {

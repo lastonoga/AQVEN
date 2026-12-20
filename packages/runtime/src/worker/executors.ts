@@ -1,15 +1,25 @@
 /**
  * Worker Pod Job-Spec Executors (`executeJobSpec`).
  *
- * Dispatches `probe_run` (with automatic `restartProbe` checkpoint recovery on
- * `crashCount > 0`), `matrix_run`, `pipeline_run`, `pipeline_item_stage`,
- * `hitl_resume`, and `checkpoint_retry`.
+ * Dispatches:
+ * - `probe_run` (checkpoint recovery gated on `Boolean(job.runId)` — never `crashCount > 0`)
+ * - `matrix_run` (skips already-`done` `rep` numbers on checkpoint/pause recovery)
+ * - `pipeline_run` (checkpoint recovery gated on `Boolean(job.pipelineRunId)` — eliminates duplicate `2x`-spend campaigns)
+ * - `pipeline_item_stage` (always passes `resumePipelineRunId: spec.pipelineRunId` in execute mode)
+ * - `hitl_resume` & `checkpoint_retry` (returns `waiting_batch` whenever `summary.status === "waiting_batch"` even under partial `settle` item errors)
+ * - `batch_sync` (isolated data-plane batch hydration worker pod)
  */
+import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Client } from "@libsql/client";
 import { loadAqvenConfig } from "../config";
 import type { RemoteLlmQueue } from "../controller/client";
 import type { OrchestratorJobRecord } from "../controller/job-store";
+import {
+	DefinitionNotFoundError,
+	RunNotReplayableError,
+	RuntimeStateError,
+} from "../errors";
 import {
 	type ProbeRuntime,
 	type RunSummary,
@@ -35,12 +45,14 @@ import {
 	resolveWorkerProbesDir,
 	toPolicyOverride,
 } from "./broker-wrap";
+import type { PauseGate } from "./pause-gate";
 
 export interface WorkerExecutionContext {
 	dbClient: Client;
 	dbUrl: string;
 	workspaceRoot: string;
 	remoteQueue: RemoteLlmQueue | null;
+	pauseGate?: PauseGate;
 	setRuntime: (rt: ProbeRuntime | null) => void;
 	getRunId: () => string | undefined;
 	bindIdentifiers: (ids: {
@@ -54,6 +66,44 @@ export interface WorkerExecutionOutcome {
 	phase: "succeeded" | "waiting_batch" | "failed" | "cancelled";
 	result?: unknown;
 	error?: string;
+}
+
+async function readCompletedMatrixReps(
+	client: Client,
+	matrixId: string,
+): Promise<Map<number, string>> {
+	const doneByRep = new Map<number, string>();
+	try {
+		const res = await client.execute({
+			sql: `SELECT run_id, variant_json
+			      FROM runs
+			      WHERE matrix_id = ? AND status = 'done'
+			      ORDER BY started_at ASC`,
+			args: [matrixId],
+		});
+		for (const row of res.rows) {
+			const runId = String(row.run_id ?? "");
+			if (!runId || typeof row.variant_json !== "string") continue;
+			try {
+				const parsed = JSON.parse(row.variant_json) as { rep?: unknown };
+				if (
+					parsed &&
+					typeof parsed === "object" &&
+					typeof parsed.rep === "number" &&
+					Number.isInteger(parsed.rep) &&
+					parsed.rep >= 1 &&
+					!doneByRep.has(parsed.rep)
+				) {
+					doneByRep.set(parsed.rep, runId);
+				}
+			} catch {
+				// Ignore malformed variant_json
+			}
+		}
+	} catch {
+		// Minimal DB without runs table
+	}
+	return doneByRep;
 }
 
 export async function executeJobSpec(
@@ -87,7 +137,11 @@ export async function executeJobSpec(
 				discovered.errors.length > 0
 					? ` (load errors: ${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
 					: "";
-			throw new Error(`Unknown probe "${probeId}" in "${probesDir}"${detail}`);
+			throw new DefinitionNotFoundError(
+				"probe",
+				probeId,
+				`Unknown probe "${probeId}" in "${probesDir}"${detail}`,
+			);
 		}
 		return {
 			discovered,
@@ -101,7 +155,7 @@ export async function executeJobSpec(
 		const policyOverride = toPolicyOverride(spec.policyOverride);
 
 		let summary: RunSummary;
-		if (job.crashCount > 0 && job.runId) {
+		if (job.runId) {
 			const checkpointState = await inspectDurableCheckpointForRestart(
 				ctx.dbClient,
 				job.runId,
@@ -128,7 +182,7 @@ export async function executeJobSpec(
 					          restart_claim_pid = NULL,
 					          restart_claimed_at = NULL,
 					          restart_claim_token = NULL
-					      WHERE run_id = ? AND status IN ('running', 'evaluating')`,
+					      WHERE run_id = ? AND status IN ('running', 'evaluating', 'error')`,
 					args: [new Date().toISOString(), job.runId],
 				});
 				summary = await runtime.runProbe(wrapped, {
@@ -174,15 +228,27 @@ export async function executeJobSpec(
 	if (spec.kind === "matrix_run") {
 		const { discovered, wrapped } = await loadRequiredProbe(spec.probeId);
 		await ctx.bindIdentifiers({ matrixId: spec.matrixId });
+		const completedByRep = await readCompletedMatrixReps(
+			ctx.dbClient,
+			spec.matrixId,
+		);
 		const runtime = await openRuntime();
 		const policyOverride = toPolicyOverride(spec.policyOverride);
-		const runIds: string[] = [];
+		const runIdsByRep = new Map<number, string>(completedByRep);
 		let hadError = false;
+		const hadPriorDoneReps = completedByRep.size > 0;
+
+		const pendingReps = Array.from(
+			{ length: spec.repeats },
+			(_, i) => i + 1,
+		).filter((rep) => !completedByRep.has(rep));
 
 		markMatrixBatchRunning(spec.matrixId);
 		try {
-			if (spec.parallelReps <= 1) {
-				for (let rep = 1; rep <= spec.repeats; rep++) {
+			if (pendingReps.length > 0 && spec.parallelReps <= 1) {
+				let launchEmitted = hadPriorDoneReps;
+				for (const rep of pendingReps) {
+					await ctx.pauseGate?.waitIfPaused();
 					const summary = await runtime.runProbe(wrapped, {
 						datasetRef: spec.datasetRef,
 						kind: "full",
@@ -192,9 +258,10 @@ export async function executeJobSpec(
 						modelOverride: spec.modelOverride,
 						policyOverride,
 					});
-					runIds.push(summary.runId);
+					runIdsByRep.set(rep, summary.runId);
 					if (summary.status !== "done") hadError = true;
-					if (rep === 1) {
+					if (!launchEmitted) {
+						launchEmitted = true;
 						await runtime.journal.emit(summary.runId, "stability_launch", {
 							matrixId: spec.matrixId,
 							n: spec.repeats,
@@ -203,11 +270,15 @@ export async function executeJobSpec(
 						});
 					}
 				}
-			} else {
-				let launchEmitted = false;
-				const pool = new AdaptiveRepPool<number, RunSummary>({
+			} else if (pendingReps.length > 0) {
+				let launchEmitted = hadPriorDoneReps;
+				const pool = new AdaptiveRepPool<
+					number,
+					{ rep: number; summary: RunSummary }
+				>({
 					maxLimit: spec.parallelReps,
 					executeRep: async (rep) => {
+						await ctx.pauseGate?.waitIfPaused();
 						const summary = await runtime.runProbe(wrapped, {
 							datasetRef: spec.datasetRef,
 							kind: "full",
@@ -233,21 +304,25 @@ export async function executeJobSpec(
 							...(summary.rateLimitedRetries !== undefined
 								? { rateLimitedRetries: summary.rateLimitedRetries }
 								: {}),
-							result: summary,
+							result: { rep, summary },
 						};
 					},
 				});
-				const results = await pool.run(
-					Array.from({ length: spec.repeats }, (_, i) => i + 1),
-				);
+				const results = await pool.run(pendingReps);
 				for (const r of results) {
-					if (r.result) runIds.push(r.result.runId);
+					if (r.result) {
+						runIdsByRep.set(r.result.rep, r.result.summary.runId);
+					}
 					if (r.status !== "passed") hadError = true;
 				}
 			}
 		} finally {
 			unmarkMatrixBatchRunning(spec.matrixId);
 		}
+
+		const orderedRunIds = [...runIdsByRep.entries()]
+			.sort((a, b) => a[0] - b[0])
+			.map(([, runId]) => runId);
 
 		await createLifecycleRegistry(config?.hooks).matrixCompleted(
 			spec.matrixId,
@@ -261,7 +336,7 @@ export async function executeJobSpec(
 
 		return {
 			phase: hadError ? "failed" : "succeeded",
-			result: { matrixId: spec.matrixId, runIds },
+			result: { matrixId: spec.matrixId, runIds: orderedRunIds },
 		};
 	}
 
@@ -271,7 +346,9 @@ export async function executeJobSpec(
 			: resolvePipelinesDir(probesDir);
 		const discovered = await discoverPipelines(pipelinesDir, probesDir);
 		const loaded = discovered.pipelines.get(spec.pipelineId);
-		if (!loaded) throw new Error(`Unknown pipeline "${spec.pipelineId}"`);
+		if (!loaded) {
+			throw new DefinitionNotFoundError("pipeline", spec.pipelineId);
+		}
 		const runtime = await openRuntime();
 		const batchOpt =
 			spec.batchMode === "detach"
@@ -279,14 +356,16 @@ export async function executeJobSpec(
 				: spec.batchMode === "attached"
 					? true
 					: undefined;
+		// Gate checkpoint recovery on `Boolean(job.pipelineRunId)` — NEVER `job.crashCount > 0`
+		// so resuming a pod that died while paused (`crashCount === 0`) or retried via `retryJob`
+		// never spawns a duplicate 2x-spend campaign!
 		const resumePipelineRunId =
-			spec.resumePipelineRunId ??
-			(job.crashCount > 0 && job.pipelineRunId ? job.pipelineRunId : undefined);
+			spec.resumePipelineRunId ?? job.pipelineRunId ?? undefined;
 		if (resumePipelineRunId) {
 			await ctx.bindIdentifiers({ pipelineRunId: resumePipelineRunId });
 		}
 		const specWithPolicy = spec as typeof spec & {
-			mode?: "settle" | "fail_fast";
+			mode?: "settle" | "fail_fast" | "auto";
 			onCheckFail?: "block" | "suspend" | "continue";
 		};
 		const summary = await runPipeline(
@@ -298,7 +377,9 @@ export async function executeJobSpec(
 				limit: spec.limit,
 				only: spec.only,
 				force: spec.force,
-				...(specWithPolicy.mode ? { mode: specWithPolicy.mode } : {}),
+				...(specWithPolicy.mode && specWithPolicy.mode !== "auto"
+					? { mode: specWithPolicy.mode }
+					: {}),
 				...(specWithPolicy.onCheckFail
 					? { onCheckFail: specWithPolicy.onCheckFail }
 					: {}),
@@ -318,6 +399,11 @@ export async function executeJobSpec(
 						? "succeeded"
 						: "failed",
 			result: summary,
+			...(summary.status === "error"
+				? {
+						error: `Pipeline campaign ${summary.pipelineRunId} finished with status=error`,
+					}
+				: {}),
 		};
 	}
 
@@ -327,7 +413,9 @@ export async function executeJobSpec(
 			: resolvePipelinesDir(probesDir);
 		const discovered = await discoverPipelines(pipelinesDir, probesDir);
 		const loaded = discovered.pipelines.get(spec.pipelineId);
-		if (!loaded) throw new Error(`Unknown pipeline "${spec.pipelineId}"`);
+		if (!loaded) {
+			throw new DefinitionNotFoundError("pipeline", spec.pipelineId);
+		}
 		await ctx.bindIdentifiers({ pipelineRunId: spec.pipelineRunId });
 		const runtime = await openRuntime();
 
@@ -368,6 +456,7 @@ export async function executeJobSpec(
 				datasetRef: spec.datasetRef,
 				kind: spec.runKind,
 				only: spec.itemKeys,
+				resumePipelineRunId: spec.pipelineRunId,
 				...(spec.batchEnabled ? { batch: "detach" } : {}),
 				modelOverride: spec.modelOverride,
 			},
@@ -397,7 +486,17 @@ export async function executeJobSpec(
 			});
 			const pipeId = String(rows.rows[0]?.pipeline_id ?? "");
 			const loaded = discovered.pipelines.get(pipeId);
-			if (!loaded) throw new Error(`Pipeline "${pipeId}" not found`);
+			if (!loaded) {
+				const errDetail =
+					discovered.errors.length > 0
+						? ` (${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
+						: "";
+				throw new DefinitionNotFoundError(
+					"pipeline",
+					pipeId,
+					`Pipeline "${pipeId}" not found${errDetail}`,
+				);
+			}
 			await ctx.bindIdentifiers({ pipelineRunId: spec.targetId });
 			const summary = await resumePipelineHitl(
 				runtime,
@@ -412,11 +511,14 @@ export async function executeJobSpec(
 				},
 				probesDir,
 			);
+			const anyResumedFailed = summary.resumedItems.some(
+				(item) => item.status === "error" || item.status === "aborted",
+			);
 			return {
 				phase:
 					summary.status === "waiting_batch"
 						? "waiting_batch"
-						: summary.status === "done" || summary.status === "suspended"
+						: !anyResumedFailed
 							? "succeeded"
 							: "failed",
 				result: summary,
@@ -446,6 +548,29 @@ export async function executeJobSpec(
 		};
 	}
 
+	if (spec.kind === "batch_sync") {
+		const pipelinesDir = spec.pipelinesDir
+			? path.resolve(ctx.workspaceRoot, spec.pipelinesDir)
+			: resolvePipelinesDir(probesDir);
+		const discovered = existsSync(probesDir)
+			? await discoverPipelines(pipelinesDir, probesDir)
+			: { pipelines: new Map(), errors: [] };
+		if (spec.pipelineRunId) {
+			await ctx.bindIdentifiers({ pipelineRunId: spec.pipelineRunId });
+		}
+		const runtime = await openRuntime();
+		const synced = await syncPipelineBatches(runtime, discovered.pipelines, {
+			...(spec.pipelineRunId ? { pipelineRunId: spec.pipelineRunId } : {}),
+			...(spec.batchJobId ? { batchJobId: spec.batchJobId } : {}),
+			resumeWaitingPipelines: spec.resumeWaitingPipelines ?? true,
+			probesDir,
+		});
+		return {
+			phase: "succeeded",
+			result: synced,
+		};
+	}
+
 	const runtime = await openRuntime();
 	const policyOverride = toPolicyOverride(spec.policyOverride);
 	if (spec.targetType === "pipeline_retry") {
@@ -459,7 +584,13 @@ export async function executeJobSpec(
 		});
 		const pipeId = String(rows.rows[0]?.pipeline_id ?? "");
 		const loaded = discovered.pipelines.get(pipeId);
-		if (!loaded) throw new Error(`Pipeline "${pipeId}" not found`);
+		if (!loaded) {
+			const errDetail =
+				discovered.errors.length > 0
+					? ` (${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
+					: "";
+			throw new RuntimeStateError(`Pipeline "${pipeId}" not found${errDetail}`);
+		}
 		await ctx.bindIdentifiers({ pipelineRunId: spec.targetId });
 		const summary = await retryPipelineRun(
 			runtime,
@@ -474,11 +605,14 @@ export async function executeJobSpec(
 			},
 			probesDir,
 		);
+		const anyRetriedFailed = summary.retriedItems.some(
+			(item) => item.status === "error" || item.status === "aborted",
+		);
 		return {
 			phase:
 				summary.status === "waiting_batch"
 					? "waiting_batch"
-					: summary.status === "done" || summary.status === "suspended"
+					: !anyRetriedFailed
 						? "succeeded"
 						: "failed",
 			result: summary,
@@ -508,7 +642,10 @@ export async function executeJobSpec(
 
 	const stepId = spec.stepId ?? wrapped.resume?.stepId;
 	if (!stepId) {
-		throw new Error(`Replay requires stepId for probe "${probeId}"`);
+		throw new RunNotReplayableError(
+			`Replay requires stepId for probe "${probeId}"`,
+			spec.targetId,
+		);
 	}
 	const summary = await runtime.resumeProbe(wrapped, {
 		runId: spec.targetId,

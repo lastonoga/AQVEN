@@ -42,12 +42,14 @@ export {
 	type ResolveProviderRouteInput,
 } from "./model-spec";
 export {
+	DEFAULT_BROKER_LEASE_TTL_MS,
 	isJobCancelledError,
 	JobCancelledError,
 	LlmBroker,
 	type LlmBrokerAcquireRequest,
 	type LlmBrokerAcquireResult,
 	type LlmBrokerHttpOptions,
+	type LlmBrokerOptions,
 	type LlmBrokerRateLimitRequest,
 	type LlmBrokerReleaseRequest,
 } from "./broker";
@@ -56,4 +58,6 @@ export {
 	wrapQueueForEmbedder,
 	type BatchEmbedderObjectLike,
 	type BrokeredLlmQueueOptions,
+	type EmbedderCallOptions,
+	type WrapEmbedderQueueOptions,
 } from "./brokered-queue";

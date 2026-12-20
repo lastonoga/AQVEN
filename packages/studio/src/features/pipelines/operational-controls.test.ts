@@ -333,3 +333,581 @@ test("EntityHeader & PanelHeading action buttons preserve identical h-8 / text-x
 		}
 	}
 });
+
+import { CriticalIncidentBannerView } from "@/components/layout/app-shell";
+import {
+	BatchNotificationsSection,
+	computeUnifiedNotificationBadgeCount,
+} from "@/components/layout/batch-notifications-dropdown";
+import { ControllerAlertsNotificationSection } from "@/components/layout/hitl-notifications-dropdown";
+import {
+	ControllerLogRepeatBadge,
+	SystemActiveIncidentsPanel,
+	filterControllerLogEntries,
+	isWorkerStdioLogEntry,
+	resolveDiagnosticCheckPresentation,
+} from "@/features/system/system-screen";
+import {
+	StudioApiError,
+	activeAlertsOf,
+	httpApi,
+	resolveAlertActionDescriptor,
+	resolveAlertTargetHref,
+} from "@/lib/api";
+import { mockApi } from "@/mocks/mock-api";
+import type {
+	BatchJobSummary,
+	ControllerAlertItem,
+	ControllerLogEntry,
+	OrchestratorJobSummary,
+	PipelineSummary,
+} from "@aqven/shared";
+import { MemoryRouter } from "react-router-dom";
+import {
+	BatchRecoveryAlertView,
+	CampaignIncidentsBanner,
+	CampaignOrchestratorHoldBanner,
+	detectRecoverableBatchState,
+	summarizeRecoverableBatchErrors,
+} from "./pipeline-run-screen";
+import { summarizePipelineLatestRunAttention } from "./pipelines-screen";
+
+function makeAlert(
+	overrides: Partial<ControllerAlertItem> = {},
+): ControllerAlertItem {
+	return {
+		incidentKey: "inc-deadlock-1",
+		code: "waiting_batch_deadlock",
+		severity: "critical",
+		status: "active",
+		targetType: "pipeline_run",
+		targetId: "c0b1a8ca-1111-2222-3333-444444444444",
+		pipelineRunId: "c0b1a8ca-1111-2222-3333-444444444444",
+		summary: "Campaign c0b1a8ca parked 27h with 1 stuck submitting batch wave.",
+		autoHealingAction: "Reset stale submitting wave #17 to collecting",
+		suggestedAction: "Recover failed & stuck waves or fall back to sync",
+		occurrences: 4,
+		detectedAt: "2026-12-20T10:00:00.000Z",
+		updatedAt: "2026-12-20T15:00:00.000Z",
+		...overrides,
+	};
+}
+
+test("ControllerLogRepeatBadge & Hide worker stdio filter coalesce duplicates cleanly while preserving control-plane worker events", () => {
+	const [e0, e1, e2]: [
+		ControllerLogEntry,
+		ControllerLogEntry,
+		ControllerLogEntry,
+	] = [
+		{
+			eventId: 1,
+			controllerId: "ctrl-1",
+			epoch: 3,
+			level: "warn",
+			component: "worker",
+			action: "stderr",
+			message: "ExperimentalWarning: buffer.File",
+			repeatCount: 42,
+			lastSeenAt: "2026-12-20T15:30:00.000Z",
+			jobId: "job-1",
+			runId: null,
+			pipelineRunId: "c0b1a8ca",
+			workerPid: 9001,
+			details: { stream: "stderr" },
+			createdAt: "2026-12-20T15:00:00.000Z",
+		},
+		{
+			eventId: 2,
+			controllerId: "ctrl-1",
+			epoch: 3,
+			level: "info",
+			component: "worker",
+			action: "completed",
+			message: "Job job-1 parked in waiting_batch",
+			repeatCount: 1,
+			lastSeenAt: null,
+			jobId: "job-1",
+			runId: null,
+			pipelineRunId: "c0b1a8ca",
+			workerPid: 9001,
+			details: { phase: "waiting_batch" },
+			createdAt: "2026-12-20T15:01:00.000Z",
+		},
+		{
+			eventId: 3,
+			controllerId: "ctrl-1",
+			epoch: 3,
+			level: "error",
+			component: "batch",
+			action: "submit_failed",
+			message: "POST /v1/batches failed",
+			repeatCount: 3,
+			lastSeenAt: "2026-12-20T15:05:00.000Z",
+			jobId: null,
+			runId: null,
+			pipelineRunId: "c0b1a8ca",
+			workerPid: null,
+			details: null,
+			createdAt: "2026-12-20T15:02:00.000Z",
+		},
+	];
+	const entries: ControllerLogEntry[] = [e0, e1, e2];
+
+	assert.equal(isWorkerStdioLogEntry(e0), true);
+	assert.equal(isWorkerStdioLogEntry(e1), false);
+	assert.equal(isWorkerStdioLogEntry(e2), false);
+
+	const filtered = filterControllerLogEntries(entries, {
+		hideWorkerStdio: true,
+	});
+	assert.deepEqual(
+		filtered.map((e) => e.eventId),
+		[2, 3],
+	);
+
+	// repeatCount === 1 renders nothing; repeatCount > 1 renders ×N badge
+	assert.equal(
+		renderToStaticMarkup(
+			React.createElement(ControllerLogRepeatBadge, { repeatCount: 1 }),
+		),
+		"",
+	);
+	const badgeHtml = renderToStaticMarkup(
+		React.createElement(ControllerLogRepeatBadge, {
+			repeatCount: 42,
+			lastSeenAt: "2026-12-20T15:30:00.000Z",
+		}),
+	);
+	assert.ok(badgeHtml.includes("×42"));
+	assert.ok(badgeHtml.includes('data-repeat-badge="true"'));
+});
+
+test("resolveDiagnosticCheckPresentation turns red on critical alerts, amber on warnings/orphans, and green only when healthy", () => {
+	const baseCheck = {
+		ok: true,
+		checkedAt: "2026-12-20T15:00:00.000Z",
+		controllerId: "ctrl-1",
+		epoch: 2,
+		pid: 1234,
+		codeGeneration: 1,
+		activeJobsChecked: 1,
+		activeWorkersAlive: 0,
+		pendingBatchWork: false,
+		activeRunsCount: 0,
+		orphanedRunsCount: 0,
+		llmRoutesCount: 0,
+		eventId: 10,
+	};
+
+	assert.equal(resolveDiagnosticCheckPresentation(baseCheck).tone, "success");
+	assert.equal(
+		resolveDiagnosticCheckPresentation({
+			...baseCheck,
+			orphanedRunsCount: 1,
+		}).tone,
+		"warning",
+	);
+	assert.equal(
+		resolveDiagnosticCheckPresentation({
+			...baseCheck,
+			healthState: "degraded",
+		}).tone,
+		"warning",
+	);
+	assert.equal(
+		resolveDiagnosticCheckPresentation({
+			...baseCheck,
+			alerts: [makeAlert({ severity: "critical" })],
+		}).tone,
+		"error",
+	);
+});
+
+test("Global CriticalIncidentBannerView, SystemActiveIncidentsPanel, and ControllerAlertsNotificationSection render alert recovery CTAs and badge counts", () => {
+	const critical = makeAlert();
+	const resolved = makeAlert({
+		incidentKey: "inc-resolved",
+		status: "resolved",
+	});
+	const active = activeAlertsOf([resolved, critical]);
+	assert.equal(active.length, 1);
+	assert.equal(
+		resolveAlertTargetHref(critical).to,
+		"/pipeline-runs/c0b1a8ca-1111-2222-3333-444444444444?tab=batches",
+	);
+	assert.equal(
+		resolveAlertActionDescriptor(critical)?.label,
+		"Recover failed & stuck batches",
+	);
+
+	assert.equal(
+		computeUnifiedNotificationBadgeCount({
+			activeAlerts: 2,
+			pendingHitl: 1,
+			activeBatches: 3,
+			unreadTerminalBatches: 1,
+		}),
+		7,
+	);
+
+	const bannerHtml = renderToStaticMarkup(
+		React.createElement(
+			MemoryRouter,
+			null,
+			React.createElement(CriticalIncidentBannerView, {
+				topAlert: critical,
+				totalCriticalCount: 2,
+				pending: false,
+				disabled: false,
+				onExecuteAction: () => {},
+			}),
+		),
+	);
+	assert.ok(bannerHtml.includes("Waiting-batch deadlock"));
+	assert.ok(bannerHtml.includes("Recover failed &amp; stuck batches"));
+	assert.ok(bannerHtml.includes("+1 more"));
+
+	const systemPanelHtml = renderToStaticMarkup(
+		React.createElement(
+			MemoryRouter,
+			null,
+			React.createElement(SystemActiveIncidentsPanel, {
+				alerts: [critical],
+				actingIncidentKey: null,
+				disabled: false,
+				onExecuteAction: () => {},
+			}),
+		),
+	);
+	assert.ok(systemPanelHtml.includes("Active Incidents &amp; Watchdog (1)"));
+	assert.ok(systemPanelHtml.includes("Reset stale submitting wave #17"));
+	assert.ok(systemPanelHtml.includes("×4"));
+
+	const bellSectionHtml = renderToStaticMarkup(
+		React.createElement(
+			MemoryRouter,
+			null,
+			React.createElement(ControllerAlertsNotificationSection, {
+				alerts: [critical],
+				actingIncidentKey: null,
+				disabled: false,
+				onOpenTarget: () => {},
+				onExecuteAction: () => {},
+			}),
+		),
+	);
+	assert.ok(bellSectionHtml.includes("System &amp; Campaign Alerts (1)"));
+	assert.ok(bellSectionHtml.includes("Campaign c0b1a8ca"));
+});
+
+test("PipelineRunScreen & PipelinesScreen detect stuck submitting waves, render orchestrator hold banners, and prioritize alerted campaigns", () => {
+	const nowMs = Date.parse("2026-12-20T15:30:00.000Z");
+	const stuckSubmittingBatch = {
+		batchJobId: "b-stuck-17",
+		shortBatchJobId: "b-stuck-",
+		pipelineRunId: "c0b1a8ca-1111-2222-3333-444444444444",
+		shortPipelineRunId: "c0b1a8ca",
+		pipelineId: "reviews.pipeline",
+		stageId: "extract",
+		waveIndex: 17,
+		transportId: "openrouter-batch",
+		externalBatchId: null,
+		endpoint: "/v1/batches",
+		modelRequested: "model-a",
+		batchModelId: "model-a",
+		providerPin: null,
+		status: "submitting",
+		totalRequests: 50,
+		completedRequests: 0,
+		failedRequests: 0,
+		mediaItemsCount: 0,
+		payloadBytes: 1024,
+		estimatedCostUsd: 0.1,
+		actualCostUsd: null,
+		error: null,
+		createdAt: "2026-12-20T14:00:00.000Z",
+		submittedAt: null,
+		lastPolledAt: null,
+		completedAt: null,
+		expiresAt: null,
+	} satisfies BatchJobSummary;
+
+	const diag = detectRecoverableBatchState({
+		status: "waiting_batch",
+		batches: [stuckSubmittingBatch],
+		nowMs,
+	});
+	assert.equal(diag.needsBatchRecovery, true);
+	assert.equal(diag.stuckBatches.length, 1);
+
+	const job: OrchestratorJobSummary = {
+		jobId: "job-12345678-aaaa",
+		parentJobId: null,
+		kind: "pipeline_run",
+		desiredState: "running",
+		targetId: "reviews.pipeline",
+		expectedHash: null,
+		attemptSeq: 3,
+		phase: "network_wait",
+		runId: null,
+		matrixId: null,
+		pipelineRunId: "c0b1a8ca-1111-2222-3333-444444444444",
+		itemKey: null,
+		stageId: null,
+		workerPid: null,
+		workerGeneration: 1,
+		crashCount: 2,
+		maxCrashes: 5,
+		nextRetryAt: "2026-12-20T15:31:00.000Z",
+		error: "ENETDOWN: network is down",
+		createdAt: "2026-12-20T14:00:00.000Z",
+		updatedAt: "2026-12-20T15:29:50.000Z",
+		startedAt: "2026-12-20T14:00:05.000Z",
+		finishedAt: null,
+	};
+
+	const holdHtml = renderToStaticMarkup(
+		React.createElement(
+			MemoryRouter,
+			null,
+			React.createElement(CampaignOrchestratorHoldBanner, {
+				job,
+				nowMs,
+				onRetryJobNow: () => {},
+			}),
+		),
+	);
+	assert.ok(holdHtml.includes("Network Wait"));
+	assert.ok(holdHtml.includes("attempt #3"));
+	assert.ok(holdHtml.includes("2/5 restarts"));
+	assert.ok(holdHtml.includes("ENETDOWN"));
+	assert.ok(holdHtml.includes("Retry job now"));
+
+	const incidentHtml = renderToStaticMarkup(
+		React.createElement(
+			MemoryRouter,
+			null,
+			React.createElement(CampaignIncidentsBanner, {
+				alerts: [makeAlert()],
+				actingIncidentKey: null,
+				disabled: false,
+				onExecuteAction: () => {},
+			}),
+		),
+	);
+	assert.ok(incidentHtml.includes("Active Campaign Incident (1)"));
+
+	const pipelineSummary: PipelineSummary = {
+		id: "reviews.pipeline",
+		name: "Reviews Pipeline",
+		version: "1.0.0",
+		description: "Extracts review entities",
+		stageCount: 2,
+		mode: "settle",
+		onCheckFail: "suspend",
+		graph: { nodes: [], edges: [] },
+		runsTotal: 1,
+		latestRun: {
+			id: "c0b1a8ca-1111-2222-3333-444444444444",
+			shortId: "c0b1a8ca",
+			pipelineId: "reviews.pipeline",
+			pipelineHash: "h1",
+			kind: "full",
+			status: "waiting_batch",
+			datasetRef: "datasets/reviews.json",
+			datasetLabel: "reviews.json",
+			mode: "settle",
+			onCheckFail: "suspend",
+			itemsTotal: 100,
+			counts: {
+				done: 20,
+				suspended: 0,
+				waitingBatch: 80,
+				error: 0,
+				blocked: 0,
+				aborted: 0,
+				running: 0,
+			},
+			costUsd: 0.4,
+			durationMs: 120_000,
+			startedAt: "2026-12-20T14:00:00.000Z",
+			finishedAt: null,
+		},
+	};
+
+	const att = summarizePipelineLatestRunAttention(
+		pipelineSummary,
+		new Map([["c0b1a8ca-1111-2222-3333-444444444444", [makeAlert()]]]),
+		new Map(),
+	);
+	assert.equal(att.hasAlerts, true);
+	assert.equal(att.hasCriticalAlerts, true);
+	assert.equal(att.hasStuckOrParkedRun, true);
+	assert.equal(att.hasError, true);
+	assert.ok(att.score >= 8);
+});
+
+test("typed httpApi & mockApi operational control methods target exact endpoints and reject cleanly in mock mode", async () => {
+	await assert.rejects(
+		() => mockApi.retryControllerJob("job-1"),
+		(err: unknown) => err instanceof StudioApiError && err.status === 501,
+	);
+	await assert.rejects(
+		() => mockApi.pausePipelineRun("pr-1"),
+		(err: unknown) => err instanceof StudioApiError && err.status === 501,
+	);
+	await assert.rejects(
+		() => mockApi.resumePausedPipelineRun("pr-1"),
+		(err: unknown) => err instanceof StudioApiError && err.status === 501,
+	);
+	await assert.rejects(
+		() => mockApi.recoverPipelineBatches("pr-1", { mode: "retry_batch" }),
+		(err: unknown) => err instanceof StudioApiError && err.status === 501,
+	);
+
+	const originalFetch = globalThis.fetch;
+	const calls: { url: string; method?: string; body?: string }[] = [];
+	globalThis.fetch = (async (input, init) => {
+		calls.push({
+			url: String(input),
+			method: init?.method,
+			body: typeof init?.body === "string" ? init.body : undefined,
+		});
+		return new Response(
+			JSON.stringify({
+				pipelineRunId: "pr-1",
+				mode: "retry_batch",
+				recoveredSubmittingCount: 1,
+				retriedBatchCount: 2,
+				resubmittedBatchJobIds: ["b1", "b2"],
+				jobId: "job-1",
+				desiredState: "paused",
+				updatedJobIds: ["job-1"],
+			}),
+			{
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			},
+		);
+	}) as typeof fetch;
+
+	try {
+		await httpApi.retryControllerJob("job-42");
+		await httpApi.pausePipelineRun("pr-1");
+		await httpApi.resumePausedPipelineRun("pr-1");
+		await httpApi.recoverPipelineBatches("pr-1", {
+			mode: "retry_batch",
+			includeStuckSubmitting: true,
+		});
+
+		assert.equal(calls.length, 4);
+		assert.ok(calls[0]?.url.endsWith("/api/controller/jobs/job-42/retry"));
+		assert.ok(calls[1]?.url.endsWith("/api/pipeline-runs/pr-1/pause"));
+		assert.ok(calls[2]?.url.endsWith("/api/pipeline-runs/pr-1/resume"));
+		assert.ok(
+			calls[3]?.url.endsWith("/api/pipeline-runs/pr-1/batches/recover"),
+		);
+		assert.equal(
+			calls[3]?.body,
+			JSON.stringify({ mode: "retry_batch", includeStuckSubmitting: true }),
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test("BatchRecoveryAlertView, CriticalIncidentBannerView, and BatchNotificationsSection surface exact verbatim upstream error reasons inline without single-line truncation", () => {
+	const exactBalanceError =
+		"This batch is estimated to cost $76.77, which exceeds your available balance of $24.13. Add credits at https://openrouter.ai/settings/credits and resubmit.";
+
+	const makeFailedBatch = (
+		batchJobId: string,
+		waveIndex: number,
+		error: string | null,
+	): BatchJobSummary => ({
+		batchJobId,
+		shortBatchJobId: batchJobId.slice(0, 13),
+		pipelineRunId: "c0b1a8ca-1111-2222-3333-444444444444",
+		shortPipelineRunId: "c0b1a8ca",
+		pipelineId: "demo.pipeline",
+		stageId: "extract-batched",
+		waveIndex,
+		transportId: "openrouter",
+		externalBatchId: null,
+		endpoint: "/v1/batches",
+		modelRequested: "model-a",
+		batchModelId: "model-a:batch",
+		providerPin: "ambient/fp4",
+		status: "failed",
+		totalRequests: 4629,
+		completedRequests: 0,
+		failedRequests: 4629,
+		mediaItemsCount: 0,
+		payloadBytes: 2048,
+		estimatedCostUsd: 1.28,
+		actualCostUsd: null,
+		canRetry: true,
+		error,
+		createdAt: "2026-12-20T15:00:00.000Z",
+		submittedAt: "2026-12-20T15:00:05.000Z",
+		lastPolledAt: null,
+		completedAt: "2026-12-20T15:00:06.000Z",
+		expiresAt: null,
+	});
+
+	const w17 = makeFailedBatch("bjob_17171717aaaa", 17, exactBalanceError);
+	const w18 = makeFailedBatch("bjob_18181818bbbb", 18, exactBalanceError);
+
+	// 1. Deduplicates identical errors across waves while preserving every wave badge
+	const groups = summarizeRecoverableBatchErrors([w17, w18]);
+	assert.equal(groups.length, 1);
+	assert.equal(groups[0]?.reason, exactBalanceError);
+	assert.equal(groups[0]?.waves.length, 2);
+
+	// 2. BatchRecoveryAlertView renders full verbatim error reason and wave/pin badges inline
+	const alertHtml = renderToStaticMarkup(
+		React.createElement(BatchRecoveryAlertView, {
+			failedBatches: [w17, w18],
+			stuckBatches: [],
+		}),
+	);
+	assert.ok(alertHtml.includes("Provider batch recovery required — 2 failed"));
+	assert.ok(alertHtml.includes("w#17 · extract-batched · pin:ambient/fp4"));
+	assert.ok(alertHtml.includes("w#18 · extract-batched · pin:ambient/fp4"));
+	assert.ok(alertHtml.includes(exactBalanceError));
+
+	// 3. CriticalIncidentBannerView wraps summary with break-words (no single-line truncate clipping the error reason)
+	const richAlert = makeAlert({
+		code: "campaign_parked_batch_failure",
+		summary: `Campaign c0b1a8ca (demo.pipeline) parked on failed batch [w#18 · extract-batched · pin:ambient/fp4 · bjob_18181818]: ${exactBalanceError}`,
+	});
+	const topBannerHtml = renderToStaticMarkup(
+		React.createElement(
+			MemoryRouter,
+			null,
+			React.createElement(CriticalIncidentBannerView, {
+				topAlert: richAlert,
+				totalCriticalCount: 1,
+				pending: false,
+				disabled: false,
+				onExecuteAction: () => {},
+			}),
+		),
+	);
+	assert.ok(topBannerHtml.includes(exactBalanceError));
+	assert.ok(!topBannerHtml.includes("truncate font-medium text-foreground"));
+
+	// 4. BatchNotificationsSection renders exact batch.error inline on failed terminal notifications
+	const bellBatchesHtml = renderToStaticMarkup(
+		React.createElement(BatchNotificationsSection, {
+			activeBatches: [],
+			unreadTerminalBatches: [w18],
+			readTerminalBatches: [],
+			onOpenBatch: () => {},
+			onDismissTerminal: () => {},
+			onMarkAllTerminalRead: () => {},
+		}),
+	);
+	assert.ok(bellBatchesHtml.includes(exactBalanceError));
+	assert.ok(bellBatchesHtml.includes("pin:ambient/fp4"));
+});

@@ -10,6 +10,7 @@ import {
 	renderPromptedEnums,
 	renderSchemaFormat,
 } from "../describe";
+import { PatternConfigError, PatternContractError } from "../errors";
 import { exactlyCovers } from "../refine";
 import type { ResolveContext, ResolveValidator } from "../validators";
 import { defineAgent, isRecord, mergeOptionalDeepRecord } from "./agent";
@@ -52,7 +53,7 @@ export function resolveRawOutput<I, O>(spec: {
 }): InferenceOutputSpec<I, O> {
 	const resolved = spec.output ?? spec.schema;
 	if (resolved === undefined) {
-		throw new Error("defineInference requires output (or schema)");
+		throw new PatternConfigError("defineInference requires output (or schema)");
 	}
 	return resolved;
 }
@@ -70,7 +71,7 @@ export function resolveRawAgent(spec: {
 			model: spec.model,
 		});
 	}
-	throw new Error("defineInference requires agent (or model)");
+	throw new PatternConfigError("defineInference requires agent (or model)");
 }
 
 export function mergeInferenceOverrides<I, O>(
@@ -254,7 +255,7 @@ export async function resolveInferenceExecution<I, O>(
 				Object.entries(spec.allowedSets).map(([key, select]) => {
 					const values = select(input);
 					if (values.length === 0) {
-						throw new Error(`Allowed set "${key}" is empty`);
+						throw new PatternContractError(`Allowed set "${key}" is empty`);
 					}
 					return [key, values.map(String)] as const;
 				}),

@@ -3,6 +3,7 @@
  * `runs`, `steps`, `attempts`, `pipeline_stage_results`, and `pipeline_runs`,
  * re-exporting run execution lease primitives.
  */
+import { AqvenStateError } from "@aqven/core";
 import type { Client } from "@libsql/client";
 import type {
 	OrphanFinalizeOptions,
@@ -29,8 +30,8 @@ export {
 	type PipelineCampaignRollup,
 };
 
-export class TerminalRunError extends Error {
-	readonly code = "terminal_run" as const;
+export class TerminalRunError extends AqvenStateError {
+	declare readonly code: "terminal_run";
 	readonly runId: string;
 	readonly status: string;
 
@@ -38,6 +39,7 @@ export class TerminalRunError extends Error {
 		super(
 			message ??
 				`Run ${runId} is already terminal (status=${status}); orphan finalization refused`,
+			{ code: "terminal_run", httpStatus: 409 },
 		);
 		this.name = "TerminalRunError";
 		this.runId = runId;
@@ -118,6 +120,7 @@ export async function finalizeOrphanedRun(
 			? String(row.restart_claim_token)
 			: "";
 		if (
+			!options.forceLeaseTakeover &&
 			(previousStatus === "running" || previousStatus === "evaluating") &&
 			(options.autoRecovered || observedToken !== "") &&
 			isRunExecutionLeaseAlive(row as RunLeaseRow, {
@@ -253,7 +256,11 @@ export async function finalizeOrphanedPipelineItemRuns(
 	pipelineRunId: string,
 	candidateRunIds: readonly string[],
 	reason: string,
-	options?: { nowMs?: number; unclaimedGraceMs?: number },
+	options?: {
+		nowMs?: number;
+		unclaimedGraceMs?: number;
+		forceLeaseTakeover?: boolean;
+	},
 ): Promise<string[]> {
 	if (candidateRunIds.length === 0) return [];
 	const finalizedIds: string[] = [];
@@ -275,6 +282,7 @@ export async function finalizeOrphanedPipelineItemRuns(
 		if (!row) continue;
 		const status = String(row.status ?? "");
 		if (
+			!options?.forceLeaseTakeover &&
 			(status === "running" || status === "evaluating") &&
 			isRunExecutionLeaseAlive(row as RunLeaseRow, options)
 		) {
@@ -293,6 +301,7 @@ export async function finalizeOrphanedPipelineItemRuns(
 					autoRecovered: true,
 					nowMs: options?.nowMs,
 					unclaimedGraceMs: options?.unclaimedGraceMs,
+					forceLeaseTakeover: options?.forceLeaseTakeover,
 				});
 				finalizedIds.push(runId);
 			} catch (err) {

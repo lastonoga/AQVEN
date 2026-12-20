@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { SimulationError } from "../errors";
 import { type JournalCommand, executeJournalCommand } from "../journal-read";
 import { createPlatformMcpServer } from "../mcp";
 
 const dbUrl = process.argv[2];
-if (!dbUrl) throw new Error("dbUrl argument is required");
+if (!dbUrl) throw new SimulationError("dbUrl argument is required");
 
 const server = createPlatformMcpServer({ dbUrl });
 const client = new Client({ name: "utf8-probe", version: "1.0.0" });

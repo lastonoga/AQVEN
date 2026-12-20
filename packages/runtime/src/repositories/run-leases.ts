@@ -4,6 +4,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
+import { RuntimeStateError } from "../errors";
 import type { SqlExecutor } from "./id-resolver";
 
 export const CLAIM_TTL_MS = 15 * 60_000;
@@ -155,7 +156,7 @@ export async function acquireRestartLease(
 		observedToken !== "" &&
 		(!Number.isFinite(claimedAt) || Date.now() - claimedAt > CLAIM_TTL_MS);
 	if (observedToken && isProcessAlive(pid) && !expired) {
-		throw new Error(
+		throw new RuntimeStateError(
 			`restart already in progress for run ${runId} (pid ${pid})`,
 		);
 	}
@@ -169,7 +170,7 @@ export async function acquireRestartLease(
 		args: [process.pid, claimedAtIso, token, runId, observedToken],
 	});
 	if (claimed.rowsAffected !== 1) {
-		throw new Error(`restart already in progress for run ${runId}`);
+		throw new RuntimeStateError(`restart already in progress for run ${runId}`);
 	}
 	const heartbeat = setInterval(() => {
 		void client

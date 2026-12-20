@@ -497,6 +497,7 @@ test("invalid UTF-8 TEXT stays lossless across MCP and CLI body reads without ki
 		process.execPath,
 		[
 			path.resolve("node_modules/tsx/dist/cli.mjs"),
+			"--conditions=@aqven/source",
 			path.resolve("packages/runtime/src/test-support/mcp-utf8-child.ts"),
 			db.url,
 		],
@@ -558,6 +559,7 @@ test("invalid UTF-8 in summary JSON and plain text cannot kill the MCP process",
 			process.execPath,
 			[
 				path.resolve("node_modules/tsx/dist/cli.mjs"),
+				"--conditions=@aqven/source",
 				path.resolve(
 					"packages/runtime/src/test-support/mcp-residual-utf8-child.ts",
 				),
@@ -796,6 +798,7 @@ test("aqven mcp serves the same read tools over a real stdio client", async (t) 
 		command: process.execPath,
 		args: [
 			path.resolve("node_modules/tsx/dist/cli.mjs"),
+			"--conditions=@aqven/source",
 			path.resolve("packages/runtime/src/cli.ts"),
 			"mcp",
 		],

@@ -489,15 +489,15 @@ describe("createAmbientBatchCallInterceptor", () => {
 });
 
 describe("BatchController single-flight, adaptive polling, and maxConcurrentBatches admission", () => {
-	test("computeAdaptiveBatchPollDelayMs implements <60s, 60s..10m, >=10m + jitter, and 120s exponential error backoff", () => {
-		// < 60s -> min(5_000, basePollMs)
+	test("computeAdaptiveBatchPollDelayMs implements state-aware <2m / completed_requests growth (10s), x1.5 stagnant scaling up to 180s, and exponential error backoff", () => {
+		// < 2m -> min(10_000, basePollMs)
 		assert.equal(
 			computeAdaptiveBatchPollDelayMs({
 				basePollMs: 15_000,
-				openBatchAgesMs: [12_000],
+				openBatchAgesMs: [90_000],
 				random: () => 0.5,
 			}),
-			5_000,
+			10_000,
 		);
 		assert.equal(
 			computeAdaptiveBatchPollDelayMs({
@@ -508,36 +508,51 @@ describe("BatchController single-flight, adaptive polling, and maxConcurrentBatc
 			2_500,
 		);
 
-		// 60s .. 10m -> basePollMs
+		// >= 2m with completed_requests growth -> resets to fast 10_000ms cadence
 		assert.equal(
 			computeAdaptiveBatchPollDelayMs({
 				basePollMs: 15_000,
-				openBatchAgesMs: [180_000],
+				openBatchAgesMs: [15 * 60_000],
+				completedRequestsGrew: true,
+				stagnantPolls: 5,
 				random: () => 0.5,
+			}),
+			10_000,
+		);
+
+		// >= 2m stagnant -> scales x1.5 per stagnant poll with jitter up to 180_000ms
+		assert.equal(
+			computeAdaptiveBatchPollDelayMs({
+				basePollMs: 15_000,
+				openBatchAgesMs: [5 * 60_000],
+				stagnantPolls: 0,
+				jitterRatio: 0,
 			}),
 			15_000,
 		);
-
-		// >= 10m -> min(60_000, basePollMs * 2) + jitter
 		assert.equal(
 			computeAdaptiveBatchPollDelayMs({
 				basePollMs: 15_000,
 				openBatchAgesMs: [12 * 60_000],
+				stagnantPolls: 2,
 				jitterRatio: 0.1,
 				random: () => 0.5,
 			}),
-			30_000 + 1_500,
+			Math.round(15_000 * 1.5 ** 2) +
+				Math.round(Math.round(15_000 * 1.5 ** 2) * 0.1 * 0.5),
 		);
 		assert.equal(
 			computeAdaptiveBatchPollDelayMs({
 				basePollMs: 45_000,
-				openBatchAgesMs: [15 * 60_000],
-				jitterRatio: 0,
+				openBatchAgesMs: [25 * 60_000],
+				stagnantPolls: 10,
+				jitterRatio: 0.1,
+				random: () => 0.9,
 			}),
-			60_000,
+			180_000,
 		);
 
-		// Exponential error backoff capped at 120_000 ms (120s)
+		// Exponential error backoff capped at 180_000 ms (180s)
 		assert.equal(
 			computeAdaptiveBatchPollDelayMs({
 				basePollMs: 15_000,
@@ -563,7 +578,7 @@ describe("BatchController single-flight, adaptive polling, and maxConcurrentBatc
 				consecutiveErrors: 5,
 				jitterRatio: 0,
 			}),
-			120_000,
+			180_000,
 		);
 	});
 
@@ -654,26 +669,29 @@ describe("BatchController single-flight, adaptive polling, and maxConcurrentBatc
 			assert.equal(maxConcurrentStatusCalls, 1);
 			assert.equal(totalStatusCalls, 1);
 			assert.equal(results[0]?.stillOpenJobIds.length, 1);
-			// Freshly submitted batch (< 60s old) -> adaptive poll delay is min(5000, 15000) = 5000ms
-			assert.equal(results[0]?.nextPollDelayMs, 5_000);
+			// Freshly submitted batch (< 2m old) -> adaptive poll delay is min(10_000, 15_000) = 10_000ms
+			assert.equal(results[0]?.nextPollDelayMs, 10_000);
 
-			// Transient transport poll errors trigger exponential backoff up to 120s
+			// Per-job isolated transient poll errors record pollErrors without crashing syncNow()
+			// and increment consecutiveErrors backoff up to 180s when all open batches fail transiently
 			failNextPolls = 2;
-			await assert.rejects(() => controller.syncNow(), /503/);
+			const errPass1 = await controller.syncNow();
+			assert.equal(errPass1.pollErrors?.length, 1);
+			assert.equal(errPass1.pollErrors?.[0]?.transient, true);
 			assert.equal(controller.consecutiveErrors, 1);
 			assert.equal(controller.lastNextPollDelayMs, 30_000);
 
-			await assert.rejects(() => controller.syncNow(), /503/);
+			const errPass2 = await controller.syncNow();
+			assert.equal(errPass2.pollErrors?.length, 1);
 			assert.equal(controller.consecutiveErrors, 2);
 			assert.equal(controller.lastNextPollDelayMs, 60_000);
 
-			// Advance simulated clock by 12 minutes; next poll succeeds (poll #2 of 3 -> still open)
-			// and resets consecutiveErrors to 0 while shifting adaptive delay to >=10m bracket (30_000ms)
+			// Advance simulated clock by 12 minutes; next poll succeeds (poll #2 of 3 -> still open, stagnantPolls = 1 -> 15000 * 1.5 = 22500ms)
 			simulatedNowMs += 12 * 60_000;
 			const recovered = await controller.syncNow();
 			assert.equal(controller.consecutiveErrors, 0);
 			assert.equal(recovered.consecutiveErrors, 0);
-			assert.equal(recovered.nextPollDelayMs, 30_000);
+			assert.equal(recovered.nextPollDelayMs, 22_500);
 
 			// Final poll (#3 of 3) settles the batch
 			const settled = await controller.syncNow();

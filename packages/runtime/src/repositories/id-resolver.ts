@@ -2,6 +2,7 @@
  * Unified, `LIKE`-free exact-first entity ID & prefix resolver across all
  * platform SQLite tables (`substr(col, 1, length(?)) = ?`).
  */
+import { AqvenNotFoundError, AqvenValidationError } from "@aqven/core";
 import { REPORT_KINDS } from "@aqven/db";
 import type { Client } from "@libsql/client";
 import type { ResolvableEntityKind } from "../ports/repository-ports";
@@ -91,34 +92,44 @@ export const ENTITY_RESOLUTION_SPECS: Readonly<
 	},
 };
 
-export class InvalidEntityIdError extends Error {
-	readonly code = "invalid_argument" as const;
+export class InvalidEntityIdError extends AqvenValidationError {
+	declare readonly code: "invalid_argument";
 	readonly kind: ExtendedResolvableEntityKind;
 
 	constructor(kind: ExtendedResolvableEntityKind, message?: string) {
 		const label = ENTITY_RESOLUTION_SPECS[kind]?.label ?? String(kind);
-		super(message ?? `${label} requires a non-empty id or prefix`);
+		super(message ?? `${label} requires a non-empty id or prefix`, {
+			code: "invalid_argument",
+			httpStatus: 400,
+		});
 		this.name = "InvalidEntityIdError";
 		this.kind = kind;
 	}
 }
 
-export class EntityNotFoundError extends Error {
-	readonly code = "not_found" as const;
+export class EntityNotFoundError extends AqvenNotFoundError {
+	declare readonly code: "not_found";
 	readonly kind: ExtendedResolvableEntityKind;
 	readonly idOrPrefix: string;
 
-	constructor(kind: ExtendedResolvableEntityKind, idOrPrefix: string) {
+	constructor(
+		kind: ExtendedResolvableEntityKind,
+		idOrPrefix: string,
+		customMessage?: string,
+	) {
 		const label = ENTITY_RESOLUTION_SPECS[kind]?.label ?? String(kind);
-		super(`${label} "${idOrPrefix}" not found`);
+		super(customMessage ?? `${label} "${idOrPrefix}" not found`, {
+			code: "not_found",
+			httpStatus: 404,
+		});
 		this.name = "EntityNotFoundError";
 		this.kind = kind;
 		this.idOrPrefix = idOrPrefix;
 	}
 }
 
-export class AmbiguousEntityIdError extends Error {
-	readonly code = "ambiguous_id" as const;
+export class AmbiguousEntityIdError extends AqvenValidationError {
+	declare readonly code: "ambiguous_id";
 	readonly kind: ExtendedResolvableEntityKind;
 	readonly idOrPrefix: string;
 	readonly candidates: readonly string[];
@@ -134,6 +145,7 @@ export class AmbiguousEntityIdError extends Error {
 		const suffix = hasMore ? " (showing first 6)" : "";
 		super(
 			`${label} prefix "${idOrPrefix}" is ambiguous. Candidates: ${candidates.join(", ")}${suffix}`,
+			{ code: "ambiguous_id", httpStatus: 400 },
 		);
 		this.name = "AmbiguousEntityIdError";
 		this.kind = kind;

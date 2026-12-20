@@ -35,13 +35,21 @@ import type {
 	PipelineRetryRequest,
 	PipelineRetryResult,
 } from "@aqven/shared";
+import { ControllerTransportError, NonRetryableJobError } from "../errors";
 import {
 	type JobEventFrame,
 	type OrchestratorJobSpec,
+	type WorkerEventAck,
 	type WorkerToControllerIpcMessage,
 	orchestratorDesiredStateSchema,
 	orchestratorJobSpecSchema,
 } from "../ports/controller-port";
+import {
+	AmbiguousEntityIdError,
+	EntityNotFoundError,
+	InvalidEntityIdError,
+	TerminalRunError,
+} from "../repositories";
 import { type JobStore, TERMINAL_JOB_PHASES } from "./job-store";
 import type { LlmBroker } from "./llm-rpc";
 import {
@@ -82,7 +90,9 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 		total += buf.length;
 		if (total > MAX_BODY_BYTES) {
-			throw new Error(`Request JSON body exceeds ${MAX_BODY_BYTES} bytes`);
+			throw new ControllerTransportError(
+				`Request JSON body exceeds ${MAX_BODY_BYTES} bytes`,
+			);
 		}
 		chunks.push(buf);
 	}
@@ -103,13 +113,42 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 	res.end(raw);
 }
 
+function bindRequestDisconnectSignal(
+	req: IncomingMessage,
+	res: ServerResponse,
+): { signal: AbortSignal; cleanup: () => void } {
+	const controller = new AbortController();
+	const socket = res.socket ?? req.socket;
+	const onClose = () => {
+		if (!res.writableEnded) {
+			controller.abort(
+				new DOMException("RPC client disconnected", "AbortError"),
+			);
+		}
+	};
+	req.on("aborted", onClose);
+	res.on("close", onClose);
+	socket?.on("close", onClose);
+	return {
+		signal: controller.signal,
+		cleanup: () => {
+			req.off("aborted", onClose);
+			res.off("close", onClose);
+			socket?.off("close", onClose);
+		},
+	};
+}
+
 export interface ControllerTransportHandlers {
 	getHealth: () => Promise<ControllerHealthSummary>;
 	onShutdownRequested: () => void;
 	onWakeReconciler: () => void;
 	onActivity: () => void;
-	onWorkerEvent: (msg: WorkerToControllerIpcMessage) => Promise<void>;
-	syncBatches: (req: BatchSyncRequest) => Promise<BatchSyncResult>;
+	onWorkerEvent: (msg: WorkerToControllerIpcMessage) => Promise<WorkerEventAck>;
+	syncBatches: (
+		req: BatchSyncRequest,
+		signal?: AbortSignal,
+	) => Promise<BatchSyncResult>;
 	retryBatch: (
 		batchJobId: string,
 		req: BatchRetryRequest,
@@ -120,11 +159,13 @@ export interface ControllerTransportHandlers {
 	retryPipeline: (
 		pipelineRunId: string,
 		req: PipelineRetryRequest,
+		signal?: AbortSignal,
 	) => Promise<PipelineRetryResult>;
 	resumeHitl: (
 		targetType: "run" | "pipeline_run",
 		targetId: string,
 		req: HitlResumeRequest,
+		signal?: AbortSignal,
 	) => Promise<HitlResumeResult>;
 	getLogs: (query: ControllerLogsQuery) => Promise<ControllerLogsResponse>;
 	reconcileNow: () => Promise<ControllerReconcileCheckResult>;
@@ -232,7 +273,7 @@ export class ControllerTransportServer {
 		return this.boundEndpoint;
 	}
 
-	async close(): Promise<void> {
+	async close(options?: { unlinkSocket?: boolean }): Promise<void> {
 		const server = this.server;
 		this.server = null;
 		this.jobSubscribers.clear();
@@ -250,7 +291,7 @@ export class ControllerTransportServer {
 				server.close(() => resolve());
 			});
 		}
-		if (this.opts.transport === "unix") {
+		if (this.opts.transport === "unix" && options?.unlinkSocket !== false) {
 			removeFileQuietly(this.boundEndpoint);
 		}
 	}
@@ -382,7 +423,9 @@ export class ControllerTransportServer {
 				});
 				const summary = await this.opts.jobStore.getJob(created.jobId);
 				if (!summary) {
-					throw new Error(`Created job ${created.jobId} missing`);
+					throw new ControllerTransportError(
+						`Created job ${created.jobId} missing`,
+					);
 				}
 				this.opts.handlers.onWakeReconciler();
 				sendJson(res, 201, { jobId: created.jobId, job: summary });
@@ -421,6 +464,7 @@ export class ControllerTransportServer {
 					desiredState?: unknown;
 					byRunId?: boolean;
 					byPipelineRunId?: boolean;
+					byMatrixId?: boolean;
 				};
 				const desiredState = orchestratorDesiredStateSchema.parse(
 					body.desiredState,
@@ -431,10 +475,28 @@ export class ControllerTransportServer {
 					{
 						byRunId: body.byRunId === true,
 						byPipelineRunId: body.byPipelineRunId === true,
+						byMatrixId: body.byMatrixId === true,
 					},
 				);
 				this.opts.handlers.onWakeReconciler();
 				sendJson(res, 200, result);
+				return;
+			}
+
+			const jobRetryMatch = /^\/internal\/jobs\/([^/]+)\/retry$/.exec(pathname);
+			if (method === "POST" && jobRetryMatch) {
+				const retried = await this.opts.jobStore.retryJob(
+					decodeURIComponent(jobRetryMatch[1] ?? ""),
+				);
+				const summary = await this.opts.jobStore.getJob(retried.jobId);
+				if (!summary) {
+					throw new ControllerTransportError(
+						`Retried job ${retried.jobId} missing`,
+					);
+				}
+				this.broadcastJobEvent({ type: "job_update", job: summary });
+				this.opts.handlers.onWakeReconciler();
+				sendJson(res, 200, { job: summary });
 				return;
 			}
 
@@ -456,15 +518,23 @@ export class ControllerTransportServer {
 			);
 			if (method === "POST" && workerEventMatch) {
 				const msg = (await readJsonBody(req)) as WorkerToControllerIpcMessage;
-				await this.opts.handlers.onWorkerEvent(msg);
-				sendJson(res, 200, { ok: true });
+				const ack = await this.opts.handlers.onWorkerEvent(msg);
+				sendJson(res, 200, ack);
 				return;
 			}
 
 			if (method === "POST" && pathname === "/internal/batch/sync") {
 				const body = (await readJsonBody(req)) as BatchSyncRequest;
-				const result = await this.opts.handlers.syncBatches(body ?? {});
-				sendJson(res, 200, result);
+				const disconnect = bindRequestDisconnectSignal(req, res);
+				try {
+					const result = await this.opts.handlers.syncBatches(
+						body ?? {},
+						disconnect.signal,
+					);
+					sendJson(res, 200, result);
+				} finally {
+					disconnect.cleanup();
+				}
 				return;
 			}
 
@@ -497,11 +567,17 @@ export class ControllerTransportServer {
 			);
 			if (method === "POST" && pipeRetryMatch) {
 				const body = (await readJsonBody(req)) as PipelineRetryRequest;
-				const result = await this.opts.handlers.retryPipeline(
-					decodeURIComponent(pipeRetryMatch[1] ?? ""),
-					body ?? {},
-				);
-				sendJson(res, 200, result);
+				const disconnect = bindRequestDisconnectSignal(req, res);
+				try {
+					const result = await this.opts.handlers.retryPipeline(
+						decodeURIComponent(pipeRetryMatch[1] ?? ""),
+						body ?? {},
+						disconnect.signal,
+					);
+					sendJson(res, 200, result);
+				} finally {
+					disconnect.cleanup();
+				}
 				return;
 			}
 
@@ -513,12 +589,18 @@ export class ControllerTransportServer {
 				const targetType = hitlMatch[1] as "run" | "pipeline_run";
 				const targetId = decodeURIComponent(hitlMatch[2] ?? "");
 				const body = (await readJsonBody(req)) as HitlResumeRequest;
-				const result = await this.opts.handlers.resumeHitl(
-					targetType,
-					targetId,
-					body ?? {},
-				);
-				sendJson(res, 200, result);
+				const disconnect = bindRequestDisconnectSignal(req, res);
+				try {
+					const result = await this.opts.handlers.resumeHitl(
+						targetType,
+						targetId,
+						body ?? {},
+						disconnect.signal,
+					);
+					sendJson(res, 200, result);
+				} finally {
+					disconnect.cleanup();
+				}
 				return;
 			}
 
@@ -527,9 +609,31 @@ export class ControllerTransportServer {
 				error: `Unknown controller route: ${method} ${pathname}`,
 			});
 		} catch (error) {
+			if (res.writableEnded || res.destroyed) return;
 			const message = error instanceof Error ? error.message : String(error);
-			const status = message.includes("not found") ? 404 : 400;
-			sendJson(res, status, { ok: false, error: message });
+			let status: 400 | 404 | 409 = 400;
+			let code: string | undefined;
+			if (error instanceof NonRetryableJobError) {
+				status = error.httpStatus;
+				code = error.code;
+			} else if (error instanceof EntityNotFoundError) {
+				status = 404;
+				code = error.code;
+			} else if (
+				error instanceof InvalidEntityIdError ||
+				error instanceof AmbiguousEntityIdError
+			) {
+				status = 400;
+				code = error.code;
+			} else if (error instanceof TerminalRunError) {
+				status = 409;
+				code = error.code;
+			}
+			sendJson(res, status, {
+				ok: false,
+				error: message,
+				...(code ? { code } : {}),
+			});
 		}
 	}
 

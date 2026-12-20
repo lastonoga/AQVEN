@@ -25,6 +25,7 @@ import {
 	bindEmbeddingMatcher,
 	isDeferredEmbeddingMatcher,
 } from "./embedding";
+import { EmbeddingContractError, MatcherConfigError } from "./errors";
 import {
 	assertNullishPolicy,
 	assertThreshold,
@@ -64,7 +65,7 @@ function isBrandedMatcher(value: unknown): value is AnyFieldMatcher {
 
 function assertBrandedMatcher(value: unknown, label: string): AnyFieldMatcher {
 	if (!isBrandedMatcher(value)) {
-		throw new Error(`${label} must be a branded FieldMatcher`);
+		throw new MatcherConfigError(`${label} must be a branded FieldMatcher`);
 	}
 	return value;
 }
@@ -137,7 +138,7 @@ export function bindMatcher<Extracted, Prepared = unknown>(
 			resources.embedder === undefined ||
 			resources.embedder === null
 		) {
-			throw new Error(
+			throw new EmbeddingContractError(
 				"bindMatcher requires resources with an embedder for deferred embeddingMatcher",
 			);
 		}
@@ -213,10 +214,12 @@ function createByMatcher<
 	assertBrandedMatcher(matcher, "by matcher");
 	const isPath = typeof keyOrAccessor === "string";
 	if (!isPath && typeof keyOrAccessor !== "function") {
-		throw new Error("by requires a property path string or accessor function");
+		throw new MatcherConfigError(
+			"by requires a property path string or accessor function",
+		);
 	}
 	if (isPath && keyOrAccessor.trim().length === 0) {
-		throw new Error("by property path must be non-empty");
+		throw new MatcherConfigError("by property path must be non-empty");
 	}
 	const extractorPrepare =
 		!isPath &&
@@ -375,7 +378,7 @@ function normalizeFeatureEntry<Item>(
 		};
 	}
 	if (!entry || typeof entry !== "object" || !("matcher" in entry)) {
-		throw new Error(
+		throw new MatcherConfigError(
 			`feature ${JSON.stringify(key)} must be a FieldMatcher or { matcher, ... } rule`,
 		);
 	}
@@ -387,10 +390,12 @@ function normalizeFeatureEntry<Item>(
 	};
 	assertBrandedMatcher(rule.matcher, `feature ${JSON.stringify(key)} matcher`);
 	if (rule.select !== undefined && typeof rule.select !== "function") {
-		throw new Error(`feature ${JSON.stringify(key)} select must be a function`);
+		throw new MatcherConfigError(
+			`feature ${JSON.stringify(key)} select must be a function`,
+		);
 	}
 	if (rule.extractor !== undefined && typeof rule.extractor !== "function") {
-		throw new Error(
+		throw new MatcherConfigError(
 			`feature ${JSON.stringify(key)} extractor must be a function`,
 		);
 	}
@@ -449,7 +454,7 @@ function normalizeFeatureEntry<Item>(
 
 function validateWeight(weight: number, label: string): number {
 	if (!Number.isFinite(weight) || weight < 0) {
-		throw new Error(
+		throw new MatcherConfigError(
 			`${label} weight must be a finite non-negative number; received ${weight}`,
 		);
 	}
@@ -756,11 +761,13 @@ export function features<Item = unknown>(
 	options: FeaturesOptions = {},
 ): FieldMatcher<Item, ReadonlyMap<string, ChildPreparationState>> {
 	if (!recordOfMatchers || typeof recordOfMatchers !== "object") {
-		throw new Error("features requires a record of feature matchers");
+		throw new MatcherConfigError(
+			"features requires a record of feature matchers",
+		);
 	}
 	const rawEntries = Object.entries(recordOfMatchers);
 	if (rawEntries.length === 0) {
-		throw new Error("features requires at least one feature");
+		throw new MatcherConfigError("features requires at least one feature");
 	}
 	const explicitThreshold = options.threshold !== undefined;
 	const threshold = explicitThreshold
@@ -779,7 +786,7 @@ export function features<Item = unknown>(
 	});
 	const useWeights = normalized.some((entry) => entry.weight !== undefined);
 	if (useWeights && normalized.every((entry) => (entry.weight ?? 1) === 0)) {
-		throw new Error(
+		throw new MatcherConfigError(
 			"features with weights requires at least one positive weight",
 		);
 	}
@@ -832,14 +839,16 @@ export function weighted<Item = unknown>(
 		? entries.map((entry, index) => [entry.name ?? String(index), entry])
 		: Object.entries(entries);
 	if (list.length === 0) {
-		throw new Error("weighted requires at least one entry");
+		throw new MatcherConfigError("weighted requires at least one entry");
 	}
 	const normalized = list.map(([key, entry]) => {
 		validateWeight(entry.weight, `weighted entry ${JSON.stringify(key)}`);
 		return normalizeFeatureEntry(key, entry, entry.weight);
 	});
 	if (normalized.every((entry) => (entry.weight ?? 0) === 0)) {
-		throw new Error("weighted requires at least one positive weight");
+		throw new MatcherConfigError(
+			"weighted requires at least one positive weight",
+		);
 	}
 
 	const createFromEntries = (bound: readonly NormalizedEntry[]) =>
@@ -869,7 +878,7 @@ export function anyOf<Item = unknown>(
 	options: AnyOfOptions = {},
 ): FieldMatcher<Item, ReadonlyMap<string, ChildPreparationState>> {
 	if (!Array.isArray(matchers) || matchers.length === 0) {
-		throw new Error("anyOf requires at least one matcher");
+		throw new MatcherConfigError("anyOf requires at least one matcher");
 	}
 	const explicitThreshold = options.threshold !== undefined;
 	const explicitThresholdValue = explicitThreshold
@@ -1040,13 +1049,13 @@ export function objectMatcher<
 	options: ObjectMatcherOptions = {},
 ): FieldMatcher<Shape, ReadonlyMap<string, ChildPreparationState>> {
 	if (!fields || typeof fields !== "object") {
-		throw new Error("objectMatcher requires a field map");
+		throw new MatcherConfigError("objectMatcher requires a field map");
 	}
 	const rawEntries = Object.entries(fields).filter(
 		(pair): pair is [string, FeatureEntry<unknown>] => pair[1] !== undefined,
 	);
 	if (rawEntries.length === 0) {
-		throw new Error("objectMatcher requires at least one field");
+		throw new MatcherConfigError("objectMatcher requires at least one field");
 	}
 	const explicitThreshold = options.threshold !== undefined;
 	const threshold = explicitThreshold
@@ -1066,7 +1075,7 @@ export function objectMatcher<
 	});
 	const useWeights = normalized.some((entry) => entry.weight !== undefined);
 	if (useWeights && normalized.every((entry) => (entry.weight ?? 1) === 0)) {
-		throw new Error(
+		throw new MatcherConfigError(
 			"objectMatcher with weights requires at least one positive weight",
 		);
 	}
@@ -1205,7 +1214,9 @@ export function arrayMatcher<Element = unknown, Prepared = unknown>(
 		mode !== "all" &&
 		mode !== "ordered"
 	) {
-		throw new Error(`arrayMatcher mode is invalid; received ${String(mode)}`);
+		throw new MatcherConfigError(
+			`arrayMatcher mode is invalid; received ${String(mode)}`,
+		);
 	}
 	const explicitThreshold = options.threshold !== undefined;
 	const defaultThreshold = mode === "ordered" || mode === "all" ? 1 : 0.5;

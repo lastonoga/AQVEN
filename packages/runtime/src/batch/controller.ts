@@ -21,29 +21,34 @@ import { resolveEffectiveMaxConcurrentBatches } from "./router";
 import type { AqvenBatchConfig, BatchTransport } from "./types";
 
 const DEFAULT_BASE_POLL_MS = 15_000;
-const FAST_AGE_THRESHOLD_MS = 60_000;
-const SLOW_AGE_THRESHOLD_MS = 10 * 60_000;
-const FAST_POLL_CAP_MS = 5_000;
-const SLOW_POLL_CAP_MS = 60_000;
-const MAX_ERROR_BACKOFF_MS = 120_000;
+const FAST_AGE_THRESHOLD_MS = 2 * 60_000;
+const FAST_POLL_CAP_MS = 10_000;
+const STAGNANT_SCALE_FACTOR = 1.5;
+const MAX_ADAPTIVE_POLL_MS = 180_000;
+const MAX_ERROR_BACKOFF_MS = 180_000;
 const DEFAULT_JITTER_RATIO = 0.1;
 
 export interface AdaptiveBatchPollDelayInput {
 	readonly basePollMs: number;
 	readonly openBatchAgesMs: readonly number[];
+	/** True when `completed_requests` grew between polls or a new batch was admitted/submitted. */
+	readonly completedRequestsGrew?: boolean;
+	/** Number of consecutive stagnant polls on batches `>= 2m` old without `completed_requests` growth. */
+	readonly stagnantPolls?: number;
 	readonly consecutiveErrors?: number;
 	readonly jitterRatio?: number;
 	readonly random?: () => number;
 }
 
 /**
- * Compute adaptive poll delay in milliseconds:
+ * State-aware adaptive batch poll cadence:
  * - Transient transport poll error (`consecutiveErrors > 0`):
- *   exponential backoff `min(120_000, basePollMs * 2 ** consecutiveErrors)`.
- * - Open batch age `< 60s`: `min(5_000, basePollMs)`
- * - Open batch age `60s .. 10m`: `basePollMs`
- * - Open batch age `>= 10m`: `min(60_000, basePollMs * 2) + jitter`
- * - No open batches: `basePollMs`
+ *   exponential backoff `min(180_000, basePollMs * 2 ** consecutiveErrors)` + jitter.
+ * - Open batch age `< 2m` OR `completedRequestsGrew === true`:
+ *   fast cadence `min(10_000, basePollMs)`.
+ * - Stagnant open batch `>= 2m`:
+ *   scales gently `basePollMs * (1.5 ** stagnantPolls)` with jitter up to `180_000` (`180s`).
+ * - No open batches: `basePollMs`.
  */
 export function computeAdaptiveBatchPollDelayMs(
 	input: AdaptiveBatchPollDelayInput,
@@ -79,16 +84,19 @@ export function computeAdaptiveBatchPollDelayMs(
 		}
 	}
 
-	if (youngestAgeMs < FAST_AGE_THRESHOLD_MS) {
+	if (youngestAgeMs < FAST_AGE_THRESHOLD_MS || input.completedRequestsGrew) {
 		return Math.min(FAST_POLL_CAP_MS, basePollMs);
 	}
-	if (youngestAgeMs < SLOW_AGE_THRESHOLD_MS) {
-		return basePollMs;
-	}
 
-	const slowBase = Math.min(SLOW_POLL_CAP_MS, basePollMs * 2);
-	const jitterMs = Math.round(slowBase * jitterRatio * rand());
-	return slowBase + jitterMs;
+	const stagnantStep = Math.max(0, Math.floor(input.stagnantPolls ?? 1));
+	const scaledBase = Math.min(
+		MAX_ADAPTIVE_POLL_MS,
+		Math.round(
+			basePollMs * STAGNANT_SCALE_FACTOR ** Math.min(stagnantStep, 20),
+		),
+	);
+	const jitterMs = Math.round(scaledBase * jitterRatio * rand());
+	return Math.min(MAX_ADAPTIVE_POLL_MS, scaledBase + jitterMs);
 }
 
 export interface BatchControllerSyncFilter {
@@ -174,6 +182,8 @@ export class BatchController {
 	private activeSync: ActiveSyncSlot | null = null;
 	private trailingSync: PendingTrailingSync | null = null;
 	private consecutiveErrorCount = 0;
+	private stagnantPollCount = 0;
+	private readonly observedCompletedByJobId = new Map<string, number>();
 	private lastComputedDelayMs: number | null = null;
 
 	constructor(options: BatchControllerOptions) {
@@ -292,36 +302,68 @@ export class BatchController {
 		}
 	}
 
-	private computeDelayForAges(openBatchAgesMs: readonly number[]): number {
+	private computeDelayForAges(
+		openBatchAgesMs: readonly number[],
+		state?: { completedRequestsGrew?: boolean; stagnantPolls?: number },
+	): number {
 		return computeAdaptiveBatchPollDelayMs({
 			basePollMs: this.basePollMs(),
 			openBatchAgesMs,
+			completedRequestsGrew: state?.completedRequestsGrew,
+			stagnantPolls: state?.stagnantPolls ?? this.stagnantPollCount,
 			consecutiveErrors: this.consecutiveErrorCount,
 			jitterRatio: this.options.jitterRatio,
 			random: this.options.random,
 		});
 	}
 
-	private async readOpenBatchAgesMs(): Promise<number[]> {
+	private async inspectOpenBatchProgress(): Promise<{
+		ages: number[];
+		completedRequestsGrew: boolean;
+	}> {
 		const tableCheck = await this.client.execute(
 			"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'batch_jobs'",
 		);
-		if (Number(tableCheck.rows[0]?.n ?? 0) === 0) return [];
+		if (Number(tableCheck.rows[0]?.n ?? 0) === 0) {
+			this.observedCompletedByJobId.clear();
+			this.stagnantPollCount = 0;
+			return { ages: [], completedRequestsGrew: false };
+		}
 
 		const rows = (
 			await this.client.execute(
-				`SELECT COALESCE(submitted_at, created_at) AS ts
+				`SELECT batch_job_id,
+				        COALESCE(submitted_at, created_at) AS ts,
+				        COALESCE(completed_requests, 0) AS completed_requests
 				 FROM batch_jobs
-				 WHERE status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
+				 WHERE superseded_at IS NULL
+				   AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
 			)
 		).rows;
 		const nowMs = (this.options.now ?? Date.now)();
 		const ages: number[] = [];
+		const activeIds = new Set<string>();
+		let completedRequestsGrew = false;
+
 		for (const row of rows) {
+			const jobId = String(row.batch_job_id ?? "");
+			activeIds.add(jobId);
+			const completed = Math.max(0, Number(row.completed_requests ?? 0));
+			const prev = this.observedCompletedByJobId.get(jobId);
+			if (prev !== undefined && completed > prev) {
+				completedRequestsGrew = true;
+			}
+			this.observedCompletedByJobId.set(jobId, completed);
+
 			const parsed = row.ts ? Date.parse(String(row.ts)) : Number.NaN;
 			ages.push(Number.isFinite(parsed) ? Math.max(0, nowMs - parsed) : 0);
 		}
-		return ages;
+		for (const trackedId of [...this.observedCompletedByJobId.keys()]) {
+			if (!activeIds.has(trackedId)) {
+				this.observedCompletedByJobId.delete(trackedId);
+			}
+		}
+		return { ages, completedRequestsGrew };
 	}
 
 	private async hasOpenOrQueuedBatches(): Promise<boolean> {
@@ -330,7 +372,9 @@ export class BatchController {
 		);
 		if (Number(tableCheck.rows[0]?.n ?? 0) === 0) return false;
 		const res = await this.client.execute(
-			"SELECT COUNT(*) AS n FROM batch_jobs WHERE status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')",
+			`SELECT COUNT(*) AS n FROM batch_jobs
+			 WHERE superseded_at IS NULL
+			   AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
 		);
 		return Number(res.rows[0]?.n ?? 0) > 0;
 	}
@@ -496,13 +540,52 @@ export class BatchController {
 					: [];
 
 			const admittedJobIds = [
-				...(pollSummary.admittedJobIds ?? []),
-				...extraAdmitted.map((r) => r.batchJobId),
+				...new Set([
+					...(pollSummary.admittedJobIds ?? []),
+					...extraAdmitted.map((r) => r.batchJobId),
+				]),
 			];
 
-			this.consecutiveErrorCount = 0;
-			const ages = await this.readOpenBatchAgesMs();
-			const nextPollDelayMs = this.computeDelayForAges(ages);
+			const transientErrors = (pollSummary.pollErrors ?? []).filter(
+				(e) => e.transient,
+			);
+			const allPolledFailedTransiently =
+				pollSummary.polledCount > 0 &&
+				transientErrors.length >= pollSummary.polledCount;
+
+			if (allPolledFailedTransiently) {
+				this.consecutiveErrorCount += 1;
+			} else {
+				this.consecutiveErrorCount = 0;
+			}
+
+			const { ages, completedRequestsGrew } =
+				await this.inspectOpenBatchProgress();
+			const hadSubmissionOrCompletionActivity =
+				completedRequestsGrew ||
+				admittedJobIds.length > 0 ||
+				pollSummary.completedJobIds.length > 0 ||
+				pollSummary.resubmittedJobIds.length > 0;
+
+			let youngestAge = Number.POSITIVE_INFINITY;
+			for (const a of ages) {
+				if (a < youngestAge) youngestAge = a;
+			}
+
+			if (
+				ages.length === 0 ||
+				hadSubmissionOrCompletionActivity ||
+				youngestAge < FAST_AGE_THRESHOLD_MS
+			) {
+				this.stagnantPollCount = 0;
+			} else if (!allPolledFailedTransiently) {
+				this.stagnantPollCount += 1;
+			}
+
+			const nextPollDelayMs = this.computeDelayForAges(ages, {
+				completedRequestsGrew: hadSubmissionOrCompletionActivity,
+				stagnantPolls: this.stagnantPollCount,
+			});
 			this.lastComputedDelayMs = nextPollDelayMs;
 
 			return {
@@ -510,11 +593,14 @@ export class BatchController {
 				admittedJobIds,
 				resumedPipelineRunIds,
 				nextPollDelayMs,
-				consecutiveErrors: 0,
+				consecutiveErrors: this.consecutiveErrorCount,
 			};
 		} catch (err) {
 			this.consecutiveErrorCount += 1;
-			const ages = await this.readOpenBatchAgesMs().catch(() => []);
+			const { ages } = await this.inspectOpenBatchProgress().catch(() => ({
+				ages: [] as number[],
+				completedRequestsGrew: false,
+			}));
 			this.lastComputedDelayMs = this.computeDelayForAges(ages);
 			throw err;
 		}

@@ -74,3 +74,14 @@ export {
 	type RestartLease,
 	type RunLeaseRow,
 } from "./run-repository";
+export {
+	BATCH_POLL_STALE_THRESHOLD_MS,
+	COLLECTING_STARVED_THRESHOLD_MS,
+	JOB_SPAWN_STALLED_MS,
+	SUBMITTING_STALE_THRESHOLD_MS,
+	WORKER_PROGRESS_CRITICAL_MS,
+	WORKER_PROGRESS_WARN_MS,
+	evaluateControllerWatchdog,
+	type EvaluateIncidentsOptions,
+	type WatchdogEvaluationResult,
+} from "./incident-repository";

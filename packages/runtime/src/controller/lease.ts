@@ -2,9 +2,12 @@
  * Singleton Controller Lease (`controller_lease` table, `lease_key = 'singleton'`).
  *
  * Uses SQLite `write` (`BEGIN IMMEDIATE`) transactions for atomic CAS acquisition,
- * monotonic epoch increments, dead-PID takeover, periodic heartbeating, and
- * immediate self-fencing (`onFenceLost`) if another controller steals the lease.
+ * monotonic epoch increments, PID + OS start-signature liveness protection against
+ * post-sleep wall-clock jumps, dead-PID takeover, periodic heartbeating, and
+ * immediate self-fencing (`onFenceLost`) if another controller takes over.
  */
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import type { ControllerTransport } from "@aqven/db/enums";
 import type { Client } from "@libsql/client";
 import { isProcessAlive } from "../repositories/run-leases";
@@ -12,6 +15,75 @@ import { sha256Hex } from "./paths";
 
 export const LEASE_TTL_MS = 30_000;
 export const LEASE_HEARTBEAT_MS = 10_000;
+export const LEASE_HEALTH_CHECK_TIMEOUT_MS = 4_000;
+
+let cachedSelfStartSignature: string | null = null;
+
+/**
+ * Reads an OS-level process birth signature for `pid` so we can distinguish a
+ * genuinely live Controller PID after macOS lid-close sleep from a recycled PID.
+ */
+export function readProcessStartSignature(pid: number): string | null {
+	if (!Number.isInteger(pid) || pid <= 0) return null;
+	if (pid === process.pid && cachedSelfStartSignature !== null) {
+		return cachedSelfStartSignature;
+	}
+	if (!isProcessAlive(pid)) return null;
+
+	// Fast-path Linux `/proc/<pid>/stat` field 22 (starttime in clock ticks after boot)
+	if (process.platform === "linux") {
+		try {
+			const statPath = `/proc/${pid}/stat`;
+			if (existsSync(statPath)) {
+				const raw = readFileSync(statPath, "utf8");
+				const closeParen = raw.lastIndexOf(")");
+				if (closeParen > 0) {
+					const afterComm = raw
+						.slice(closeParen + 1)
+						.trim()
+						.split(/\s+/);
+					// Field 3 is afterComm[0], so field 22 (starttime) is afterComm[19]
+					const startTicks = afterComm[19];
+					if (startTicks) {
+						const sig = `proc:${pid}:${startTicks}`;
+						if (pid === process.pid) cachedSelfStartSignature = sig;
+						return sig;
+					}
+				}
+			}
+		} catch {
+			// Fall through to ps or self fallback
+		}
+	}
+
+	if (process.platform !== "win32") {
+		try {
+			const lstart = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+				timeout: 1_000,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+			if (lstart.length > 0) {
+				const sig = `ps:${pid}:${lstart}`;
+				if (pid === process.pid) cachedSelfStartSignature = sig;
+				return sig;
+			}
+		} catch {
+			// Ignore if ps is unavailable in restricted container
+		}
+	}
+
+	if (pid === process.pid) {
+		const approxBootSec = Math.round(
+			(Date.now() - process.uptime() * 1000) / 1000,
+		);
+		const sig = `self:${pid}:${approxBootSec}`;
+		cachedSelfStartSignature = sig;
+		return sig;
+	}
+
+	return null;
+}
 
 export interface ControllerLeaseSnapshot {
 	controllerId: string;
@@ -39,6 +111,8 @@ export interface AcquireControllerLeaseOptions {
 	ttlMs?: number;
 	heartbeatMs?: number;
 	nowMs?: number;
+	/** Only set after repeated 4_000ms health checks prove a live holder PID is unresponsive. */
+	forceTakeover?: boolean;
 	onFenceLost?: () => void;
 }
 
@@ -94,6 +168,24 @@ export async function readControllerLease(
 	return row ? mapLeaseRow(row) : null;
 }
 
+export function doesHolderSignatureMatch(
+	holderPid: number,
+	holderStartSignature: string | null,
+	precomputedOsSignature?: string | null,
+	callerPid?: number,
+	explicitCallerSignature?: string,
+): boolean {
+	if (!holderStartSignature) return false;
+	if (explicitCallerSignature !== undefined && callerPid === holderPid) {
+		return holderStartSignature === explicitCallerSignature;
+	}
+	const liveSig =
+		precomputedOsSignature !== undefined
+			? precomputedOsSignature
+			: readProcessStartSignature(holderPid);
+	return liveSig !== null && holderStartSignature === liveSig;
+}
+
 export async function acquireControllerLease(
 	client: Client,
 	options: AcquireControllerLeaseOptions,
@@ -106,7 +198,19 @@ export async function acquireControllerLease(
 	const expiresIso = new Date(nowMs + ttlMs).toISOString();
 	const authTokenHash = sha256Hex(options.authToken);
 	const startSignature =
-		options.startSignature ?? `${pid}:${Math.trunc(process.uptime() * 1000)}`;
+		options.startSignature ??
+		readProcessStartSignature(pid) ??
+		`${pid}:${Math.trunc(process.uptime() * 1000)}`;
+
+	// Pre-inspect current holder outside BEGIN IMMEDIATE so OS start-signature lookup
+	// never holds a SQLite write lock.
+	const preExisting = await readControllerLease(client).catch(() => null);
+	const preHolderOsSig =
+		preExisting &&
+		preExisting.controllerId !== options.controllerId &&
+		isProcessAlive(preExisting.pid)
+			? readProcessStartSignature(preExisting.pid)
+			: null;
 
 	// Interactive "write" transaction executes BEGIN IMMEDIATE in LibSQL/SQLite.
 	const tx = await client.transaction("write");
@@ -127,11 +231,30 @@ export async function acquireControllerLease(
 			const expiresMs = Date.parse(existing.expiresAt);
 			const unexpired = Number.isFinite(expiresMs) && expiresMs > nowMs;
 			const holderAlive = isProcessAlive(existing.pid);
+			const holderSig =
+				preExisting?.pid === existing.pid
+					? preHolderOsSig
+					: holderAlive
+						? readProcessStartSignature(existing.pid)
+						: null;
+			const sameLiveHolder =
+				holderAlive &&
+				doesHolderSignatureMatch(
+					existing.pid,
+					existing.startSignature,
+					holderSig,
+					pid,
+					options.startSignature,
+				);
 
+			// Never steal `controller_lease` from a live Controller PID whose OS
+			// `startSignature` matches solely because wall-clock `expires_at` jumped
+			// during macOS lid-close sleep (unless `forceTakeover` is explicitly set
+			// after repeated 4_000ms health check failures).
 			if (
 				existing.controllerId !== options.controllerId &&
-				unexpired &&
-				holderAlive
+				holderAlive &&
+				(unexpired || (sameLiveHolder && !options.forceTakeover))
 			) {
 				await tx.rollback();
 				return { acquired: false, holder: existing };

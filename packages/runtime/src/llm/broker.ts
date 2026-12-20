@@ -11,6 +11,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { AqvenStateError } from "@aqven/core";
 import {
 	llmAcquireRequestSchema,
 	llmRateLimitRequestSchema,
@@ -23,12 +24,14 @@ import type {
 } from "../ports/llm-port";
 import { LlmQueue } from "./in-process-queue";
 
-export class JobCancelledError extends Error {
-	readonly code = "JOB_CANCELLED" as const;
+export class JobCancelledError extends AqvenStateError {
+	declare readonly code: "JOB_CANCELLED";
 	readonly jobId: string;
 
 	constructor(jobId: string, message?: string) {
-		super(message ?? `JOB_CANCELLED: job "${jobId}" was cancelled`);
+		super(message ?? `JOB_CANCELLED: job "${jobId}" was cancelled`, {
+			code: "JOB_CANCELLED",
+		});
 		this.name = "JobCancelledError";
 		this.jobId = jobId;
 	}
@@ -80,6 +83,13 @@ export interface LlmBrokerHttpOptions {
 	authToken?: string;
 }
 
+export const DEFAULT_BROKER_LEASE_TTL_MS = 15 * 60_000;
+
+export interface LlmBrokerOptions extends LlmQueueOptions, CircuitOptions {
+	/** Max monotonic hold duration before an abandoned lease is reclaimed (`15m` default). */
+	leaseTtlMs?: number;
+}
+
 interface ActiveBrokerLease {
 	leaseId: string;
 	workerId: string;
@@ -87,6 +97,7 @@ interface ActiveBrokerLease {
 	runId?: string;
 	routeKey: string;
 	acquiredAt: number;
+	acquiredAtMono: number;
 	rateLimitReported: boolean;
 	rawRelease: () => void;
 }
@@ -111,12 +122,28 @@ export class LlmBroker {
 	private readonly cancelledJobs = new Set<string>();
 	private readonly pauseWaiters = new Map<string, Set<PauseBarrierWaiter>>();
 	private readonly pendingJobAborts = new Map<string, Set<AbortController>>();
+	private readonly leaseTtlMs: number;
+	private readonly leaseSweepTimer?: NodeJS.Timeout;
 
-	constructor(queueOrOptions?: LlmQueue | (LlmQueueOptions & CircuitOptions)) {
+	constructor(queueOrOptions?: LlmQueue | LlmBrokerOptions) {
 		this.queue =
 			queueOrOptions instanceof LlmQueue
 				? queueOrOptions
 				: new LlmQueue(queueOrOptions);
+		this.leaseTtlMs =
+			!(queueOrOptions instanceof LlmQueue) &&
+			typeof queueOrOptions?.leaseTtlMs === "number" &&
+			queueOrOptions.leaseTtlMs > 0
+				? queueOrOptions.leaseTtlMs
+				: DEFAULT_BROKER_LEASE_TTL_MS;
+		const sweepCadence = Math.max(
+			50,
+			Math.min(60_000, Math.floor(this.leaseTtlMs / 2)),
+		);
+		this.leaseSweepTimer = setInterval(() => {
+			this.sweepExpiredLeases();
+		}, sweepCadence);
+		this.leaseSweepTimer.unref?.();
 	}
 
 	isJobPaused(jobId: string): boolean {
@@ -233,7 +260,8 @@ export class LlmBroker {
 	}
 
 	async acquire(req: LlmBrokerAcquireRequest): Promise<LlmBrokerAcquireResult> {
-		const startedAt = Date.now();
+		this.sweepExpiredLeases();
+		const startedAtMono = performance.now();
 		if (req.abortSignal?.aborted) {
 			throw abortReasonOf(req.abortSignal);
 		}
@@ -310,6 +338,7 @@ export class LlmBroker {
 				...(req.runId !== undefined ? { runId: req.runId } : {}),
 				routeKey: req.routeKey,
 				acquiredAt: Date.now(),
+				acquiredAtMono: performance.now(),
 				rateLimitReported: false,
 				rawRelease,
 			};
@@ -323,7 +352,7 @@ export class LlmBroker {
 
 			return {
 				leaseId,
-				queueWaitMs: Math.max(0, Date.now() - startedAt),
+				queueWaitMs: Math.max(0, Math.round(performance.now() - startedAtMono)),
 				maxQuotaWaitMs: this.queue.maxQuotaWaitMsOf(req.routeKey),
 			};
 		}
@@ -367,6 +396,27 @@ export class LlmBroker {
 		lease.rawRelease();
 		this.queue.releaseAbandonedSlot(lease.routeKey);
 		return true;
+	}
+
+	/**
+	 * Reclaims leaked / zombie leases held longer than `leaseTtlMs` (`15m` default)
+	 * without tripping the 5xx circuit breaker.
+	 */
+	sweepExpiredLeases(nowMono = performance.now()): number {
+		if (this.leases.size === 0 || this.leaseTtlMs <= 0) return 0;
+		const expiredIds: string[] = [];
+		for (const [leaseId, lease] of this.leases) {
+			if (nowMono - lease.acquiredAtMono > this.leaseTtlMs) {
+				expiredIds.push(leaseId);
+			}
+		}
+		let count = 0;
+		for (const leaseId of expiredIds) {
+			if (this.reclaimLease(leaseId)) {
+				count += 1;
+			}
+		}
+		return count;
 	}
 
 	/**

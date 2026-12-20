@@ -29,6 +29,7 @@ import {
 	errorRate,
 	normalizeCheckOutcome,
 } from "./components";
+import { RuntimeValidationError } from "./errors";
 import { formatCallbackExpr, markAutoDerived } from "./expr-format";
 
 export interface MetricContractMeta {
@@ -791,7 +792,7 @@ export function redundancy<
 							) as unknown as FieldMatcher<TItem, unknown>)
 						: (options.matcher as unknown as FieldMatcher<TItem, unknown>);
 				if (hasDeferredMatcher(fieldMatcher) && !ctx.embedder) {
-					throw new Error(
+					throw new RuntimeValidationError(
 						`metric.redundancy (${options.name}) requires an embedder on CheckContext for deferred embedding matchers`,
 					);
 				}
@@ -974,7 +975,7 @@ export function fieldEcho<TResult = unknown, TItem = unknown, TInput = unknown>(
 ): BoundMetric<TResult, TInput> {
 	const minOverlap = options.minOverlap ?? 0.5;
 	if (!Number.isFinite(minOverlap) || minOverlap < 0 || minOverlap > 1) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`metric.fieldEcho minOverlap must be between 0 and 1; received ${minOverlap}`,
 		);
 	}
@@ -1231,7 +1232,7 @@ export function degeneration<
 ): BoundMetric<TResult, TInput> {
 	const n = options.n ?? 3;
 	if (!Number.isInteger(n) || n < 1) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`metric.degeneration n must be a positive integer; received ${n}`,
 		);
 	}
@@ -1416,7 +1417,7 @@ export function quoteGrounding<
 		minContainment < 0 ||
 		minContainment > 1
 	) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`metric.quoteGrounding minContainment must be between 0 and 1; received ${minContainment}`,
 		);
 	}

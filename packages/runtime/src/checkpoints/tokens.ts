@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Client } from "@libsql/client";
 import type { WorkflowStateEntry } from "@voltagent/core";
+import { CheckpointStateError } from "../errors";
 
 export const CHECKPOINT_PAYLOADS_TABLE = "voltagent_checkpoint_payloads";
 export const RESTART_CHECKPOINT_KEY = "__voltagent_restart_checkpoint";
@@ -181,7 +182,7 @@ export function assertBoundedWorkflowState(
 			new Set(),
 		);
 		if (inlineHit) {
-			throw new Error(
+			throw new CheckpointStateError(
 				`WORKFLOW_STATE_INLINE_MEDIA_FORBIDDEN: execution "${executionId}" attempted to store inline binary/base64 media at "${inlineHit}". Store media on disk/blobs and pass lightweight file/blob references instead.`,
 			);
 		}
@@ -191,7 +192,7 @@ export function assertBoundedWorkflowState(
 				"utf8",
 			);
 			if (serializedBytes > MAX_WORKFLOW_STATE_BYTES) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`WORKFLOW_STATE_BLOAT_FORBIDDEN: execution "${executionId}" workflowState serialized to ${serializedBytes} bytes (limit ${MAX_WORKFLOW_STATE_BYTES} bytes). Keep large stage outputs in journal steps/files, never inside workflowState.`,
 				);
 			}
@@ -207,7 +208,7 @@ export function assertBoundedWorkflowState(
 			new Set(),
 		);
 		if (inlineHit) {
-			throw new Error(
+			throw new CheckpointStateError(
 				`WORKFLOW_STATE_INLINE_MEDIA_FORBIDDEN: execution "${executionId}" attempted to store inline binary/base64 media at "${inlineHit}".`,
 			);
 		}
@@ -217,7 +218,7 @@ export function assertBoundedWorkflowState(
 				"utf8",
 			);
 			if (serializedBytes > MAX_WORKFLOW_STATE_BYTES) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`WORKFLOW_STATE_BLOAT_FORBIDDEN: execution "${executionId}" suspension.suspendData serialized to ${serializedBytes} bytes (limit ${MAX_WORKFLOW_STATE_BYTES} bytes).`,
 				);
 			}

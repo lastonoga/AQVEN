@@ -9,11 +9,14 @@ import {
 } from "@aqven/db";
 import type {
 	AcceptPipelineSmokeInput,
+	ControllerAlertItem,
 	HitlNotificationItem,
 	HitlNotificationsSummary,
 	HitlResumeRequest,
 	HitlResumeResult,
 	MetricContract,
+	OrchestratorDesiredState,
+	OrchestratorJobSummary,
 	PipelineAcceptanceRecordView,
 	PipelineAcceptanceView,
 	PipelineBatchLaunchMode,
@@ -46,7 +49,13 @@ import type {
 import type { Client } from "@libsql/client";
 import { validatePipelineBatchReadiness } from "../batch-validate";
 import { probeContractSnapshot } from "../contract-snapshot";
-import { JobStore } from "../controller/job-store";
+import { ControllerRpcError } from "../controller/client";
+import { JobStore, TERMINAL_JOB_PHASES } from "../controller/job-store";
+import {
+	readControllerInfo,
+	resolveControllerPaths,
+} from "../controller/paths";
+import { CheckpointHashMismatchError, NonRetryableJobError } from "../errors";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
 import {
 	type PipelineDefinition,
@@ -56,6 +65,11 @@ import {
 	retryPipelineRun,
 	validatePipelineDefinition,
 } from "../pipeline";
+import {
+	EntityNotFoundError,
+	evaluateControllerWatchdog,
+	isProcessAlive,
+} from "../repositories";
 import { reconcilePipelineRunHeaderFromSiblings } from "../repositories/campaign-rollup";
 import { createProbeRuntime } from "../runtime";
 import {
@@ -1010,6 +1024,96 @@ export async function pipelineRunDetailOf(
 			}),
 	);
 
+	let orchestratorJob: OrchestratorJobSummary | null = null;
+	try {
+		const orchTableRes = await ctx.client.execute(
+			"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_jobs' LIMIT 1",
+		);
+		if (orchTableRes.rows.length > 0) {
+			const store = new JobStore(ctx.client);
+			const byPipe = await store.listJobs({ pipelineRunId });
+			let candidates = byPipe;
+			if (candidates.length === 0) {
+				const targetRes = await ctx.client.execute({
+					sql: `SELECT job_id FROM orchestrator_jobs
+					      WHERE target_id = ?
+					      ORDER BY created_at DESC LIMIT 5`,
+					args: [pipelineRunId],
+				});
+				const fetched: OrchestratorJobSummary[] = [];
+				for (const r of targetRes.rows) {
+					const found = await store.getJob(String(r.job_id));
+					if (found) fetched.push(found);
+				}
+				candidates = fetched;
+			}
+			if (candidates.length > 0) {
+				const sorted = [...candidates].sort((a, b) => {
+					const aActive = TERMINAL_JOB_PHASES.has(a.phase) ? 0 : 1;
+					const bActive = TERMINAL_JOB_PHASES.has(b.phase) ? 0 : 1;
+					if (aActive !== bActive) return bActive - aActive;
+					const aRoot = a.parentJobId === null ? 1 : 0;
+					const bRoot = b.parentJobId === null ? 1 : 0;
+					if (aRoot !== bRoot) return bRoot - aRoot;
+					return b.createdAt.localeCompare(a.createdAt);
+				});
+				orchestratorJob = sorted[0] ?? null;
+			}
+		}
+	} catch {
+		orchestratorJob = null;
+	}
+
+	let alerts: ControllerAlertItem[] = [];
+	try {
+		let controllerRunning = Boolean(ctx.controller);
+		if (!controllerRunning) {
+			const paths = resolveControllerPaths({
+				workspaceRoot: ctx.cwd ?? process.cwd(),
+				dbUrl: ctx.dbUrl,
+			});
+			const info = readControllerInfo(paths.infoFile);
+			if (info && isProcessAlive(info.pid)) {
+				controllerRunning = true;
+			}
+		}
+		if (!controllerRunning) {
+			const leaseTableRes = await ctx.client.execute(
+				"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'controller_lease' LIMIT 1",
+			);
+			if (leaseTableRes.rows.length > 0) {
+				const leaseRes = await ctx.client.execute(
+					"SELECT pid, expires_at FROM controller_lease WHERE lease_key = 'singleton' LIMIT 1",
+				);
+				const lr = leaseRes.rows[0];
+				if (lr) {
+					const pid = Number(lr.pid ?? 0);
+					const expMs = Date.parse(String(lr.expires_at ?? ""));
+					if (
+						pid > 0 &&
+						isProcessAlive(pid) &&
+						Number.isFinite(expMs) &&
+						expMs >= Date.now()
+					) {
+						controllerRunning = true;
+					}
+				}
+			}
+		}
+		const wd = await evaluateControllerWatchdog(ctx.client, {
+			controllerRunning,
+			maxConcurrentBatches: ctx.config?.batch?.maxConcurrentBatches,
+			persist: false,
+		});
+		alerts = wd.alerts.filter(
+			(a) =>
+				a.pipelineRunId === base.id ||
+				(orchestratorJob !== null && a.jobId === orchestratorJob.jobId),
+		);
+	} catch {
+		alerts = [];
+	}
+
 	return {
 		...base,
 		pipelineName:
@@ -1021,6 +1125,8 @@ export async function pipelineRunDetailOf(
 		stages,
 		hitlGroups,
 		batches,
+		orchestratorJob,
+		alerts,
 		items,
 	};
 }
@@ -1102,31 +1208,33 @@ export async function retryPipelineRunViaApi(
 			);
 			if (retried) return retried;
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
 			if (
-				message.includes("pipeline_hash mismatch") ||
-				message.includes("probe_hash mismatch")
+				err instanceof CheckpointHashMismatchError ||
+				(err instanceof ControllerRpcError && err.code === "hash_mismatch")
 			) {
-				throw new ApiError(409, message, {
+				throw new ApiError(409, err.message, {
 					code: "PIPELINE_HASH_MISMATCH",
 					storedHash: detail.pipelineHash,
 					liveHash: detail.livePipelineHash ?? null,
 				});
 			}
-			if (
-				message.includes("not found in pipeline") ||
-				message.includes("currently running")
-			) {
-				throw new ApiError(400, message);
+			if (err instanceof NonRetryableJobError) {
+				throw new ApiError(err.httpStatus, err.message, { code: err.code });
 			}
-			// If a long-lived controller daemon holds a pre-edit ESM cache while
-			// `loaded` is already valid in the hot-reloaded API server, fall back
-			// cleanly to in-process execution below instead of returning HTTP 500.
-			if (
-				!message.includes(`Pipeline "${detail.pipelineId}" not found on disk`)
-			) {
-				throw err;
+			if (err instanceof EntityNotFoundError) {
+				throw new ApiError(404, err.message, { code: err.code });
 			}
+			if (
+				err instanceof ControllerRpcError &&
+				(err.status === 400 || err.status === 404 || err.status === 409)
+			) {
+				throw new ApiError(
+					err.status,
+					err.message,
+					err.code ? { code: err.code } : undefined,
+				);
+			}
+			throw err;
 		}
 	}
 	const runtime = await createProbeRuntime({
@@ -1156,22 +1264,18 @@ export async function retryPipelineRunViaApi(
 		};
 	} catch (err) {
 		if (err instanceof ApiError) throw err;
-		const message = err instanceof Error ? err.message : String(err);
-		if (
-			message.includes("pipeline_hash mismatch") ||
-			message.includes("probe_hash mismatch")
-		) {
-			throw new ApiError(409, message, {
+		if (err instanceof CheckpointHashMismatchError) {
+			throw new ApiError(409, err.message, {
 				code: "PIPELINE_HASH_MISMATCH",
 				storedHash: detail.pipelineHash,
 				liveHash: detail.livePipelineHash ?? null,
 			});
 		}
-		if (
-			message.includes("not found in pipeline") ||
-			message.includes("currently running")
-		) {
-			throw new ApiError(400, message);
+		if (err instanceof NonRetryableJobError) {
+			throw new ApiError(err.httpStatus, err.message, { code: err.code });
+		}
+		if (err instanceof EntityNotFoundError) {
+			throw new ApiError(404, err.message, { code: err.code });
 		}
 		throw err;
 	} finally {
@@ -1201,25 +1305,14 @@ export async function resumePipelineHitlViaApi(
 			"HITL resume requires `action` or `resumeData` in JSON body",
 		);
 	}
-	try {
-		const resumedViaCtl = await withApiController(ctx, (ctl) =>
-			ctl.resumeHitl("pipeline_run", detail.id, {
-				...body,
-				probesDir: ctx.probeDir,
-				pipelinesDir: ctx.pipelineDir,
-			}),
-		);
-		if (resumedViaCtl) return resumedViaCtl;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		// Fall through to hot-reloaded in-process execution when an older running
-		// controller daemon holds a pre-edit module cache for `detail.pipelineId`.
-		if (
-			!message.includes(`Pipeline "${detail.pipelineId}" not found on disk`)
-		) {
-			throw err;
-		}
-	}
+	const resumedViaCtl = await withApiController(ctx, (ctl) =>
+		ctl.resumeHitl("pipeline_run", detail.id, {
+			...body,
+			probesDir: ctx.probeDir,
+			pipelinesDir: ctx.pipelineDir,
+		}),
+	);
+	if (resumedViaCtl) return resumedViaCtl;
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -1318,22 +1411,13 @@ export async function resumeSingleRunHitlViaApi(
 			`Probe "${String(row.probe_id)}" is not loaded on disk`,
 		);
 	}
-	try {
-		const singleResumedViaCtl = await withApiController(ctx, (ctl) =>
-			ctl.resumeHitl("run", String(row.run_id), {
-				...body,
-				probesDir: ctx.probeDir,
-			}),
-		);
-		if (singleResumedViaCtl) return singleResumedViaCtl;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (
-			!message.includes(`Probe "${String(row.probe_id)}" not found on disk`)
-		) {
-			throw err;
-		}
-	}
+	const singleResumedViaCtl = await withApiController(ctx, (ctl) =>
+		ctl.resumeHitl("run", String(row.run_id), {
+			...body,
+			probesDir: ctx.probeDir,
+		}),
+	);
+	if (singleResumedViaCtl) return singleResumedViaCtl;
 	const runtime = await createProbeRuntime({
 		dbUrl: ctx.dbUrl,
 		probesDir: ctx.probeDir,
@@ -2145,6 +2229,110 @@ export async function launchPipelineViaApi(
 	return launched;
 }
 
+async function setPipelineRunDesiredStateViaApi(
+	ctx: ApiContext,
+	idOrPrefix: string,
+	desiredState: Extract<OrchestratorDesiredState, "paused" | "running">,
+): Promise<{
+	pipelineRunId: string;
+	desiredState: "paused" | "running";
+	updatedJobIds: string[];
+}> {
+	const detail = await pipelineRunDetailOf(ctx, idOrPrefix);
+	if (!detail) {
+		throw new ApiError(404, `Pipeline run "${idOrPrefix}" not found`);
+	}
+	if (ctx.dbUrl.includes("mode=ro")) {
+		throw new ApiError(
+			409,
+			"Updating pipeline campaign desiredState requires a writable PLATFORM_DB_URL",
+		);
+	}
+
+	const updatedSet = new Set<string>();
+	const shouldAutoStart =
+		Boolean(ctx.controller) ||
+		(Boolean(ctx.controllerEnabled) && desiredState === "running");
+	const runner = shouldAutoStart ? withApiController : withPassiveApiController;
+
+	try {
+		const viaCtl = await runner(ctx, (ctl) =>
+			ctl.setDesiredState(detail.id, desiredState, { byPipelineRunId: true }),
+		);
+		for (const id of viaCtl?.updatedJobIds ?? []) {
+			updatedSet.add(id);
+		}
+	} catch (err) {
+		if (err instanceof ApiError) throw err;
+		// Fall through to SQLite JobStore fallback if controller is unavailable
+	}
+
+	if (updatedSet.size === 0) {
+		const writeClient = await createPlatformDb(ctx.dbUrl);
+		try {
+			const tableCheck = await writeClient.execute(
+				"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_jobs' LIMIT 1",
+			);
+			if (tableCheck.rows.length > 0) {
+				const store = new JobStore(writeClient);
+				const byPipe = await store.updateDesiredState(detail.id, desiredState, {
+					byPipelineRunId: true,
+				});
+				for (const id of byPipe.updatedJobIds) {
+					updatedSet.add(id);
+				}
+				if (updatedSet.size === 0) {
+					const targetRows = await writeClient.execute({
+						sql: `SELECT job_id FROM orchestrator_jobs
+						      WHERE target_id = ?
+						        AND phase NOT IN ('succeeded', 'failed', 'cancelled')`,
+						args: [detail.id],
+					});
+					for (const row of targetRows.rows) {
+						const byId = await store.updateDesiredState(
+							String(row.job_id),
+							desiredState,
+						);
+						for (const id of byId.updatedJobIds) {
+							updatedSet.add(id);
+						}
+					}
+				}
+			}
+		} finally {
+			writeClient.close();
+		}
+	}
+
+	return {
+		pipelineRunId: detail.id,
+		desiredState,
+		updatedJobIds: [...updatedSet],
+	};
+}
+
+export async function pausePipelineRunViaApi(
+	ctx: ApiContext,
+	idOrPrefix: string,
+): Promise<{
+	pipelineRunId: string;
+	desiredState: "paused" | "running";
+	updatedJobIds: string[];
+}> {
+	return setPipelineRunDesiredStateViaApi(ctx, idOrPrefix, "paused");
+}
+
+export async function resumePausedPipelineRunViaApi(
+	ctx: ApiContext,
+	idOrPrefix: string,
+): Promise<{
+	pipelineRunId: string;
+	desiredState: "paused" | "running";
+	updatedJobIds: string[];
+}> {
+	return setPipelineRunDesiredStateViaApi(ctx, idOrPrefix, "running");
+}
+
 export async function stopPipelineRunViaApi(
 	ctx: ApiContext,
 	idOrPrefix: string,
@@ -2195,9 +2383,9 @@ export async function stopPipelineRunViaApi(
 		}
 	}
 
-	// 3. Settle orchestrator_jobs fallback, active item leases, stages, and header rollup
+	// 3. Settle orchestrator_jobs fallback, active item leases, waiting_barrier items, attempts, stages, and header rollup
 	const nowIso = new Date().toISOString();
-	const stopMessage = "Stopped via Studio operator control";
+	const stopMessage = "cancelled by operator";
 	const writeClient = await createPlatformDb(ctx.dbUrl);
 	try {
 		try {
@@ -2205,48 +2393,61 @@ export async function stopPipelineRunViaApi(
 				"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_jobs'",
 			);
 			if (tableCheck.rows.length > 0) {
-				const fallbackJobs = await new JobStore(writeClient).updateDesiredState(
+				const store = new JobStore(writeClient);
+				const fallbackJobs = await store.updateDesiredState(
 					detail.id,
 					"cancelled",
 					{ byPipelineRunId: true },
 				);
 				for (const jid of fallbackJobs.updatedJobIds) {
 					updatedJobIds.add(jid);
+					const rec = await store.getJob(jid);
+					const workerAlive =
+						rec?.workerPid != null && isProcessAlive(rec.workerPid);
+					if (rec && !workerAlive && !TERMINAL_JOB_PHASES.has(rec.phase)) {
+						await writeClient.execute({
+							sql: `UPDATE orchestrator_jobs
+							      SET phase = 'cancelled',
+							          observed_generation = COALESCE(spec_generation, 1),
+							          worker_id = NULL,
+							          worker_pid = NULL,
+							          next_retry_at = NULL,
+							          error = COALESCE(error, ?),
+							          updated_at = ?,
+							          finished_at = COALESCE(finished_at, ?)
+							      WHERE job_id = ?`,
+							args: [stopMessage, nowIso, nowIso, jid],
+						});
+					}
 				}
 			}
 		} catch {
 			// Optional table
 		}
 
-		const targetRunsRes = await writeClient.execute(
-			cancelActiveBatches
-				? {
-						sql: `SELECT run_id FROM runs
-						      WHERE pipeline_run_id = ?
-						        AND (
-						          status IN ('running', 'evaluating')
-						          OR (
-						            status = 'suspended'
-						            AND (
-						              COALESCE(json_extract(suspend_json, '$.reasonCode'), '') = 'waiting_batch'
-						              OR EXISTS (
-						                SELECT 1 FROM pipeline_stage_results psr
-						                WHERE psr.run_id = runs.run_id
-						                  AND psr.pipeline_run_id = ?
-						                  AND psr.status = 'waiting_batch'
-						              )
-						            )
-						          )
-						        )`,
-						args: [detail.id, detail.id],
-					}
-				: {
-						sql: `SELECT run_id FROM runs
-						      WHERE pipeline_run_id = ?
-						        AND status IN ('running', 'evaluating')`,
-						args: [detail.id],
-					},
-		);
+		const suspendedReasons = cancelActiveBatches
+			? "'waiting_batch', 'waiting_barrier'"
+			: "'waiting_barrier'";
+		const targetRunsRes = await writeClient.execute({
+			sql: `SELECT run_id FROM runs
+			      WHERE pipeline_run_id = ?
+			        AND (
+			          status IN ('running', 'evaluating')
+			          OR (
+			            status = 'suspended'
+			            AND (
+			              COALESCE(json_extract(suspend_json, '$.reasonCode'), '') IN (${suspendedReasons})
+			              OR EXISTS (
+			                SELECT 1 FROM pipeline_stage_results psr
+			                WHERE psr.run_id = runs.run_id
+			                  AND psr.pipeline_run_id = ?
+			                  AND psr.status IN (${suspendedReasons})
+			              )
+			            )
+			          )
+			        )`,
+			args: [detail.id, detail.id],
+		});
 
 		const targetRunIds = targetRunsRes.rows.map((r) => String(r.run_id));
 		if (targetRunIds.length > 0) {
@@ -2271,23 +2472,46 @@ export async function stopPipelineRunViaApi(
 						          error = COALESCE(error, ?),
 						          finished_at = COALESCE(finished_at, ?)
 						      WHERE run_id IN (${placeholders})
-						        AND status IN (${cancelActiveBatches ? "'running', 'suspended'" : "'running'"})`,
+						        AND status IN ('running', 'suspended')`,
 						args: [stopMessage, nowIso, ...targetRunIds],
+					},
+					{
+						sql: `UPDATE attempts
+						      SET status = 'error',
+						          error = COALESCE(error, ?),
+						          finish_reason = COALESCE(finish_reason, 'aborted')
+						      WHERE run_id IN (${placeholders})
+						        AND status = 'running'`,
+						args: [stopMessage, ...targetRunIds],
 					},
 				],
 				"write",
 			);
 		}
 
-		await writeClient.execute({
-			sql: `UPDATE pipeline_stage_results
-			      SET status = 'error',
-			          error = COALESCE(error, ?),
-			          finished_at = COALESCE(finished_at, ?)
-			      WHERE pipeline_run_id = ?
-			        AND status IN (${cancelActiveBatches ? "'running', 'waiting_batch'" : "'running'"})`,
-			args: [stopMessage, nowIso, detail.id],
-		});
+		await writeClient.batch(
+			[
+				{
+					sql: `UPDATE attempts
+					      SET status = 'error',
+					          error = COALESCE(error, ?),
+					          finish_reason = COALESCE(finish_reason, 'aborted')
+					      WHERE status = 'running'
+					        AND run_id IN (SELECT run_id FROM runs WHERE pipeline_run_id = ?)`,
+					args: [stopMessage, detail.id],
+				},
+				{
+					sql: `UPDATE pipeline_stage_results
+					      SET status = 'error',
+					          error = COALESCE(error, ?),
+					          finished_at = COALESCE(finished_at, ?)
+					      WHERE pipeline_run_id = ?
+					        AND status IN (${cancelActiveBatches ? "'running', 'waiting_batch', 'waiting_barrier'" : "'running', 'waiting_barrier'"})`,
+					args: [stopMessage, nowIso, detail.id],
+				},
+			],
+			"write",
+		);
 
 		const rollup = await reconcilePipelineRunHeaderFromSiblings(
 			writeClient,

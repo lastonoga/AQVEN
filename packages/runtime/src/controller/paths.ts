@@ -26,6 +26,7 @@ export interface ControllerConnectionInfo {
 	controllerId: string;
 	epoch: number;
 	pid: number;
+	startSignature?: string | null;
 	transport: ControllerTransport;
 	endpoint: string;
 	authToken: string;

@@ -6,6 +6,7 @@ import {
 } from "@voltagent/core";
 import { z } from "zod";
 import type { DefinedWorkflow } from "../define-workflow";
+import { PatternExecutionError } from "../errors";
 import { type PlatformAgentConfig, defineInference } from "../inference/index";
 import type { MergeRuntimeResources } from "../merge";
 import { createStepSuspendController } from "../step";
@@ -178,14 +179,16 @@ export function createDurableSubWorkflowStep(
 								| undefined,
 						} as never);
 			if (!outcome) {
-				throw new Error(`Sub-workflow "${subWorkflow.id}" produced no outcome`);
+				throw new PatternExecutionError(
+					`Sub-workflow "${subWorkflow.id}" produced no outcome`,
+				);
 			}
 			if (outcome.status === "suspended") {
 				const suspendFn = rawContext.suspend as
 					| ((reason?: string, suspendData?: unknown) => Promise<never>)
 					| undefined;
 				if (!suspendFn) {
-					throw new Error("WORKFLOW_SUSPENDED");
+					throw new PatternExecutionError("WORKFLOW_SUSPENDED");
 				}
 				return await suspendFn(
 					outcome.suspension?.reason ?? `Stage "${resolvedId}" suspended`,
@@ -199,7 +202,7 @@ export function createDurableSubWorkflowStep(
 			) {
 				throw outcome.error instanceof Error
 					? outcome.error
-					: new Error(
+					: new PatternExecutionError(
 							String(
 								outcome.error ?? `Sub-workflow "${subWorkflow.id}" failed`,
 							),

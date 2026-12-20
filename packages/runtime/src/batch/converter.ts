@@ -4,7 +4,8 @@
  * JSON Schema `response_format` serialization, and reasoning effort/budget mapping.
  */
 import { createHash } from "node:crypto";
-import { contentHash } from "@aqven/core";
+import { contentHash, stableStringify } from "@aqven/core";
+import { BatchExecutionError } from "../errors";
 import {
 	OPERATOR_GUIDANCE_MARKER,
 	hasActiveOperatorGuidance,
@@ -205,6 +206,7 @@ export type ConvertBatchRequestOutcome =
 	| {
 			readonly eligible: true;
 			readonly body: BatchChatRequestBody;
+			readonly requestJson: string;
 			readonly requestHash: string;
 			readonly mediaCount: number;
 			readonly payloadBytes: number;
@@ -243,23 +245,56 @@ export async function convertCallOptionsToBatchRequest(input: {
 	const messages: Record<string, unknown>[] = [];
 	let mediaCount = 0;
 
+	const stageMediaTimeoutMs = Math.max(
+		100,
+		Math.floor(batchConfig.stageMediaTimeoutMs ?? 60_000),
+	);
+
 	const stageBlobWithDedup = async (args: {
 		bytes: Uint8Array;
 		mediaType: string;
 		filename?: string;
 	}): Promise<string> => {
 		const stager = batchConfig.stageMedia;
-		if (!stager) throw new Error("stageMedia hook is not configured");
+		if (!stager) {
+			throw new BatchExecutionError("stageMedia hook is not configured");
+		}
 		const sha256 = createHash("sha256").update(args.bytes).digest("hex");
 		const cacheKey = `${sha256}:${args.mediaType}`;
 		let pending = mediaCache.get(cacheKey);
 		if (!pending) {
-			pending = stager({
-				bytes: args.bytes,
-				mediaType: args.mediaType,
-				sha256,
-				...(args.filename ? { filename: args.filename } : {}),
-			}).catch((err) => {
+			pending = (async () => {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					return await Promise.race([
+						stager({
+							bytes: args.bytes,
+							mediaType: args.mediaType,
+							sha256,
+							...(args.filename ? { filename: args.filename } : {}),
+						}),
+						new Promise<never>((_, reject) => {
+							timer = setTimeout(() => {
+								reject(
+									new BatchExecutionError(
+										`stageMedia timed out after ${stageMediaTimeoutMs}ms for ${args.mediaType} (${sha256.slice(0, 12)})`,
+										{
+											code: "timeout",
+											retryable: true,
+											httpStatus: 408,
+										},
+									),
+								);
+							}, stageMediaTimeoutMs);
+							timer.unref?.();
+						}),
+					]);
+				} finally {
+					if (timer !== undefined) {
+						clearTimeout(timer);
+					}
+				}
+			})().catch((err) => {
 				mediaCache.delete(cacheKey);
 				throw err;
 			});
@@ -462,11 +497,13 @@ export async function convertCallOptionsToBatchRequest(input: {
 		...extractReasoningFields(callOptions.providerOptions, modelSettings),
 	};
 
+	const requestJson = stableStringify(body);
 	return {
 		eligible: true,
 		body,
+		requestJson,
 		requestHash: contentHash({ modelRequested, body }),
 		mediaCount,
-		payloadBytes: Buffer.byteLength(JSON.stringify(body), "utf8") + 128,
+		payloadBytes: Buffer.byteLength(requestJson, "utf8") + 128,
 	};
 }

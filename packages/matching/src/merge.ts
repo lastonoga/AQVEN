@@ -19,6 +19,7 @@ import {
 	type MergeResult,
 	fieldMatcherBrand,
 } from "./declarations";
+import { MatcherConfigError, MergeContractError } from "./errors";
 
 interface RuntimeExtractor {
 	(value: unknown): unknown;
@@ -75,11 +76,13 @@ function eraseField<Item>(
 	entry: MergeFieldEntry<Item>,
 ): RuntimeField<Item> {
 	if (!isRecord(entry)) {
-		throw new Error(`field ${JSON.stringify(name)} must be an object`);
+		throw new MatcherConfigError(
+			`field ${JSON.stringify(name)} must be an object`,
+		);
 	}
 	if (isBareMatcher(entry)) {
 		if (entry.prepare !== undefined && typeof entry.prepare !== "function") {
-			throw new Error(
+			throw new MatcherConfigError(
 				`field ${JSON.stringify(name)} matcher prepare must be a function`,
 			);
 		}
@@ -91,10 +94,12 @@ function eraseField<Item>(
 	}
 	const rule = entry as AnyFieldRule<Item>;
 	if (rule.select !== undefined && typeof rule.select !== "function") {
-		throw new Error(`field ${JSON.stringify(name)} select must be a function`);
+		throw new MatcherConfigError(
+			`field ${JSON.stringify(name)} select must be a function`,
+		);
 	}
 	if (rule.extractor !== undefined && typeof rule.extractor !== "function") {
-		throw new Error(
+		throw new MatcherConfigError(
 			`field ${JSON.stringify(name)} extractor must be a function`,
 		);
 	}
@@ -102,7 +107,7 @@ function eraseField<Item>(
 		rule.extractor?.prepare !== undefined &&
 		typeof rule.extractor.prepare !== "function"
 	) {
-		throw new Error(
+		throw new MatcherConfigError(
 			`field ${JSON.stringify(name)} extractor prepare must be a function`,
 		);
 	}
@@ -114,12 +119,12 @@ function eraseField<Item>(
 		] !== true ||
 		typeof matcher.compare !== "function"
 	) {
-		throw new Error(
+		throw new MatcherConfigError(
 			`field ${JSON.stringify(name)} matcher must be a branded FieldMatcher`,
 		);
 	}
 	if (matcher.prepare !== undefined && typeof matcher.prepare !== "function") {
-		throw new Error(
+		throw new MatcherConfigError(
 			`field ${JSON.stringify(name)} matcher prepare must be a function`,
 		);
 	}
@@ -150,19 +155,19 @@ function validateClusteringPolicy(
 	) {
 		return clustering as ClusteringPolicy;
 	}
-	throw new Error(
+	throw new MatcherConfigError(
 		`invalid clustering policy: expected "connected", "complete", or { mode: "bounded", maxSize >= 1 }`,
 	);
 }
 
 function validateMatchResult(name: string, result: MatchResult): MatchResult {
 	if (!isRecord(result)) {
-		throw new Error(
+		throw new MergeContractError(
 			`matcher for field ${JSON.stringify(name)} must return an object`,
 		);
 	}
 	if (!Number.isFinite(result.score) || !Number.isFinite(result.threshold)) {
-		throw new Error(
+		throw new MergeContractError(
 			`matcher for field ${JSON.stringify(name)} must return finite score and threshold`,
 		);
 	}
@@ -170,7 +175,7 @@ function validateMatchResult(name: string, result: MatchResult): MatchResult {
 		typeof result.passed !== "boolean" ||
 		result.passed !== result.score >= result.threshold
 	) {
-		throw new Error(
+		throw new MergeContractError(
 			`matcher for field ${JSON.stringify(name)} returned inconsistent passed/score/threshold`,
 		);
 	}
@@ -607,16 +612,20 @@ function normalizeCustomComponents(
 	const groups: number[][] = [];
 	for (const group of rawGroups) {
 		if (!Array.isArray(group)) {
-			throw new Error("clusterFn must return an array of index arrays");
+			throw new MergeContractError(
+				"clusterFn must return an array of index arrays",
+			);
 		}
 		if (group.length === 0) continue;
 		const normalized: number[] = [];
 		for (const idx of group) {
 			if (!Number.isInteger(idx) || idx < 0 || idx >= size) {
-				throw new Error(`clusterFn index ${idx} is out of bounds [0, ${size})`);
+				throw new MergeContractError(
+					`clusterFn index ${idx} is out of bounds [0, ${size})`,
+				);
 			}
 			if (seen.has(idx)) {
-				throw new Error(`clusterFn duplicated item index ${idx}`);
+				throw new MergeContractError(`clusterFn duplicated item index ${idx}`);
 			}
 			seen.add(idx);
 			normalized.push(idx);
@@ -636,7 +645,7 @@ export interface BuildMergeResultOptions {
 function validateGroupIdPrefix(prefix: string | undefined): string {
 	if (prefix === undefined) return "group";
 	if (typeof prefix !== "string" || prefix.trim().length === 0) {
-		throw new Error("groupIdPrefix must be a non-empty string");
+		throw new MatcherConfigError("groupIdPrefix must be a non-empty string");
 	}
 	return prefix.trim();
 }
@@ -732,7 +741,9 @@ function requiredArray(
 	key: string,
 ): unknown[] {
 	if (!owns(result, key) || !Array.isArray(result[key])) {
-		throw new Error(`custom strategy result must include an array ${key}`);
+		throw new MergeContractError(
+			`custom strategy result must include an array ${key}`,
+		);
 	}
 	return result[key];
 }
@@ -743,7 +754,9 @@ function validateIndexedReference<Item>(
 	label: string,
 ): IndexedItem<Item> {
 	if (!isRecord(value) || !Number.isInteger(value.index)) {
-		throw new Error(`${label} must be an IndexedItem with an integer index`);
+		throw new MergeContractError(
+			`${label} must be an IndexedItem with an integer index`,
+		);
 	}
 	const index = value.index as number;
 	const source = expected[index];
@@ -754,7 +767,7 @@ function validateIndexedReference<Item>(
 		!owns(value, "item") ||
 		!Object.is(value.item, source.item)
 	) {
-		throw new Error(
+		throw new MergeContractError(
 			`${label} does not preserve the input IndexedItem at index ${index}`,
 		);
 	}
@@ -767,7 +780,9 @@ function validateItemRef<Item>(
 	label: string,
 ): ItemRef {
 	if (!isRecord(value) || !Number.isInteger(value.index)) {
-		throw new Error(`${label} must be an ItemRef with an integer index`);
+		throw new MergeContractError(
+			`${label} must be an ItemRef with an integer index`,
+		);
 	}
 	const index = value.index as number;
 	const source = expected[index];
@@ -777,7 +792,7 @@ function validateItemRef<Item>(
 		value.writerId !== source.writerId ||
 		(owns(value, "item") && !Object.is(value.item, source.item))
 	) {
-		throw new Error(
+		throw new MergeContractError(
 			`${label} does not preserve the input IndexedItem at index ${index}`,
 		);
 	}
@@ -789,17 +804,21 @@ function validateComparison<Item>(
 	expected: readonly IndexedItem<Item>[],
 	label: string,
 ): MatchRelation<Item> {
-	if (!isRecord(value)) throw new Error(`${label} must be an object`);
+	if (!isRecord(value))
+		throw new MergeContractError(`${label} must be an object`);
 	validateItemRef(value.left, expected, `${label}.left`);
 	validateItemRef(value.right, expected, `${label}.right`);
 	if (typeof value.match !== "boolean" || !Number.isFinite(value.score)) {
-		throw new Error(`${label} must include boolean match and finite score`);
+		throw new MergeContractError(
+			`${label} must include boolean match and finite score`,
+		);
 	}
 	if (!isRecord(value.fields))
-		throw new Error(`${label}.fields must be an object`);
+		throw new MergeContractError(`${label}.fields must be an object`);
 	for (const [name, rawField] of Object.entries(value.fields)) {
 		const fieldLabel = `${label}.fields.${name}`;
-		if (!isRecord(rawField)) throw new Error(`${fieldLabel} must be an object`);
+		if (!isRecord(rawField))
+			throw new MergeContractError(`${fieldLabel} must be an object`);
 		for (const key of [
 			"leftValue",
 			"rightValue",
@@ -810,7 +829,7 @@ function validateComparison<Item>(
 			"passed",
 		]) {
 			if (!owns(rawField, key))
-				throw new Error(`${fieldLabel} is missing ${key}`);
+				throw new MergeContractError(`${fieldLabel} is missing ${key}`);
 		}
 		validateMatchResult(fieldLabel, rawField as unknown as MatchResult);
 	}
@@ -820,7 +839,7 @@ function validateComparison<Item>(
 function numericStat(stats: Record<string, unknown>, key: string): number {
 	const value = stats[key];
 	if (typeof value !== "number" || !Number.isFinite(value)) {
-		throw new Error(`custom strategy stats.${key} must be finite`);
+		throw new MergeContractError(`custom strategy stats.${key} must be finite`);
 	}
 	return value;
 }
@@ -832,7 +851,7 @@ function assertCount(
 ): void {
 	const actual = numericStat(stats, key);
 	if (!Number.isInteger(actual) || actual !== expected) {
-		throw new Error(
+		throw new MergeContractError(
 			`custom strategy stats.${key} must equal ${expected}; received ${actual}`,
 		);
 	}
@@ -843,21 +862,23 @@ function validateCustomByField(
 	expected: Record<string, FieldMergeStats>,
 ): void {
 	if (!isRecord(byField))
-		throw new Error("custom strategy stats.byField must be an object");
+		throw new MergeContractError(
+			"custom strategy stats.byField must be an object",
+		);
 	const actualNames = Object.keys(byField);
 	const expectedNames = Object.keys(expected);
 	if (
 		actualNames.length !== expectedNames.length ||
 		expectedNames.some((name) => !owns(byField, name))
 	) {
-		throw new Error(
+		throw new MergeContractError(
 			"custom strategy stats.byField must cover exactly the comparison fields",
 		);
 	}
 	for (const [name, expectedStats] of Object.entries(expected)) {
 		const actual = byField[name];
 		if (!isRecord(actual))
-			throw new Error(
+			throw new MergeContractError(
 				`custom strategy stats.byField.${name} must be an object`,
 			);
 		for (const key of [
@@ -869,7 +890,7 @@ function validateCustomByField(
 		] as const) {
 			const value = numericStat(actual, key);
 			if (value !== expectedStats[key]) {
-				throw new Error(
+				throw new MergeContractError(
 					`custom strategy stats.byField.${name}.${key} must equal ${expectedStats[key]}; received ${value}`,
 				);
 			}
@@ -885,13 +906,15 @@ function assertCompleteCustomResult<Item>(
 	expectedItems: readonly IndexedItem<Item>[],
 ): asserts result is MergeResult<Item> {
 	if (!isRecord(result))
-		throw new Error("custom strategy must return a MergeResult object");
+		throw new MergeContractError(
+			"custom strategy must return a MergeResult object",
+		);
 	const rawItems = requiredArray(result, "items");
 	const rawComparisons = requiredArray(result, "comparisons");
 	const rawMatched = requiredArray(result, "matched");
 	const rawUnmatched = requiredArray(result, "unmatched");
 	if (rawItems.length !== expectedItems.length) {
-		throw new Error(
+		throw new MergeContractError(
 			`custom strategy items must retain all ${expectedItems.length} inputs`,
 		);
 	}
@@ -907,7 +930,7 @@ function assertCompleteCustomResult<Item>(
 	const unmatchedIndices = new Set<number>();
 	for (const item of unmatched) {
 		if (unmatchedIndices.has(item.index)) {
-			throw new Error(
+			throw new MergeContractError(
 				`custom strategy unmatched contains duplicate index ${item.index}`,
 			);
 		}
@@ -924,10 +947,10 @@ function assertCompleteCustomResult<Item>(
 	for (const [groupIndex, rawGroup] of rawMatched.entries()) {
 		const label = `matched[${groupIndex}]`;
 		if (!isRecord(rawGroup) || typeof rawGroup.groupId !== "string") {
-			throw new Error(`${label} must include a string groupId`);
+			throw new MergeContractError(`${label} must include a string groupId`);
 		}
 		if (groupIds.has(rawGroup.groupId)) {
-			throw new Error(
+			throw new MergeContractError(
 				`${label} duplicates groupId ${JSON.stringify(rawGroup.groupId)}`,
 			);
 		}
@@ -935,24 +958,24 @@ function assertCompleteCustomResult<Item>(
 		const groupItems = requiredArray(rawGroup, "items");
 		const relations = requiredArray(rawGroup, "relations");
 		if (groupItems.length < 2)
-			throw new Error(`${label} must contain at least two items`);
+			throw new MergeContractError(`${label} must contain at least two items`);
 		matchedItemCount += groupItems.length;
 		for (const item of groupItems) {
 			const count = remaining.get(item as Item) ?? 0;
 			if (count === 0)
-				throw new Error(
+				throw new MergeContractError(
 					`${label} contains an unmatched, duplicate, or foreign item`,
 				);
 			remaining.set(item as Item, count - 1);
 		}
 		for (const relation of relations) {
 			if (!comparisons.includes(relation as MatchRelation<Item>)) {
-				throw new Error(
+				throw new MergeContractError(
 					`${label}.relations must reference retained comparisons`,
 				);
 			}
 			if (!(relation as MatchRelation<Item>).match) {
-				throw new Error(
+				throw new MergeContractError(
 					`${label}.relations may contain only matching relations`,
 				);
 			}
@@ -960,13 +983,13 @@ function assertCompleteCustomResult<Item>(
 	}
 	for (const count of remaining.values()) {
 		if (count !== 0)
-			throw new Error(
+			throw new MergeContractError(
 				"custom strategy matched/unmatched must cover every input item",
 			);
 	}
 
 	if (!owns(result, "stats") || !isRecord(result.stats)) {
-		throw new Error("custom strategy result must include stats");
+		throw new MergeContractError("custom strategy result must include stats");
 	}
 	assertCount(result.stats, "inputCount", items.length);
 	assertCount(result.stats, "matchedItemCount", matchedItemCount);
@@ -974,7 +997,7 @@ function assertCompleteCustomResult<Item>(
 	assertCount(result.stats, "matchedGroupCount", rawMatched.length);
 	assertCount(result.stats, "comparisonCount", comparisons.length);
 	if (matchedItemCount + unmatched.length !== items.length) {
-		throw new Error(
+		throw new MergeContractError(
 			"custom strategy matched and unmatched counts must cover inputCount",
 		);
 	}
@@ -1001,13 +1024,17 @@ export async function mergeItems<Item>(
 	resources?: MatcherResources,
 ): Promise<MergeResult<Item>> {
 	if (!Array.isArray(items))
-		throw new Error("mergeItems items must be a readonly array");
+		throw new MergeContractError("mergeItems items must be a readonly array");
 	if (!isRecord(logic))
-		throw new Error("mergeItems requires exactly one of fields or strategy");
+		throw new MatcherConfigError(
+			"mergeItems requires exactly one of fields or strategy",
+		);
 	const hasFields = logic.fields !== undefined;
 	const hasStrategy = logic.strategy !== undefined;
 	if (hasFields === hasStrategy) {
-		throw new Error("mergeItems requires exactly one of fields or strategy");
+		throw new MatcherConfigError(
+			"mergeItems requires exactly one of fields or strategy",
+		);
 	}
 	const indexed = items.map((item, index) => ({
 		index,
@@ -1016,7 +1043,7 @@ export async function mergeItems<Item>(
 	}));
 	if (logic.strategy !== undefined) {
 		if (typeof logic.strategy !== "function") {
-			throw new Error("mergeItems strategy must be a function");
+			throw new MatcherConfigError("mergeItems strategy must be a function");
 		}
 		const result: unknown = await logic.strategy(indexed);
 		assertCompleteCustomResult(result, indexed);
@@ -1024,16 +1051,20 @@ export async function mergeItems<Item>(
 	}
 	const fieldsLogic = logic as MergeFieldsConfig<Item>;
 	if (!isRecord(fieldsLogic.fields))
-		throw new Error("mergeItems fields must be an object");
+		throw new MatcherConfigError("mergeItems fields must be an object");
 	const entries = Object.entries(fieldsLogic.fields);
 	if (entries.length === 0) {
-		throw new Error("mergeItems fields must declare at least one field");
+		throw new MatcherConfigError(
+			"mergeItems fields must declare at least one field",
+		);
 	}
 	if (
 		fieldsLogic.includeComparisons !== undefined &&
 		typeof fieldsLogic.includeComparisons !== "boolean"
 	) {
-		throw new Error("mergeItems includeComparisons must be a boolean");
+		throw new MatcherConfigError(
+			"mergeItems includeComparisons must be a boolean",
+		);
 	}
 	const includeComparisons = fieldsLogic.includeComparisons ?? true;
 	const clustering = validateClusteringPolicy(fieldsLogic.clustering);

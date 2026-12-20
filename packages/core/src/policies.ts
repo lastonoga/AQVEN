@@ -1,3 +1,5 @@
+import { PolicyConfigError } from "./aqven-error";
+
 export type ConcurrencyPolicy =
 	| "max"
 	| "safe"
@@ -24,10 +26,11 @@ export function resolveConcurrencyLimit(policy: ConcurrencyPolicy): number {
 	if (policy === "safe") return SAFE_CONCURRENCY;
 	if (policy === "sequential") return 1;
 	const match = /^manual:(\d+)$/.exec(policy);
-	if (!match) throw new Error(`Unknown concurrency policy: ${policy}`);
+	if (!match)
+		throw new PolicyConfigError(`Unknown concurrency policy: ${policy}`);
 	const limit = Number(match[1]);
 	if (!Number.isInteger(limit) || limit < 1) {
-		throw new Error(`Invalid manual concurrency: ${policy}`);
+		throw new PolicyConfigError(`Invalid manual concurrency: ${policy}`);
 	}
 	return limit;
 }

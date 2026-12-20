@@ -4,6 +4,21 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- **Self-Healing Control Plane v2, Durable Batch Outbox & Level-Triggered Watchdog (`@aqven/runtime`, `@aqven/db`, `@aqven/shared`, `@aqven/core`, `@aqven/matching`, `@aqven/studio`):**
+  - **Durable `batch_jobs` Transactional Outbox & Submission Failover:** `flushBucket` persists waves in `'collecting'` before network I/O and claims submissions via CAS leases (`submit_lease_epoch`, `submit_claimed_at`, `submit_attempts`, `next_submit_at`, `superseded_at`, deterministic `idempotency_key` -> `X-Idempotency-Key`). Added automatic expired-lease reclamation (`reclaimStaleSubmittingBatchJobs`), submission-time `fallbackProviderPins` rotation (skipping account billing/auth errors), `AbortSignal.timeout(...)` guards on every transport HTTP call, and `batch_sync` Worker Pod isolation so batch wave hydration never blocks the daemon control loop.
+  - **Monotonic Wall-Clock Sleep Guard, `PauseGate`, `lock_key` Exclusivity & `network_wait`:** Added `ClockJumpGuard` (detecting macOS/laptop sleep jumps without false lease loss or stale-heartbeat kills), `WorkerHeartbeatSidecar` directives (`continue | pause | drain | abort`) wired into `PauseGate` across `LlmQueue` and pipeline stages, per-resource `lock_key` + `attempt_seq` + `spec_generation` / `observed_generation` scheduling, `network_wait` outage holds that probe connectivity without burning `max_crashes`, `AbortSignal.timeout(...)` across all live LLM and embedding requests, and `controller_events` fingerprint deduplication (`repeat_count`, `last_seen_at`).
+  - **Level-Triggered Watchdog (`controller_incidents`) & Verbatim Error Diagnostics:** Added `evaluateControllerWatchdog` (evaluating stuck/starved/expired batches, `waiting_batch` / `waiting_barrier` deadlocks, parked failed batches, `CrashLoopBackOff`, `network_wait`, stalled workers, open `LlmBroker` circuits, and stopped-controller active work with Kubernetes-style `last_transition_at` hygiene) and `listUnrecoveredFailedBatchJobs` surfacing full verbatim upstream provider and worker error reasons inline without truncation.
+  - **Unified Recovery Controls Across REST API, CLI, MCP & Studio:** Added `POST /api/pipeline-runs/:id/batches/recover` (consolidating and deduplicating failed + orphaned `'submitting'` waves by `(run_id, stage_id, request_hash)` and slicing chunks by `maxRequestsPerBatch` / `maxBytesPerBatch` / `maxMediaItemsPerBatch`), `POST /api/pipeline-runs/:id/{pause,resume}`, `POST /api/controller/jobs/:id/retry`, CLI `aqven controller jobs | pause | resume | cancel | retry` & `aqven batch recover`, MCP `aqven_controller_status`, `aqven_controller_job_control`, & `aqven_batch_recover`, and Studio's global `CriticalIncidentBannerView`, `BatchRecoveryAlertView`, unified notification bell alerts, campaign `Pause / Resume` controls, `Hide worker stdio` toggle (`×N` repeat badges), and **Provider Batches** tab on `/system`.
+
+### Changed
+
+- **100% Typed Error Hierarchy Across All `@aqven/*` Packages (`@aqven/core`, `@aqven/shared`, `@aqven/db`, `@aqven/journal`, `@aqven/matching`, `@aqven/patterns`, `@aqven/runtime`, `@aqven/studio`):**
+  - Introduced `AqvenError` (`@aqven/core`) and browser-safe `StudioError` (`@aqven/shared`) base hierarchies plus domain-specific subclasses across every workspace package, replacing all raw `new Error(...)` throws, ad-hoc `extends Error` classes, and fragile message-regex classification (`isPermanentJobDefinitionError`) with `instanceof` checks and structured Worker IPC `errorCode` serialization, enforced permanently by `agnostic-guard.test.ts`.
+
 ## [0.3.7] - 2026-12-09
 
 ### Added

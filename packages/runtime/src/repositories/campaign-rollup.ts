@@ -29,13 +29,13 @@ export async function computeCampaignRollupSnapshot(
 ): Promise<CampaignRollupSnapshot | null> {
 	const tablesRes = await executor.execute(
 		`SELECT name FROM sqlite_master
-		 WHERE type = 'table' AND name IN ('pipeline_runs', 'pipeline_stage_results', 'batch_jobs')`,
+		 WHERE type = 'table' AND name IN ('pipeline_runs', 'pipeline_stage_results', 'batch_jobs', 'batch_job_items')`,
 	);
 	const tableNames = new Set(tablesRes.rows.map((r) => String(r.name)));
 	if (!tableNames.has("pipeline_runs")) return null;
 
 	const headerRes = await executor.execute({
-		sql: "SELECT pipeline_id, kind, error, finished_at FROM pipeline_runs WHERE pipeline_run_id = ?",
+		sql: "SELECT pipeline_id, kind, status, mode, items_total, error, finished_at FROM pipeline_runs WHERE pipeline_run_id = ?",
 		args: [pipelineRunId],
 	});
 	const header = headerRes.rows[0];
@@ -43,6 +43,9 @@ export async function computeCampaignRollupSnapshot(
 
 	const pipelineId = String(header.pipeline_id ?? "");
 	const kind = String(header.kind ?? "smoke") as RunKind;
+	const headerStatus = String(header.status ?? "running") as PipelineRunStatus;
+	const headerMode = String(header.mode ?? "settle");
+	const headerItemsTotal = Math.max(0, Number(header.items_total ?? 0));
 	const existingError =
 		header.error !== null && header.error !== undefined
 			? String(header.error)
@@ -72,11 +75,38 @@ export async function computeCampaignRollupSnapshot(
 			})
 		: Promise.resolve({ rows: [] as Array<Record<string, unknown>> });
 
+	const canFilterTerminalBatchItems =
+		tableNames.has("batch_job_items") &&
+		tableNames.has("pipeline_stage_results");
 	const openBatchPromise = tableNames.has("batch_jobs")
 		? executor.execute({
-				sql: `SELECT COUNT(*) AS open_jobs FROM batch_jobs
-				      WHERE pipeline_run_id = ?
-				        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
+				sql: canFilterTerminalBatchItems
+					? `SELECT COUNT(*) AS open_jobs FROM batch_jobs bj
+					   WHERE bj.pipeline_run_id = ?
+					     AND bj.superseded_at IS NULL
+					     AND bj.status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')
+					     AND NOT (
+					       EXISTS (
+					         SELECT 1 FROM batch_job_items bji0
+					         WHERE bji0.batch_job_id = bj.batch_job_id
+					       )
+					       AND NOT EXISTS (
+					         SELECT 1 FROM batch_job_items bji
+					         LEFT JOIN runs r ON r.run_id = bji.run_id
+					         WHERE bji.batch_job_id = bj.batch_job_id
+					           AND COALESCE(r.status, '') != 'done'
+					           AND NOT EXISTS (
+					             SELECT 1 FROM pipeline_stage_results psr
+					             WHERE psr.run_id = bji.run_id
+					               AND psr.stage_id = bji.stage_id
+					               AND psr.status IN ('done', 'skipped')
+					           )
+					       )
+					     )`
+					: `SELECT COUNT(*) AS open_jobs FROM batch_jobs
+					   WHERE pipeline_run_id = ?
+					     AND superseded_at IS NULL
+					     AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
 				args: [pipelineRunId],
 			})
 		: Promise.resolve({ rows: [{ open_jobs: 0 }] });
@@ -165,6 +195,10 @@ export async function computeCampaignRollupSnapshot(
 	const costUsd = stageCost > 0 ? stageCost : runStatsCost;
 
 	const waitingBarrierCount = counts.waitingBarrier ?? 0;
+	const hasUnstartedItems =
+		headerItemsTotal > 0 && itemRowsRes.rows.length < headerItemsTotal;
+	const haltedOnFailFast =
+		headerMode === "fail_fast" && (counts.error > 0 || counts.blocked > 0);
 	const status: PipelineRunStatus =
 		counts.running > 0
 			? "running"
@@ -174,13 +208,17 @@ export async function computeCampaignRollupSnapshot(
 					? "aborted"
 					: counts.suspended > 0
 						? "suspended"
-						: counts.error > 0
+						: counts.error > 0 || counts.blocked > 0
 							? "error"
 							: counts.aborted > 0
 								? "aborted"
 								: waitingBarrierCount > 0
 									? "running"
-									: "done";
+									: hasUnstartedItems && !haltedOnFailFast
+										? headerStatus === "error"
+											? "error"
+											: "aborted"
+										: "done";
 
 	const isTerminal =
 		status !== "running" &&
@@ -203,7 +241,7 @@ export async function computeCampaignRollupSnapshot(
 			costUsd,
 			finishedAt,
 		},
-		totalItems: itemRowsRes.rows.length,
+		totalItems: Math.max(headerItemsTotal, itemRowsRes.rows.length),
 		existingError,
 	};
 }

@@ -249,3 +249,53 @@ test("platform agnostic guard: zero imports/paths into private example/ workspac
 		`Found private example/ imports or domain literals in public packages (including tests):\n${violations.join("\n")}`,
 	);
 });
+
+const RAW_NEW_ERROR_RE = /\bnew\s+Error\s*\(/;
+const DIRECT_EXTENDS_ERROR_RE = /\bclass\s+[A-Za-z0-9_$]+\s+extends\s+Error\b/;
+const ALLOWED_ROOT_ERROR_BASES = new Set([
+	path.join("packages", "core", "src", "aqven-error.ts"),
+	path.join("packages", "shared", "src", "errors.ts"),
+]);
+
+test("platform typed-error guard: zero raw new Error(...) and zero ad-hoc extends Error outside root base classes", () => {
+	const rawErrorViolations: string[] = [];
+	const extendsErrorViolations: string[] = [];
+
+	const allGuardedSrcFiles: string[] = [];
+	for (const pkg of GUARDED_PACKAGES) {
+		allGuardedSrcFiles.push(
+			...walkNonTestFiles(path.join(REPO_ROOT, "packages", pkg, "src")),
+		);
+	}
+	allGuardedSrcFiles.push(
+		...walkNonTestFiles(path.join(REPO_ROOT, "packages", "runtime", "ui-src")),
+	);
+
+	for (const file of allGuardedSrcFiles) {
+		const rel = path.relative(REPO_ROOT, file);
+		const codeLines = stripComments(readFileSync(file, "utf8")).split("\n");
+		for (let idx = 0; idx < codeLines.length; idx += 1) {
+			const line = codeLines[idx] ?? "";
+			if (RAW_NEW_ERROR_RE.test(line)) {
+				rawErrorViolations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+			}
+			if (
+				DIRECT_EXTENDS_ERROR_RE.test(line) &&
+				!ALLOWED_ROOT_ERROR_BASES.has(rel)
+			) {
+				extendsErrorViolations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+			}
+		}
+	}
+
+	assert.deepEqual(
+		rawErrorViolations,
+		[],
+		`Raw "new Error(...)" is forbidden in @aqven/* package sources; throw a typed AqvenError / StudioError subclass instead:\n${rawErrorViolations.join("\n")}`,
+	);
+	assert.deepEqual(
+		extendsErrorViolations,
+		[],
+		`Direct "extends Error" is forbidden outside packages/core/src/aqven-error.ts and packages/shared/src/errors.ts:\n${extendsErrorViolations.join("\n")}`,
+	);
+});

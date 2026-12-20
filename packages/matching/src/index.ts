@@ -160,6 +160,13 @@ export {
 	type ClusterIndicesFn,
 } from "./merge";
 export {
+	EmbeddingContractError,
+	ExhaustiveMatchError,
+	MatcherConfigError,
+	MatcherExecutionError,
+	MergeContractError,
+} from "./errors";
+export {
 	MATCHING_ALGORITHM_VERSION,
 	matchingImplementationHash,
 } from "./implementation-hash";

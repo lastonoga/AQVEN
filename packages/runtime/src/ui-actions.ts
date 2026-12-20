@@ -14,10 +14,12 @@ import {
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { AqvenStateError } from "@aqven/core";
 import type { RunKind } from "@aqven/db";
 import { type AcceptanceRecord, Journal } from "@aqven/journal";
 import type { Client } from "@libsql/client";
 import { settleOrphanedRuns } from "./api/control";
+import { RuntimeValidationError } from "./errors";
 import { executeJournalCommand } from "./journal-read";
 import type { RunGoldenDeriveResult } from "./run-golden";
 
@@ -94,6 +96,7 @@ export function buildPlatformInvocation(input: {
 	action: PlatformAction;
 }): PlatformInvocation {
 	const args = [
+		"--conditions=@aqven/source",
 		"--require",
 		path.join(input.cwd, "node_modules/tsx/dist/preflight.cjs"),
 		"--import",
@@ -204,7 +207,9 @@ function observeProcess(pid: number): ProcessObservation {
 
 function assertRunIdInput(runId: string): void {
 	if (!/^[a-zA-Z0-9-]+$/.test(runId) || runId.length > 128) {
-		throw new Error(`Run "${runId}" not found: invalid run id`);
+		throw new RuntimeValidationError(
+			`Run "${runId}" not found: invalid run id`,
+		);
 	}
 }
 
@@ -316,10 +321,11 @@ export async function readSmokeReviewState(
 	};
 }
 
-export class RunGoldenRecomputeConflictError extends Error {
+export class RunGoldenRecomputeConflictError extends AqvenStateError {
 	constructor(runId: string) {
 		super(
 			`Run-golden recompute for run ${runId} is already in flight; wait for it to finish`,
+			{ code: "run_golden_recompute_conflict", httpStatus: 409 },
 		);
 		this.name = "RunGoldenRecomputeConflictError";
 	}
@@ -357,7 +363,9 @@ export class RunGoldenRecomputeController {
 			args: [runIdInput, `${runIdInput}%`],
 		});
 		if (result.rows.length !== 1) {
-			throw new Error(`Run "${runIdInput}" not found (or ambiguous)`);
+			throw new RuntimeValidationError(
+				`Run "${runIdInput}" not found (or ambiguous)`,
+			);
 		}
 		const runId = String(result.rows[0].run_id);
 		if (this.inFlight.has(runId)) {
@@ -369,7 +377,9 @@ export class RunGoldenRecomputeController {
 				runId,
 				probeId: String(result.rows[0].probe_id),
 			});
-			if (derived.status !== "ok") throw new Error(derived.message);
+			if (derived.status !== "ok") {
+				throw new RuntimeValidationError(derived.message);
+			}
 			return { runId };
 		} finally {
 			this.inFlight.delete(runId);
@@ -460,7 +470,9 @@ export class UiRunController {
 		});
 		const launchedAt = this.now().toISOString();
 		const child = this.spawnProcess(invocation);
-		if (!child.pid) throw new Error("Unable to start platform process");
+		if (!child.pid) {
+			throw new RuntimeValidationError("Unable to start platform process");
+		}
 		const observation = observeProcess(child.pid);
 		this.entries.push({
 			pid: child.pid,
@@ -490,7 +502,7 @@ export class UiRunController {
 			args: [input.probeId, input.probeHash, input.dataset],
 		});
 		if (smoke.rows.length === 0) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				"Full run requires a done smoke for the current probe_hash and selected dataset",
 			);
 		}
@@ -507,7 +519,7 @@ export class UiRunController {
 	): Promise<string> {
 		const review = await readSmokeReviewState(this.client, input);
 		if (!review.latest || review.latest.status !== "done") {
-			throw new Error(
+			throw new RuntimeValidationError(
 				"Latest smoke is not done; review a completed smoke before Full/Stability",
 			);
 		}
@@ -550,7 +562,7 @@ export class UiRunController {
 			if (input.confirm === true) {
 				confirmedSmokeRunId = await this.acceptLatestSmoke(input, "full");
 			} else if (!review.accepted) {
-				throw new Error(
+				throw new RuntimeValidationError(
 					"Full requires explicit confirmation after the owner reviewed the latest smoke",
 				);
 			} else {
@@ -582,7 +594,7 @@ export class UiRunController {
 		await this.requireDoneSmoke(input);
 		const review = await readSmokeReviewState(this.client, input);
 		if (!review.accepted) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				"Stability requires owner acceptance of the latest smoke (§8.5); record it via POST /api/probes/:id/accept first",
 			);
 		}
@@ -606,7 +618,7 @@ export class UiRunController {
 	}): Promise<UiLaunchHandle> {
 		await this.requireDoneSmoke(input);
 		if (input.confirm !== true) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				"Stability requires explicit confirmation on every launch",
 			);
 		}
@@ -631,7 +643,9 @@ export class UiRunController {
 			args: [runId, `${runId}%`],
 		});
 		if (result.rows.length !== 1) {
-			throw new Error(`Run "${runId}" not found (or ambiguous)`);
+			throw new RuntimeValidationError(
+				`Run "${runId}" not found (or ambiguous)`,
+			);
 		}
 		return result.rows[0] as unknown as UiRunReference;
 	}
@@ -650,23 +664,23 @@ export class UiRunController {
 				control.alive ||
 				durableState !== "running"
 			) {
-				throw new Error(
+				throw new RuntimeValidationError(
 					"Restart requires an orphaned running/evaluating/aborted run, a dead UI-owned process, and a running durable checkpoint",
 				);
 			}
 		} else {
 			if (status !== "error" && status !== "aborted") {
-				throw new Error(
+				throw new RuntimeValidationError(
 					`Run ${String(run.run_id)} is ${status}; Resume is unavailable`,
 				);
 			}
 			if (durableState === "missing") {
-				throw new Error(
+				throw new RuntimeValidationError(
 					"Run has no durable workflow state; Resume is unavailable",
 				);
 			}
 			if (durableState === "running") {
-				throw new Error(
+				throw new RuntimeValidationError(
 					"The source durable execution is running; use Restart for crash recovery",
 				);
 			}
@@ -681,7 +695,7 @@ export class UiRunController {
 	async replay(runId: string, stepId: string): Promise<UiLaunchHandle> {
 		const run = await this.resolveRun(runId);
 		if (!stepId || stepId.length > 512) {
-			throw new Error("Replay requires a valid stepId");
+			throw new RuntimeValidationError("Replay requires a valid stepId");
 		}
 		const [step, definition, durableState] = await Promise.all([
 			this.client.execute({
@@ -709,7 +723,7 @@ export class UiRunController {
 			durableState,
 			runStatus: String(run.status),
 		});
-		if (reason) throw new Error(reason);
+		if (reason) throw new RuntimeValidationError(reason);
 		return this.launch({
 			type: "replay",
 			runId: String(run.run_id),
@@ -719,7 +733,9 @@ export class UiRunController {
 
 	async resumeMatrix(runId: string): Promise<void> {
 		const run = await this.resolveRun(runId);
-		if (!run.matrix_id) throw new Error("Run does not belong to a matrix");
+		if (!run.matrix_id) {
+			throw new RuntimeValidationError("Run does not belong to a matrix");
+		}
 		const failed = await this.client.execute({
 			sql: "SELECT run_id FROM runs WHERE matrix_id = ? AND status = 'error' ORDER BY started_at",
 			args: [String(run.matrix_id)],
@@ -774,7 +790,9 @@ export class UiRunController {
 			args: [runId, `${runId}%`],
 		});
 		if (result.rows.length !== 1) {
-			throw new Error(`Run "${runId}" not found (or ambiguous)`);
+			throw new RuntimeValidationError(
+				`Run "${runId}" not found (or ambiguous)`,
+			);
 		}
 		const run = result.rows[0] as unknown as UiRunReference;
 		if (
@@ -782,13 +800,13 @@ export class UiRunController {
 			run.status !== "evaluating" &&
 			!(allowAborted && run.status === "aborted")
 		) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`Run ${String(run.run_id)} is not running; process control refused`,
 			);
 		}
 		const entry = this.entryForRun(run);
 		if (!entry) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`Run ${String(run.run_id)} was started outside the UI; process control is unavailable`,
 			);
 		}
@@ -800,7 +818,7 @@ export class UiRunController {
 			(entry.expectedCommand !== undefined &&
 				observation.command !== entry.expectedCommand)
 		) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`Run ${String(run.run_id)} has no live UI-owned process; use Restart instead`,
 			);
 		}
@@ -883,7 +901,9 @@ export class UiRunController {
 
 	async stopMatrix(runId: string): Promise<void> {
 		const run = await this.resolveRun(runId);
-		if (!run.matrix_id) throw new Error("Run does not belong to a matrix");
+		if (!run.matrix_id) {
+			throw new RuntimeValidationError("Run does not belong to a matrix");
+		}
 		const running = await this.client.execute({
 			sql: `SELECT run_id, probe_id, probe_hash, kind, status, dataset_ref, matrix_id, workflow_execution_id, started_at
 			      FROM runs WHERE matrix_id = ? AND status IN ('running', 'evaluating')
@@ -895,7 +915,7 @@ export class UiRunController {
 			const candidate = row as unknown as UiRunReference;
 			const control = this.view(candidate);
 			if (control.ownership !== "ui" || !control.alive) {
-				throw new Error(
+				throw new RuntimeValidationError(
 					`Stop all refused: run ${String(candidate.run_id)} is external or has no live UI-owned process`,
 				);
 			}

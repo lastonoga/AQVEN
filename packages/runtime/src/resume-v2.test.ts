@@ -993,6 +993,7 @@ test("restartProbe recovers a SIGKILLed/aborted run and closes orphaned rows", a
 	const child = spawn(
 		process.execPath,
 		[
+			"--conditions=@aqven/source",
 			"--require",
 			tsxPreflight,
 			"--import",
@@ -1136,6 +1137,7 @@ test("restart of a crashed replay preserves restored pre-target steps", async ()
 		"packages/runtime/src/test-support/runtime-crash-child.ts",
 	);
 	const child = spawn(process.execPath, [
+		"--conditions=@aqven/source",
 		"--require",
 		path.resolve("node_modules/tsx/dist/preflight.cjs"),
 		"--import",
@@ -1348,12 +1350,16 @@ export const probe = {
 	const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
 	const cli = path.resolve("packages/runtime/src/cli.ts");
 	const invoke = (args: string[]) =>
-		spawnSync(process.execPath, [tsx, cli, ...args], {
-			cwd: dir,
-			env: { ...process.env, PROBE_DIR: probesDir },
-			encoding: "utf8",
-			timeout: 20_000,
-		});
+		spawnSync(
+			process.execPath,
+			[tsx, "--conditions=@aqven/source", cli, ...args],
+			{
+				cwd: dir,
+				env: { ...process.env, PROBE_DIR: probesDir },
+				encoding: "utf8",
+				timeout: 20_000,
+			},
+		);
 	try {
 		const run = invoke([
 			"run",
@@ -1501,6 +1507,7 @@ async function seedCrashedRun(dbUrl: string) {
 		"packages/runtime/src/test-support/runtime-crash-child.ts",
 	);
 	const child = spawn(process.execPath, [
+		"--conditions=@aqven/source",
 		"--require",
 		path.resolve("node_modules/tsx/dist/preflight.cjs"),
 		"--import",

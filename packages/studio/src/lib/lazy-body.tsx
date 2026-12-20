@@ -6,7 +6,11 @@ import {
 	CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
-import { isLazyBodyRef } from "@aqven/shared";
+import {
+	StudioApiError,
+	StudioStreamError,
+	isLazyBodyRef,
+} from "@aqven/shared";
 import { Braces, ChevronRight } from "lucide-react";
 /**
  * Lazy large-body loading (perf, owner @583). RunDetail no longer inlines
@@ -40,8 +44,10 @@ function fetchBody(cacheKey: string, href: string): Promise<unknown> {
 					const body = (await response.json().catch(() => null)) as {
 						error?: string;
 					} | null;
-					throw new Error(
+					throw new StudioApiError(
+						response.status,
 						`API ${response.status}: ${body?.error ?? response.statusText}`,
+						{ endpoint: href },
 					);
 				}
 				return response.json();
@@ -164,7 +170,13 @@ export function useLazyBody(
 					key: targetKey,
 					data: s.streamKey === streamKey ? s.data : null,
 					loading: false,
-					error: err instanceof Error ? err : new Error(String(err)),
+					error:
+						err instanceof Error
+							? err
+							: new StudioStreamError(String(err), {
+									endpoint: href,
+									cause: err,
+								}),
 				}));
 			});
 		return () => {

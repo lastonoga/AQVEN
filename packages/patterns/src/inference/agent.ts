@@ -1,5 +1,6 @@
 import type { Agent, PrepareStep, SupervisorConfig } from "@voltagent/core";
 import type { ModelMessage } from "ai";
+import { PatternConfigError } from "../errors";
 import type {
 	AqvenAgentMeta,
 	DefinedAgent,
@@ -139,7 +140,7 @@ export function mergeOptionalDeepRecord(
 /** Declare an immutable agent configuration with `.with(overrides)` cloning. */
 export function defineAgent(config: PlatformAgentConfig): DefinedAgent {
 	if (!config || typeof config !== "object" || Array.isArray(config)) {
-		throw new Error("defineAgent requires a configuration object");
+		throw new PatternConfigError("defineAgent requires a configuration object");
 	}
 	const cloned: PlatformAgentConfig = {
 		...config,

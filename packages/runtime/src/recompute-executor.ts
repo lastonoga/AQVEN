@@ -23,6 +23,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { ReportKind } from "@aqven/db";
+import { RuntimeStateError } from "./errors";
 
 export interface RecomputeJob {
 	reportKind: ReportKind;
@@ -95,7 +96,7 @@ function runWorkerOnce(job: RecomputeJob): Promise<RecomputeOutcome> {
 		const watchdog = setTimeout(() => {
 			finish(() =>
 				reject(
-					new Error(
+					new RuntimeStateError(
 						`recompute worker timed out after ${WORKER_TIMEOUT_MS} ms (${job.reportKind} ${job.id})`,
 					),
 				),
@@ -106,13 +107,17 @@ function runWorkerOnce(job: RecomputeJob): Promise<RecomputeOutcome> {
 		);
 		worker.once("error", (error: Error) =>
 			finish(() =>
-				reject(new Error(`recompute worker failed: ${error.message}`)),
+				reject(
+					new RuntimeStateError(`recompute worker failed: ${error.message}`, {
+						cause: error,
+					}),
+				),
 			),
 		);
 		worker.once("exit", (code: number) =>
 			finish(() =>
 				reject(
-					new Error(
+					new RuntimeStateError(
 						`recompute worker exited (code ${code}) before returning a result`,
 					),
 				),

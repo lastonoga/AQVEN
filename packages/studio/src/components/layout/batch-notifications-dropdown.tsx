@@ -187,8 +187,10 @@ export function computeUnifiedNotificationBadgeCount(input: {
 	pendingHitl: number;
 	activeBatches: number;
 	unreadTerminalBatches: number;
+	activeAlerts?: number;
 }): number {
 	return (
+		Math.max(0, input.activeAlerts ?? 0) +
 		Math.max(0, input.pendingHitl) +
 		Math.max(0, input.activeBatches) +
 		Math.max(0, input.unreadTerminalBatches)
@@ -342,6 +344,17 @@ export function BatchNotificationsSection({
 											/>
 										</div>
 
+										{batch.error && (
+											<div
+												className={cn(
+													"rounded border border-warning/30 bg-warning/5 px-2 py-1 font-mono text-[10px] leading-snug break-words",
+													TONE_TEXT.warning,
+												)}
+											>
+												{batch.error}
+											</div>
+										)}
+
 										<div className="flex items-center justify-between pt-0.5 text-[11px] font-medium text-accent">
 											<span>Open batch monitor</span>
 											<ArrowRight className="size-3" aria-hidden />
@@ -429,7 +442,31 @@ export function BatchNotificationsSection({
 											>
 												w#{batch.waveIndex}
 											</Badge>
+											{batch.providerPin && (
+												<Badge
+													variant="outline"
+													className={cn(
+														"h-4 px-1.5 font-mono text-[10px]",
+														TONE_BADGE_SOFT.neutral,
+													)}
+												>
+													pin:{batch.providerPin}
+												</Badge>
+											)}
 										</div>
+
+										{batch.error && (
+											<div
+												className={cn(
+													"rounded border px-2 py-1 font-mono text-[10px] leading-snug break-words",
+													batch.canRetry === false
+														? "border-border bg-muted/50 text-muted-foreground"
+														: cn("border-error/25 bg-error/5", TONE_TEXT.error),
+												)}
+											>
+												{batch.error}
+											</div>
+										)}
 
 										<div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-secondary-foreground tabular-nums">
 											<span className="font-mono">

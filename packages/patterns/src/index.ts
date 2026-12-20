@@ -223,6 +223,11 @@ export {
 export { repair, repairFailed } from "./repair";
 export type { RepairContext, RepairState } from "./repair";
 export {
+	PatternConfigError,
+	PatternContractError,
+	PatternExecutionError,
+} from "./errors";
+export {
 	verify,
 	parseStrict,
 	uniqueValues,

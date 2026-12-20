@@ -8,6 +8,8 @@ import {
 	pollAndHydrateBatchJobs,
 } from "../batch-engine";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
+import { RuntimeStateError } from "../errors";
+import { findCampaignsWithConvergedBarriers } from "../repositories/pipeline-repository";
 import {
 	finalizeOrphanedPipelineItemRuns,
 	inspectPipelineRunningLeases,
@@ -16,6 +18,7 @@ import type { ProbeRuntime } from "../runtime";
 import {
 	advancePipelineBarriers,
 	queryExternalWaitingBatchStages,
+	resolveCampaignBatchMode,
 	shouldReleaseItemExecution,
 } from "./barrier-coordinator";
 import {
@@ -107,6 +110,7 @@ export async function syncPipelineBatches(
 		const openJobsRes = await runtime.client.execute({
 			sql: `SELECT COUNT(*) AS n FROM batch_jobs
 			      WHERE pipeline_run_id = ?
+			        AND superseded_at IS NULL
 			        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
 			args: [pipelineRunId],
 		});
@@ -134,7 +138,7 @@ export async function syncPipelineBatches(
 		const basePipeline = resolvePipelineFromLookup(pipelinesById, pipelineId);
 		if (!basePipeline) {
 			if (options.pipelineRunId) {
-				throw new Error(
+				throw new RuntimeStateError(
 					`Pipeline definition "${pipelineId}" not found while syncing pipeline_run ${pipelineRunId}`,
 				);
 			}
@@ -496,6 +500,102 @@ export async function syncPipelineBatches(
 			counts: rollup.counts,
 			costUsd: rollup.costUsd,
 		});
+	}
+
+	const handledCampaignIds = new Set<string>([
+		...activeBatchSyncCampaignIds,
+		...waitingCampaigns.map((r) => String(r.pipeline_run_id)),
+		...resumedPipelines.map((r) => r.pipelineRunId),
+	]);
+	const convergedBarriers = await findCampaignsWithConvergedBarriers(
+		runtime.client,
+		{
+			pipelineRunId: options.pipelineRunId,
+			onBatchFail: effectiveBatchConfig.onBatchFail,
+			excludePipelineRunIds: handledCampaignIds,
+		},
+	);
+
+	for (const candidate of convergedBarriers) {
+		const { pipelineRunId, pipelineId } = candidate;
+		if (activeBatchSyncCampaignIds.has(pipelineRunId)) continue;
+
+		const basePipeline = resolvePipelineFromLookup(pipelinesById, pipelineId);
+		if (!basePipeline) continue;
+
+		activeBatchSyncCampaignIds.add(pipelineRunId);
+		try {
+			if (candidate.orphanedRunIds.length > 0) {
+				await finalizeOrphanedPipelineItemRuns(
+					runtime.client,
+					pipelineRunId,
+					candidate.orphanedRunIds,
+					"owner process exited during pipeline barrier execution",
+				);
+			}
+
+			const headerRes = await runtime.client.execute({
+				sql: "SELECT items_total FROM pipeline_runs WHERE pipeline_run_id = ? LIMIT 1",
+				args: [pipelineRunId],
+			});
+			const itemsTotal =
+				Number(headerRes.rows[0]?.items_total ?? 0) || undefined;
+
+			const effectivePipeline: PipelineDefinition = {
+				...basePipeline,
+				execution: {
+					...basePipeline.execution,
+					mode: candidate.mode,
+					onCheckFail: candidate.onCheckFail,
+				},
+			};
+			const hasAnyBatchTransport =
+				Boolean(options.batchTransportOverride) ||
+				Object.keys(effectiveBatchConfig.transports ?? {}).length > 0;
+			const resolvedBatchMode = await resolveCampaignBatchMode({
+				client: runtime.client,
+				pipelineRunId,
+				pipeline: effectivePipeline,
+				hasAnyBatchTransport,
+			});
+			const baseMax = resolveWorkflowMaxInFlight(projectConfig);
+			const advancedItems = await advancePipelineBarriers({
+				runtime,
+				pipeline: effectivePipeline,
+				pipelineRunId,
+				datasetRef: candidate.datasetRef,
+				kind: candidate.kind,
+				itemsTotal,
+				projectConfig,
+				effectiveBatchConfig,
+				batchMode: resolvedBatchMode === "none" ? "none" : "detach",
+				baseMaxInFlight: baseMax,
+				pollIntervalMs: Math.max(
+					10,
+					effectiveBatchConfig.pollIntervalMs ?? 15_000,
+				),
+				stageBarrier:
+					effectivePipeline.execution?.stageBarrier ??
+					(resolvedBatchMode !== "none" ? "batch" : "none"),
+				skipBreakpoints: options.skipBreakpoints,
+				batchTransportOverride: options.batchTransportOverride,
+				evaluateEmbedder,
+			});
+			const rollup = await computeAndPersistCampaignRollup(
+				runtime,
+				pipelineRunId,
+			);
+			resumedPipelines.push({
+				pipelineRunId,
+				pipelineId,
+				status: rollup.status,
+				resumedItemsCount: advancedItems.length,
+				counts: rollup.counts,
+				costUsd: rollup.costUsd,
+			});
+		} finally {
+			activeBatchSyncCampaignIds.delete(pipelineRunId);
+		}
 	}
 
 	return {

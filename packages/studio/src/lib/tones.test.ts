@@ -2,13 +2,23 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { StatusBadge } from "@/components/core";
 import { axisTone } from "@/features/matrix/field-stability-card";
-import { ISSUE_KINDS, ITEM_STABILITY_STATES } from "@aqven/db/enums";
+import {
+	CONTROLLER_ALERT_CODES,
+	CONTROLLER_ALERT_SEVERITIES,
+	CONTROLLER_HEALTH_STATES,
+	ISSUE_KINDS,
+	ITEM_STABILITY_STATES,
+} from "@aqven/db/enums";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
 	DOMAINS,
 	DOMAIN_ENUMS,
 	type StatusDomain,
+	controllerAlertCodeMeta,
+	controllerAlertSeverityTone,
+	controllerHealthTone,
+	isRetryableOrchestratorJobPhase,
 	ratioTone,
 	statusMeta,
 } from "./tones";
@@ -82,4 +92,56 @@ test("issueKind and itemStability derive from @aqven/db/enums with neutral raw f
 	);
 	assert.ok(badgeHtml.includes("future_kind"));
 	assert.ok(badgeHtml.includes('data-unknown="true"'));
+});
+
+test("controller health, alert severities, alert codes, network_wait, and batch_sync derive strictly from @aqven/db/enums", () => {
+	// network_wait & batch_sync
+	const netWait = statusMeta("orchestratorJobPhase", "network_wait");
+	assert.equal(netWait.tone, "warning");
+	assert.equal(netWait.live, true);
+	assert.equal(netWait.label, "Network Wait");
+
+	const batchSync = statusMeta("orchestratorJobKind", "batch_sync");
+	assert.equal(batchSync.tone, "info");
+	assert.equal(batchSync.label, "Batch Sync");
+
+	assert.equal(isRetryableOrchestratorJobPhase("failed"), true);
+	assert.equal(isRetryableOrchestratorJobPhase("cancelled"), true);
+	assert.equal(isRetryableOrchestratorJobPhase("crash_loop_backoff"), true);
+	assert.equal(isRetryableOrchestratorJobPhase("network_wait"), true);
+	assert.equal(isRetryableOrchestratorJobPhase("running"), false);
+	assert.equal(isRetryableOrchestratorJobPhase("unknown_phase"), false);
+
+	// CONTROLLER_HEALTH_STATES
+	assert.deepEqual(DOMAIN_ENUMS.controllerHealth, CONTROLLER_HEALTH_STATES);
+	assert.equal(controllerHealthTone("healthy"), "success");
+	assert.equal(controllerHealthTone("degraded"), "warning");
+	assert.equal(controllerHealthTone("critical"), "error");
+	assert.equal(controllerHealthTone("stopped"), "neutral");
+	assert.equal(controllerHealthTone("unknown_state"), "neutral");
+	assert.equal(
+		statusMeta("controllerHealth", "unknown_state").label,
+		"unknown_state",
+	);
+
+	// CONTROLLER_ALERT_SEVERITIES
+	assert.deepEqual(
+		DOMAIN_ENUMS.controllerAlertSeverity,
+		CONTROLLER_ALERT_SEVERITIES,
+	);
+	assert.equal(controllerAlertSeverityTone("critical"), "error");
+	assert.equal(controllerAlertSeverityTone("warning"), "warning");
+	assert.equal(controllerAlertSeverityTone("info"), "info");
+	assert.equal(controllerAlertSeverityTone("future_sev"), "neutral");
+
+	// CONTROLLER_ALERT_CODES
+	for (const code of CONTROLLER_ALERT_CODES) {
+		const meta = controllerAlertCodeMeta(code);
+		assert.equal(meta.known, true, `alert code "${code}" should be known`);
+		assert.ok(meta.label.length > 0);
+	}
+	const unknownCode = controllerAlertCodeMeta("future_invariant_code");
+	assert.equal(unknownCode.known, false);
+	assert.equal(unknownCode.tone, "neutral");
+	assert.equal(unknownCode.label, "future_invariant_code");
 });

@@ -11,6 +11,8 @@
  * the framework sees our classes natively).
  */
 
+import { AqvenError } from "./aqven-error";
+
 export type ErrorClass =
 	/** 429 / quota / CDN WAF rate limit — back off and retry (respect Retry-After when present). */
 	| "rate_limited"
@@ -59,9 +61,9 @@ export interface ErrorDetails {
 
 const BODY_CAP = 8 * 1024;
 
-export class PlatformError extends Error {
+export class PlatformError extends AqvenError {
 	readonly class: ErrorClass;
-	readonly retryable: boolean;
+	declare readonly retryable: boolean;
 	readonly statusCode?: number;
 	readonly url?: string;
 	readonly responseBody?: string;
@@ -69,10 +71,14 @@ export class PlatformError extends Error {
 	readonly causeChain: string[];
 	readonly details: ErrorDetails;
 	/** Read by VoltAgent's isRetryableError — the framework sees our classes. */
-	readonly isRetryable: boolean;
+	declare readonly isRetryable: boolean;
 
 	constructor(details: ErrorDetails, options?: { cause?: unknown }) {
-		super(`[${details.class}] ${details.message}`, options);
+		super(details.class, `[${details.class}] ${details.message}`, {
+			retryable: details.retryable,
+			httpStatus: details.statusCode,
+			...(options?.cause !== undefined ? { cause: options.cause } : {}),
+		});
 		this.name = new.target.name;
 		this.class = details.class;
 		this.retryable = details.retryable;
@@ -147,6 +153,8 @@ interface RawErrorShape {
 	code?: string | number;
 	message?: string;
 	statusCode?: number;
+	httpStatus?: number;
+	status?: number;
 	finishReason?: string;
 	isRetryable?: boolean;
 	url?: string;
@@ -155,6 +163,15 @@ interface RawErrorShape {
 	cause?: unknown;
 	errors?: unknown[];
 	data?: unknown;
+}
+
+function numericStatusOf(shape: RawErrorShape): number | undefined {
+	for (const candidate of [shape.statusCode, shape.httpStatus, shape.status]) {
+		if (typeof candidate === "number" && Number.isFinite(candidate)) {
+			return candidate;
+		}
+	}
+	return undefined;
 }
 
 function asShape(error: unknown): RawErrorShape {
@@ -212,7 +229,7 @@ const UPSTREAM_OVERLOAD_OR_CDN_PATTERN =
 	/upstream error|internal server error|\bbad gateway\b|service temporarily unavailable|\boverloaded_error\b|\bengine_overloaded\b|\bserver is overloaded\b|\bmodel is overloaded\b|upstream connect error or disconnect\/reset before headers|no healthy upstream|worker threw exception|web server is down|origin is unreachable|ssl handshake failed|origin dns error|\berror code:?\s*52[0123569]\b|\berror code:?\s*530\b/i;
 
 const NETWORK_TRANSPORT_PATTERN =
-	/fetch failed|\beconnrefused\b|\beconnreset\b|\beconnaborted\b|\bepipe\b|\behostunreach\b|\benetunreach\b|\beai_again\b|\benotfound\b|\bsocket\b|\bdns\b|other side closed|failed to process successful response|premature close|\bterminated\b|\bund_err_(?:socket|aborted)\b|\berr_http2_(?:goaway_session|stream_error)\b|\berr_ssl_[a-z0-9_]+\b|tls handshake|connection (?:reset|closed|aborted)/i;
+	/fetch failed|\beconnrefused\b|\beconnreset\b|\beconnaborted\b|\bepipe\b|\behostunreach\b|\behostdown\b|\benetunreach\b|\benetdown\b|\benetreset\b|\benonet\b|\beshutdown\b|\beaddrnotavail\b|\beai_again\b|\beai_noname\b|\beai_nodata\b|\beai_fail\b|\beai_system\b|\benotfound\b|\bsocket\b|\bdns\b|other side closed|failed to process successful response|premature close|\bterminated\b|\bund_err_(?:socket|aborted|connect|closed|destroyed)\b|\berr_http2_(?:goaway_session|stream_error)\b|\berr_ssl_[a-z0-9_]+\b|tls handshake|connection (?:reset|closed|aborted)/i;
 
 const INVALID_REQUEST_PATTERN =
 	/\binvalid_api_key\b|incorrect api key|\binsufficient_quota\b|\binsufficient credits\b|unsupported (?:image|mime|media|file|format)|invalid image|does not support (?:image|vision|audio|video)|no endpoints found that can handle the requested parameters/i;
@@ -264,22 +281,28 @@ function classOf(
 		.filter((part) => part.length > 0)
 		.join("\n");
 
+	const statusCode = numericStatusOf(shape);
+
 	// Content moderation & context-window checks run BEFORE statusCode 4xx/5xx
 	// because gateways often wrap PROHIBITED_CONTENT or context_length_exceeded
 	// inside generic 400, 422, or 502 "Provider returned error" envelopes.
 	if (CONTENT_BLOCKED_PATTERN.test(combined)) {
 		return "content_blocked";
 	}
-	if (shape.statusCode === 413 || CONTEXT_LENGTH_PATTERN.test(combined)) {
+	if (statusCode === 413 || CONTEXT_LENGTH_PATTERN.test(combined)) {
 		return "context_length_exceeded";
 	}
 
-	if (shape.statusCode === 429 || CDN_RATE_LIMIT_PATTERN.test(combined)) {
+	if (
+		statusCode === 429 ||
+		statusCode === 425 ||
+		CDN_RATE_LIMIT_PATTERN.test(combined)
+	) {
 		return "rate_limited";
 	}
 	if (
-		shape.statusCode === 408 ||
-		shape.statusCode === 524 ||
+		statusCode === 408 ||
+		statusCode === 524 ||
 		TIMEOUT_PATTERN.test(combined)
 	) {
 		return "timeout";
@@ -291,9 +314,8 @@ function classOf(
 		return "provider_unavailable";
 	}
 	if (
-		(typeof shape.statusCode === "number" &&
-			shape.statusCode >= 500 &&
-			shape.statusCode < 600) ||
+		(typeof statusCode === "number" && statusCode >= 500 && statusCode < 600) ||
+		/\bHTTP\s+5\d\d\b/i.test(combined) ||
 		UPSTREAM_OVERLOAD_OR_CDN_PATTERN.test(combined)
 	) {
 		return "upstream_error";
@@ -302,11 +324,11 @@ function classOf(
 		return "network";
 	}
 	if (
-		shape.statusCode === 401 ||
-		shape.statusCode === 402 ||
-		shape.statusCode === 403 ||
-		shape.statusCode === 404 ||
-		shape.statusCode === 422
+		statusCode === 401 ||
+		statusCode === 402 ||
+		statusCode === 403 ||
+		statusCode === 404 ||
+		statusCode === 422
 	) {
 		return "invalid_request";
 	}
@@ -337,16 +359,17 @@ export function classifyError(error: unknown): PlatformError {
 		"provider_unavailable",
 		"network",
 	]);
+	const resolvedStatus = numericStatusOf(shape);
 	const upstreamVeto =
 		!TRANSIENT_OVERRIDE_CLASSES.has(errorClass) &&
 		shape.isRetryable === false &&
-		shape.statusCode !== 200;
+		resolvedStatus !== 200;
 	const retryable = upstreamVeto ? false : RETRYABLE[errorClass];
 	const details: ErrorDetails = {
 		class: errorClass,
 		retryable,
 		message,
-		statusCode: shape.statusCode,
+		statusCode: resolvedStatus,
 		url: shape.url,
 		responseBody:
 			typeof shape.responseBody === "string"
@@ -369,4 +392,45 @@ export function errorMessage(error: unknown): string {
 /** Full typed details for journaling (error_details_json). */
 export function errorDetails(error: unknown): ErrorDetails {
 	return classifyError(error).details;
+}
+
+/**
+ * True when an error represents a transient network, DNS, socket, gateway
+ * timeout, or upstream 5xx/425/429 connectivity condition (eligible for
+ * non-destructive backoff without burning application crash budgets).
+ */
+export function isNetworkConnectivityError(error: unknown): boolean {
+	const classified = classifyError(error);
+	return (
+		classified.class === "network" ||
+		classified.class === "timeout" ||
+		classified.class === "upstream_error" ||
+		classified.class === "rate_limited" ||
+		classified.class === "provider_unavailable"
+	);
+}
+
+/**
+ * Equal-jitter exponential backoff (`0.5 * exp + random(0, 0.5 * exp)`),
+ * preventing thundering-herd retry storms across waves and worker pods.
+ */
+export function computeJitteredBackoffMs(
+	attempt: number,
+	options?: {
+		baseMs?: number;
+		maxMs?: number;
+		factor?: number;
+		jitterRatio?: number;
+	},
+): number {
+	const baseMs = Math.max(50, options?.baseMs ?? 2_000);
+	const maxMs = Math.max(baseMs, options?.maxMs ?? 180_000);
+	const factor = options?.factor ?? 2;
+	const jitterRatio = Math.min(1, Math.max(0, options?.jitterRatio ?? 0.5));
+	const step = Math.max(0, Math.floor(attempt) - 1);
+	const capped = Math.min(maxMs, baseMs * factor ** Math.min(step, 20));
+	if (jitterRatio === 0) return Math.round(capped);
+	const fixedPart = capped * (1 - jitterRatio);
+	const randomPart = Math.random() * capped * jitterRatio;
+	return Math.max(50, Math.round(fixedPart + randomPart));
 }

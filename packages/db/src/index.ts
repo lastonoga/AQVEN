@@ -4,6 +4,7 @@ export {
 	isSqliteBusyError,
 	wrapSqliteResilientClient,
 } from "./client";
+export { DatabaseConfigError } from "./errors";
 export {
 	createPlatformJournalWriteDb,
 	createPlatformReadDb,

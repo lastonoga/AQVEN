@@ -1,5 +1,6 @@
 import { currentScope } from "@aqven/core";
 import type { z } from "zod";
+import { PatternExecutionError } from "../errors";
 import type { CollectItemResult } from "../step";
 
 export interface ChainRuntimeState {
@@ -46,7 +47,9 @@ export function requireSingleSuccess<T>(
 	for (const item of items) {
 		if (item.status === "ok" && item.output !== undefined) return item.output;
 	}
-	throw new Error(`${what} did not complete (${items.length} item(s))`);
+	throw new PatternExecutionError(
+		`${what} did not complete (${items.length} item(s))`,
+	);
 }
 
 export function enrichStepContext<T extends { data: unknown }>(
@@ -82,7 +85,7 @@ export function enrichStepContext<T extends { data: unknown }>(
 				const stepId = chainState.stepResultAliases.get(prop) ?? prop;
 				const record = raw.getStepData?.(stepId);
 				if (record === undefined || record.output === undefined) {
-					throw new Error(`step "${prop}" produced no output`);
+					throw new PatternExecutionError(`step "${prop}" produced no output`);
 				}
 				return record.output;
 			},

@@ -40,6 +40,7 @@ import {
 	resolveEmbedder,
 } from "@aqven/matching";
 import type { AqvenBatchConfig } from "./batch-types";
+import { RuntimeConfigError } from "./errors";
 import type {
 	LlmQueue,
 	LlmQueueOptions,
@@ -287,7 +288,7 @@ export function wrapEmbedderWithQueue(
 		if (rawEmbedSingle) {
 			return Promise.all(texts.map((text) => rawEmbedSingle(text)));
 		}
-		throw new Error(
+		throw new RuntimeConfigError(
 			"wrapEmbedderWithQueue requires a callable Embedder or embedBatch/embed method",
 		);
 	};

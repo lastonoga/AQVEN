@@ -28,18 +28,25 @@ import {
 	type RunStatus,
 } from "@aqven/db";
 import type { ApiPulseSnapshot } from "@aqven/shared";
+import {
+	readControllerInfo,
+	resolveControllerPaths,
+} from "../controller/paths";
 import { discoverPipelines } from "../pipeline";
 import { discoverProbes } from "../registry";
 import {
 	TERMINAL_BATCH_JOB_STATUSES,
+	evaluateControllerWatchdog,
 	hasPendingBatchSyncWork,
-	syncBatchesViaApi,
-} from "./batches";
+	isProcessAlive,
+} from "../repositories";
+import { syncBatchesViaApi } from "./batches";
 import { type ApiContext, refreshApiProbeState } from "./context";
 
 type Row = Record<string, unknown>;
 
 export const DEFINITIONS_FS_CHECK_INTERVAL_MS = 2_500;
+export const PULSE_WATCHDOG_BUCKET_MS = 30_000;
 
 const ACTIVE_RUN_STATUSES: readonly RunStatus[] = RUN_STATUSES.filter(
 	(status): status is "running" | "evaluating" =>
@@ -375,6 +382,8 @@ async function refreshDefinitionsOnDiskChange(ctx: ApiContext): Promise<void> {
 interface PulseMemoState {
 	dataVersion: number;
 	definitionsFsStamp: string;
+	timeBucket: number;
+	hasActiveWork: boolean;
 	lastFsCheckMs: number;
 	snapshot: ApiPulseSnapshot;
 	etag: string;
@@ -382,11 +391,29 @@ interface PulseMemoState {
 
 const pulseMemo = new WeakMap<ApiContext, PulseMemoState>();
 
+function hasLiveControllerProcess(ctx: ApiContext): boolean {
+	if (ctx.controller) return true;
+	try {
+		const paths = resolveControllerPaths({
+			workspaceRoot: ctx.cwd ?? process.cwd(),
+			dbUrl: ctx.dbUrl,
+		});
+		const info = readControllerInfo(paths.infoFile);
+		if (info && isProcessAlive(info.pid)) {
+			return true;
+		}
+	} catch {
+		// Ignore filesystem inspection errors
+	}
+	return false;
+}
+
 export async function readApiPulse(
 	ctx: ApiContext,
 	options?: { nowMs?: number; forceFsCheck?: boolean },
 ): Promise<{ snapshot: ApiPulseSnapshot; etag: string }> {
 	const nowMs = options?.nowMs ?? Date.now();
+	const timeBucket = Math.floor(nowMs / PULSE_WATCHDOG_BUCKET_MS);
 	const dvRes = await ctx.client.execute("PRAGMA data_version");
 	const dvRow = dvRes.rows[0] as unknown as Row | undefined;
 	const dataVersion = Number(
@@ -415,11 +442,13 @@ export async function readApiPulse(
 		}
 	}
 
-	// Fast path: 0 table reads when SQLite data_version and definitions fs stamp are unchanged.
+	// Fast path: 0 table reads when SQLite data_version and definitions fs stamp are unchanged
+	// AND either the workspace is idle or we are within the current 30,000 ms watchdog bucket.
 	if (
 		cached &&
 		dataVersion === cached.dataVersion &&
-		definitionsFsStamp === cached.definitionsFsStamp
+		definitionsFsStamp === cached.definitionsFsStamp &&
+		(!cached.hasActiveWork || timeBucket === cached.timeBucket)
 	) {
 		cached.lastFsCheckMs = lastFsCheckMs;
 		return { snapshot: cached.snapshot, etag: cached.etag };
@@ -642,12 +671,24 @@ export async function readApiPulse(
 		tables.has("controller_lease")
 			? `(SELECT COALESCE(MAX(epoch), 0) || ':' || COALESCE(MAX(code_generation), 0) || ':' || COALESCE(MAX(pid), 0) FROM controller_lease) AS lease_wm`
 			: "'0' AS lease_wm",
+		tables.has("controller_lease")
+			? "(SELECT pid FROM controller_lease WHERE lease_key = 'singleton' LIMIT 1) AS lease_pid"
+			: "0 AS lease_pid",
+		tables.has("controller_lease")
+			? "(SELECT expires_at FROM controller_lease WHERE lease_key = 'singleton' LIMIT 1) AS lease_expires_at"
+			: "'' AS lease_expires_at",
 		tables.has("orchestrator_jobs")
-			? `(SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(MAX(updated_at), '') || ':' || COALESCE(SUM(phase = 'running'), 0) || ':' || COALESCE(SUM(phase = 'crash_loop_backoff'), 0) || ':' || COALESCE(SUM(phase = 'waiting_batch'), 0) FROM orchestrator_jobs) AS jobs_wm`
+			? `(SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) || ':' || COALESCE(MAX(updated_at), '') || ':' || COALESCE(SUM(phase = 'running'), 0) || ':' || COALESCE(SUM(phase = 'crash_loop_backoff'), 0) || ':' || COALESCE(SUM(phase = 'waiting_batch'), 0) || ':' || COALESCE(SUM(phase = 'network_wait'), 0) FROM orchestrator_jobs) AS jobs_wm`
 			: "'0' AS jobs_wm",
+		tables.has("orchestrator_jobs")
+			? "(SELECT COALESCE(SUM(phase NOT IN ('succeeded', 'failed', 'cancelled')), 0) FROM orchestrator_jobs) AS active_orch_jobs"
+			: "0 AS active_orch_jobs",
 		tables.has("controller_events")
 			? "(SELECT COALESCE(MAX(event_id), 0) FROM controller_events) AS ctl_events_wm"
 			: "0 AS ctl_events_wm",
+		tables.has("controller_incidents")
+			? `(SELECT COUNT(*) || ':' || COALESCE(SUM(status = 'active'), 0) || ':' || COALESCE(MAX(last_transition_at), '') FROM controller_incidents) AS incidents_wm`
+			: "'0' AS incidents_wm",
 	];
 	const controllerPromise = ctx.client.execute(
 		`SELECT ${controllerSelects.join(", ")}`,
@@ -800,6 +841,47 @@ export async function readApiPulse(
 		ctlRow.ctl_events_wm ?? 0,
 	].join("|");
 
+	const activeOrchJobs = Number(ctlRow.active_orch_jobs ?? 0);
+	const leasePid = Number(ctlRow.lease_pid ?? 0);
+	const leaseExpMs = ctlRow.lease_expires_at
+		? Date.parse(String(ctlRow.lease_expires_at))
+		: Number.NaN;
+	const isLeaseAlive =
+		leasePid > 0 &&
+		isProcessAlive(leasePid) &&
+		Number.isFinite(leaseExpMs) &&
+		leaseExpMs >= nowMs;
+	const isControllerLikelyAlive = hasLiveControllerProcess(ctx) || isLeaseAlive;
+
+	const watchdog = await evaluateControllerWatchdog(ctx.client, {
+		nowMs,
+		controllerRunning: isControllerLikelyAlive,
+		maxConcurrentBatches: ctx.config?.batch?.maxConcurrentBatches,
+		persist: false,
+	}).catch(() => ({
+		healthState: (isControllerLikelyAlive
+			? "healthy"
+			: "stopped") as NonNullable<
+			ApiPulseSnapshot["active"]["controllerHealth"]
+		>,
+		ok: isControllerLikelyAlive,
+		alerts: [],
+		newlyActivated: [],
+		newlyResolvedKeys: [],
+	}));
+
+	const criticalAlerts = watchdog.alerts.filter(
+		(a) => a.severity === "critical",
+	).length;
+	const warningAlerts = watchdog.alerts.filter(
+		(a) => a.severity === "warning",
+	).length;
+	const incidentsRaw = [
+		watchdog.healthState,
+		ctlRow.incidents_wm ?? "0",
+		...watchdog.alerts.map((a) => `${a.incidentKey}:${a.code}:${a.severity}`),
+	].join("|");
+
 	const stamps: ApiPulseSnapshot["stamps"] = {
 		runs: `${totalRuns}:${runningRuns}:${shortDigest(runsRaw)}`,
 		pipelines: `${totalPipelines}:${runningPipelines}:${waitingBatchPipelines}:${shortDigest(pipelinesRaw)}`,
@@ -808,6 +890,7 @@ export async function readApiPulse(
 		reports: shortDigest(reportsRaw),
 		definitions: shortDigest(definitionsStamp),
 		controller: shortDigest(controllerRaw),
+		incidents: shortDigest(incidentsRaw),
 	};
 
 	const active: ApiPulseSnapshot["active"] = {
@@ -816,6 +899,9 @@ export async function readApiPulse(
 		waitingBatchPipelines,
 		activeBatches,
 		suspendedHitl,
+		criticalAlerts,
+		warningAlerts,
+		controllerHealth: watchdog.healthState,
 	};
 
 	const snapshot: ApiPulseSnapshot = {
@@ -830,9 +916,19 @@ export async function readApiPulse(
 		JSON.stringify([dataVersion, stamps, active]),
 	)}"`;
 
+	const hasActiveWork =
+		runningRuns > 0 ||
+		runningPipelines > 0 ||
+		waitingBatchPipelines > 0 ||
+		activeBatches > 0 ||
+		activeOrchJobs > 0 ||
+		watchdog.alerts.length > 0;
+
 	pulseMemo.set(ctx, {
 		dataVersion,
 		definitionsFsStamp,
+		timeBucket,
+		hasActiveWork,
 		lastFsCheckMs,
 		snapshot,
 		etag,
@@ -870,6 +966,9 @@ export function startBackgroundBatchPoller(
 		batchSyncInFlight = true;
 		void (async () => {
 			try {
+				if (hasLiveControllerProcess(ctx)) {
+					return;
+				}
 				if (!(await hasPendingBatchSyncWork(ctx.client, ctx.config?.batch))) {
 					return;
 				}

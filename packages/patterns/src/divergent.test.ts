@@ -16,6 +16,7 @@ import {
 	type DivergentResult,
 	buildDivergent,
 } from "./divergent";
+import { PatternExecutionError } from "./errors";
 import {
 	type InferenceDefinition,
 	type InferenceRunOptions,
@@ -1551,7 +1552,7 @@ test("error formatting always returns durable strings for hostile Error and prox
 	assert.doesNotThrow(() => JSON.stringify(result));
 });
 
-test("fail finalizer converts values unsafe for native rethrow into plain Errors", async (t) => {
+test("fail finalizer converts values unsafe for native rethrow into PatternExecutionError", async (t) => {
 	await t.test("hostile null-prototype original", async () => {
 		const hostile = Object.create(null) as { self?: unknown };
 		hostile.self = hostile;
@@ -1572,9 +1573,12 @@ test("fail finalizer converts values unsafe for native rethrow into plain Errors
 		const execution = await workflow.run({});
 		assert.equal(execution.status, "error");
 		assert.equal(execution.result, null);
-		assert.ok(execution.error instanceof Error);
+		assert.ok(execution.error instanceof PatternExecutionError);
 		assert.notEqual(execution.error, hostile);
-		assert.equal(Object.getPrototypeOf(execution.error), Error.prototype);
+		assert.equal(
+			Object.getPrototypeOf(execution.error),
+			PatternExecutionError.prototype,
+		);
 		assert.equal(
 			(execution.error as Error).message,
 			"[unprintable thrown value]",
@@ -1607,10 +1611,13 @@ test("fail finalizer converts values unsafe for native rethrow into plain Errors
 			.toWorkflow();
 		const execution = await workflow.run({});
 		assert.equal(execution.status, "error");
-		assert.ok(execution.error instanceof Error);
+		assert.ok(execution.error instanceof PatternExecutionError);
 		assert.notEqual(execution.error, proxy);
 		assert.notEqual(execution.error, trap);
-		assert.equal(Object.getPrototypeOf(execution.error), Error.prototype);
+		assert.equal(
+			Object.getPrototypeOf(execution.error),
+			PatternExecutionError.prototype,
+		);
 		assert.equal((execution.error as Error).message, "{}");
 	});
 });

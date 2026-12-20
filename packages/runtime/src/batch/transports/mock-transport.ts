@@ -4,6 +4,7 @@
  * (`createSelftestMockBatchTransport`).
  */
 import { randomUUID } from "node:crypto";
+import { SimulationError } from "../../errors";
 import { sampleFromJsonSchema } from "../../selftest/json-schema-sample";
 import type {
 	BatchChatRequestBody,
@@ -308,7 +309,9 @@ export function createMockBatchTransport(
 			counters.getBatchStatus += 1;
 			const job = store.get(externalBatchId);
 			if (!job) {
-				throw new Error(`Mock batch job not found: ${externalBatchId}`);
+				throw new SimulationError(
+					`Mock batch job not found: ${externalBatchId}`,
+				);
 			}
 			if (job.cancelled) {
 				return {
@@ -361,7 +364,9 @@ export function createMockBatchTransport(
 			counters.getBatchResults += 1;
 			const job = store.get(externalBatchId);
 			if (!job) {
-				throw new Error(`Mock batch job not found: ${externalBatchId}`);
+				throw new SimulationError(
+					`Mock batch job not found: ${externalBatchId}`,
+				);
 			}
 			return materializeJobResults(job);
 		},
@@ -502,7 +507,7 @@ export function createSelftestMockBatchTransport(
 			stats.resultsFetched += 1;
 			const job = jobs.get(externalBatchId);
 			if (!job) {
-				throw new Error(`Unknown mock batch job: ${externalBatchId}`);
+				throw new SimulationError(`Unknown mock batch job: ${externalBatchId}`);
 			}
 			return job.input.requests.map((req): BatchResultItem => {
 				const schema = extractRequestJsonSchema(req);

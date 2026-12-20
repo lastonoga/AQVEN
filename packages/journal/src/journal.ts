@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { contentHash, currentScope, stableStringify } from "@aqven/core";
+import {
+	AqvenStateError,
+	contentHash,
+	currentScope,
+	stableStringify,
+} from "@aqven/core";
 import type {
 	AttemptStatus,
 	CheckStatus,
@@ -25,6 +30,7 @@ import {
 	compareItems,
 	exactEquality,
 } from "./compare";
+import { GoldenSetNotFoundError } from "./errors";
 import { GoldenStore } from "./golden";
 
 export type {
@@ -269,12 +275,17 @@ export const UNRECOVERED_RUNAWAY_ATTEMPT_SQL = `
 	)
 `;
 
-export class ArtifactExistsError extends Error {
+export class ArtifactExistsError extends AqvenStateError {
+	readonly runId: string;
+	readonly artifactName: string;
+
 	constructor(runId: string, name: string) {
 		super(
 			`Artifact "${name}" already exists for run ${runId} — artifacts are append-only. Write a differently named artifact, or start a new run.`,
+			{ code: "artifact_exists" },
 		);
-		this.name = "ArtifactExistsError";
+		this.runId = runId;
+		this.artifactName = name;
 	}
 }
 
@@ -1044,8 +1055,10 @@ export class Journal {
 	}) {
 		const golden = await this.golden.getGoldenSet(options.goldenRef);
 		if (!golden) {
-			throw new Error(
-				`Golden set not found: ${JSON.stringify(options.goldenRef)}`,
+			const refStr = JSON.stringify(options.goldenRef);
+			throw new GoldenSetNotFoundError(
+				refStr,
+				`Golden set not found: ${refStr}`,
 			);
 		}
 		const goldenItems: ComparableItem[] = golden.items.map((item) => ({

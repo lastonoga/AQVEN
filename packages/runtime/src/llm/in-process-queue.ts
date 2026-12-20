@@ -184,7 +184,7 @@ export class LlmQueue implements LlmQueuePort {
 
 	private applyCooldownPause(route: Route, waitMs: number): void {
 		if (!Number.isFinite(waitMs) || waitMs <= 0) return;
-		const now = Date.now();
+		const now = performance.now();
 		const targetUntil = now + Math.ceil(waitMs);
 		if (targetUntil > route.cooldownUntil) {
 			route.cooldownUntil = targetUntil;
@@ -197,7 +197,7 @@ export class LlmQueue implements LlmQueuePort {
 	}
 
 	private syncRouteGate(route: Route): void {
-		const now = Date.now();
+		const now = performance.now();
 
 		if (route.cooldownUntil > 0 && now >= route.cooldownUntil) {
 			route.cooldownUntil = 0;
@@ -210,10 +210,10 @@ export class LlmQueue implements LlmQueuePort {
 		if (route.cooldownUntil > now) {
 			route.pqueue.pause();
 			if (!route.cooldownTimer) {
-				const delay = Math.max(1, route.cooldownUntil - now);
+				const delay = Math.max(1, Math.ceil(route.cooldownUntil - now));
 				route.cooldownTimer = setTimeout(() => {
 					route.cooldownTimer = undefined;
-					if (Date.now() >= route.cooldownUntil - 2) {
+					if (performance.now() >= route.cooldownUntil - 2) {
 						route.cooldownUntil = 0;
 					}
 					this.syncRouteGate(route);
@@ -236,11 +236,11 @@ export class LlmQueue implements LlmQueuePort {
 			if (now < circuit.nextProbeAt) {
 				route.pqueue.pause();
 				if (!circuit.pumpTimer) {
-					const delay = Math.max(1, circuit.nextProbeAt - now);
+					const delay = Math.max(1, Math.ceil(circuit.nextProbeAt - now));
 					circuit.pumpTimer = setTimeout(() => {
 						circuit.pumpTimer = undefined;
-						if (Date.now() >= circuit.nextProbeAt - 2) {
-							circuit.nextProbeAt = Date.now();
+						if (performance.now() >= circuit.nextProbeAt - 2) {
+							circuit.nextProbeAt = performance.now();
 						}
 						this.syncRouteGate(route);
 					}, delay);
@@ -345,9 +345,12 @@ export class LlmQueue implements LlmQueuePort {
 		key: string,
 		options?: AcquireOptions,
 	): Promise<LlmSlotLease> {
-		const queuedAt = Date.now();
+		const queuedAtMono = performance.now();
 		const rawRelease = await this.acquire(key, options);
-		const queueWaitMs = Date.now() - queuedAt;
+		const queueWaitMs = Math.max(
+			0,
+			Math.round(performance.now() - queuedAtMono),
+		);
 		const maxQuotaWaitMs = this.maxQuotaWaitMsOf(key);
 		const leaseId = `inproc-${++this.nextLeaseSeq}`;
 		const leaseState = { key, rateLimitReported: false };
@@ -459,7 +462,7 @@ export class LlmQueue implements LlmQueuePort {
 		}
 
 		const waitMs = Math.max(1, Math.min(maxCooldown, rawWaitMs));
-		const now = Date.now();
+		const now = performance.now();
 		const alreadyCoolingDown = route.cooldownUntil > now;
 
 		// Debounce AIMD multiplicative decrease to at most ONCE per cooldown epoch so
@@ -522,7 +525,7 @@ export class LlmQueue implements LlmQueuePort {
 			circuit.probing = false;
 
 			if (!failureClass) {
-				if (wasProbing || Date.now() >= route.cooldownUntil) {
+				if (wasProbing || performance.now() >= route.cooldownUntil) {
 					route.cooldownUntil = 0;
 					if (route.cooldownTimer) {
 						clearTimeout(route.cooldownTimer);
@@ -577,7 +580,7 @@ export class LlmQueue implements LlmQueuePort {
 				circuit.pumpTimer = undefined;
 			}
 			circuit.open = true;
-			circuit.nextProbeAt = Date.now() + circuit.cooldownMs;
+			circuit.nextProbeAt = performance.now() + circuit.cooldownMs;
 			this.emit({
 				route: key,
 				state: "opened",
@@ -595,7 +598,7 @@ export class LlmQueue implements LlmQueuePort {
 				circuit.cooldownMs * 2,
 				this.options.maxCooldownMs ?? DEFAULT_MAX_COOLDOWN_MS,
 			);
-			circuit.nextProbeAt = Date.now() + circuit.cooldownMs;
+			circuit.nextProbeAt = performance.now() + circuit.cooldownMs;
 			this.syncRouteGate(route);
 		}
 	}
@@ -650,11 +653,14 @@ export class LlmQueue implements LlmQueuePort {
 
 	/** Extended route snapshot including strategy, ceiling, cooldown, and header state. */
 	detailedStats(): RouteDetailedStats[] {
-		const now = Date.now();
+		const now = performance.now();
 		return [...this.routes.entries()].map(([key, route]) => {
-			const rateCooldownRem = Math.max(0, route.cooldownUntil - now);
+			const rateCooldownRem = Math.max(
+				0,
+				Math.round(route.cooldownUntil - now),
+			);
 			const circuitCooldownRem = route.circuit.open
-				? Math.max(0, route.circuit.nextProbeAt - now)
+				? Math.max(0, Math.round(route.circuit.nextProbeAt - now))
 				: 0;
 			const state: RouteDetailedStats["state"] = route.circuit.open
 				? "circuit_open"

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PatternConfigError } from "./errors";
 
 /**
  * Variant C: allowed-set as a field marker on the output schema.
@@ -78,7 +79,9 @@ function resolveNode(node: unknown, sets: Record<string, z.ZodType>): unknown {
 	if (typeof marker === "string") {
 		const replacement = sets[marker];
 		if (!replacement) {
-			throw new Error(`No allowed set provided for marked field "${marker}"`);
+			throw new PatternConfigError(
+				`No allowed set provided for marked field "${marker}"`,
+			);
 		}
 		return preserveChecksAndMeta(node, replacement, {
 			dropAllowedMarker: true,
@@ -245,7 +248,7 @@ export function resolveAllowedSets<T extends z.ZodType>(
 	const markers = collectAllowedMarkers(schema);
 	for (const name of Object.keys(sets)) {
 		if (!markers.includes(name)) {
-			throw new Error(
+			throw new PatternConfigError(
 				`Allowed set "${name}" is declared but no allowedField("${name}") marker exists in the output schema — dead declaration or wrong field name.`,
 			);
 		}

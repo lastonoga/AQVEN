@@ -1,4 +1,4 @@
-<!-- aqven:begin 0.3.7 -->
+<!-- aqven:begin 0.4.0 -->
 # Rules for Coding Agents (AQVEN)
 
 This project runs on **AQVEN** (TypeScript + Zod v4 + VoltAgent).

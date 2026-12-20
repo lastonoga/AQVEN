@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { DEFAULT_DB_URL, type createPlatformDb } from "@aqven/db";
+import { RuntimeConfigError } from "../errors";
 import { PROBE_DIR_CANDIDATES } from "../journal-read/commands";
 import { type ParsedArgs, parseArgs } from "../parse-args";
 
@@ -75,7 +76,7 @@ export function resolveProbesDir(): string {
 	if (process.env.PROBE_DIR) {
 		const dir = path.resolve(process.env.PROBE_DIR);
 		if (!existsSync(dir)) {
-			throw new Error(
+			throw new RuntimeConfigError(
 				`PROBE_DIR "${dir}" does not exist. Set PROBE_DIR to a readable probes directory.`,
 			);
 		}
@@ -94,7 +95,7 @@ export function resolveProbesDir(): string {
 			return dir;
 		}
 	}
-	throw new Error(
+	throw new RuntimeConfigError(
 		`No probe directory found (tried: ${PROBE_DIR_CANDIDATES.join(", ")}). Set PROBE_DIR explicitly.`,
 	);
 }
@@ -145,7 +146,9 @@ export function parseVariant(
 	for (const pair of raw.split(",")) {
 		const [key, value] = pair.split("=");
 		if (!key || value === undefined) {
-			throw new Error(`Invalid --variant entry: ${pair} (expected k=v)`);
+			throw new RuntimeConfigError(
+				`Invalid --variant entry: ${pair} (expected k=v)`,
+			);
 		}
 		variant[key] = value;
 	}

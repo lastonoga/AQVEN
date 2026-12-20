@@ -19,6 +19,12 @@ import {
 	queueOptionsOf,
 	resolveWorkflowMaxInFlight,
 } from "../config";
+import {
+	CheckpointHashMismatchError,
+	RunNotReplayableError,
+	RuntimeStateError,
+	SmokeGateError,
+} from "../errors";
 import { createCachedEmbedder, createLifecycleRegistry } from "../lifecycle";
 import {
 	LlmQueue,
@@ -30,6 +36,7 @@ import {
 	hasActiveOperatorGuidance,
 	withOperatorGuidance,
 } from "../operator-guidance";
+import { EntityNotFoundError } from "../repositories";
 import { createAgentBuilder } from "./agent-builder";
 import { acquireRestartLease } from "./lease";
 import { createDefaultBatchCallInterceptor } from "./model-middleware";
@@ -45,7 +52,6 @@ import {
 	type RetryProbeInPlaceOptions,
 	type RunOptions,
 	type RunSummary,
-	SmokeGateError,
 	gitSha,
 	isLlmQueuePort,
 	isPlainRecord,
@@ -261,20 +267,29 @@ export async function createProbeRuntime(
 			args: [resumeOptions.runId],
 		});
 		const source = found.rows[0];
-		if (!source) throw new Error(`Run not found: ${resumeOptions.runId}`);
+		if (!source) {
+			throw new EntityNotFoundError(
+				"run",
+				resumeOptions.runId,
+				`Run not found: ${resumeOptions.runId}`,
+			);
+		}
 		if (source.probe_id !== probe.id) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Run ${resumeOptions.runId} belongs to probe ${String(source.probe_id)}, not ${probe.id}`,
+				resumeOptions.runId,
 			);
 		}
 		if (source.status === "running") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${resumeOptions.runId} is running; use restart() for crash recovery instead of timeTravel`,
+				resumeOptions.runId,
 			);
 		}
 		if (source.status === "evaluating") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${resumeOptions.runId} is evaluating; use restart() to recover an interrupted finalize`,
+				resumeOptions.runId,
 			);
 		}
 
@@ -296,7 +311,9 @@ export async function createProbeRuntime(
 		});
 		const hashMismatch = probeHash !== String(source.probe_hash);
 		if (hashMismatch && !resumeOptions.forceDanger) {
-			throw new Error(
+			throw new CheckpointHashMismatchError(
+				String(source.probe_hash),
+				probeHash,
 				`probe_hash mismatch for run ${resumeOptions.runId}: source ${String(source.probe_hash)}, current ${probeHash} (pass --force-danger only when upstream checkpoint schemas remain compatible)`,
 			);
 		}
@@ -307,18 +324,21 @@ export async function createProbeRuntime(
 			? await workflowMemory.getWorkflowState(sourceExecutionId)
 			: null;
 		if (!sourceExecutionId || !sourceState) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run is not replayable: ${resumeOptions.runId} has no durable workflow state`,
+				resumeOptions.runId,
 			);
 		}
 		if (sourceState.status === "running") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${resumeOptions.runId} is running; use restart() for crash recovery instead of timeTravel`,
+				resumeOptions.runId,
 			);
 		}
 		if (!workflow.steps.some((step) => step.id === resumeOptions.stepId)) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Step '${resumeOptions.stepId}' not found in workflow '${probe.workflow?.id ?? probe.id}'`,
+				resumeOptions.runId,
 			);
 		}
 
@@ -330,8 +350,9 @@ export async function createProbeRuntime(
 				"result",
 			);
 			if (originalResult === undefined) {
-				throw new Error(
+				throw new RunNotReplayableError(
 					`Run ${resumeOptions.runId} has no result artifact — nothing to resume from.`,
+					resumeOptions.runId,
 				);
 			}
 			inputData = probe.resume.inputData(originalResult, input);
@@ -434,25 +455,35 @@ export async function createProbeRuntime(
 			args: [retryOptions.runId],
 		});
 		const source = found.rows[0];
-		if (!source) throw new Error(`Run not found: ${retryOptions.runId}`);
+		if (!source) {
+			throw new EntityNotFoundError(
+				"run",
+				retryOptions.runId,
+				`Run not found: ${retryOptions.runId}`,
+			);
+		}
 		if (source.probe_id !== probe.id) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Run ${retryOptions.runId} belongs to probe ${String(source.probe_id)}, not ${probe.id}`,
+				retryOptions.runId,
 			);
 		}
 		if (source.status === "running") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${retryOptions.runId} is running; wait for completion or abort before retrying in place`,
+				retryOptions.runId,
 			);
 		}
 		if (source.status === "evaluating") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${retryOptions.runId} is evaluating; use restart() to recover an interrupted finalize`,
+				retryOptions.runId,
 			);
 		}
 		if (source.status === "suspended") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${retryOptions.runId} is suspended; use resumeHitlProbe() for human-in-the-loop resume`,
+				retryOptions.runId,
 			);
 		}
 
@@ -475,7 +506,9 @@ export async function createProbeRuntime(
 		const sourceProbeHash = String(source.probe_hash);
 		const hashMismatch = probeHash !== sourceProbeHash;
 		if (hashMismatch && !retryOptions.forceDanger) {
-			throw new Error(
+			throw new CheckpointHashMismatchError(
+				sourceProbeHash,
+				probeHash,
 				`probe_hash mismatch for run ${retryOptions.runId}: source ${sourceProbeHash}, current ${probeHash} (pass --force-danger only when upstream checkpoint schemas remain compatible)`,
 			);
 		}
@@ -502,8 +535,9 @@ export async function createProbeRuntime(
 			(!sourceExecutionId || !sourceState) &&
 			Boolean(retryOptions.allowFreshStartWhenMissingState);
 		if ((!sourceExecutionId || !sourceState) && !canFreshStartInPlace) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run is not replayable: ${retryOptions.runId} has no durable workflow state`,
+				retryOptions.runId,
 			);
 		}
 		const effectiveSourceState =
@@ -511,8 +545,9 @@ export async function createProbeRuntime(
 				? retryOptions.mutateSourceState(sourceState)
 				: sourceState;
 		if (effectiveSourceState?.status === "running") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${retryOptions.runId} is running; use restart() for crash recovery instead of timeTravel`,
+				retryOptions.runId,
 			);
 		}
 		const resolvedStepId =
@@ -525,8 +560,9 @@ export async function createProbeRuntime(
 			!canFreshStartInPlace &&
 			!workflow.steps.some((step) => step.id === resolvedStepId)
 		) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Step '${resolvedStepId}' not found in workflow '${probe.workflow?.id ?? probe.id}'`,
+				retryOptions.runId,
 			);
 		}
 
@@ -694,15 +730,23 @@ export async function createProbeRuntime(
 			args: [hitlOptions.runId],
 		});
 		const source = found.rows[0];
-		if (!source) throw new Error(`Run not found: ${hitlOptions.runId}`);
+		if (!source) {
+			throw new EntityNotFoundError(
+				"run",
+				hitlOptions.runId,
+				`Run not found: ${hitlOptions.runId}`,
+			);
+		}
 		if (source.probe_id !== probe.id) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Run ${hitlOptions.runId} belongs to probe ${String(source.probe_id)}, not ${probe.id}`,
+				hitlOptions.runId,
 			);
 		}
 		if (source.status !== "suspended") {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Run ${hitlOptions.runId} is in status "${String(source.status)}", expected "suspended"`,
+				hitlOptions.runId,
 			);
 		}
 		const storedPolicy = JSON.parse(
@@ -789,7 +833,7 @@ export async function createProbeRuntime(
 								hitlOptions.stepId,
 							);
 						if (!resumed) {
-							throw new Error(
+							throw new RuntimeStateError(
 								`Failed to resume suspended workflow ${workflow.id} (${executionId})`,
 							);
 						}
@@ -828,15 +872,23 @@ export async function createProbeRuntime(
 			args: [restartOptions.runId],
 		});
 		const source = found.rows[0];
-		if (!source) throw new Error(`Run not found: ${restartOptions.runId}`);
+		if (!source) {
+			throw new EntityNotFoundError(
+				"run",
+				restartOptions.runId,
+				`Run not found: ${restartOptions.runId}`,
+			);
+		}
 		if (source.probe_id !== probe.id) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`Run ${restartOptions.runId} belongs to probe ${String(source.probe_id)}, not ${probe.id}`,
+				restartOptions.runId,
 			);
 		}
 		if (!["running", "evaluating", "aborted"].includes(String(source.status))) {
-			throw new Error(
+			throw new RunNotReplayableError(
 				`run ${restartOptions.runId} is not interrupted; restart() is only for crash recovery`,
+				restartOptions.runId,
 			);
 		}
 		const runId = restartOptions.runId;
@@ -859,7 +911,9 @@ export async function createProbeRuntime(
 				modelOverride: restartOptions.modelOverride,
 			});
 			if (probeHash !== source.probe_hash) {
-				throw new Error(
+				throw new CheckpointHashMismatchError(
+					String(source.probe_hash),
+					probeHash,
 					`probe_hash mismatch for run ${restartOptions.runId}: source ${String(source.probe_hash)}, current ${probeHash}`,
 				);
 			}

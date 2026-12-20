@@ -4,6 +4,7 @@
  */
 import { currentScope } from "@aqven/core";
 import type { Client } from "@libsql/client";
+import { BatchExecutionError } from "../errors";
 import { extractProviderFromOptions } from "../llm/model-spec";
 import { hasActiveOperatorGuidance } from "../operator-guidance";
 import {
@@ -227,7 +228,7 @@ export function createAmbientBatchCallInterceptor(
 						converted.reason === "unsupported_media" &&
 						batchCtx.batchConfig.onUnsupportedMedia === "error"
 					) {
-						throw new Error(
+						throw new BatchExecutionError(
 							`Stage "${batchCtx.stageId}" contains media unsupported by batch transport "${route.transport.id}" and no stageMedia hook is configured`,
 						);
 					}
@@ -291,6 +292,7 @@ export function createAmbientBatchCallInterceptor(
 							endpoint: "/v1/chat/completions",
 							requestHash: converted.requestHash,
 							body: converted.body,
+							requestJson: converted.requestJson,
 							mediaCount: converted.mediaCount,
 							payloadBytes: converted.payloadBytes,
 						});

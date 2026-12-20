@@ -9,6 +9,7 @@ import { type ResolvedPolicy, contentHash, withScope } from "@aqven/core";
 import type { Journal, RunStatus } from "@aqven/journal";
 import type { Client } from "@libsql/client";
 import { type AqvenConfig, type Embedder, projectEmbedderOf } from "../config";
+import { RuntimeStateError } from "../errors";
 import { type LifecycleRegistry, createCachedEmbedder } from "../lifecycle";
 import type { PlatformWorkflowMemory } from "../workflow-memory";
 import { type RestartLease, acquireRestartLease } from "./lease";
@@ -313,7 +314,7 @@ export function createRunFinalizer(deps: RunFinalizerDeps): {
 				existingResult !== undefined &&
 				contentHash(existingResult) !== contentHash(outputPayload)
 			) {
-				throw new Error(
+				throw new RuntimeStateError(
 					`recovery result mismatch for run ${runId}: existing artifact differs from durable output`,
 				);
 			}

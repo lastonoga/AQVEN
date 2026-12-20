@@ -18,6 +18,8 @@ import {
 import { WorkflowRegistry } from "@voltagent/core";
 import type { z } from "zod";
 import { isBatchPendingSignal, withBatchStageContext } from "../batch-engine";
+import { type Embedder, projectEmbedderOf } from "../config";
+import { RuntimeStateError } from "../errors";
 import { createCachedEmbedder } from "../lifecycle";
 import {
 	type OperatorGuidance,
@@ -224,7 +226,7 @@ export async function executeProbeStage(params: {
 	}
 
 	if (!runnerCtx) {
-		throw new Error(
+		throw new RuntimeStateError(
 			`Pipeline "${pipeline.id}" requires runtime context to execute stage "${stageId}"`,
 		);
 	}
@@ -331,7 +333,7 @@ export async function executeProbeStage(params: {
 					rawCtx.resumeData,
 				);
 			if (!resumed) {
-				throw new Error(
+				throw new RuntimeStateError(
 					`Failed to resume suspended stage "${stageId}" (${suspendedChild.childExecutionId})`,
 				);
 			}
@@ -453,6 +455,11 @@ export async function executeProbeStage(params: {
 						{ stageId, reasonCode: "waiting_batch", waveIndex },
 					);
 				}
+				if (directive === "done") {
+					throw new RuntimeStateError(
+						`Stage "${stageId}" wave session returned "done" while item "${activeItemKey}" (${runId}) still has pending batch requests`,
+					);
+				}
 				activePassId = randomUUID();
 				if (outerStageStepRowId) {
 					await runnerCtx.runtime.journal.stampStepLineage?.(
@@ -551,7 +558,7 @@ export async function executeProbeStage(params: {
 			error: errMsg,
 			...stageTotals,
 		});
-		throw new Error(errMsg);
+		throw new RuntimeStateError(errMsg);
 	}
 
 	const stageOutput = execRes.result;
@@ -562,10 +569,18 @@ export async function executeProbeStage(params: {
 	}> = [];
 	const stageMetrics: Record<string, unknown> = {};
 	if (op.probe.evaluate) {
-		const stageEvalEmbedder = op.probe.stability?.embedder
+		const rawStageEmbedder = op.probe.stability?.embedder
+			? projectEmbedderOf(undefined, op.probe.stability.embedder)
+			: undefined;
+		const wrapEmbedder = (
+			runnerCtx.runtime as typeof runnerCtx.runtime & {
+				wrapEmbedderForQueue?: (embedder: Embedder) => Embedder;
+			}
+		).wrapEmbedderForQueue;
+		const stageEvalEmbedder = rawStageEmbedder
 			? createCachedEmbedder(
 					runnerCtx.runtime.client,
-					op.probe.stability.embedder,
+					wrapEmbedder ? wrapEmbedder(rawStageEmbedder) : rawStageEmbedder,
 				)
 			: runnerCtx.evaluateEmbedder;
 		await op.probe.evaluate({

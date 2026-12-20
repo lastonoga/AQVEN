@@ -1,5 +1,10 @@
 import type { UIMessage } from "ai";
 import {
+	PatternConfigError,
+	PatternContractError,
+	PatternExecutionError,
+} from "./errors";
+import {
 	type InferenceDefinition,
 	type InferenceSpec,
 	prepareInferenceContract,
@@ -373,17 +378,19 @@ function required<
 	>,
 ): void {
 	if (!config.id || !config.writer?.inference) {
-		throw new Error("andCriticLoop requires id and writer.inference");
+		throw new PatternConfigError(
+			"andCriticLoop requires id and writer.inference",
+		);
 	}
 	if (typeof config.writer.input !== "function") {
-		throw new Error("andCriticLoop requires writer.input");
+		throw new PatternConfigError("andCriticLoop requires writer.input");
 	}
 	if (
 		config.initialPrompt !== undefined &&
 		typeof config.initialPrompt !== "string" &&
 		typeof config.initialPrompt !== "function"
 	) {
-		throw new Error(
+		throw new PatternConfigError(
 			"andCriticLoop initialPrompt must be a string or a function",
 		);
 	}
@@ -391,7 +398,9 @@ function required<
 		config.maxIterations !== undefined &&
 		(!Number.isInteger(config.maxIterations) || config.maxIterations < 1)
 	) {
-		throw new Error("andCriticLoop maxIterations must be a positive integer");
+		throw new PatternConfigError(
+			"andCriticLoop maxIterations must be a positive integer",
+		);
 	}
 	if (!config.critic) return;
 	if (
@@ -399,7 +408,7 @@ function required<
 		typeof config.critic.input !== "function" ||
 		!config.critic.isComplete
 	) {
-		throw new Error(
+		throw new PatternConfigError(
 			"andCriticLoop with critic requires critic.inference, critic.input and critic.isComplete",
 		);
 	}
@@ -411,7 +420,7 @@ function required<
 		config.stopOnRepeat !== undefined ||
 		config.maxIterations !== undefined;
 	if (!hasStopAfterWriter || !hasStopAfterCritic) {
-		throw new Error(
+		throw new PatternConfigError(
 			"andCriticLoop with critic requires maxIterations or explicit stopAfterCritic and stopAfterWriter",
 		);
 	}
@@ -421,12 +430,12 @@ function required<
 	const hasCriticApply = typeof config.critic.apply === "function";
 	if (hasCustomState || hasWriterApply !== hasCriticApply) {
 		if (!hasWriterApply) {
-			throw new Error(
+			throw new PatternConfigError(
 				"andCriticLoop requires writer.apply when custom state or critic.apply is declared",
 			);
 		}
 		if (!hasCriticApply) {
-			throw new Error(
+			throw new PatternConfigError(
 				"andCriticLoop requires critic.apply when custom state or writer.apply is declared",
 			);
 		}
@@ -443,7 +452,9 @@ function writerAtOrBefore<W, C>(
 			return event.output as W;
 		}
 	}
-	throw new Error("critic event has no preceding writer output");
+	throw new PatternExecutionError(
+		"critic event has no preceding writer output",
+	);
 }
 
 function roundAt<W, C>(
@@ -633,7 +644,7 @@ export function buildCriticLoop<
 							? ` (+${totalIssues - previewLimit} more)`
 							: "";
 					throw Object.assign(
-						new Error(
+						new PatternContractError(
 							`${config.id} initialOutput failed writer schema validation: ${summary}${moreSuffix}`,
 							{ cause: parsed.error },
 						),
@@ -656,7 +667,7 @@ export function buildCriticLoop<
 					prompt = prepared.fullPrompt;
 				}
 				if (typeof prompt !== "string" || prompt.trim().length === 0) {
-					throw new Error(
+					throw new PatternConfigError(
 						`${config.id} initialPrompt must resolve to a non-empty string`,
 					);
 				}
@@ -871,9 +882,13 @@ export function buildCriticLoop<
 			getStepData?: StepDataLookup;
 		}): Promise<CriticLoopResult<TState, W, C, D, TFinal>> => {
 			const exit = working.exit;
-			if (!exit) throw new Error(`${config.id} exited without an exit reason`);
+			if (!exit) {
+				throw new PatternExecutionError(
+					`${config.id} exited without an exit reason`,
+				);
+			}
 			if (exit.reason === "stopped" && config.onStopped !== "salvage") {
-				throw new Error(
+				throw new PatternExecutionError(
 					`${config.id} stopped after ${exit.iterations} critic iterations: ${JSON.stringify(exit.description)}`,
 				);
 			}

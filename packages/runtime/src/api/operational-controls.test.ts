@@ -7,6 +7,9 @@ import { createPlatformDb, createPlatformReadDb } from "@aqven/db";
 import { Journal } from "@aqven/journal";
 import { createWorkflowChain } from "@aqven/patterns";
 import { z } from "zod";
+import { batchCommand } from "../cli/commands/batch";
+import { controllerCommand } from "../cli/commands/controller";
+import { parseArgs } from "../cli/env";
 import {
 	ensureControllerRunning,
 	readControllerStatus,
@@ -902,6 +905,853 @@ test("$0 evaluation recompute (run / probe / pipeline-run), human run notes, and
 		).json()) as { goldenId?: string; status?: string };
 		assert.equal(approvedBinding.goldenId, "gs-ops-draft-1");
 		assert.equal(approvedBinding.status, "approved");
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("passive stopped-controller watchdog alerts, POST /api/controller/jobs/:id/retry, >24h can_retry=1 batch notifications, c0b1a8ca deduplicated bulk recovery, campaign pause/resume/stop, and matrix/pipeline run actions", async () => {
+	const submittedRemoteBatches: Array<{
+		batchJobId: string;
+		requestCount: number;
+	}> = [];
+	const f = await createIsolatedApiFixture({ batchConfigured: false });
+	try {
+		// Disable auto-spawn initially to test passive stopped-controller diagnostics & SQLite fallbacks
+		f.ctx.controllerEnabled = false;
+
+		// 1. Passive stopped-controller health is "stopped" when idle, then flips to "critical" with
+		//    `controller_stopped_with_active_work` when an active job exists in SQLite!
+		const idleHealth = (await (
+			await f.app.request("/api/controller/health")
+		).json()) as {
+			ok: boolean;
+			running: boolean;
+			healthState: string;
+			alerts: Array<{ code: string }>;
+		};
+		assert.equal(idleHealth.ok, false);
+		assert.equal(idleHealth.running, false);
+		assert.equal(idleHealth.healthState, "stopped");
+		assert.deepEqual(idleHealth.alerts, []);
+
+		const store = new JobStore(f.writer);
+		const crashedJob = await store.createJob({
+			spec: {
+				kind: "probe_run",
+				probeId: f.probe.id,
+				datasetRef: f.datasetPath,
+				runKind: "smoke",
+			},
+		});
+		await store.transitionToCrashBackoff(crashedJob.jobId, {
+			exitCode: 1,
+			exitSignal: null,
+			reason: "worker died during network drop",
+		});
+
+		const stoppedWithWorkHealth = (await (
+			await f.app.request("/api/controller/health")
+		).json()) as {
+			ok: boolean;
+			running: boolean;
+			healthState: string;
+			alerts: Array<{ code: string; severity: string }>;
+		};
+		assert.equal(stoppedWithWorkHealth.ok, false);
+		assert.equal(stoppedWithWorkHealth.running, false);
+		assert.equal(stoppedWithWorkHealth.healthState, "critical");
+		assert.ok(
+			stoppedWithWorkHealth.alerts.some(
+				(a) => a.code === "controller_stopped_with_active_work",
+			),
+		);
+		assert.ok(
+			stoppedWithWorkHealth.alerts.some(
+				(a) => a.code === "job_crash_loop_backoff",
+			),
+		);
+
+		// POST /api/controller/jobs/:id/retry resets failed/crash_loop_backoff job to pending + crashCount=0
+		const retryJobRes = await f.app.request(
+			`/api/controller/jobs/${crashedJob.jobId.slice(0, 8)}/retry`,
+			{ method: "POST" },
+		);
+		assert.equal(retryJobRes.status, 200);
+		const retriedJobBody = (await retryJobRes.json()) as {
+			jobId: string;
+			phase: string;
+			desiredState: string;
+			crashCount: number;
+			error: string | null;
+		};
+		assert.equal(retriedJobBody.jobId, crashedJob.jobId);
+		assert.equal(retriedJobBody.phase, "pending");
+		assert.equal(retriedJobBody.desiredState, "running");
+		assert.equal(retriedJobBody.crashCount, 0);
+		assert.equal(retriedJobBody.error, null);
+
+		// 2. Seed campaign `pr-c0b1a8ca` with:
+		//    - 1 old (>48h) settled completed batch (should drop from 24h notifications)
+		//    - 13 duplicate failed waves (w=4..16, >48h old, can_retry=1) for the SAME 2 requests
+		//    - 2 orphaned `submitting` waves (w=2, w=17, external_batch_id IS NULL) for the SAME 2 requests
+		const oldIso = new Date(Date.now() - 48 * 60 * 60 * 1_000).toISOString();
+		await f.writer.batch(
+			[
+				{
+					sql: `INSERT INTO pipeline_runs (
+					        pipeline_run_id, pipeline_hash, pipeline_id, kind, status,
+					        dataset_ref, mode, on_check_fail, concurrency, items_total, started_at
+					      ) VALUES ('pr-c0b1a8ca', ?, ?, 'full', 'waiting_batch', ?, 'settle', 'block', 2, 2, ?)`,
+					args: [f.pipelineHash, f.pipeline.id, f.datasetPath, oldIso],
+				},
+				{
+					sql: `INSERT INTO runs (
+					        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+					        input_hash, pipeline_run_id, pipeline_id, item_key, item_label,
+					        suspend_json, resolved_policy_json, started_at
+					      ) VALUES
+					        ('run-c0-1', ?, ?, 'full', 'suspended', ?, 'ih1', 'pr-c0b1a8ca', ?, 'item-1', 'Item 1', '{"reasonCode":"waiting_batch"}', '{}', ?),
+					        ('run-c0-2', ?, ?, 'full', 'suspended', ?, 'ih2', 'pr-c0b1a8ca', ?, 'item-2', 'Item 2', '{"reasonCode":"waiting_batch"}', '{}', ?)`,
+					args: [
+						f.pipelineHash,
+						f.pipeline.id,
+						f.datasetPath,
+						f.pipeline.id,
+						oldIso,
+						f.pipelineHash,
+						f.pipeline.id,
+						f.datasetPath,
+						f.pipeline.id,
+						oldIso,
+					],
+				},
+				{
+					sql: `INSERT INTO pipeline_stage_results (
+					        pipeline_run_id, run_id, item_key, stage_id, node_kind, probe_id, status, started_at
+					      ) VALUES
+					        ('pr-c0b1a8ca', 'run-c0-1', 'item-1', 'stage_one', 'probe', ?, 'waiting_batch', ?),
+					        ('pr-c0b1a8ca', 'run-c0-2', 'item-2', 'stage_one', 'probe', ?, 'waiting_batch', ?)`,
+					args: [f.probe.id, oldIso, f.probe.id, oldIso],
+				},
+				// >48h settled completed batch (must NOT appear in 24h notifications)
+				{
+					sql: `INSERT INTO batch_jobs (
+					        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+					        transport_id, external_batch_id, endpoint, model_requested, batch_model_id,
+					        status, total_requests, completed_requests, created_at, completed_at
+					      ) VALUES ('bj-old-settled', 'pr-c0b1a8ca', ?, 'stage_zero', 1, 'mock-batch', 'ext-done', '/v1/batches', 'm1', 'm1', 'completed', 2, 2, ?, ?)`,
+					args: [f.pipeline.id, oldIso, oldIso],
+				},
+			],
+			"write",
+		);
+
+		// Insert 13 duplicate failed waves (w=4..16, >48h old!) for the SAME 2 requests (run-c0-1, run-c0-2)
+		for (let w = 4; w <= 16; w += 1) {
+			const bjobId = `bj-failed-w${w}`;
+			await f.writer.batch(
+				[
+					{
+						sql: `INSERT INTO batch_jobs (
+						        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+						        transport_id, endpoint, model_requested, batch_model_id,
+						        status, total_requests, failed_requests, error, created_at, completed_at
+						      ) VALUES (?, 'pr-c0b1a8ca', ?, 'stage_one', ?, 'mock-batch', '/v1/batches', 'm1', 'm1', 'failed', 2, 2, 'TypeError: fetch failed', ?, ?)`,
+						args: [bjobId, f.pipeline.id, w, oldIso, oldIso],
+					},
+					{
+						sql: `INSERT INTO batch_job_items (
+						        batch_job_id, custom_id, pipeline_run_id, run_id, item_key,
+						        stage_id, request_hash, model_requested, status, request_json, created_at, completed_at
+						      ) VALUES
+						        (?, 'req_0_aaaa11112222', 'pr-c0b1a8ca', 'run-c0-1', 'item-1', 'stage_one', 'aaaa111122223333', 'm1', 'failed', '{"messages":[{"role":"user","content":"a"}]}', ?, ?),
+						        (?, 'req_1_bbbb11112222', 'pr-c0b1a8ca', 'run-c0-2', 'item-2', 'stage_one', 'bbbb111122223333', 'm1', 'failed', '{"messages":[{"role":"user","content":"b"}]}', ?, ?)`,
+						args: [bjobId, oldIso, oldIso, bjobId, oldIso, oldIso],
+					},
+				],
+				"write",
+			);
+		}
+
+		// Verify GET /api/batches/notifications BEFORE adding open `submitting` waves:
+		// All 13 >48h failed batches have `canRetry: true` and are retained despite >24h age,
+		// while `bj-old-settled` (>48h completed) is excluded!
+		const notifBefore = (await (
+			await f.app.request("/api/batches/notifications")
+		).json()) as {
+			totalActive: number;
+			items: Array<{ batchJobId: string; status: string; canRetry?: boolean }>;
+		};
+		assert.equal(notifBefore.totalActive, 0);
+		assert.equal(
+			notifBefore.items.some((b) => b.batchJobId === "bj-old-settled"),
+			false,
+		);
+		const failedNotifs = notifBefore.items.filter((b) =>
+			b.batchJobId.startsWith("bj-failed-w"),
+		);
+		assert.equal(failedNotifs.length, 13);
+		assert.ok(failedNotifs.every((b) => b.canRetry === true));
+
+		// Now add the 2 orphaned `submitting` waves (`w=2` and `w=17`, `external_batch_id = NULL`) for the SAME 2 requests
+		for (const w of [2, 17]) {
+			const bjobId = `bj-submitting-w${w}`;
+			await f.writer.batch(
+				[
+					{
+						sql: `INSERT INTO batch_jobs (
+						        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+						        transport_id, endpoint, model_requested, batch_model_id,
+						        status, total_requests, created_at
+						      ) VALUES (?, 'pr-c0b1a8ca', ?, 'stage_one', ?, 'mock-batch', '/v1/batches', 'm1', 'm1', 'submitting', 2, ?)`,
+						args: [bjobId, f.pipeline.id, w, oldIso],
+					},
+					{
+						sql: `INSERT INTO batch_job_items (
+						        batch_job_id, custom_id, pipeline_run_id, run_id, item_key,
+						        stage_id, request_hash, model_requested, status, request_json, created_at
+						      ) VALUES
+						        (?, 'req_0_aaaa11112222', 'pr-c0b1a8ca', 'run-c0-1', 'item-1', 'stage_one', 'aaaa111122223333', 'm1', 'pending', '{"messages":[{"role":"user","content":"a"}]}', ?),
+						        (?, 'req_1_bbbb11112222', 'pr-c0b1a8ca', 'run-c0-2', 'item-2', 'stage_one', 'bbbb111122223333', 'm1', 'pending', '{"messages":[{"role":"user","content":"b"}]}', ?)`,
+						args: [bjobId, oldIso, bjobId, oldIso],
+					},
+				],
+				"write",
+			);
+		}
+
+		// Attach a campaign orchestrator_job and verify GET /api/pipeline-runs/:id exposes `orchestratorJob` + campaign `alerts`
+		const pipeJob = await store.createJob({
+			pipelineRunId: "pr-c0b1a8ca",
+			spec: {
+				kind: "pipeline_run",
+				pipelineId: f.pipeline.id,
+				datasetRef: f.datasetPath,
+				runKind: "full",
+				batchMode: "detach",
+			},
+		});
+		await store.markJobTerminal(pipeJob.jobId, "waiting_batch");
+
+		const detailBeforeRecover = (await (
+			await f.app.request("/api/pipeline-runs/pr-c0b1a8ca")
+		).json()) as {
+			orchestratorJob?: { jobId: string; phase: string } | null;
+			alerts?: Array<{ code: string; pipelineRunId?: string | null }>;
+		};
+		assert.equal(detailBeforeRecover.orchestratorJob?.jobId, pipeJob.jobId);
+		assert.equal(detailBeforeRecover.orchestratorJob?.phase, "waiting_batch");
+		assert.ok(
+			(detailBeforeRecover.alerts ?? []).some(
+				(a) =>
+					a.code === "batch_stuck_submitting" &&
+					a.pipelineRunId === "pr-c0b1a8ca",
+			),
+		);
+
+		// 3. Configure mock transport & call POST /api/pipeline-runs/pr-c0b1a8ca/batches/recover (mode: "retry_batch")
+		//    Must reclaim 2 stuck submitting waves + 13 duplicate failed waves and submit EXACTLY 1 remote batch of 2 requests!
+		f.ctx.config = {
+			batch: {
+				defaultTransport: "mock-batch",
+				transports: {
+					"mock-batch": {
+						id: "mock-batch",
+						capabilities: {
+							maxRequestsPerBatch: 500,
+							maxBytesPerBatch: 50 * 1024 * 1024,
+						},
+						submitBatch: async (input: {
+							batchJobId: string;
+							requests: unknown[];
+						}) => {
+							submittedRemoteBatches.push({
+								batchJobId: input.batchJobId,
+								requestCount: input.requests.length,
+							});
+							return {
+								externalBatchId: `ext-recovered-${submittedRemoteBatches.length}`,
+								status: "in_progress" as const,
+								batchModelId: "m1",
+							};
+						},
+						getBatchStatus: async () => ({ status: "in_progress" as const }),
+						getBatchResults: async () => [],
+					},
+				},
+			},
+		} as unknown as ApiContext["config"];
+
+		const recoverRes = await f.app.request(
+			"/api/pipeline-runs/pr-c0b1a8ca/batches/recover",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ mode: "retry_batch" }),
+			},
+		);
+		assert.equal(recoverRes.status, 200);
+		const recoverBody = (await recoverRes.json()) as {
+			pipelineRunId: string;
+			mode: string;
+			recoveredSubmittingCount: number;
+			retriedBatchCount: number;
+			resubmittedBatchJobIds: string[];
+			jobId: string | null;
+		};
+		assert.equal(recoverBody.pipelineRunId, "pr-c0b1a8ca");
+		assert.equal(recoverBody.mode, "retry_batch");
+		assert.equal(recoverBody.recoveredSubmittingCount, 2);
+		assert.equal(recoverBody.resubmittedBatchJobIds.length, 1);
+		assert.equal(recoverBody.jobId, pipeJob.jobId);
+		assert.equal(submittedRemoteBatches.length, 1);
+		assert.equal(submittedRemoteBatches[0]?.requestCount, 2);
+
+		// Calling /batches/recover a second time immediately is a clean no-op (0 duplicate waves!)
+		const secondRecover = (await (
+			await f.app.request("/api/pipeline-runs/pr-c0b1a8ca/batches/recover", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ mode: "retry_batch" }),
+			})
+		).json()) as {
+			recoveredSubmittingCount: number;
+			retriedBatchCount: number;
+			resubmittedBatchJobIds: string[];
+		};
+		assert.equal(secondRecover.recoveredSubmittingCount, 0);
+		assert.equal(secondRecover.retriedBatchCount, 0);
+		assert.deepEqual(secondRecover.resubmittedBatchJobIds, []);
+		assert.equal(submittedRemoteBatches.length, 1);
+
+		// 3b. Verify `mode: "fallback_sync"` reclaims stuck `submitting` waves + quarantines failed waves to synchronous execution
+		await f.writer.batch(
+			[
+				{
+					sql: `INSERT INTO pipeline_runs (
+					        pipeline_run_id, pipeline_hash, pipeline_id, kind, status,
+					        dataset_ref, mode, on_check_fail, concurrency, items_total, started_at
+					      ) VALUES ('pr-sync-fallback', ?, ?, 'smoke', 'waiting_batch', ?, 'settle', 'block', 1, 1, ?)`,
+					args: [f.pipelineHash, f.pipeline.id, f.datasetPath, oldIso],
+				},
+				{
+					sql: `INSERT INTO runs (
+					        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+					        input_hash, pipeline_run_id, pipeline_id, item_key, item_label,
+					        resolved_policy_json, started_at, finished_at
+					      ) VALUES ('run-fb-1', ?, ?, 'smoke', 'done', ?, 'ihf', 'pr-sync-fallback', ?, 'item-1', 'Item 1', '{}', ?, ?)`,
+					args: [
+						f.pipelineHash,
+						f.pipeline.id,
+						f.datasetPath,
+						f.pipeline.id,
+						oldIso,
+						oldIso,
+					],
+				},
+				{
+					sql: `INSERT INTO batch_jobs (
+					        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+					        transport_id, endpoint, model_requested, batch_model_id,
+					        status, total_requests, created_at
+					      ) VALUES ('bj-fb-sub', 'pr-sync-fallback', ?, 'stage_one', 1, 'mock-batch', '/v1/batches', 'm1', 'm1', 'submitting', 1, ?)`,
+					args: [f.pipeline.id, oldIso],
+				},
+				{
+					sql: `INSERT INTO batch_job_items (
+					        batch_job_id, custom_id, pipeline_run_id, run_id, item_key,
+					        stage_id, request_hash, model_requested, status, request_json, created_at
+					      ) VALUES ('bj-fb-sub', 'req_0_fb1111222233', 'pr-sync-fallback', 'run-fb-1', 'item-1', 'stage_one', 'fb11112222334455', 'm1', 'pending', '{"messages":[{"role":"user","content":"fb"}]}', ?)`,
+					args: [oldIso],
+				},
+			],
+			"write",
+		);
+		const fbRecoverRes = await f.app.request(
+			"/api/pipeline-runs/pr-sync-fallback/batches/recover",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ mode: "fallback_sync" }),
+			},
+		);
+		assert.equal(fbRecoverRes.status, 200);
+		const fbBody = (await fbRecoverRes.json()) as {
+			mode: string;
+			recoveredSubmittingCount: number;
+			retriedBatchCount: number;
+			resubmittedBatchJobIds: string[];
+		};
+		assert.equal(fbBody.mode, "fallback_sync");
+		assert.equal(fbBody.recoveredSubmittingCount, 1);
+		assert.equal(fbBody.retriedBatchCount, 1);
+		assert.deepEqual(fbBody.resubmittedBatchJobIds, []);
+		const fbItemRow = (
+			await f.writer.execute(
+				"SELECT status, error_code FROM batch_job_items WHERE batch_job_id = 'bj-fb-sub'",
+			)
+		).rows[0];
+		assert.equal(String(fbItemRow?.status), "quarantined");
+		assert.equal(String(fbItemRow?.error_code), "manual_sync_fallback");
+
+		// 4. Campaign POST /api/pipeline-runs/:id/pause & /resume + matrix/pipeline runAction delegation
+		const desiredCalls: Array<{
+			targetId: string;
+			desiredState: string;
+			options?: Record<string, unknown>;
+		}> = [];
+		const submittedRetrySpecs: OrchestratorJobSpec[] = [];
+		f.ctx.controllerEnabled = true;
+		f.ctx.controller = {
+			health: async () => ({
+				ok: true as const,
+				controllerId: "ctl-mock",
+				epoch: 1,
+				pid: process.pid,
+				workspaceRoot: f.root,
+				dbUrl: f.dbUrl,
+				codeGeneration: 1,
+				activeWorkers: 1,
+				activeJobs: 1,
+				startedAt: new Date().toISOString(),
+				uptimeMs: 1_000,
+			}),
+			setDesiredState: async (
+				targetId: string,
+				desiredState: string,
+				options?: Record<string, unknown>,
+			) => {
+				desiredCalls.push({ targetId, desiredState, options });
+				if (options?.byRunId) {
+					// Simulate matrix/pipeline child run having 0 direct byRunId jobs
+					return { updatedJobIds: [] };
+				}
+				return { updatedJobIds: [pipeJob.jobId] };
+			},
+			submitJob: async (spec: OrchestratorJobSpec) => {
+				submittedRetrySpecs.push(spec);
+				return {
+					jobId: "job-checkpoint-retry-1",
+					job: {
+						jobId: "job-checkpoint-retry-1",
+						parentJobId: null,
+						kind: spec.kind,
+						desiredState: "running" as const,
+						targetId: "run-mat-err",
+						expectedHash: null,
+						phase: "pending" as const,
+						runId: "run-mat-err",
+						matrixId: null,
+						pipelineRunId: null,
+						itemKey: null,
+						stageId: null,
+						workerPid: 54321,
+						workerGeneration: 1,
+						crashCount: 0,
+						maxCrashes: 5,
+						nextRetryAt: null,
+						error: null,
+						createdAt: new Date().toISOString(),
+						updatedAt: new Date().toISOString(),
+						startedAt: null,
+						finishedAt: null,
+					},
+				};
+			},
+			close: () => {},
+		} as unknown as ApiContext["controller"];
+
+		const pausePipeRes = await f.app.request(
+			"/api/pipeline-runs/pr-c0b1a8ca/pause",
+			{ method: "POST" },
+		);
+		assert.equal(pausePipeRes.status, 200);
+		assert.deepEqual(await pausePipeRes.json(), {
+			pipelineRunId: "pr-c0b1a8ca",
+			desiredState: "paused",
+			updatedJobIds: [pipeJob.jobId],
+		});
+
+		const resumePipeRes = await f.app.request(
+			"/api/pipeline-runs/pr-c0b1a8ca/resume",
+			{ method: "POST" },
+		);
+		assert.equal(resumePipeRes.status, 200);
+		assert.deepEqual(await resumePipeRes.json(), {
+			pipelineRunId: "pr-c0b1a8ca",
+			desiredState: "running",
+			updatedJobIds: [pipeJob.jobId],
+		});
+
+		// Pausing an item run of a pipeline where `{ byRunId: true }` updates 0 jobs escalates to `{ byPipelineRunId: true }`!
+		desiredCalls.length = 0;
+		const pauseItemRunRes = await f.app.request("/api/runs/run-c0-1/pause", {
+			method: "POST",
+		});
+		assert.equal(pauseItemRunRes.status, 200);
+		assert.equal(desiredCalls.length, 2);
+		assert.deepEqual(desiredCalls[0], {
+			targetId: "run-c0-1",
+			desiredState: "paused",
+			options: { byRunId: true },
+		});
+		assert.deepEqual(desiredCalls[1], {
+			targetId: "pr-c0b1a8ca",
+			desiredState: "paused",
+			options: { byPipelineRunId: true },
+		});
+
+		// Pausing a matrix rep run where `{ byRunId: true }` updates 0 jobs escalates to `{ byMatrixId: true }`!
+		await f.writer.execute({
+			sql: `INSERT INTO runs (
+			        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+			        input_hash, matrix_id, resolved_policy_json
+			      ) VALUES ('run-mat-rep1', ?, ?, 'full', 'running', ?, 'ihm', 'mat-001', '{}')`,
+			args: [f.probeHash, f.probe.id, f.datasetPath],
+		});
+		desiredCalls.length = 0;
+		const pauseMatrixRunRes = await f.app.request(
+			"/api/runs/run-mat-rep1/pause",
+			{ method: "POST" },
+		);
+		assert.equal(pauseMatrixRunRes.status, 200);
+		assert.deepEqual(desiredCalls[1], {
+			targetId: "mat-001",
+			desiredState: "paused",
+			options: { byMatrixId: true },
+		});
+
+		// Delegating `POST /api/runs/:id/resume` to Controller `checkpoint_retry` when durable checkpoint exists
+		await f.writer.batch(
+			[
+				{
+					sql: "CREATE TABLE IF NOT EXISTS voltagent_memory_workflow_states (id TEXT PRIMARY KEY, status TEXT)",
+					args: [],
+				},
+				{
+					sql: "INSERT INTO voltagent_memory_workflow_states (id, status) VALUES ('wf-exec-err-1', 'error')",
+					args: [],
+				},
+				{
+					sql: `INSERT INTO runs (
+					        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+					        input_hash, workflow_execution_id, resolved_policy_json
+					      ) VALUES ('run-mat-err', ?, ?, 'smoke', 'error', ?, 'ihe', 'wf-exec-err-1', '{}')`,
+					args: [f.probeHash, f.probe.id, f.datasetPath],
+				},
+			],
+			"write",
+		);
+		const resumeRunRes = await f.app.request("/api/runs/run-mat-err/resume", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({}),
+		});
+		assert.equal(resumeRunRes.status, 200);
+		assert.equal(submittedRetrySpecs.length, 1);
+		assert.equal(submittedRetrySpecs[0]?.kind, "checkpoint_retry");
+		if (submittedRetrySpecs[0]?.kind === "checkpoint_retry") {
+			assert.equal(submittedRetrySpecs[0].targetType, "run_replay");
+			assert.equal(submittedRetrySpecs[0].targetId, "run-mat-err");
+		}
+
+		// 5. POST /api/pipeline-runs/:id/stop settles `waiting_barrier` items/stages and closes `running` attempts with `'cancelled by operator'`
+		await f.writer.batch(
+			[
+				{
+					sql: `INSERT INTO pipeline_runs (
+					        pipeline_run_id, pipeline_hash, pipeline_id, kind, status,
+					        dataset_ref, mode, on_check_fail, concurrency, items_total
+					      ) VALUES ('pr-barrier-stop', ?, ?, 'full', 'running', ?, 'settle', 'block', 2, 2)`,
+					args: [f.pipelineHash, f.pipeline.id, f.datasetPath],
+				},
+				{
+					sql: `INSERT INTO runs (
+					        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+					        input_hash, pipeline_run_id, pipeline_id, item_key, item_label,
+					        suspend_json, resolved_policy_json
+					      ) VALUES ('run-barrier-1', ?, ?, 'full', 'suspended', ?, 'ihb', 'pr-barrier-stop', ?, 'item-1', 'Item 1', '{"reasonCode":"waiting_barrier"}', '{}')`,
+					args: [f.pipelineHash, f.pipeline.id, f.datasetPath, f.pipeline.id],
+				},
+				{
+					sql: `INSERT INTO steps (
+					        step_row_id, run_id, step_id, step_type, status
+					      ) VALUES ('sr-bar-1', 'run-barrier-1', 'stage_one', 'agent', 'running')`,
+					args: [],
+				},
+				{
+					sql: `INSERT INTO attempts (
+					        attempt_id, run_id, step_row_id, stage, attempt_seq, status
+					      ) VALUES ('att-bar-1', 'run-barrier-1', 'sr-bar-1', 'stage_one', 1, 'running')`,
+					args: [],
+				},
+				{
+					sql: `INSERT INTO pipeline_stage_results (
+					        pipeline_run_id, run_id, item_key, stage_id, node_kind, status
+					      ) VALUES ('pr-barrier-stop', 'run-barrier-1', 'item-1', 'barrier_stage', 'barrier', 'waiting_barrier')`,
+					args: [],
+				},
+			],
+			"write",
+		);
+
+		const stopBarrierRes = await f.app.request(
+			"/api/pipeline-runs/pr-barrier-stop/stop",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ cancelActiveBatches: false }),
+			},
+		);
+		assert.equal(stopBarrierRes.status, 200);
+
+		const stoppedRunRow = (
+			await f.writer.execute(
+				"SELECT status, error FROM runs WHERE run_id = 'run-barrier-1'",
+			)
+		).rows[0];
+		assert.equal(String(stoppedRunRow?.status), "aborted");
+		assert.equal(String(stoppedRunRow?.error), "cancelled by operator");
+
+		const stoppedAttRow = (
+			await f.writer.execute(
+				"SELECT status, error FROM attempts WHERE attempt_id = 'att-bar-1'",
+			)
+		).rows[0];
+		assert.equal(String(stoppedAttRow?.status), "error");
+		assert.equal(String(stoppedAttRow?.error), "cancelled by operator");
+
+		const stoppedStageRow = (
+			await f.writer.execute(
+				"SELECT status, error FROM pipeline_stage_results WHERE pipeline_run_id = 'pr-barrier-stop' AND stage_id = 'barrier_stage'",
+			)
+		).rows[0];
+		assert.equal(String(stoppedStageRow?.status), "error");
+		assert.equal(String(stoppedStageRow?.error), "cancelled by operator");
+	} finally {
+		await f.cleanup();
+	}
+});
+
+test("CLI controllerCommand (status/jobs/pause/cancel with healthState & alerts) and batchCommand (--no-controller list/sync)", async () => {
+	const f = await createIsolatedApiFixture();
+	const prevEnv = {
+		AQVEN_WORKSPACE_ROOT: process.env.AQVEN_WORKSPACE_ROOT,
+		AQVEN_DB_URL: process.env.AQVEN_DB_URL,
+		PLATFORM_DB_URL: process.env.PLATFORM_DB_URL,
+		PROBE_DIR: process.env.PROBE_DIR,
+	};
+	process.env.AQVEN_WORKSPACE_ROOT = f.root;
+	process.env.AQVEN_DB_URL = f.dbUrl;
+	process.env.PLATFORM_DB_URL = f.dbUrl;
+	process.env.PROBE_DIR = f.root;
+
+	const runCaptured = async (fn: () => Promise<number>) => {
+		const lines: string[] = [];
+		const origLog = console.log;
+		console.log = (...args: unknown[]) => {
+			lines.push(args.map(String).join(" "));
+		};
+		try {
+			const code = await fn();
+			return { code, stdout: lines.join("\n") };
+		} finally {
+			console.log = origLog;
+		}
+	};
+
+	try {
+		const store = new JobStore(f.writer);
+		const job = await store.createJob({
+			spec: {
+				kind: "probe_run",
+				probeId: f.probe.id,
+				datasetRef: f.datasetPath,
+				runKind: "smoke",
+			},
+		});
+
+		// 1. `aqven controller status --json` while stopped with active job surfaces healthState="critical" & alerts
+		const stRes = await runCaptured(() =>
+			controllerCommand(parseArgs(["controller", "status", "--json"])),
+		);
+		assert.equal(stRes.code, 0);
+		const stJson = JSON.parse(stRes.stdout) as {
+			running: boolean;
+			healthState: string;
+			alerts: Array<{ code: string }>;
+		};
+		assert.equal(stJson.running, false);
+		assert.equal(stJson.healthState, "critical");
+		assert.ok(
+			stJson.alerts.some(
+				(a) => a.code === "controller_stopped_with_active_work",
+			),
+		);
+
+		// 2. `aqven controller jobs --active --json`
+		const jobsRes = await runCaptured(() =>
+			controllerCommand(
+				parseArgs(["controller", "jobs", "--active", "--json"]),
+			),
+		);
+		assert.equal(jobsRes.code, 0);
+		const jobsJson = JSON.parse(jobsRes.stdout) as {
+			jobs: Array<{ jobId: string }>;
+		};
+		assert.equal(jobsJson.jobs.length, 1);
+		assert.equal(jobsJson.jobs[0]?.jobId, job.jobId);
+
+		// 3. `aqven controller pause <id> --json` & `aqven controller cancel <id> --json`
+		const pauseRes = await runCaptured(() =>
+			controllerCommand(
+				parseArgs(["controller", "pause", job.jobId.slice(0, 8), "--json"]),
+			),
+		);
+		assert.equal(pauseRes.code, 0);
+		assert.equal(
+			(JSON.parse(pauseRes.stdout) as { desiredState: string }).desiredState,
+			"paused",
+		);
+
+		const cancelRes = await runCaptured(() =>
+			controllerCommand(
+				parseArgs(["controller", "cancel", job.jobId.slice(0, 8), "--json"]),
+			),
+		);
+		assert.equal(cancelRes.code, 0);
+		assert.equal(
+			(JSON.parse(cancelRes.stdout) as { desiredState: string }).desiredState,
+			"cancelled",
+		);
+
+		// 4. `aqven batch sync --no-controller --json`
+		const batchSyncRes = await runCaptured(() =>
+			batchCommand(parseArgs(["batch", "sync", "--no-controller", "--json"])),
+		);
+		assert.equal(batchSyncRes.code, 0);
+		assert.equal(
+			(JSON.parse(batchSyncRes.stdout) as { polledCount: number }).polledCount,
+			0,
+		);
+	} finally {
+		for (const [k, v] of Object.entries(prevEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		await f.cleanup();
+	}
+});
+
+test("watchdog campaign_parked_batch_failure & CrashLoopBackOff alerts surface full verbatim provider/worker error reasons without truncation", async () => {
+	const f = await createIsolatedApiFixture();
+	try {
+		const nowIso = "2026-12-20T16:00:00.000Z";
+		const exactProviderError =
+			"This batch is estimated to cost $76.77, which exceeds your available balance of $24.13. Add credits at https://openrouter.ai/settings/credits and resubmit.";
+
+		await f.writer.execute({
+			sql: `INSERT INTO pipeline_runs (
+			        pipeline_run_id, pipeline_hash, pipeline_id, kind, status,
+			        dataset_ref, mode, on_check_fail, concurrency, items_total, started_at
+			      ) VALUES (?, ?, ?, 'full', 'waiting_batch', ?, 'settle', 'suspend', 2, 10, ?)`,
+			args: [
+				"pr-err-reason-1",
+				f.pipelineHash,
+				f.pipeline.id,
+				f.datasetPath,
+				nowIso,
+			],
+		});
+
+		await f.writer.execute({
+			sql: `INSERT INTO runs (
+			        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+			        input_hash, pipeline_run_id, pipeline_id, item_key, item_label,
+			        suspend_json, resolved_policy_json, started_at
+			      ) VALUES ('run-err-1', ?, ?, 'full', 'suspended', ?, 'ih-err-1', 'pr-err-reason-1', ?, 'item-1', 'Item 1', '{"reasonCode":"waiting_batch"}', '{}', ?)`,
+			args: [
+				f.pipelineHash,
+				f.pipeline.id,
+				f.datasetPath,
+				f.pipeline.id,
+				nowIso,
+			],
+		});
+
+		await f.writer.execute({
+			sql: `INSERT INTO batch_jobs (
+			        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+			        transport_id, endpoint, model_requested, batch_model_id, provider_pin,
+			        status, total_requests, completed_requests, failed_requests, error, created_at, completed_at
+			      ) VALUES (?, 'pr-err-reason-1', ?, 's1', 18, 'openrouter', '/v1/batches', 'qwen/qwen3-next', 'qwen/qwen3-next:batch', 'ambient/fp4', 'failed', 1, 0, 1, ?, ?, ?)`,
+			args: [
+				"bjob_5d0c8934aaaa",
+				f.pipeline.id,
+				exactProviderError,
+				nowIso,
+				nowIso,
+			],
+		});
+
+		await f.writer.execute({
+			sql: `INSERT INTO batch_job_items (
+			        batch_job_id, custom_id, pipeline_run_id, run_id, item_key, stage_id,
+			        request_hash, model_requested, status, request_json, error_message, created_at
+			      ) VALUES ('bjob_5d0c8934aaaa', 'cust-1', 'pr-err-reason-1', 'run-err-1', 'item-1', 's1', 'hash-err-1', 'qwen/qwen3-next', 'failed', '{}', ?, ?)`,
+			args: [exactProviderError, nowIso],
+		});
+
+		const longJobErr =
+			"UpstreamProviderTimeoutError: socket hang up after 180000ms while calling https://api.provider.example/v1/chat/completions (trace_id=tr_99887766554433221100_end_marker)";
+		const store = new JobStore(f.writer);
+		const crashedJob = await store.createJob({
+			spec: {
+				kind: "probe_run",
+				probeId: f.probe.id,
+				datasetRef: f.datasetPath,
+				runKind: "smoke",
+			},
+		});
+		await f.writer.execute({
+			sql: `UPDATE orchestrator_jobs
+			      SET phase = 'crash_loop_backoff', crash_count = 3, max_crashes = 5, error = ?
+			      WHERE job_id = ?`,
+			args: [longJobErr, crashedJob.jobId],
+		});
+
+		const healthRes = await f.app.request("/api/controller/health");
+		assert.equal(healthRes.status, 200);
+		const healthBody = (await healthRes.json()) as {
+			healthState: string;
+			alerts: Array<{
+				code: string;
+				summary: string;
+				batchJobId?: string | null;
+			}>;
+		};
+		assert.equal(healthBody.healthState, "critical");
+
+		const parkedAlert = healthBody.alerts.find(
+			(a) => a.code === "campaign_parked_batch_failure",
+		);
+		assert.ok(parkedAlert, "expected campaign_parked_batch_failure alert");
+		assert.equal(parkedAlert.batchJobId, "bjob_5d0c8934aaaa");
+		assert.ok(parkedAlert.summary.includes("w#18 · s1 · pin:ambient/fp4"));
+		assert.ok(
+			parkedAlert.summary.includes(exactProviderError),
+			`expected full provider error in alert summary, got: ${parkedAlert.summary}`,
+		);
+
+		const crashAlert = healthBody.alerts.find(
+			(a) => a.code === "job_crash_loop_backoff",
+		);
+		assert.ok(crashAlert, "expected job_crash_loop_backoff alert");
+		assert.ok(
+			crashAlert.summary.includes("tr_99887766554433221100_end_marker"),
+			`expected un-truncated job error in alert summary, got: ${crashAlert.summary}`,
+		);
 	} finally {
 		await f.cleanup();
 	}

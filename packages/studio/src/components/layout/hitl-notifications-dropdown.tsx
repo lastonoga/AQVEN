@@ -1,6 +1,8 @@
 import {
+	StatusBadge,
 	TONE_BADGE_SOFT,
 	TONE_BADGE_SOLID,
+	TONE_SURFACE,
 	TONE_TEXT,
 	ToneAlert,
 } from "@/components/core";
@@ -8,15 +10,29 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cleanHitlReason } from "@/features/shared/hitl-workbench";
 import {
+	activeAlertsOf,
+	resolveAlertActionDescriptor,
+	resolveAlertTargetHref,
 	useApiMode,
 	useBatchNotifications,
+	useControllerStatus,
+	useExecuteControllerAlertAction,
 	useHitlNotifications,
 	useSyncBatches,
 } from "@/lib/api";
-import { fmtDateTime } from "@/lib/format";
-import { statusMeta } from "@/lib/tones";
+import { fmtDateTime, fmtRelativeTime } from "@/lib/format";
+import { usePulseStatus } from "@/lib/pulse";
+import {
+	controllerAlertCodeMeta,
+	controllerAlertSeverityTone,
+	statusMeta,
+} from "@/lib/tones";
 import { cn } from "@/lib/utils";
-import type { BatchJobSummary, HitlNotificationItem } from "@aqven/shared";
+import type {
+	BatchJobSummary,
+	ControllerAlertItem,
+	HitlNotificationItem,
+} from "@aqven/shared";
 import {
 	ArrowRight,
 	Bell,
@@ -24,6 +40,8 @@ import {
 	ChevronDown,
 	LoaderCircle,
 	RefreshCw,
+	ShieldAlert,
+	Wrench,
 } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useCallback, useMemo, useRef, useState } from "react";
@@ -48,12 +66,146 @@ function notificationTargetHref(item: HitlNotificationItem): string {
 	return `/runs/${encodeURIComponent(item.runId)}?tab=hitl`;
 }
 
+export function ControllerAlertsNotificationSection({
+	alerts,
+	actingIncidentKey,
+	disabled,
+	onOpenTarget,
+	onExecuteAction,
+}: {
+	alerts: readonly ControllerAlertItem[];
+	actingIncidentKey: string | null;
+	disabled: boolean;
+	onOpenTarget: (to: string) => void;
+	onExecuteAction: (alert: ControllerAlertItem) => void;
+}) {
+	if (alerts.length === 0) return null;
+
+	return (
+		<div className="space-y-1.5">
+			<div className="flex items-center justify-between px-0.5">
+				<span className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-secondary-foreground uppercase">
+					<ShieldAlert className={cn("size-3", TONE_TEXT.error)} aria-hidden />
+					System & Campaign Alerts ({alerts.length})
+				</span>
+			</div>
+			<ul className="m-0 list-none space-y-2 p-0">
+				{alerts.map((alert) => {
+					const sevTone = controllerAlertSeverityTone(alert.severity);
+					const codeMeta = controllerAlertCodeMeta(alert.code);
+					const target = resolveAlertTargetHref(alert);
+					const actionDesc = resolveAlertActionDescriptor(alert);
+					const isActing = actingIncidentKey === alert.incidentKey;
+					return (
+						<li
+							key={alert.incidentKey}
+							className={cn(
+								"flex flex-col gap-1.5 rounded-md border p-2.5",
+								TONE_SURFACE[sevTone],
+							)}
+						>
+							<div className="flex items-center justify-between gap-2">
+								<div className="flex min-w-0 flex-wrap items-center gap-1">
+									<StatusBadge
+										domain="controllerAlertSeverity"
+										value={alert.severity}
+										size="xs"
+									/>
+									<Badge
+										variant="outline"
+										className={cn(
+											"h-4 px-1.5 font-mono text-[10px]",
+											TONE_BADGE_SOFT[codeMeta.tone],
+										)}
+									>
+										{codeMeta.label}
+									</Badge>
+									{alert.occurrences > 1 && (
+										<Badge
+											variant="outline"
+											className={cn(
+												"h-4 px-1.5 font-mono text-[10px] tabular-nums",
+												TONE_BADGE_SOFT.neutral,
+											)}
+										>
+											×{alert.occurrences}
+										</Badge>
+									)}
+								</div>
+								<span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+									{fmtRelativeTime(alert.updatedAt || alert.detectedAt)}
+								</span>
+							</div>
+
+							<p className="text-[11px] leading-relaxed font-medium text-foreground">
+								{alert.summary}
+							</p>
+
+							{(alert.autoHealingAction || alert.suggestedAction) && (
+								<div className="space-y-0.5 text-[10px] text-secondary-foreground">
+									{alert.autoHealingAction && (
+										<div>Auto-healing: {alert.autoHealingAction}</div>
+									)}
+									{alert.suggestedAction && (
+										<div>Suggested: {alert.suggestedAction}</div>
+									)}
+								</div>
+							)}
+
+							<div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+								{actionDesc ? (
+									<Button
+										size="xs"
+										variant={sevTone === "error" ? "destructive" : "outline"}
+										disabled={disabled || isActing}
+										onClick={() => onExecuteAction(alert)}
+									>
+										{isActing ? (
+											<LoaderCircle
+												aria-hidden
+												className="size-3 animate-spin"
+											/>
+										) : (
+											<Wrench aria-hidden className="size-3" />
+										)}
+										{actionDesc.label}
+									</Button>
+								) : (
+									<span />
+								)}
+								<Button
+									size="xs"
+									variant="outline"
+									onClick={() => onOpenTarget(target.to)}
+								>
+									{target.label}
+									<ArrowRight className="size-3" aria-hidden />
+								</Button>
+							</div>
+						</li>
+					);
+				})}
+			</ul>
+		</div>
+	);
+}
+
 /**
  * Unified Global Notifications center mounted in AppShell's sticky header:
- * combines Human-in-the-Loop (Action Required) checkpoints and Asynchronous
- * Provider Batch Jobs (In Progress & Completed) under a single header bell.
+ * combines System & Campaign Alerts, Human-in-the-Loop (Action Required)
+ * checkpoints, and Asynchronous Provider Batch Jobs under a single header bell.
  */
 export function HitlNotificationsDropdown() {
+	const pulse = usePulseStatus();
+	const [open, setOpen] = useState(false);
+	const pulseCriticalAlerts = Math.max(0, pulse.active?.criticalAlerts ?? 0);
+	const pulseWarningAlerts = Math.max(0, pulse.active?.warningAlerts ?? 0);
+	const pulseAlertCount = pulseCriticalAlerts + pulseWarningAlerts;
+
+	const controllerStatus = useControllerStatus({
+		silenceMs: Number.POSITIVE_INFINITY,
+		enabled: open || pulseAlertCount > 0,
+	});
 	const hitlNotifications = useHitlNotifications({
 		silenceMs: Number.POSITIVE_INFINITY,
 	});
@@ -61,13 +213,30 @@ export function HitlNotificationsDropdown() {
 		silenceMs: Number.POSITIVE_INFINITY,
 	});
 	const sync = useSyncBatches();
+	const alertExecutor = useExecuteControllerAlertAction();
 	const mode = useApiMode();
 	const navigate = useNavigate();
-	const [open, setOpen] = useState(false);
 	const [seenTokens, setSeenTokens] = useState<Set<string>>(() =>
 		readSeenTerminalBatchTokens(),
 	);
 	const triggerRef = useRef<HTMLButtonElement>(null);
+
+	const activeAlerts = useMemo(
+		() => activeAlertsOf(controllerStatus.data?.alerts),
+		[controllerStatus.data?.alerts],
+	);
+	const loadedCriticalWarningCount = useMemo(
+		() =>
+			activeAlerts.filter((a) => {
+				const t = controllerAlertSeverityTone(a.severity);
+				return t === "error" || t === "warning";
+			}).length,
+		[activeAlerts],
+	);
+	const alertBadgeCount =
+		controllerStatus.data != null
+			? loadedCriticalWarningCount
+			: pulseAlertCount;
 
 	const hitlItems = hitlNotifications.data?.items ?? [];
 	const hitlCount = hitlNotifications.data?.totalPending ?? 0;
@@ -79,12 +248,20 @@ export function HitlNotificationsDropdown() {
 	);
 
 	const totalBadgeCount = computeUnifiedNotificationBadgeCount({
+		activeAlerts: alertBadgeCount,
 		pendingHitl: hitlCount,
 		activeBatches: activeBatches.length,
 		unreadTerminalBatches: unreadTerminalBatches.length,
 	});
 
+	const hasCriticalAttention =
+		pulseCriticalAlerts > 0 ||
+		activeAlerts.some(
+			(a) => controllerAlertSeverityTone(a.severity) === "error",
+		);
 	const hasUrgentAttention =
+		hasCriticalAttention ||
+		alertBadgeCount > 0 ||
 		hitlCount > 0 ||
 		unreadTerminalBatches.some((b) => {
 			if (b.canRetry === false) return false;
@@ -92,6 +269,11 @@ export function HitlNotificationsDropdown() {
 			return tone === "error" || tone === "warning";
 		});
 	const hasAnyBadge = totalBadgeCount > 0;
+	const bellTone = hasCriticalAttention
+		? "error"
+		: hasUrgentAttention
+			? "warning"
+			: "info";
 
 	const markBatchRead = useCallback((batch: BatchJobSummary) => {
 		setSeenTokens((prev) => {
@@ -125,18 +307,25 @@ export function HitlNotificationsDropdown() {
 	);
 
 	const handleRefreshAll = useCallback(() => {
+		controllerStatus.reload();
 		hitlNotifications.reload();
 		batchNotifications.reload();
-	}, [hitlNotifications, batchNotifications]);
+	}, [controllerStatus, hitlNotifications, batchNotifications]);
 
 	const isRefreshing =
+		controllerStatus.loading ||
+		controllerStatus.refreshing ||
 		hitlNotifications.loading ||
 		hitlNotifications.refreshing ||
 		batchNotifications.loading ||
 		batchNotifications.refreshing;
 
-	const combinedError = hitlNotifications.error ?? batchNotifications.error;
+	const combinedError =
+		hitlNotifications.error ??
+		batchNotifications.error ??
+		controllerStatus.error;
 	const isEmpty =
+		activeAlerts.length === 0 &&
 		hitlItems.length === 0 &&
 		activeBatches.length === 0 &&
 		unreadTerminalBatches.length === 0 &&
@@ -150,36 +339,28 @@ export function HitlNotificationsDropdown() {
 					type="button"
 					aria-label={
 						hasAnyBadge
-							? `Notifications: ${hitlCount} human decisions, ${activeBatches.length} active batches, ${unreadTerminalBatches.length} completed batch updates`
-							: "Notifications: no pending decisions or active batches"
+							? `Notifications: ${alertBadgeCount} alerts, ${hitlCount} human decisions, ${activeBatches.length} active batches, ${unreadTerminalBatches.length} completed batch updates`
+							: "Notifications: no active alerts, pending decisions, or active batches"
 					}
 					className={cn(
 						"inline-flex cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-[11px] whitespace-nowrap outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-						hasUrgentAttention
-							? TONE_TEXT.warning
-							: hasAnyBadge
-								? TONE_TEXT.info
-								: "text-secondary-foreground hover:text-foreground",
+						hasAnyBadge
+							? TONE_TEXT[bellTone]
+							: "text-secondary-foreground hover:text-foreground",
 					)}
 				>
 					<Bell
 						aria-hidden
 						className={cn(
 							"size-3.5 flex-none",
-							hasUrgentAttention
-								? TONE_TEXT.warning
-								: hasAnyBadge
-									? TONE_TEXT.info
-									: "text-muted-foreground",
+							hasAnyBadge ? TONE_TEXT[bellTone] : "text-muted-foreground",
 						)}
 					/>
 					{hasAnyBadge ? (
 						<span
 							className={cn(
 								"inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] font-semibold tabular-nums",
-								hasUrgentAttention
-									? TONE_BADGE_SOLID.warning
-									: TONE_BADGE_SOLID.info,
+								TONE_BADGE_SOLID[bellTone],
 							)}
 						>
 							{totalBadgeCount}
@@ -214,6 +395,20 @@ export function HitlNotificationsDropdown() {
 						<div className="min-w-0">
 							<Popover.Title className="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold">
 								<span>Notifications</span>
+								{alertBadgeCount > 0 && (
+									<Badge
+										variant="outline"
+										className={cn(
+											"h-4 px-1.5 font-mono text-[10px] tabular-nums",
+											hasCriticalAttention
+												? TONE_BADGE_SOFT.error
+												: TONE_BADGE_SOFT.warning,
+										)}
+									>
+										{alertBadgeCount}{" "}
+										{alertBadgeCount === 1 ? "alert" : "alerts"}
+									</Badge>
+								)}
 								{hitlCount > 0 && (
 									<Badge
 										variant="outline"
@@ -249,7 +444,8 @@ export function HitlNotificationsDropdown() {
 								)}
 							</Popover.Title>
 							<Popover.Description className="mt-0.5 text-[11px] text-secondary-foreground">
-								Human-in-the-loop checkpoints & asynchronous provider batches
+								Watchdog alerts, HITL checkpoints & asynchronous provider
+								batches
 							</Popover.Description>
 						</div>
 
@@ -265,7 +461,6 @@ export function HitlNotificationsDropdown() {
 												.syncBatches({ resumeWaitingPipelines: true })
 												.then(() => handleRefreshAll());
 										}}
-										className="h-6 px-2 text-[11px]"
 									>
 										{sync.pending ? (
 											<LoaderCircle
@@ -283,7 +478,6 @@ export function HitlNotificationsDropdown() {
 								variant="ghost"
 								onClick={handleRefreshAll}
 								aria-label="Refresh notifications"
-								className="h-6 px-1.5"
 							>
 								{isRefreshing ? (
 									<LoaderCircle
@@ -303,6 +497,11 @@ export function HitlNotificationsDropdown() {
 								{sync.error.message}
 							</ToneAlert>
 						)}
+						{alertExecutor.error && (
+							<ToneAlert tone="error" title="Alert recovery action failed">
+								{alertExecutor.error.message}
+							</ToneAlert>
+						)}
 
 						{combinedError ? (
 							<ToneAlert tone="error" title="Could not load notifications">
@@ -320,13 +519,28 @@ export function HitlNotificationsDropdown() {
 									</div>
 									<p className="mt-0.5 text-[11px] text-muted-foreground">
 										{mode === "mocks"
-											? "Mock mode — connect the live runtime API to receive HITL and provider batch alerts."
-											: "No workflows are suspended for human review and no active or recent provider batches."}
+											? "Mock mode — connect the live runtime API to receive system alerts, HITL, and provider batch updates."
+											: "No active system incidents, suspended HITL workflows, or active provider batches."}
 									</p>
 								</div>
 							</div>
 						) : (
 							<>
+								<ControllerAlertsNotificationSection
+									alerts={activeAlerts}
+									actingIncidentKey={alertExecutor.actingIncidentKey}
+									disabled={alertExecutor.pending || mode === "mocks"}
+									onOpenTarget={(to) => {
+										setOpen(false);
+										navigate(to);
+									}}
+									onExecuteAction={(alert) => {
+										void alertExecutor
+											.executeAlertAction(alert)
+											.then(() => handleRefreshAll());
+									}}
+								/>
+
 								{hitlItems.length > 0 && (
 									<div className="space-y-1.5">
 										<div className="px-0.5 text-[11px] font-semibold tracking-wide text-secondary-foreground uppercase">
@@ -432,16 +646,29 @@ export function HitlNotificationsDropdown() {
 							<span className="text-[11px] text-muted-foreground">
 								Auto-refreshes live
 							</span>
-							<Popover.Close asChild>
-								<Button
-									size="xs"
-									variant="outline"
-									onClick={() => navigate("/pipelines")}
-								>
-									All pipelines
-									<ArrowRight className="size-3" aria-hidden />
-								</Button>
-							</Popover.Close>
+							<div className="flex items-center gap-1.5">
+								{activeAlerts.length > 0 && (
+									<Popover.Close asChild>
+										<Button
+											size="xs"
+											variant="outline"
+											onClick={() => navigate("/system")}
+										>
+											System
+										</Button>
+									</Popover.Close>
+								)}
+								<Popover.Close asChild>
+									<Button
+										size="xs"
+										variant="outline"
+										onClick={() => navigate("/pipelines")}
+									>
+										All pipelines
+										<ArrowRight className="size-3" aria-hidden />
+									</Button>
+								</Popover.Close>
+							</div>
 						</div>
 					)}
 				</Popover.Content>

@@ -9,6 +9,7 @@ import { resolveProbeEvaluate } from "../builder";
 import type { createBoundCheck } from "../checks";
 import type { EvaluateComponents } from "../components";
 import { probeContractSnapshot } from "../contract-snapshot";
+import { RuntimeConfigError } from "../errors";
 import type { createBoundMetric } from "../metrics";
 import type { TopLevelStepStageMapping } from "../ports/checkpoint-port";
 import type { ProbeDefinition, ProbeEvaluateContext } from "../runtime";
@@ -363,7 +364,9 @@ export function definePipeline<
 	TResultSchema extends z.ZodTypeAny ? z.infer<TResultSchema> : TResult
 > {
 	if (!config.id || typeof config.id !== "string") {
-		throw new Error("definePipeline requires a non-empty string `id`");
+		throw new RuntimeConfigError(
+			"definePipeline requires a non-empty string `id`",
+		);
 	}
 	const recorder = new StageChainRecordingBuilder();
 	config.build({

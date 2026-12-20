@@ -3,7 +3,7 @@
  * fallback model wrapping, declarative `subAgents`, dynamic MCP tools, and
  * `AQVEN_AGENT_META_KEY` attachment.
  */
-import { contentHash } from "@aqven/core";
+import { AttemptTimeoutError, contentHash } from "@aqven/core";
 import type { Journal } from "@aqven/journal";
 import {
 	AQVEN_AGENT_META_KEY,
@@ -43,6 +43,37 @@ import {
 	isAgentInstance,
 	isPlainRecord,
 } from "./types";
+
+export const DEFAULT_MCP_GET_TOOLS_TIMEOUT_MS = 30_000;
+
+async function getMcpToolsWithTimeout(
+	getTools: () => Promise<unknown>,
+	agentName: string,
+	timeoutMs = DEFAULT_MCP_GET_TOOLS_TIMEOUT_MS,
+): Promise<readonly ToolLike[]> {
+	let rejectTimer: (err: Error) => void = () => {};
+	const timeoutPromise = new Promise<never>((_resolve, reject) => {
+		rejectTimer = reject;
+	});
+	const timer = setTimeout(() => {
+		rejectTimer(
+			new AttemptTimeoutError({
+				class: "timeout",
+				retryable: true,
+				message: `MCP getTools() for agent "${agentName}" timed out after ${timeoutMs}ms`,
+				causeChain: [],
+			}),
+		);
+	}, timeoutMs);
+	timer.unref?.();
+
+	const toolsPromise = Promise.resolve(getTools());
+	toolsPromise.catch(() => {});
+	const resolved = await Promise.race([toolsPromise, timeoutPromise]).finally(
+		() => clearTimeout(timer),
+	);
+	return Array.isArray(resolved) ? (resolved as readonly ToolLike[]) : [];
+}
 
 export interface AgentBuilderDeps {
 	journal: Journal;
@@ -240,10 +271,15 @@ export function createAgentBuilder(deps: AgentBuilderDeps): AgentBuilder {
 							typeof config.tools === "function"
 								? await config.tools(dynOptions)
 								: (config.tools ?? []);
-						const mcpTools = (await config.mcp?.getTools()) ?? [];
+						const mcpTools = config.mcp
+							? await getMcpToolsWithTimeout(
+									() => config.mcp?.getTools() ?? Promise.resolve([]),
+									config.name,
+								)
+							: [];
 						return deduplicateTools([
 							...(baseList as readonly ToolLike[]),
-							...(mcpTools as readonly ToolLike[]),
+							...mcpTools,
 						]);
 					}
 				: typeof config.tools === "function"

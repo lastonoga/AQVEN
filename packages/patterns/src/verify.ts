@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { PatternContractError } from "./errors";
 import type { ZodCheck } from "./refine";
 import { exactlyCovers, nonBlank, refsWithin, uniqueBy } from "./refine";
 
@@ -22,7 +23,7 @@ export interface Invariant<T> {
 	check: (data: T) => Violation[] | Promise<Violation[]>;
 }
 
-export class ViolationsError extends Error {
+export class ViolationsError extends PatternContractError {
 	readonly violations: Violation[];
 	constructor(violations: Violation[]) {
 		super(

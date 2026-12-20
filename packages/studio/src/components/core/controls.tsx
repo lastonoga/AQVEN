@@ -388,7 +388,9 @@ export function Pagination({
 	const effectivePerPage =
 		selectedSize === "all" ? Math.max(1, total) : Math.max(1, perPage);
 	const pages =
-		selectedSize === "all" ? 1 : Math.max(1, Math.ceil(total / effectivePerPage));
+		selectedSize === "all"
+			? 1
+			: Math.max(1, Math.ceil(total / effectivePerPage));
 	const current = Math.min(Math.max(1, page), pages);
 	const resolvedOptions = normalizePageSizeOptions(
 		pageSizeOptions,
@@ -480,9 +482,7 @@ export function Pagination({
 						</SelectContent>
 					</Select>
 				) : (
-					<span>
-						{selectedSize === "all" ? "All" : `${perPage} per page`}
-					</span>
+					<span>{selectedSize === "all" ? "All" : `${perPage} per page`}</span>
 				)}
 				<span>{total} total</span>
 			</div>

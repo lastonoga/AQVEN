@@ -3,38 +3,106 @@
  *
  * Spawned as an isolated `child_process` per `orchestrator_jobs` execution by
  * `WorkerHost`. Connects to the Unified Controller via `AQVEN_CONTROLLER_ENDPOINT`,
- * heartbeats every 10s, binds `run_id` immediately on `journal.startRun`,
- * handles `abort` IPC / `SIGTERM` via `runtime.abortCurrentRun()`, closes
- * `ProbeRuntime`, and exits `0` (`0 MB` leaked RAM).
+ * runs an off-thread `worker_threads` + `SharedArrayBuffer` heartbeat sidecar every
+ * `10s`, enforces cooperative `PauseGate` across steps/stages/LLM slots, propagates
+ * Temporal `attempt_seq` fencing tokens + heartbeat-piggybacked directives, binds
+ * `run_id` immediately on `journal.startRun`, classifies transient network outages
+ * (`transientInfraError: true`) for non-destructive `network_wait`, and exits `0`.
  */
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { PlatformError, isNetworkConnectivityError } from "@aqven/core";
 import { DEFAULT_DB_URL, createPlatformDb, isSqliteBusyError } from "@aqven/db";
+import type { WorkerHeartbeatDirective } from "@aqven/db/enums";
 import {
 	ControllerClient,
+	type RemoteLlmQueue,
 	createRemoteLlmQueueFromEnv,
 } from "../controller/client";
 import { JobStore } from "../controller/job-store";
-import { type ProbeRuntime, SmokeGateError } from "../execution";
+import {
+	NonRetryableJobError,
+	RuntimeConfigError,
+	RuntimeStateError,
+} from "../errors";
+import type { ProbeRuntime } from "../execution";
+import { JobCancelledError, isJobCancelledError } from "../llm/broker";
 import type {
 	ControllerToWorkerIpcMessage,
 	WorkerToControllerIpcMessage,
 } from "../ports/controller-port";
+import {
+	AmbiguousEntityIdError,
+	EntityNotFoundError,
+	InvalidEntityIdError,
+	TerminalRunError,
+} from "../repositories";
 import { executeJobSpec } from "./executors";
+import {
+	HEARTBEAT_SIDECAR_INTERVAL_MS,
+	type HeartbeatSidecarHandle,
+	startHeartbeatSidecar,
+} from "./heartbeat-sidecar";
+import { PauseGate } from "./pause-gate";
 
-const HEARTBEAT_INTERVAL_MS = 10_000;
+export function classifyPermanentJobError(error: unknown): {
+	permanent: boolean;
+	code?: string;
+} {
+	if (isSqliteBusyError(error)) return { permanent: false };
+	if (isNetworkConnectivityError(error)) return { permanent: false };
+	if (error instanceof NonRetryableJobError) {
+		return { permanent: true, code: error.code };
+	}
+	if (
+		error instanceof EntityNotFoundError ||
+		error instanceof InvalidEntityIdError ||
+		error instanceof AmbiguousEntityIdError
+	) {
+		return { permanent: true, code: error.code };
+	}
+	if (error instanceof TerminalRunError) {
+		return { permanent: true, code: error.code };
+	}
+	if (error instanceof JobCancelledError || isJobCancelledError(error)) {
+		return { permanent: true, code: "cancelled" };
+	}
+	if (error instanceof PlatformError && !error.retryable) {
+		return { permanent: true, code: error.class };
+	}
+	return { permanent: false };
+}
 
-function isPermanentJobDefinitionError(error: unknown): boolean {
-	if (error instanceof SmokeGateError) return true;
-	if (isSqliteBusyError(error)) return false;
-	const msg = error instanceof Error ? error.message : String(error);
-	return /^(Unknown probe |Unknown pipeline |Pipeline ".+" prepared 0 items|Pipeline run not found:)/.test(
-		msg,
-	);
+function instrumentRemoteQueueWithPauseAndProgress(
+	remoteQueue: RemoteLlmQueue,
+	pauseGate: PauseGate,
+	sidecar: HeartbeatSidecarHandle,
+): void {
+	const origAcquireSlot = remoteQueue.acquireSlot.bind(remoteQueue);
+	remoteQueue.acquireSlot = async (key, options) => {
+		await pauseGate.waitIfPaused(options?.signal);
+		const lease = await origAcquireSlot(key, options);
+		sidecar.bumpProgress();
+		const origRelease = lease.release.bind(lease);
+		return {
+			...lease,
+			release: async (outcome) => {
+				sidecar.bumpProgress();
+				await origRelease(outcome);
+			},
+		};
+	};
 }
 
 async function runWorkerMain(): Promise<void> {
 	const workerId = process.env.AQVEN_WORKER_ID;
 	const jobId = process.env.AQVEN_JOB_ID;
+	const rawAttempt = process.env.AQVEN_JOB_ATTEMPT;
+	const parsedAttempt = rawAttempt ? Number(rawAttempt) : Number.NaN;
+	const attemptSeq =
+		Number.isInteger(parsedAttempt) && parsedAttempt > 0
+			? parsedAttempt
+			: undefined;
 	const dbUrl =
 		process.env.AQVEN_DB_URL ?? process.env.PLATFORM_DB_URL ?? DEFAULT_DB_URL;
 	const workspaceRoot = path.resolve(
@@ -42,7 +110,7 @@ async function runWorkerMain(): Promise<void> {
 	);
 
 	if (!workerId || !jobId) {
-		throw new Error(
+		throw new RuntimeConfigError(
 			"Worker Pod requires AQVEN_WORKER_ID and AQVEN_JOB_ID environment variables",
 		);
 	}
@@ -51,38 +119,77 @@ async function runWorkerMain(): Promise<void> {
 	const remoteQueue = createRemoteLlmQueueFromEnv();
 	const dbClient = await createPlatformDb(dbUrl);
 	const jobStore = new JobStore(dbClient);
+	const pauseGate = new PauseGate(jobId);
 
 	const activeRunIds = new Set<string>();
 	let currentRunId: string | undefined;
-	let progressMadeSinceLastBeat = false;
 	let activeRuntime = null as ProbeRuntime | null;
 	let aborting = false;
+
+	const applyDirective = (
+		directive: WorkerHeartbeatDirective | undefined,
+		specGeneration?: number,
+	): void => {
+		if (!directive || directive === "ok") return;
+		if (directive === "pause") {
+			pauseGate.pause(specGeneration);
+			sidecar.setPhase("paused");
+		} else if (directive === "unpause") {
+			pauseGate.unpause(specGeneration);
+			sidecar.setPhase("running");
+		} else if (directive === "abort") {
+			void handleAbort("fenced or cancelled by controller directive");
+		}
+	};
+
+	const sidecar = startHeartbeatSidecar({
+		workerId,
+		jobId,
+		attemptSeq,
+		controllerEndpoint: process.env.AQVEN_CONTROLLER_ENDPOINT,
+		authToken: process.env.AQVEN_CONTROLLER_TOKEN,
+		intervalMs: HEARTBEAT_SIDECAR_INTERVAL_MS,
+		onDirective: applyDirective,
+	});
+
+	if (remoteQueue) {
+		instrumentRemoteQueueWithPauseAndProgress(remoteQueue, pauseGate, sidecar);
+	}
 
 	const sendEvent = async (
 		msg: WorkerToControllerIpcMessage,
 		requireAck = false,
 	): Promise<void> => {
+		const stamped: WorkerToControllerIpcMessage =
+			attemptSeq !== undefined ? { ...msg, attemptSeq } : msg;
 		if (requireAck && controllerClient) {
-			await controllerClient.postWorkerEvent(msg);
+			const ack = await controllerClient.postWorkerEvent(stamped);
+			applyDirective(ack?.directive, ack?.specGeneration);
 			return;
 		}
 		if (typeof process.send === "function") {
 			try {
-				process.send(msg);
+				process.send(stamped);
 				return;
 			} catch {
 				// Fall through to HTTP RPC
 			}
 		}
 		if (controllerClient) {
-			await controllerClient.postWorkerEvent(msg).catch(() => {});
+			const ack = await controllerClient
+				.postWorkerEvent(stamped)
+				.catch(() => null);
+			if (ack) {
+				applyDirective(ack.directive, ack.specGeneration);
+			}
 		}
 	};
 
 	const handleAbort = async (reason = "aborted"): Promise<void> => {
 		if (aborting) return;
 		aborting = true;
-		clearInterval(heartbeatTimer);
+		pauseGate.abort(reason);
+		await sidecar.stop();
 		try {
 			await activeRuntime?.abortCurrentRun();
 		} catch {
@@ -113,7 +220,11 @@ async function runWorkerMain(): Promise<void> {
 	process.on("message", (raw: unknown) => {
 		if (!raw || typeof raw !== "object") return;
 		const msg = raw as ControllerToWorkerIpcMessage;
-		if (msg.type === "abort") {
+		if (msg.type === "pause") {
+			applyDirective("pause", msg.specGeneration);
+		} else if (msg.type === "unpause") {
+			applyDirective("unpause", msg.specGeneration);
+		} else if (msg.type === "abort") {
 			void handleAbort(msg.reason ?? "aborted by controller");
 		}
 	});
@@ -124,51 +235,59 @@ async function runWorkerMain(): Promise<void> {
 		void handleAbort("SIGINT");
 	});
 
-	const heartbeatTimer = setInterval(() => {
-		const progressed = progressMadeSinceLastBeat;
-		progressMadeSinceLastBeat = false;
-		void sendEvent({
-			type: "heartbeat",
-			workerId,
-			jobId,
-			activeRunIds: [...activeRunIds],
-			progressMade: progressed,
-		});
-	}, HEARTBEAT_INTERVAL_MS);
-	heartbeatTimer.unref?.();
-
 	try {
 		const job = await jobStore.getJobWithSpec(jobId);
 		if (!job) {
-			throw new Error(`Orchestrator job "${jobId}" not found in database`);
+			throw new RuntimeStateError(
+				`Orchestrator job "${jobId}" not found in database`,
+			);
+		}
+		if (attemptSeq !== undefined && job.attemptSeq > attemptSeq) {
+			// Newer replacement pod already claimed this job — exit immediately without side effects
+			await sidecar.stop();
+			return;
 		}
 		if (job.desiredState === "cancelled") {
 			await handleAbort("cancelled before start");
 			return;
 		}
+		if (job.desiredState === "paused") {
+			applyDirective("pause", job.specGeneration);
+		} else {
+			sidecar.setPhase("running");
+		}
 
-		await sendEvent({
-			type: "heartbeat",
-			workerId,
-			jobId,
-			activeRunIds: [],
-			progressMade: true,
-		});
+		const initSeq = sidecar.bumpProgress();
+		await sendEvent(
+			{
+				type: "heartbeat",
+				workerId,
+				jobId,
+				activeRunIds: [],
+				progressMade: true,
+				progressSeq: initSeq,
+				phaseHint: pauseGate.isPaused() ? "paused" : "running",
+			},
+			true,
+		);
 
 		const outcome = await executeJobSpec(job, {
 			dbClient,
 			dbUrl,
 			workspaceRoot,
 			remoteQueue,
+			pauseGate,
 			setRuntime: (rt) => {
 				activeRuntime = rt;
 				if (!rt) return;
+
 				const origStartPipelineRun = rt.journal.startPipelineRun.bind(
 					rt.journal,
 				);
 				rt.journal.startPipelineRun = async (pipelineArgs) => {
+					await pauseGate.waitIfPaused();
 					const pipelineRunId = await origStartPipelineRun(pipelineArgs);
-					progressMadeSinceLastBeat = true;
+					sidecar.bumpProgress();
 					await sendEvent(
 						{
 							type: "run_bound",
@@ -180,15 +299,15 @@ async function runWorkerMain(): Promise<void> {
 					);
 					return pipelineRunId;
 				};
+
 				const origStartRun = rt.journal.startRun.bind(rt.journal);
 				rt.journal.startRun = async (startArgs) => {
+					await pauseGate.waitIfPaused();
 					const runId = await origStartRun(startArgs);
 					currentRunId = runId;
 					activeRunIds.add(runId);
-					progressMadeSinceLastBeat = true;
-					// For multi-item pipeline campaigns (`pipelineRunId` already bound once
-					// above), avoid firing N synchronous cross-process `UPDATE orchestrator_jobs`
-					// RPCs during parallel startup; standalone probe/matrix runs still bind `runId`.
+					sidecar.setActiveRunIds([...activeRunIds]);
+					sidecar.bumpProgress();
 					if (!startArgs.pipelineRunId) {
 						await sendEvent(
 							{
@@ -203,14 +322,79 @@ async function runWorkerMain(): Promise<void> {
 					}
 					return runId;
 				};
+
+				const origFinishRun = rt.journal.finishRun.bind(rt.journal);
+				rt.journal.finishRun = async (runId, status, opts) => {
+					await origFinishRun(runId, status, opts);
+					activeRunIds.delete(runId);
+					sidecar.setActiveRunIds([...activeRunIds]);
+					sidecar.bumpProgress();
+				};
+
+				const origStartStep = rt.journal.startStep.bind(rt.journal);
+				rt.journal.startStep = async (stepArgs) => {
+					await pauseGate.waitIfPaused();
+					const stepRowId = await origStartStep(stepArgs);
+					sidecar.bumpProgress();
+					return stepRowId;
+				};
+
+				const origFinishStep = rt.journal.finishStep.bind(rt.journal);
+				rt.journal.finishStep = async (stepRowId, status, opts) => {
+					await origFinishStep(stepRowId, status, opts);
+					sidecar.bumpProgress();
+				};
+
+				const origStartAttempt = rt.journal.startAttempt.bind(rt.journal);
+				rt.journal.startAttempt = async (attemptArgs) => {
+					await pauseGate.waitIfPaused();
+					const attemptId = await origStartAttempt(attemptArgs);
+					sidecar.bumpProgress();
+					return attemptId;
+				};
+
+				const origCompleteAttempt = rt.journal.completeAttempt.bind(rt.journal);
+				rt.journal.completeAttempt = async (attemptId, attemptOutcome) => {
+					await origCompleteAttempt(attemptId, attemptOutcome);
+					sidecar.bumpProgress();
+				};
+
+				const origFailAttempt = rt.journal.failAttempt.bind(rt.journal);
+				rt.journal.failAttempt = async (
+					attemptId,
+					status,
+					errText,
+					detailsJson,
+				) => {
+					await origFailAttempt(attemptId, status, errText, detailsJson);
+					sidecar.bumpProgress();
+				};
+
+				const origStartPipelineStage = rt.journal.startPipelineStage.bind(
+					rt.journal,
+				);
+				rt.journal.startPipelineStage = async (stageArgs) => {
+					await pauseGate.waitIfPaused();
+					await origStartPipelineStage(stageArgs);
+					sidecar.bumpProgress();
+				};
+
+				const origFinishPipelineStage = rt.journal.finishPipelineStage.bind(
+					rt.journal,
+				);
+				rt.journal.finishPipelineStage = async (stageArgs) => {
+					await origFinishPipelineStage(stageArgs);
+					sidecar.bumpProgress();
+				};
 			},
 			getRunId: () => currentRunId,
 			bindIdentifiers: async (ids) => {
 				if (ids.runId) {
 					currentRunId = ids.runId;
 					activeRunIds.add(ids.runId);
+					sidecar.setActiveRunIds([...activeRunIds]);
 				}
-				progressMadeSinceLastBeat = true;
+				sidecar.bumpProgress();
 				await sendEvent(
 					{
 						type: "run_bound",
@@ -224,6 +408,9 @@ async function runWorkerMain(): Promise<void> {
 		});
 
 		if (!aborting) {
+			const isTransientNetOutcome =
+				outcome.phase === "failed" &&
+				Boolean(outcome.error && isNetworkConnectivityError(outcome.error));
 			await sendEvent(
 				{
 					type: "completed",
@@ -232,14 +419,28 @@ async function runWorkerMain(): Promise<void> {
 					phase: outcome.phase,
 					...(outcome.result !== undefined ? { result: outcome.result } : {}),
 					...(outcome.error ? { error: outcome.error } : {}),
+					...(isTransientNetOutcome ? { transientInfraError: true } : {}),
 				},
 				true,
 			);
 		}
 	} catch (error) {
 		if (!aborting) {
+			if (isJobCancelledError(error)) {
+				await sendEvent(
+					{
+						type: "completed",
+						workerId,
+						jobId,
+						phase: "cancelled",
+						error: error.message,
+					},
+					true,
+				).catch(() => {});
+				return;
+			}
 			const message = error instanceof Error ? error.message : String(error);
-			if (isPermanentJobDefinitionError(error)) {
+			if (isNetworkConnectivityError(error)) {
 				await sendEvent(
 					{
 						type: "completed",
@@ -247,18 +448,34 @@ async function runWorkerMain(): Promise<void> {
 						jobId,
 						phase: "failed",
 						error: message,
+						transientInfraError: true,
+					},
+					true,
+				).catch(() => {});
+				return;
+			}
+			const classified = classifyPermanentJobError(error);
+			if (classified.permanent) {
+				await sendEvent(
+					{
+						type: "completed",
+						workerId,
+						jobId,
+						phase: "failed",
+						error: message,
+						...(classified.code ? { errorCode: classified.code } : {}),
 					},
 					true,
 				);
 			} else {
-				// Recoverable runtime / SQLite / network / transient worker crash:
+				// Recoverable runtime / SQLite / transient worker crash:
 				// rethrow so the worker exits non-zero (code 1) and `Reconciler.handleWorkerExit`
 				// transitions the job into `CrashLoopBackOff` for automatic checkpoint resume!
 				throw error;
 			}
 		}
 	} finally {
-		clearInterval(heartbeatTimer);
+		await sidecar.stop();
 		if (activeRuntime) {
 			await activeRuntime.close().catch(() => {});
 			activeRuntime = null;
@@ -269,14 +486,28 @@ async function runWorkerMain(): Promise<void> {
 	}
 }
 
-runWorkerMain().then(
-	() => {
-		process.exit(0);
-	},
-	(err: unknown) => {
-		console.error(
-			`[aqven-worker] fatal: ${err instanceof Error ? err.message : String(err)}`,
+const isMainModule = (() => {
+	const entryArg = process.argv[1];
+	if (!entryArg) return false;
+	try {
+		return (
+			path.resolve(entryArg) === path.resolve(fileURLToPath(import.meta.url))
 		);
-		process.exit(1);
-	},
-);
+	} catch {
+		return false;
+	}
+})();
+
+if (isMainModule) {
+	runWorkerMain().then(
+		() => {
+			process.exit(0);
+		},
+		(err: unknown) => {
+			console.error(
+				`[aqven-worker] fatal: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			process.exit(1);
+		},
+	);
+}

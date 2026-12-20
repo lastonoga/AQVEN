@@ -23,6 +23,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { OrchestratorJobPhase } from "@aqven/db/enums";
 import type { Client } from "@libsql/client";
+import {
+	readControllerInfo,
+	resolveControllerPaths,
+} from "../controller/paths";
 import { executeJournalCommand } from "../journal-read";
 import {
 	type RunLeaseRow,
@@ -193,6 +197,7 @@ interface ActiveControllerSnapshot {
 
 async function readActiveControllerSnapshot(
 	client: Client,
+	options?: { cwd?: string; dbUrl?: string },
 ): Promise<ActiveControllerSnapshot> {
 	const empty: ActiveControllerSnapshot = {
 		controllerAlive: false,
@@ -227,10 +232,25 @@ async function readActiveControllerSnapshot(
 				}
 			}
 		}
+		if (!controllerAlive && (options?.cwd || options?.dbUrl)) {
+			try {
+				const ctlPaths = resolveControllerPaths({
+					workspaceRoot: options?.cwd,
+					dbUrl: options?.dbUrl,
+				});
+				const ctlInfo = readControllerInfo(ctlPaths.infoFile);
+				if (ctlInfo && isProcessAlive(ctlInfo.pid)) {
+					controllerAlive = true;
+					controllerPid = ctlInfo.pid;
+				}
+			} catch {
+				// Ignore filesystem path inspection errors
+			}
+		}
 
 		if (tables.has("orchestrator_jobs")) {
 			const jobsRes = await client.execute(
-				`SELECT job_id, phase, crash_count, worker_pid, run_id, matrix_id, pipeline_run_id
+				`SELECT job_id, kind, target_id, phase, crash_count, worker_pid, run_id, matrix_id, pipeline_run_id
 				 FROM orchestrator_jobs
 				 WHERE phase NOT IN ('succeeded', 'failed', 'cancelled')
 				 ORDER BY created_at DESC`,
@@ -261,6 +281,19 @@ async function readActiveControllerSnapshot(
 				) {
 					if (!empty.byPipelineRunId.has(row.pipeline_run_id)) {
 						empty.byPipelineRunId.set(row.pipeline_run_id, info);
+					}
+				}
+				const kind = String(row.kind ?? "");
+				const targetId = typeof row.target_id === "string" ? row.target_id : "";
+				if (
+					targetId.length > 0 &&
+					(kind === "checkpoint_retry" || kind === "hitl_resume")
+				) {
+					if (!empty.byRunId.has(targetId)) {
+						empty.byRunId.set(targetId, info);
+					}
+					if (!empty.byPipelineRunId.has(targetId)) {
+						empty.byPipelineRunId.set(targetId, info);
 					}
 				}
 			}
@@ -326,7 +359,10 @@ export async function settleOrphanedRuns(input: {
 	if (input.dbUrl?.includes("mode=ro")) return [];
 	const rows = await selectActiveRunsWithLeaseColumns(input.client, "ASC");
 	if (rows.length === 0) return [];
-	const ctl = await readActiveControllerSnapshot(input.client);
+	const ctl = await readActiveControllerSnapshot(input.client, {
+		cwd: input.cwd,
+		dbUrl: input.dbUrl,
+	});
 	const entries = readRegistry(input.cwd ?? process.cwd());
 	const cliAlive = anyCliRunAlive();
 	const settled: string[] = [];
@@ -413,7 +449,10 @@ export async function runControlStatuses(
 ): Promise<RunControlStatus[]> {
 	const rows = await selectActiveRunsWithLeaseColumns(ctx.client, "DESC");
 	if (rows.length === 0) return [];
-	const ctl = await readActiveControllerSnapshot(ctx.client);
+	const ctl = await readActiveControllerSnapshot(ctx.client, {
+		cwd,
+		dbUrl: ctx.dbUrl,
+	});
 	const entries = readRegistry(cwd);
 	const cliAlive = anyCliRunAlive();
 	return rows.map((row) => {

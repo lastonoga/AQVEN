@@ -12,6 +12,7 @@ import {
 	fieldExtractorBrand,
 	fieldMatcherBrand,
 } from "./declarations";
+import { MatcherConfigError, MatcherExecutionError } from "./errors";
 import { normalizeText } from "./extractors";
 
 export interface ThresholdOptions {
@@ -56,7 +57,7 @@ export interface CustomExtractorOptions<Value, Extracted, Prepared = unknown> {
 
 export function assertThreshold(threshold: number): number {
 	if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
-		throw new Error(
+		throw new MatcherConfigError(
 			`matcher threshold must be a finite number between 0 and 1; received ${threshold}`,
 		);
 	}
@@ -72,7 +73,9 @@ export function assertNullishPolicy(
 		resolved !== "skip" &&
 		resolved !== "bothNullMatch"
 	) {
-		throw new Error(`nullish policy is invalid; received ${String(policy)}`);
+		throw new MatcherConfigError(
+			`nullish policy is invalid; received ${String(policy)}`,
+		);
 	}
 	return resolved;
 }
@@ -107,7 +110,9 @@ export function resultAtThreshold(
 	threshold: number,
 ): MatchResult {
 	if (!Number.isFinite(score)) {
-		throw new Error(`matcher score must be finite; received ${score}`);
+		throw new MatcherExecutionError(
+			`matcher score must be finite; received ${score}`,
+		);
 	}
 	return { score, threshold, passed: score >= threshold };
 }
@@ -378,7 +383,9 @@ export function setMatcher<Extracted = unknown>(
 	);
 	const mode: SetMatcherMode = options.mode ?? "jaccard";
 	if (mode !== "jaccard" && mode !== "overlap") {
-		throw new Error(`set matcher mode is invalid; received ${String(mode)}`);
+		throw new MatcherConfigError(
+			`set matcher mode is invalid; received ${String(mode)}`,
+		);
 	}
 	const nullish = assertNullishPolicy(options.nullish);
 	const normalize = options.normalize ?? false;
@@ -434,17 +441,17 @@ export function customMatcher<Extracted = unknown, Prepared = unknown>(
 	options: CustomMatcherOptions<Extracted, Prepared>,
 ): FieldMatcher<Extracted, Prepared> {
 	if (!options || typeof options !== "object") {
-		throw new Error("customMatcher requires an options object");
+		throw new MatcherConfigError("customMatcher requires an options object");
 	}
 	const name = options.name;
 	if (typeof name !== "string" || name.trim().length === 0) {
-		throw new Error("customMatcher requires a non-empty name");
+		throw new MatcherConfigError("customMatcher requires a non-empty name");
 	}
 	if (typeof options.score !== "function") {
-		throw new Error("customMatcher requires a score function");
+		throw new MatcherConfigError("customMatcher requires a score function");
 	}
 	if (options.prepare !== undefined && typeof options.prepare !== "function") {
-		throw new Error("customMatcher prepare must be a function");
+		throw new MatcherConfigError("customMatcher prepare must be a function");
 	}
 	const thresholdExplicit = options.threshold !== undefined;
 	const threshold = assertThreshold(
@@ -479,7 +486,7 @@ export function customMatcher<Extracted = unknown, Prepared = unknown>(
 				!Number.isFinite(raw.threshold) ||
 				typeof raw.passed !== "boolean"
 			) {
-				throw new Error(
+				throw new MatcherExecutionError(
 					`customMatcher(${JSON.stringify(name)}) must return a finite number or valid MatchResult`,
 				);
 			}
@@ -510,17 +517,19 @@ export function customExtractor<
 	readonly [factoryDescriptorBrand]: FactoryDescriptor<"custom">;
 } {
 	if (!options || typeof options !== "object") {
-		throw new Error("customExtractor requires an options object");
+		throw new MatcherConfigError("customExtractor requires an options object");
 	}
 	const name = options.name;
 	if (typeof name !== "string" || name.trim().length === 0) {
-		throw new Error("customExtractor requires a non-empty name");
+		throw new MatcherConfigError("customExtractor requires a non-empty name");
 	}
 	if (typeof options.extract !== "function") {
-		throw new Error("customExtractor requires an extract function");
+		throw new MatcherConfigError(
+			"customExtractor requires an extract function",
+		);
 	}
 	if (options.prepare !== undefined && typeof options.prepare !== "function") {
-		throw new Error("customExtractor prepare must be a function");
+		throw new MatcherConfigError("customExtractor prepare must be a function");
 	}
 	const source = customImplementationSource(options.extract, options.prepare);
 	const fn = Object.assign((value: Value) => options.extract(value), {

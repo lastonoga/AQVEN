@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PatternContractError } from "./errors";
 
 /** Non-blank string: the shared base for required non-empty text fields. */
 export const nonBlankString = z
@@ -15,10 +16,10 @@ export const nonBlankString = z
  */
 export function allowedEnum(values: readonly string[]) {
 	if (values.length === 0) {
-		throw new Error("Allowed set cannot be empty");
+		throw new PatternContractError("Allowed set cannot be empty");
 	}
 	if (new Set(values).size !== values.length) {
-		throw new Error("Allowed set contains duplicate values");
+		throw new PatternContractError("Allowed set contains duplicate values");
 	}
 	return z.enum(values as [string, ...string[]]);
 }

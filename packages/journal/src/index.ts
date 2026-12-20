@@ -50,6 +50,12 @@ export {
 	type JournalCallBinding,
 	type JournalPrepareStepArgs,
 } from "./hooks";
+export {
+	GoldenSetNotFoundError,
+	GoldenSetStateError,
+	GoldenValidationError,
+	JournalAttemptStateError,
+} from "./errors";
 export { GoldenStore } from "./golden";
 export type {
 	GoldenItemInput,

@@ -1,4 +1,5 @@
 export { contentHash, stableStringify } from "@aqven/core";
+export * from "./errors";
 export { createPlatformDb, DEFAULT_DB_URL } from "@aqven/db";
 export { Journal } from "@aqven/journal";
 export type {

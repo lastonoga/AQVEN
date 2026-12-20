@@ -10,6 +10,7 @@
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { ensureControllerRunning } from "../controller/ensure-controller";
+import { RuntimeConfigError } from "../errors";
 import { createWorkerRecomputeExecutor } from "../recompute-executor";
 import {
 	closeApiContext,
@@ -31,7 +32,7 @@ export async function startApiServer(options?: {
 	const port =
 		options?.port ?? Number(process.env.API_PORT ?? DEFAULT_API_PORT);
 	if (!Number.isInteger(port) || port < 0 || port > 65535) {
-		throw new Error(`Invalid API port: ${port}`);
+		throw new RuntimeConfigError(`Invalid API port: ${port}`);
 	}
 	const resolvedProbeDir = resolveApiProbeDir(options?.probeDir);
 	const resolvedDbUrl =

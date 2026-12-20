@@ -201,7 +201,11 @@ test("Hono CORS middleware + GET /api/pulse: ETag, 304 Not Modified, 0 table rea
 			waitingBatchPipelines: 0,
 			activeBatches: 0,
 			suspendedHitl: 0,
+			criticalAlerts: 0,
+			warningAlerts: 0,
+			controllerHealth: "stopped",
 		});
+		assert.equal(typeof pulse1.stamps.incidents, "string");
 
 		// Cross-site evil origin receives no Access-Control-Allow-Origin
 		const evilRes = await app.request("http://localhost/api/pulse", {
@@ -656,7 +660,52 @@ test("readDatasetPreview & datasetDetailOf: memoizes by mtimeMs:size and invalid
 	}
 });
 
-test("startBackgroundBatchPoller: starts and stops cleanly", async () => {
+test("startBackgroundBatchPoller: starts and stops cleanly and skips in-process sync when live controller PID exists", async () => {
+	const fx = makeTempFixture();
+	const writer = await createPlatformDb(fx.dbUrl);
+	const reader = await createPlatformReadDb(fx.dbUrl);
+	const aqvenDir = path.join(fx.dir, ".aqven");
+	mkdirSync(aqvenDir, { recursive: true });
+	writeFileSync(
+		path.join(aqvenDir, "controller.json"),
+		JSON.stringify({
+			controllerId: "ctl-live-test",
+			epoch: 1,
+			pid: process.pid,
+			transport: "unix",
+			endpoint: path.join(aqvenDir, "controller.sock"),
+			authToken: "secret",
+			workspaceRoot: fx.dir,
+			aqvenDir,
+			dbUrl: fx.dbUrl,
+			startedAt: new Date().toISOString(),
+		}),
+		"utf8",
+	);
+	const spy = createSqlSpyClient(reader);
+	const ctx: ApiContext = {
+		client: spy.client,
+		probes: new Map(),
+		probeErrors: [],
+		config: undefined,
+		probeDir: fx.probeDir,
+		dbUrl: fx.dbUrl,
+		cwd: fx.dir,
+	};
+	const poller = startBackgroundBatchPoller(ctx, {
+		label: "[test]",
+		pollIntervalMs: 2_000,
+		initialDelayMs: 50,
+	});
+	await new Promise((r) => setTimeout(r, 120));
+	poller.stop();
+	// Live controller PID prevented in-process batch poller from even querying batch_jobs!
+	assert.equal(spy.queries.length, 0);
+	reader.close();
+	writer.close();
+});
+
+test("readApiPulse: 30s active watchdog bucket fires time-elapsed stall alerts without any DB write", async () => {
 	const fx = makeTempFixture();
 	const writer = await createPlatformDb(fx.dbUrl);
 	const reader = await createPlatformReadDb(fx.dbUrl);
@@ -666,13 +715,42 @@ test("startBackgroundBatchPoller: starts and stops cleanly", async () => {
 		probeErrors: [],
 		config: undefined,
 		probeDir: fx.probeDir,
+		pipelineDir: fx.pipelineDir,
 		dbUrl: fx.dbUrl,
+		cwd: fx.dir,
 	};
-	const poller = startBackgroundBatchPoller(ctx, {
-		label: "[test]",
-		pollIntervalMs: 2_000,
-	});
-	poller.stop();
-	reader.close();
-	writer.close();
+	try {
+		const t0 = 1_710_000_000_000;
+		const createdIso = new Date(t0).toISOString();
+		await writer.execute(
+			"INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('hp-1', 'pipeline', 'pipe.stall', '1', '{}')",
+		);
+		await writer.execute({
+			sql: `INSERT INTO pipeline_runs (pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref, mode, on_check_fail, concurrency, items_total, started_at)
+			      VALUES ('pr-stall-1', 'hp-1', 'pipe.stall', 'full', 'waiting_batch', 'ds.json', 'settle', 'block', 2, 2, ?)`,
+			args: [createdIso],
+		});
+		await writer.execute({
+			sql: `INSERT INTO batch_jobs (batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index, transport_id, endpoint, model_requested, batch_model_id, status, total_requests, created_at)
+			      VALUES ('bj-sub-1', 'pr-stall-1', 'pipe.stall', 's1', 1, 'mock', '/v1/batches', 'm1', 'm1', 'submitting', 2, ?)`,
+			args: [createdIso],
+		});
+
+		// At t0 + 10s (< 180s stale threshold): 0 critical alerts
+		const pEarly = await readApiPulse(ctx, { nowMs: t0 + 10_000 });
+		assert.equal(pEarly.snapshot.active.criticalAlerts, 0);
+
+		// At t0 + 240s (> 180s stale threshold, new 30s bucket, ZERO DB writes so PRAGMA data_version is unchanged!):
+		const pStalled = await readApiPulse(ctx, { nowMs: t0 + 240_000 });
+		assert.ok((pStalled.snapshot.active.criticalAlerts ?? 0) >= 1);
+		assert.equal(pStalled.snapshot.active.controllerHealth, "critical");
+		assert.notEqual(
+			pStalled.snapshot.stamps.incidents,
+			pEarly.snapshot.stamps.incidents,
+		);
+		assert.notEqual(pStalled.etag, pEarly.etag);
+	} finally {
+		reader.close();
+		writer.close();
+	}
 });

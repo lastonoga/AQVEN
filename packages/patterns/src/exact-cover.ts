@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PatternConfigError, PatternContractError } from "./errors";
 import type { ZodCheck } from "./refine";
 
 /**
@@ -135,7 +136,9 @@ export function exactCover<T>(config: {
 		assert(data) {
 			const report = computeReport(config, data);
 			if (!report.ok) {
-				throw new Error(`partition violated — ${reportMessage(report)}`);
+				throw new PatternContractError(
+					`partition violated — ${reportMessage(report)}`,
+				);
 			}
 			return report;
 		},
@@ -268,7 +271,7 @@ export function exactCoverCheck<T>(
 		return buildCheckResult(report, spec.id, spec.path);
 	}
 	if (typeof spec.refs !== "function" || typeof spec.universe !== "function") {
-		throw new Error(
+		throw new PatternConfigError(
 			"exactCoverCheck requires refs and universe as arrays or functions",
 		);
 	}

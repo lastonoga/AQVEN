@@ -1,12 +1,15 @@
 /**
  * Structured Controller Event Log (`ControllerEventLogger` + `queryControllerLogs`).
  *
- * Persists structured operational & diagnostic events (`daemon`, `lease`,
- * `reconciler`, `worker`, `batch`, `llm_broker`, `definitions`, `rpc`) into
- * SQLite `controller_events` so logs survive `SIGKILL` crashes and epoch
- * transitions, and remain readable via `GET /api/controller/logs` and
- * `aqven controller logs` even when the daemon is idle-stopped.
+ * Features:
+ * - Fingerprint coalescing within `60s` (or across the same `jobId` for `worker` stdio)
+ *   via `UPDATE controller_events SET repeat_count = repeat_count + 1, last_seen_at = ?`
+ * - Third-party Node `Warning:` stderr line downgrade to `debug`
+ * - Partitioned ring-buffer retention: `component = 'worker'` non-error stdio/telemetry
+ *   is capped separately (`1,500` rows default) so noisy workers can **never** evict
+ *   control-plane, `batch`, or `error` history (`5,000` rows default).
  */
+import { createHash } from "node:crypto";
 import {
 	CONTROLLER_LOG_COMPONENTS,
 	CONTROLLER_LOG_LEVELS,
@@ -22,7 +25,46 @@ import type {
 import type { Client } from "@libsql/client";
 
 export const DEFAULT_MAX_RETAINED_CONTROLLER_EVENTS = 5_000;
+export const DEFAULT_MAX_RETAINED_WORKER_EVENTS = 1_500;
+export const DEFAULT_EVENT_DEDUP_WINDOW_MS = 60_000;
 const PRUNE_CHECK_EVERY_WRITES = 200;
+const MAX_FINGERPRINT_CACHE_ENTRIES = 512;
+
+const THIRD_PARTY_STDERR_WARNING_RE =
+	/^(?:\(node:\d+\)\s+(?:\[[\w-]+\]\s+)?[\w]*Warning:|\(Use `node --trace-warnings|Warning:\s)/;
+
+export function classifyWorkerStderrLevel(line: string): ControllerLogLevel {
+	const trimmed = line.trim();
+	if (THIRD_PARTY_STDERR_WARNING_RE.test(trimmed)) {
+		return "debug";
+	}
+	return "warn";
+}
+
+export function normalizeEventMessageForFingerprint(message: string): string {
+	return message
+		.trim()
+		.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<ts>")
+		.replace(/\s+/g, " ")
+		.slice(0, 400);
+}
+
+export function computeControllerEventFingerprint(params: {
+	epoch: number;
+	component: ControllerLogComponent;
+	action: string;
+	jobId?: string | null;
+	message: string;
+}): string {
+	const normalized = normalizeEventMessageForFingerprint(params.message);
+	return createHash("sha256")
+		.update(
+			`${params.epoch}|${params.component}|${params.action}|${params.jobId ?? ""}|${normalized}`,
+			"utf8",
+		)
+		.digest("hex")
+		.slice(0, 24);
+}
 
 export interface RecordControllerEventInput {
 	level: ControllerLogLevel;
@@ -42,7 +84,20 @@ export interface ControllerEventLoggerOptions {
 	controllerId: string;
 	epoch: number;
 	writeToConsole?: boolean;
+	/** Max retained control-plane / `batch` / `error` rows (`component != 'worker' OR level = 'error'`). */
 	maxRetainedRows?: number;
+	/** Max retained non-error `component = 'worker'` rows (`1,500` default). */
+	maxWorkerRetainedRows?: number;
+	/** Coalescing window in ms for identical event fingerprints (`60_000` default). */
+	dedupWindowMs?: number;
+	pruneEveryWrites?: number;
+}
+
+interface CachedFingerprintEntry {
+	eventId: number;
+	lastSeenMs: number;
+	jobId: string | null;
+	isWorkerStdio: boolean;
 }
 
 export class ControllerEventLogger {
@@ -50,10 +105,31 @@ export class ControllerEventLogger {
 	private closed = false;
 	private writesSincePrune = 0;
 	private readonly maxRetainedRows: number;
+	private readonly maxWorkerRetainedRows: number;
+	private readonly dedupWindowMs: number;
+	private readonly pruneEveryWrites: number;
+	private readonly recentFingerprints = new Map<
+		string,
+		CachedFingerprintEntry
+	>();
 
 	constructor(private readonly opts: ControllerEventLoggerOptions) {
 		this.maxRetainedRows =
 			opts.maxRetainedRows ?? DEFAULT_MAX_RETAINED_CONTROLLER_EVENTS;
+		this.maxWorkerRetainedRows =
+			opts.maxWorkerRetainedRows ?? DEFAULT_MAX_RETAINED_WORKER_EVENTS;
+		this.dedupWindowMs = opts.dedupWindowMs ?? DEFAULT_EVENT_DEDUP_WINDOW_MS;
+		const minCap = Math.min(
+			this.maxRetainedRows > 0
+				? this.maxRetainedRows
+				: PRUNE_CHECK_EVERY_WRITES,
+			this.maxWorkerRetainedRows > 0
+				? this.maxWorkerRetainedRows
+				: PRUNE_CHECK_EVERY_WRITES,
+		);
+		this.pruneEveryWrites =
+			opts.pruneEveryWrites ??
+			Math.max(1, Math.min(PRUNE_CHECK_EVERY_WRITES, Math.ceil(minCap / 4)));
 	}
 
 	log(input: RecordControllerEventInput): void {
@@ -109,30 +185,82 @@ export class ControllerEventLogger {
 		this.log({ level: "debug", component, action, message, ...extra });
 	}
 
+	private rememberFingerprint(fp: string, entry: CachedFingerprintEntry): void {
+		if (this.recentFingerprints.has(fp)) {
+			this.recentFingerprints.delete(fp);
+		} else if (this.recentFingerprints.size >= MAX_FINGERPRINT_CACHE_ENTRIES) {
+			const oldestKey = this.recentFingerprints.keys().next().value;
+			if (oldestKey !== undefined) {
+				this.recentFingerprints.delete(oldestKey);
+			}
+		}
+		this.recentFingerprints.set(fp, entry);
+	}
+
 	record(input: RecordControllerEventInput): Promise<number | null> {
 		if (this.closed) return Promise.resolve(null);
 		const createdAt = input.createdAt ?? new Date().toISOString();
-		if (this.opts.writeToConsole) {
-			const tag = `[${createdAt}] [epoch=${this.opts.epoch}] [${input.level.toUpperCase()}] [${input.component}:${input.action}]`;
-			const line = `${tag} ${input.message}`;
-			if (input.level === "error" || input.level === "warn") {
-				console.error(line);
-			} else {
-				console.log(line);
-			}
-		}
+		const createdMs = Date.parse(createdAt);
+		const effectiveNowMs = Number.isFinite(createdMs) ? createdMs : Date.now();
+		const fingerprint = computeControllerEventFingerprint({
+			epoch: this.opts.epoch,
+			component: input.component,
+			action: input.action,
+			jobId: input.jobId,
+			message: input.message,
+		});
+		const isWorkerStdio =
+			input.component === "worker" &&
+			(input.action === "stdout" || input.action === "stderr");
 
 		let persistedId: number | null = null;
 		const next = this.writeChain.then(async () => {
 			if (this.closed) return;
 			try {
+				const cached = this.recentFingerprints.get(fingerprint);
+				const canCoalesce =
+					cached !== undefined &&
+					this.dedupWindowMs > 0 &&
+					((isWorkerStdio &&
+						input.jobId != null &&
+						cached.jobId === input.jobId) ||
+						effectiveNowMs - cached.lastSeenMs <= this.dedupWindowMs);
+
+				if (canCoalesce && cached) {
+					const updated = await this.opts.client.execute({
+						sql: `UPDATE controller_events
+						      SET repeat_count = COALESCE(repeat_count, 1) + 1,
+						          last_seen_at = ?
+						      WHERE event_id = ?`,
+						args: [createdAt, cached.eventId],
+					});
+					if (updated.rowsAffected === 1) {
+						cached.lastSeenMs = effectiveNowMs;
+						this.rememberFingerprint(fingerprint, cached);
+						persistedId = cached.eventId;
+						return;
+					}
+					this.recentFingerprints.delete(fingerprint);
+				}
+
+				if (this.opts.writeToConsole) {
+					const tag = `[${createdAt}] [epoch=${this.opts.epoch}] [${input.level.toUpperCase()}] [${input.component}:${input.action}]`;
+					const line = `${tag} ${input.message}`;
+					if (input.level === "error" || input.level === "warn") {
+						console.error(line);
+					} else {
+						console.log(line);
+					}
+				}
+
 				const detailsJson =
 					input.details != null ? JSON.stringify(input.details) : null;
 				const res = await this.opts.client.execute({
 					sql: `INSERT INTO controller_events (
 					        controller_id, epoch, level, component, action, message,
+					        fingerprint, repeat_count, last_seen_at,
 					        job_id, run_id, pipeline_run_id, worker_pid, details_json, created_at
-					      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
 					args: [
 						this.opts.controllerId,
 						this.opts.epoch,
@@ -140,6 +268,8 @@ export class ControllerEventLogger {
 						input.component,
 						input.action,
 						input.message,
+						fingerprint,
+						createdAt,
 						input.jobId ?? null,
 						input.runId ?? null,
 						input.pipelineRunId ?? null,
@@ -150,23 +280,18 @@ export class ControllerEventLogger {
 				});
 				if (res.lastInsertRowid !== undefined) {
 					persistedId = Number(res.lastInsertRowid);
-				}
-				this.writesSincePrune += 1;
-				if (
-					this.maxRetainedRows > 0 &&
-					this.writesSincePrune >= PRUNE_CHECK_EVERY_WRITES
-				) {
-					this.writesSincePrune = 0;
-					await this.opts.client.execute({
-						sql: `DELETE FROM controller_events
-						      WHERE event_id <= COALESCE(
-						        (SELECT event_id FROM controller_events
-						         ORDER BY event_id DESC
-						         LIMIT 1 OFFSET ?),
-						        -1
-						      )`,
-						args: [this.maxRetainedRows],
+					this.rememberFingerprint(fingerprint, {
+						eventId: persistedId,
+						lastSeenMs: effectiveNowMs,
+						jobId: input.jobId ?? null,
+						isWorkerStdio,
 					});
+				}
+
+				this.writesSincePrune += 1;
+				if (this.writesSincePrune >= this.pruneEveryWrites) {
+					this.writesSincePrune = 0;
+					await this.prunePartitions();
 				}
 			} catch {
 				// Best-effort telemetry write; never crash the control plane on log I/O
@@ -174,6 +299,38 @@ export class ControllerEventLogger {
 		});
 		this.writeChain = next;
 		return next.then(() => persistedId);
+	}
+
+	async prunePartitions(): Promise<void> {
+		if (this.maxWorkerRetainedRows > 0) {
+			await this.opts.client.execute({
+				sql: `DELETE FROM controller_events
+				      WHERE component = 'worker'
+				        AND level != 'error'
+				        AND event_id <= COALESCE(
+				          (SELECT event_id FROM controller_events
+				           WHERE component = 'worker' AND level != 'error'
+				           ORDER BY event_id DESC
+				           LIMIT 1 OFFSET ?),
+				          -1
+				        )`,
+				args: [this.maxWorkerRetainedRows],
+			});
+		}
+		if (this.maxRetainedRows > 0) {
+			await this.opts.client.execute({
+				sql: `DELETE FROM controller_events
+				      WHERE (component != 'worker' OR level = 'error')
+				        AND event_id <= COALESCE(
+				          (SELECT event_id FROM controller_events
+				           WHERE (component != 'worker' OR level = 'error')
+				           ORDER BY event_id DESC
+				           LIMIT 1 OFFSET ?),
+				          -1
+				        )`,
+				args: [this.maxRetainedRows],
+			});
+		}
 	}
 
 	async flush(): Promise<void> {
@@ -209,6 +366,9 @@ function mapControllerLogRow(row: Record<string, unknown>): ControllerLogEntry {
 		component: isOneOf(CONTROLLER_LOG_COMPONENTS, rawComp) ? rawComp : "daemon",
 		action: String(row.action ?? ""),
 		message: String(row.message ?? ""),
+		fingerprint: row.fingerprint != null ? String(row.fingerprint) : null,
+		repeatCount: Number(row.repeat_count ?? 1),
+		lastSeenAt: row.last_seen_at != null ? String(row.last_seen_at) : null,
 		jobId: row.job_id != null ? String(row.job_id) : null,
 		runId: row.run_id != null ? String(row.run_id) : null,
 		pipelineRunId:

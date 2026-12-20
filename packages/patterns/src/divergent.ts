@@ -1,3 +1,8 @@
+import {
+	PatternConfigError,
+	PatternContractError,
+	PatternExecutionError,
+} from "./errors";
 import type { InferenceDefinition, InferenceRunOptions } from "./inference";
 
 // biome-ignore lint/suspicious/noExplicitAny: erased only at the heterogeneous engine boundary
@@ -152,44 +157,54 @@ function validate<TData>(
 	writers: readonly ErasedWriter<TData>[],
 ): void {
 	if (!nonblank(config?.id)) {
-		throw new Error("andDivergent requires a nonblank id");
+		throw new PatternConfigError("andDivergent requires a nonblank id");
 	}
 	if (config.input !== undefined && typeof config.input !== "function") {
-		throw new Error("andDivergent input must be a function");
+		throw new PatternConfigError("andDivergent input must be a function");
 	}
 	if (!Array.isArray(writers) || writers.length < 2) {
-		throw new Error("andDivergent requires at least 2 static writers");
+		throw new PatternConfigError(
+			"andDivergent requires at least 2 static writers",
+		);
 	}
 	if (
 		config.containment !== undefined &&
 		config.containment !== "fail" &&
 		config.containment !== "collect"
 	) {
-		throw new Error('andDivergent containment must be "fail" or "collect"');
+		throw new PatternConfigError(
+			'andDivergent containment must be "fail" or "collect"',
+		);
 	}
 	const ids = new Set<string>();
 	for (const [index, writer] of writers.entries()) {
 		if (!nonblank(writer?.id)) {
-			throw new Error(`andDivergent writer ${index} requires a nonblank id`);
+			throw new PatternConfigError(
+				`andDivergent writer ${index} requires a nonblank id`,
+			);
 		}
 		if (ids.has(writer.id)) {
-			throw new Error(`andDivergent writer ids must be unique: ${writer.id}`);
+			throw new PatternConfigError(
+				`andDivergent writer ids must be unique: ${writer.id}`,
+			);
 		}
 		ids.add(writer.id);
 		if (typeof writer.inference?.run !== "function") {
-			throw new Error(
+			throw new PatternConfigError(
 				`andDivergent writer ${writer.id} requires inference.run`,
 			);
 		}
 		const inputMapper = writer.input ?? config.input;
 		if (typeof inputMapper !== "function") {
-			throw new Error(`andDivergent writer ${writer.id} requires input`);
+			throw new PatternConfigError(
+				`andDivergent writer ${writer.id} requires input`,
+			);
 		}
 		if (
 			writer.runOptions !== undefined &&
 			typeof writer.runOptions !== "function"
 		) {
-			throw new Error(
+			throw new PatternConfigError(
 				`andDivergent writer ${writer.id} runOptions must be a function`,
 			);
 		}
@@ -243,7 +258,9 @@ function errorMessage(error: unknown): string {
 function assertJsonDurable(value: unknown, label: string): void {
 	const active = new WeakSet<object>();
 	const fail = (path: string, reason: string): never => {
-		throw new Error(`${label} is not JSON-durable: ${reason} at ${path}`);
+		throw new PatternContractError(
+			`${label} is not JSON-durable: ${reason} at ${path}`,
+		);
 	};
 	const visit = (current: unknown, path: string): void => {
 		if (
@@ -287,7 +304,9 @@ function assertJsonDurable(value: unknown, label: string): void {
 }
 
 function recordedError(id: string): Error {
-	return new Error(`andDivergent result requires recorded ${id} step data`);
+	return new PatternExecutionError(
+		`andDivergent result requires recorded ${id} step data`,
+	);
 }
 
 /**
@@ -323,7 +342,7 @@ export function buildDivergent<TData>(
 					const options = writer.runOptions?.(context);
 					const output = await writer.inference.run(input, options);
 					if (output === undefined) {
-						throw new Error(
+						throw new PatternContractError(
 							`andDivergent writer ${writerId} returned undefined output (not JSON-durable)`,
 						);
 					}
@@ -373,7 +392,9 @@ export function buildDivergent<TData>(
 						const original = ordinaryErrors.get(failure);
 						if (nativeRethrowSafe(original)) throw original;
 					}
-					throw new Error(failure.error ?? "unknown writer error");
+					throw new PatternExecutionError(
+						failure.error ?? "unknown writer error",
+					);
 				}
 			}
 

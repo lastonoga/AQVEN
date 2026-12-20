@@ -1,3 +1,5 @@
+import { AqvenError } from "@aqven/core";
+
 export type JournalErrorCode =
 	| "invalid_argument"
 	| "not_found"
@@ -6,14 +8,14 @@ export type JournalErrorCode =
 	| "invalid_encoding"
 	| "terminal_run";
 
-export class JournalCliError extends Error {
-	constructor(
-		readonly code: JournalErrorCode,
-		message: string,
-		readonly candidates?: string[],
-	) {
-		super(message);
+export class JournalCliError extends AqvenError {
+	declare readonly code: JournalErrorCode;
+	readonly candidates?: string[];
+
+	constructor(code: JournalErrorCode, message: string, candidates?: string[]) {
+		super(code, message);
 		this.name = "JournalCliError";
+		this.candidates = candidates;
 	}
 }
 

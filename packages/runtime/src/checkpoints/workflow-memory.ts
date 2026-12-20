@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { currentScope } from "@aqven/core";
 import type { Client } from "@libsql/client";
 import { Memory, type WorkflowStateEntry } from "@voltagent/core";
+import { CheckpointStateError } from "../errors";
 import { RESTART_CHECKPOINT_KEY, isRecord } from "./compactor";
 import { PlatformMemoryAdapter } from "./memory-adapter";
 
@@ -51,7 +52,9 @@ export function replayRestartCheckpoint(
 	const { sourceState, stepIds, inputData } = context;
 	const targetStepIndex = stepIds.indexOf(replayFromStepId);
 	if (targetStepIndex < 0) {
-		throw new Error(`Replay recovery step not found: ${replayFromStepId}`);
+		throw new CheckpointStateError(
+			`Replay recovery step not found: ${replayFromStepId}`,
+		);
 	}
 	const sourceCheckpoint = isRecord(
 		sourceState.metadata?.[RESTART_CHECKPOINT_KEY],
@@ -91,7 +94,7 @@ export function replayRestartCheckpoint(
 			}
 		}
 		if (!snapshot) {
-			throw new Error(
+			throw new CheckpointStateError(
 				`Replay recovery is missing historical snapshot for ${stepId}`,
 			);
 		}
@@ -131,7 +134,9 @@ export function replayRestartCheckpoint(
 		previousStepOutput ??
 		(targetStepIndex === 0 ? sourceState.input : checkpointInputFallback);
 	if (replayStepInput === undefined) {
-		throw new Error(`Replay recovery is missing input for ${replayFromStepId}`);
+		throw new CheckpointStateError(
+			`Replay recovery is missing input for ${replayFromStepId}`,
+		);
 	}
 	return {
 		resumeStepIndex: targetStepIndex,
@@ -209,7 +214,7 @@ export class PlatformWorkflowMemory extends Memory {
 	): Promise<void> {
 		const scope = currentScope();
 		if (!scope?.runId) {
-			throw new Error(
+			throw new CheckpointStateError(
 				`Workflow execution ${executionId} has no journal run scope`,
 			);
 		}
@@ -221,11 +226,15 @@ export class PlatformWorkflowMemory extends Memory {
 				typeof replayedFromExecutionId !== "string" ||
 				typeof replayFromStepId !== "string"
 			) {
-				throw new Error("Replay state is missing execution lineage metadata");
+				throw new CheckpointStateError(
+					"Replay state is missing execution lineage metadata",
+				);
 			}
 			const recovery = this.replayRecovery.getStore();
 			if (!recovery) {
-				throw new Error("Replay execution is missing its recovery context");
+				throw new CheckpointStateError(
+					"Replay execution is missing its recovery context",
+				);
 			}
 			persistedState = {
 				...state,
@@ -268,7 +277,7 @@ export class PlatformWorkflowMemory extends Memory {
 				],
 			});
 			if (attached.rowsAffected !== 1) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`Cannot attach replay execution ${executionId} to run ${scope.runId}`,
 				);
 			}
@@ -280,7 +289,7 @@ export class PlatformWorkflowMemory extends Memory {
 				args: [executionId, scope.runId, executionId],
 			});
 			if (attached.rowsAffected !== 1) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`Cannot attach workflow execution ${executionId} to run ${scope.runId}`,
 				);
 			}

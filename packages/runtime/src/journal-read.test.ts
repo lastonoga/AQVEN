@@ -316,6 +316,7 @@ test("dispatcher lets a probe named finalize use the normal --dataset execution 
 		process.execPath,
 		[
 			path.resolve("node_modules/tsx/dist/cli.mjs"),
+			"--conditions=@aqven/source",
 			path.resolve("packages/runtime/src/cli.ts"),
 			"run",
 			"finalize",
@@ -1823,7 +1824,7 @@ test("cli probe validate loads aqven.config.ts from probesDir and validates prob
 	const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
 	const ok = spawnSync(
 		process.execPath,
-		[tsx, cli, "probe", "validate", "demo.valid"],
+		[tsx, "--conditions=@aqven/source", cli, "probe", "validate", "demo.valid"],
 		{
 			cwd: dir,
 			env: { ...process.env, PROBE_DIR: probesDir },
@@ -1856,7 +1857,7 @@ test("cli probe validate loads aqven.config.ts from probesDir and validates prob
 	);
 	const withSibling = spawnSync(
 		process.execPath,
-		[tsx, cli, "probe", "validate", "demo.valid"],
+		[tsx, "--conditions=@aqven/source", cli, "probe", "validate", "demo.valid"],
 		{
 			cwd: dir,
 			env: { ...process.env, PROBE_DIR: probesDir },
@@ -1874,7 +1875,7 @@ test("cli probe validate loads aqven.config.ts from probesDir and validates prob
 	);
 	const broken = spawnSync(
 		process.execPath,
-		[tsx, cli, "probe", "validate", "demo.valid"],
+		[tsx, "--conditions=@aqven/source", cli, "probe", "validate", "demo.valid"],
 		{
 			cwd: dir,
 			env: { ...process.env, PROBE_DIR: probesDir },

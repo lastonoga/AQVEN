@@ -38,6 +38,7 @@ import {
 	isEmbeddingAdapterLike,
 	resolveEmbedder,
 } from "./embedding-cache";
+import { RuntimeStateError } from "./errors";
 import { decodeStoredBody, storedJson } from "./journal-read/dto";
 import { resolveJournalId } from "./journal-read/prefix";
 import { type PipelineDefinition, compilePipelineItemProbe } from "./pipeline";
@@ -1128,7 +1129,7 @@ async function loadMatrixFingerprint(
 		).rows as unknown as MatrixRun[],
 	);
 	if (runs.length === 0) {
-		throw new Error(
+		throw new RuntimeStateError(
 			`Matrix "${matrixId}" has no runs; cannot compute stability`,
 		);
 	}
@@ -1314,7 +1315,7 @@ async function loadMatrixInput(
 		).rows as unknown as MatrixRun[],
 	);
 	if (runs.length === 0) {
-		throw new Error(
+		throw new RuntimeStateError(
 			`Matrix "${matrixId}" has no runs; cannot compute stability`,
 		);
 	}
@@ -1478,7 +1479,9 @@ export async function upsertStoredReportRow(
 	});
 	const stored = await readStoredReportRow(client, scope);
 	if (!stored) {
-		throw new Error(`Failed to persist ${scope.kind} report for ${scope.id}`);
+		throw new RuntimeStateError(
+			`Failed to persist ${scope.kind} report for ${scope.id}`,
+		);
 	}
 	return stored;
 }
@@ -2388,7 +2391,7 @@ export function createCachedEmbedder(
 			if (missing.length > 0) {
 				const fresh = await base(missing);
 				if (!Array.isArray(fresh) || fresh.length !== missing.length) {
-					throw new Error(
+					throw new RuntimeStateError(
 						`embedder returned ${Array.isArray(fresh) ? fresh.length : "non-array"} vectors for ${missing.length} texts`,
 					);
 				}
@@ -2571,7 +2574,7 @@ export async function recomputeRunEvaluation(
 		})
 	).rows[0];
 	if (!runRow) {
-		throw new Error(`Run "${runId}" not found`);
+		throw new RuntimeStateError(`Run "${runId}" not found`);
 	}
 	const probeId = String(runRow.probe_id);
 	const blobsDir = options.blobDir ?? path.resolve(".aqven", "blobs");
@@ -2603,7 +2606,7 @@ export async function recomputeRunEvaluation(
 
 	const result = await journal.getArtifact(resolvedRunId, "result");
 	if (result === undefined) {
-		throw new Error(
+		throw new RuntimeStateError(
 			`Run "${resolvedRunId}" has no persisted result artifact to evaluate`,
 		);
 	}
@@ -2618,7 +2621,7 @@ export async function recomputeRunEvaluation(
 			? compilePipelineItemProbe(pipelineEntry.definition)
 			: undefined);
 	if (!definition) {
-		throw new Error(`Probe "${probeId}" not found in registry`);
+		throw new RuntimeStateError(`Probe "${probeId}" not found in registry`);
 	}
 
 	const datasetRef =
@@ -2826,7 +2829,7 @@ async function recomputeMatrixForHook(
 			probeDir: ctx.recomputeWorker.probeDir,
 			recompute: true,
 		});
-		if (!outcome.ok) throw new Error(outcome.message);
+		if (!outcome.ok) throw new RuntimeStateError(outcome.message);
 		return;
 	}
 	await recomputeStabilityReport(matrixId, ctx);
@@ -2937,14 +2940,18 @@ export function createLifecycleRegistry(
 ): LifecycleRegistry {
 	const seen = new Set<string>();
 	for (const hook of projectHooks) {
-		if (!hook.id) throw new Error("Lifecycle hook id must not be empty");
+		if (!hook.id) {
+			throw new RuntimeStateError("Lifecycle hook id must not be empty");
+		}
 		if (BUILTIN_IDS.has(hook.id)) {
-			throw new Error(
+			throw new RuntimeStateError(
 				`Lifecycle hook id "${hook.id}" is reserved for a non-overridable built-in adapter`,
 			);
 		}
 		if (seen.has(hook.id)) {
-			throw new Error(`Duplicate project lifecycle hook id "${hook.id}"`);
+			throw new RuntimeStateError(
+				`Duplicate project lifecycle hook id "${hook.id}"`,
+			);
 		}
 		seen.add(hook.id);
 	}

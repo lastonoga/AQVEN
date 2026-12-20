@@ -37,6 +37,18 @@ interface LogoBrandDownloadProps {
 	className?: string;
 }
 
+class AssetFetchError extends Error {
+	readonly status: number;
+	readonly fileName: string;
+
+	constructor(status: number, fileName: string) {
+		super(`Failed to fetch ${fileName}`);
+		this.name = "AssetFetchError";
+		this.status = status;
+		this.fileName = fileName;
+	}
+}
+
 const LogoBrandDownload = ({
 	children,
 	files,
@@ -45,7 +57,7 @@ const LogoBrandDownload = ({
 	const handleDownload = async (file: LogoBrandDownloadProps["files"][0]) => {
 		try {
 			const response = await fetch(file.path);
-			if (!response.ok) throw new Error(`Failed to fetch ${file.name}`);
+			if (!response.ok) throw new AssetFetchError(response.status, file.name);
 
 			const blob = await response.blob();
 			const url = window.URL.createObjectURL(blob);

@@ -75,6 +75,7 @@ export function buildUnrecoveredBatchItemSqlClauses(
 	itemAlias = "i",
 ): readonly string[] {
 	return [
+		`COALESCE(${itemAlias}.error_code, '') NOT IN ('stage_evicted', 'provider_rerouted')`,
 		`NOT EXISTS (
 		   SELECT 1 FROM pipeline_stage_results psr
 		   WHERE psr.run_id = ${itemAlias}.run_id
@@ -88,12 +89,13 @@ export function buildUnrecoveredBatchItemSqlClauses(
 		     AND i2.stage_id = ${itemAlias}.stage_id
 		     AND (
 		       i2.request_hash = ${itemAlias}.request_hash
-		       OR (i2.model_requested = ${itemAlias}.model_requested AND i2.rowid > ${itemAlias}.rowid)
+		       OR (i2.batch_job_id != ${itemAlias}.batch_job_id AND i2.rowid > ${itemAlias}.rowid)
 		     )
 		     AND (
 		       i2.status IN (${sqlQuotedList(RECOVERED_TERMINAL_ITEM_STATUSES)})
 		       OR (
 		         i2.status IN (${sqlQuotedList(IN_FLIGHT_ITEM_STATUSES)})
+		         AND j2.superseded_at IS NULL
 		         AND j2.status IN (${sqlQuotedList(OPEN_BATCH_JOB_STATUSES)})
 		       )
 		     )
@@ -143,7 +145,8 @@ export async function hasActiveRemoteBatches(
 	if (!(await hasBatchTables(client))) return false;
 	const placeholders = POLLABLE_REMOTE_BATCH_STATUSES.map(() => "?").join(", ");
 	const res = await client.execute({
-		sql: `SELECT COUNT(*) AS n FROM batch_jobs WHERE status IN (${placeholders})`,
+		sql: `SELECT COUNT(*) AS n FROM batch_jobs
+		      WHERE superseded_at IS NULL AND status IN (${placeholders})`,
 		args: [...POLLABLE_REMOTE_BATCH_STATUSES],
 	});
 	return Number(res.rows[0]?.n ?? 0) > 0;
@@ -153,19 +156,24 @@ export { hasActiveRemoteBatches as hasActiveBatches };
 
 /**
  * True when at least one `batch_jobs` row is non-terminal (`collecting`, `submitting`,
- * `validating`, `in_progress`, or `finalizing`), optionally scoped to `pipelineRunId`.
+ * `validating`, `in_progress`, or `finalizing`) and not superseded, optionally scoped
+ * to `pipelineRunId` and/or `stageId`.
  */
 export async function hasOpenBatchJobs(
 	client: SqlExecutor,
-	filter?: { pipelineRunId?: string },
+	filter?: { pipelineRunId?: string; stageId?: string },
 ): Promise<boolean> {
 	if (!(await hasBatchTables(client))) return false;
 	const placeholders = OPEN_BATCH_JOB_STATUSES.map(() => "?").join(", ");
-	const clauses = [`status IN (${placeholders})`];
+	const clauses = ["superseded_at IS NULL", `status IN (${placeholders})`];
 	const args: string[] = [...OPEN_BATCH_JOB_STATUSES];
 	if (filter?.pipelineRunId) {
 		clauses.push("pipeline_run_id = ?");
 		args.push(filter.pipelineRunId);
+	}
+	if (filter?.stageId) {
+		clauses.push("stage_id = ?");
+		args.push(filter.stageId);
 	}
 	const res = await client.execute({
 		sql: `SELECT COUNT(*) AS n FROM batch_jobs WHERE ${clauses.join(" AND ")}`,
@@ -180,6 +188,109 @@ export interface UnrecoveredFailedBatchItemsFilter {
 	includeCancelled?: boolean;
 }
 
+export interface UnrecoveredFailedBatchJobDiagnostic {
+	batchJobId: string;
+	waveIndex: number;
+	stageId: string;
+	status: string;
+	providerPin: string | null;
+	batchModelId: string;
+	error: string | null;
+	unrecoveredItems: number;
+}
+
+async function resolveUnrecoveredBatchClauses(
+	client: SqlExecutor,
+	filter: UnrecoveredFailedBatchItemsFilter,
+): Promise<{ clauses: string[]; args: string[] }> {
+	const [psrTableRes, bjColsRes] = await Promise.all([
+		client.execute(
+			"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'pipeline_stage_results'",
+		),
+		client.execute("PRAGMA table_info(batch_jobs)"),
+	]);
+	const hasPsrTable = psrTableRes.rows.length > 0;
+	const hasSupersededCol = bjColsRes.rows.some(
+		(r) => String(r.name) === "superseded_at",
+	);
+
+	const includeCancelled = filter.includeCancelled ?? true;
+	const statusClause = includeCancelled
+		? `i.status IN (${sqlQuotedList(RETRYABLE_ITEM_STATUSES)})`
+		: "i.status = 'failed'";
+
+	const baseRecoveryClauses = hasPsrTable
+		? UNRECOVERED_BATCH_ITEM_SQL_CLAUSES
+		: [
+				UNRECOVERED_BATCH_ITEM_SQL_CLAUSES[0] as string,
+				...UNRECOVERED_BATCH_ITEM_SQL_CLAUSES.slice(2),
+			];
+	const recoveryClauses = hasSupersededCol
+		? baseRecoveryClauses
+		: baseRecoveryClauses.map((clause) =>
+				clause.replace(/\s*AND j2\.superseded_at IS NULL/g, ""),
+			);
+
+	const clauses = ["i.pipeline_run_id = ?", statusClause, ...recoveryClauses];
+	const args: string[] = [filter.pipelineRunId];
+	if (filter.stageId) {
+		clauses.push("i.stage_id = ?");
+		args.push(filter.stageId);
+	}
+	return { clauses, args };
+}
+
+/**
+ * Lists distinct `batch_jobs` rows for `pipelineRunId` that still own unrecovered
+ * failed/cancelled `batch_job_items`, including their exact upstream `error`
+ * (falling back to item-level `error_message` when `batch_jobs.error` is empty).
+ */
+export async function listUnrecoveredFailedBatchJobs(
+	client: SqlExecutor,
+	filter: UnrecoveredFailedBatchItemsFilter,
+): Promise<UnrecoveredFailedBatchJobDiagnostic[]> {
+	if (!(await hasBatchTables(client))) return [];
+	const { clauses, args } = await resolveUnrecoveredBatchClauses(
+		client,
+		filter,
+	);
+	const res = await client.execute({
+		sql: `SELECT j.batch_job_id,
+		             j.wave_index,
+		             j.stage_id,
+		             j.status,
+		             j.provider_pin,
+		             j.batch_model_id,
+		             COALESCE(
+		               NULLIF(TRIM(j.error), ''),
+		               MAX(NULLIF(TRIM(i.error_message), ''))
+		             ) AS effective_error,
+		             COUNT(*) AS unrecovered_items
+		      FROM batch_job_items i
+		      JOIN batch_jobs j ON j.batch_job_id = i.batch_job_id
+		      WHERE ${clauses.join(" AND ")}
+		      GROUP BY j.batch_job_id
+		      ORDER BY j.wave_index DESC, j.created_at DESC`,
+		args,
+	});
+	return res.rows.map((r) => ({
+		batchJobId: String(r.batch_job_id ?? ""),
+		waveIndex: Number(r.wave_index ?? 0),
+		stageId: String(r.stage_id ?? ""),
+		status: String(r.status ?? ""),
+		providerPin:
+			r.provider_pin != null && String(r.provider_pin).trim().length > 0
+				? String(r.provider_pin).trim()
+				: null,
+		batchModelId: String(r.batch_model_id ?? ""),
+		error:
+			r.effective_error != null && String(r.effective_error).trim().length > 0
+				? String(r.effective_error).trim()
+				: null,
+		unrecoveredItems: Number(r.unrecovered_items ?? 0),
+	}));
+}
+
 /**
  * True when `pipelineRunId` (and optional `stageId`) has at least one failed
  * `batch_job_items` row that has not been recovered by stage completion, sync
@@ -190,25 +301,10 @@ export async function hasUnrecoveredFailedBatchItems(
 	filter: UnrecoveredFailedBatchItemsFilter,
 ): Promise<boolean> {
 	if (!(await hasBatchTables(client))) return false;
-	const psrTableRes = await client.execute(
-		"SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'pipeline_stage_results'",
+	const { clauses, args } = await resolveUnrecoveredBatchClauses(
+		client,
+		filter,
 	);
-	const hasPsrTable = psrTableRes.rows.length > 0;
-
-	const statusClause = filter.includeCancelled
-		? `i.status IN (${sqlQuotedList(RETRYABLE_ITEM_STATUSES)})`
-		: "i.status = 'failed'";
-
-	const recoveryClauses = hasPsrTable
-		? UNRECOVERED_BATCH_ITEM_SQL_CLAUSES
-		: UNRECOVERED_BATCH_ITEM_SQL_CLAUSES.slice(1);
-
-	const clauses = ["i.pipeline_run_id = ?", statusClause, ...recoveryClauses];
-	const args: string[] = [filter.pipelineRunId];
-	if (filter.stageId) {
-		clauses.push("i.stage_id = ?");
-		args.push(filter.stageId);
-	}
 	const res = await client.execute({
 		sql: `SELECT COUNT(*) AS n FROM batch_job_items i WHERE ${clauses.join(" AND ")}`,
 		args,

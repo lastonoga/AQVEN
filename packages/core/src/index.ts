@@ -1,3 +1,14 @@
+export {
+	AqvenConfigError,
+	AqvenError,
+	AqvenInvariantError,
+	AqvenNotFoundError,
+	AqvenStateError,
+	AqvenTransportError,
+	AqvenValidationError,
+	PolicyConfigError,
+	type AqvenErrorOptions,
+} from "./aqven-error";
 export { contentHash, stableStringify } from "./hash";
 export {
 	PlatformError,
@@ -15,8 +26,10 @@ export {
 	OutputTruncatedError,
 	UnknownPlatformError,
 	classifyError,
+	computeJitteredBackoffMs,
 	errorDetails,
 	errorMessage,
+	isNetworkConnectivityError,
 	type ErrorClass,
 	type ErrorDetails,
 } from "./errors";

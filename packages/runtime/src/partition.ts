@@ -3,7 +3,9 @@
  * This is deliberately separate from item matching: cluster names and generated
  * cluster ids have no meaning, only entity co-membership does.
  */
+import { AqvenValidationError } from "@aqven/core";
 import type { PartitionErrorCode, PartitionReportStatus } from "@aqven/db";
+import { RuntimeValidationError } from "./errors";
 
 /** A local cluster label. Labels are compared only by equality within one run. */
 export type PartitionLabel = string | number;
@@ -151,17 +153,24 @@ export type PartitionReport =
 	  };
 
 /** Error raised by a partition extractor for invalid shape or duplicate assignment. */
-export class PartitionExtractionError extends Error {
+export class PartitionExtractionError extends AqvenValidationError {
+	declare readonly code: Extract<
+		PartitionMeasurementErrorCode,
+		"invalid_shape" | "duplicate_assignment"
+	>;
+	readonly entityId?: string;
+
 	constructor(
-		public readonly code: Extract<
+		code: Extract<
 			PartitionMeasurementErrorCode,
 			"invalid_shape" | "duplicate_assignment"
 		>,
 		message: string,
-		public readonly entityId?: string,
+		entityId?: string,
 	) {
-		super(message);
+		super(message, { code });
 		this.name = "PartitionExtractionError";
+		this.entityId = entityId;
 	}
 }
 
@@ -195,7 +204,7 @@ export function adjustedRandIndex(
 	b: readonly PartitionLabel[],
 ): number {
 	if (a.length !== b.length) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`ARI requires equal entity counts, received ${a.length} and ${b.length}`,
 		);
 	}
@@ -237,7 +246,7 @@ export function partitionF1(
 	b: readonly PartitionLabel[],
 ): number {
 	if (a.length !== b.length) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`pairwise F1 requires equal entity counts, received ${a.length} and ${b.length}`,
 		);
 	}
@@ -765,7 +774,11 @@ export function computePartitionReport(
 					};
 				}
 			}
-			if (!worst) throw new Error("partition pair state is unexpectedly empty");
+			if (!worst) {
+				throw new RuntimeValidationError(
+					"partition pair state is unexpectedly empty",
+				);
+			}
 			return {
 				entityId,
 				...(fields ? { fields } : {}),

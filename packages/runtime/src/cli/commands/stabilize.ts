@@ -1,6 +1,7 @@
 import path from "node:path";
 import { createPlatformDb } from "@aqven/db";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../../config";
+import { RuntimeConfigError } from "../../errors";
 import {
 	createLifecycleRegistry,
 	markMatrixBatchRunning,
@@ -204,7 +205,9 @@ export async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 		await createLifecycleRegistry(config?.hooks).matrixCompleted(matrixId, ctx);
 		const result = await readStabilityReport(matrixId, ctx);
 		if (result.state === "not_computed") {
-			throw new Error(`Lifecycle hook did not persist matrix ${matrixId}`);
+			throw new RuntimeConfigError(
+				`Lifecycle hook did not persist matrix ${matrixId}`,
+			);
 		}
 		const { report, goldenReport } = result.stored.payload;
 		const { mkdir, writeFile } = await import("node:fs/promises");
@@ -306,7 +309,9 @@ export async function stabilityCommand(parsed: ParsedArgs): Promise<number> {
 			config,
 		});
 		if (result.state === "not_computed") {
-			throw new Error(`No report persisted for matrix ${matrixId}`);
+			throw new RuntimeConfigError(
+				`No report persisted for matrix ${matrixId}`,
+			);
 		}
 		console.log(
 			`stability report ${matrixId}: state=${result.state} computed_at=${result.stored.computedAt} · pass@1=${result.stored.payload.report.passAt1.toFixed(3)} · pass^m=${result.stored.payload.report.passAtM.toFixed(3)}`,

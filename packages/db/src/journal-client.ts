@@ -4,6 +4,7 @@ import type { Client } from "@libsql/client";
 import { Sqlite3Client } from "@libsql/client/sqlite3";
 import Database from "libsql";
 import { DEFAULT_DB_URL, wrapSqliteResilientClient } from "./client";
+import { DatabaseConfigError } from "./errors";
 
 /**
  * Opens an existing local journal through SQLite URI mode=ro, then adds the
@@ -56,12 +57,16 @@ export async function createPlatformJournalWriteDb(
 
 function openExistingLocalClient(url: string, mode: "ro" | "rw"): Client {
 	if (!url.startsWith("file:")) {
-		throw new Error(`Journal CLI supports local file: databases, got "${url}"`);
+		throw new DatabaseConfigError(
+			`Journal CLI supports local file: databases, got "${url}"`,
+			url,
+		);
 	}
 	const rawPath = url.slice("file:".length);
 	if (!rawPath || rawPath === ":memory:" || rawPath.includes("?")) {
-		throw new Error(
+		throw new DatabaseConfigError(
 			`Journal CLI requires an existing plain SQLite file, got "${url}"`,
+			url,
 		);
 	}
 	const filePath = path.resolve(rawPath);

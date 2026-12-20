@@ -21,6 +21,7 @@ export interface OrphanFinalizeOptions {
 	autoRecovered?: boolean;
 	nowMs?: number;
 	unclaimedGraceMs?: number;
+	forceLeaseTakeover?: boolean;
 }
 
 export interface OrphanFinalizeSummary {

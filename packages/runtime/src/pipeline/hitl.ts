@@ -1,8 +1,11 @@
 import type { RunKind } from "@aqven/db";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
+import { PipelineMismatchError } from "../errors";
+import { EntityNotFoundError } from "../repositories";
 import type { ProbeRuntime } from "../runtime";
 import {
 	advancePipelineBarriers,
+	queryExternalWaitingBatchStages,
 	resolveCampaignBatchMode,
 	shouldReleaseItemExecution,
 } from "./barrier-coordinator";
@@ -19,6 +22,7 @@ import type {
 	ResumePipelineHitlOptions,
 	ResumePipelineHitlSummary,
 } from "./types";
+import { CampaignWaveCoordinator } from "./wave-barrier";
 
 /**
  * Bulk-resume suspended items inside a `pipeline_run` filtered optionally by
@@ -38,10 +42,11 @@ export async function resumePipelineHitl(
 		})
 	).rows[0];
 	if (!campaignRow) {
-		throw new Error(`Pipeline run not found: ${options.pipelineRunId}`);
+		throw new EntityNotFoundError("pipeline_run", options.pipelineRunId);
 	}
 	if (String(campaignRow.pipeline_id) !== pipeline.id) {
-		throw new Error(
+		throw new PipelineMismatchError(
+			options.pipelineRunId,
 			`Pipeline run ${options.pipelineRunId} belongs to "${String(campaignRow.pipeline_id)}", not "${pipeline.id}"`,
 		);
 	}
@@ -179,15 +184,61 @@ export async function resumePipelineHitl(
 		}
 	}
 
-	await runAdaptiveItemWindow({
-		items: nonBarrierMatching,
-		maxInFlight,
-		executeItem: async (row) => {
-			const runId = String(row.run_id);
-			const itemKey = String(row.item_key ?? runId);
-			const itemLabel = String(row.item_label ?? itemKey);
-
-			const itemProbe = compilePipelineItemProbe(pipeline, {
+	if (nonBarrierMatching.length > 0 && batchMode !== "none") {
+		const completedStagesRows = (
+			await runtime.client.execute({
+				sql: `SELECT run_id, stage_id FROM pipeline_stage_results
+				      WHERE pipeline_run_id = ? AND status IN ('done', 'skipped')`,
+				args: [options.pipelineRunId],
+			})
+		).rows;
+		const completedByRunId = new Map<string, Set<string>>();
+		for (const sr of completedStagesRows) {
+			const rid = String(sr.run_id);
+			const sid = String(sr.stage_id);
+			let set = completedByRunId.get(rid);
+			if (!set) {
+				set = new Set();
+				completedByRunId.set(rid, set);
+			}
+			set.add(sid);
+		}
+		const externalWaitingBatchStages = await queryExternalWaitingBatchStages(
+			runtime.client,
+			options.pipelineRunId,
+			new Set(nonBarrierMatching.map((r) => String(r.run_id))),
+		);
+		const sliceSize = Math.max(
+			1,
+			effectiveBatchConfig.waveMaxItems ??
+				Math.max(maxInFlight, nonBarrierMatching.length, 512),
+		);
+		for (
+			let offset = 0;
+			offset < nonBarrierMatching.length;
+			offset += sliceSize
+		) {
+			const slice = nonBarrierMatching.slice(offset, offset + sliceSize);
+			const waveCoordinator = new CampaignWaveCoordinator({
+				runtime,
+				pipelineRunId: options.pipelineRunId,
+				pipelineId: pipeline.id,
+				batchConfig: effectiveBatchConfig,
+				transportOverride: options.batchTransportOverride,
+				detach: batchMode === "detach",
+				pollIntervalMs,
+				graph: pipeline.graph,
+				stageBarrier,
+				externalWaitingBatchStages,
+			});
+			for (const row of slice) {
+				const rid = String(row.run_id);
+				waveCoordinator.registerActiveItem(rid, completedByRunId.get(rid));
+			}
+			const firstRow = slice[0];
+			const firstRunId = String(firstRow?.run_id ?? "");
+			const firstItemKey = String(firstRow?.item_key ?? firstRunId);
+			const sharedItemProbe = compilePipelineItemProbe(pipeline, {
 				runtime,
 				pipeline,
 				pipelineRunId: options.pipelineRunId,
@@ -195,45 +246,104 @@ export async function resumePipelineHitl(
 				kind: String(campaignRow.kind ?? "smoke") as RunKind,
 				itemsTotal: Number(campaignRow.items_total ?? 0) || undefined,
 				skipBreakpoints: options.skipBreakpoints,
-				itemKey,
-				itemLabel,
+				itemKey: firstItemKey,
+				itemLabel: String(firstRow?.item_label ?? firstItemKey),
 				itemMetaByRunId,
+				waveCoordinator,
 				modelOverride: options.modelOverride,
 				policyOverride: options.policyOverride,
 				evaluateEmbedder,
 			});
 
-			const summary = await runtime.resumeHitlProbe(itemProbe, {
-				runId,
-				action: options.action,
-				resumeData: options.resumeData,
-				skipLifecycleHooks: true,
-				modelOverride: options.modelOverride,
-				policyOverride: options.policyOverride,
-			});
+			await Promise.all(
+				slice.map(async (row) => {
+					const runId = String(row.run_id);
+					const itemKey = String(row.item_key ?? runId);
+					const itemLabel = String(row.item_label ?? itemKey);
+					try {
+						const summary = await runtime.resumeHitlProbe(sharedItemProbe, {
+							runId,
+							action: options.action,
+							resumeData: options.resumeData,
+							skipLifecycleHooks: true,
+							modelOverride: options.modelOverride,
+							policyOverride: options.policyOverride,
+						});
 
-			if (shouldReleaseItemExecution(summary)) {
-				runtime.releaseExecution?.(summary.runId);
-			}
-			resumedByKey.set(itemKey, {
-				itemKey,
-				itemLabel,
-				runId: summary.runId,
-				status: summary.status,
-				...(summary.error ? { error: summary.error } : {}),
-				...(summary.suspension ? { suspension: summary.suspension } : {}),
-			});
+						if (shouldReleaseItemExecution(summary)) {
+							runtime.releaseExecution?.(summary.runId);
+						}
+						resumedByKey.set(itemKey, {
+							itemKey,
+							itemLabel,
+							runId: summary.runId,
+							status: summary.status,
+							...(summary.error ? { error: summary.error } : {}),
+							...(summary.suspension ? { suspension: summary.suspension } : {}),
+						});
+					} finally {
+						waveCoordinator.removeActiveItem(runId);
+					}
+				}),
+			);
+		}
+	} else {
+		await runAdaptiveItemWindow({
+			items: nonBarrierMatching,
+			maxInFlight,
+			executeItem: async (row) => {
+				const runId = String(row.run_id);
+				const itemKey = String(row.item_key ?? runId);
+				const itemLabel = String(row.item_label ?? itemKey);
 
-			return {
-				status:
-					summary.suspension?.reasonCode === "waiting_barrier"
-						? "done"
-						: summary.status,
-				error: summary.error,
-				rateLimitedRetries: summary.rateLimitedRetries,
-			};
-		},
-	});
+				const itemProbe = compilePipelineItemProbe(pipeline, {
+					runtime,
+					pipeline,
+					pipelineRunId: options.pipelineRunId,
+					datasetRef: String(campaignRow.dataset_ref ?? ""),
+					kind: String(campaignRow.kind ?? "smoke") as RunKind,
+					itemsTotal: Number(campaignRow.items_total ?? 0) || undefined,
+					skipBreakpoints: options.skipBreakpoints,
+					itemKey,
+					itemLabel,
+					itemMetaByRunId,
+					modelOverride: options.modelOverride,
+					policyOverride: options.policyOverride,
+					evaluateEmbedder,
+				});
+
+				const summary = await runtime.resumeHitlProbe(itemProbe, {
+					runId,
+					action: options.action,
+					resumeData: options.resumeData,
+					skipLifecycleHooks: true,
+					modelOverride: options.modelOverride,
+					policyOverride: options.policyOverride,
+				});
+
+				if (shouldReleaseItemExecution(summary)) {
+					runtime.releaseExecution?.(summary.runId);
+				}
+				resumedByKey.set(itemKey, {
+					itemKey,
+					itemLabel,
+					runId: summary.runId,
+					status: summary.status,
+					...(summary.error ? { error: summary.error } : {}),
+					...(summary.suspension ? { suspension: summary.suspension } : {}),
+				});
+
+				return {
+					status:
+						summary.suspension?.reasonCode === "waiting_barrier"
+							? "done"
+							: summary.status,
+					error: summary.error,
+					rateLimitedRetries: summary.rateLimitedRetries,
+				};
+			},
+		});
+	}
 
 	if (nonBarrierMatching.length > 0) {
 		const autoBarrierReleased = await advancePipelineBarriers({

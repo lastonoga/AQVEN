@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ApiPulseSnapshot } from "@aqven/shared";
+import { type ApiPulseSnapshot, StudioStreamError } from "@aqven/shared";
 import { httpApi, resetPulseCacheForTests } from "./api";
 import {
 	LivePoller,
@@ -18,6 +18,7 @@ import {
 	diffPulseDomains,
 	formatPulseActivitySummary,
 	hasActivePulseWork,
+	resolvePulseHealthTone,
 } from "./pulse";
 
 function makePulse(
@@ -149,6 +150,8 @@ test("diffPulseDomains selectively invalidates only changed stamp domains", () =
 		"hitl",
 		"reports",
 		"definitions",
+		"controller",
+		"incidents",
 	] as const) {
 		const next = makePulse({ stamps: { [domain]: `${domain}-changed` } });
 		assert.deepEqual(
@@ -157,6 +160,14 @@ test("diffPulseDomains selectively invalidates only changed stamp domains", () =
 			`domain ${domain} mismatch`,
 		);
 	}
+
+	assert.deepEqual(PULSE_DOMAIN_KEYS.incidents, [
+		"controller-status",
+		"pipelines",
+		"pipeline-run",
+		"batches",
+		"batch-notifications",
+	]);
 
 	const multi = makePulse({
 		stamps: { batches: "b2", reports: "rep2" },
@@ -193,6 +204,116 @@ test("hasActivePulseWork and formatPulseActivitySummary reflect active CLI/batch
 		formatPulseActivitySummary(combined),
 		"live · 2 pipelines · 3 runs · 2 batches",
 	);
+	assert.equal(resolvePulseHealthTone(combined), "success");
+
+	// Degraded & critical controller health / alerts
+	const criticalOne = makePulse({
+		active: {
+			criticalAlerts: 1,
+			warningAlerts: 0,
+			controllerHealth: "critical",
+		},
+	}).active;
+	assert.equal(hasActivePulseWork(criticalOne), true);
+	assert.equal(resolvePulseHealthTone(criticalOne), "error");
+	assert.equal(formatPulseActivitySummary(criticalOne), "degraded · 1 alert");
+
+	const warningWithBatch = makePulse({
+		active: {
+			criticalAlerts: 0,
+			warningAlerts: 2,
+			activeBatches: 1,
+			controllerHealth: "degraded",
+		},
+	}).active;
+	assert.equal(resolvePulseHealthTone(warningWithBatch), "warning");
+	assert.equal(
+		formatPulseActivitySummary(warningWithBatch),
+		"degraded · 2 alerts · 1 batch",
+	);
+
+	const degradedNoCount = makePulse({
+		active: {
+			criticalAlerts: 0,
+			warningAlerts: 0,
+			controllerHealth: "degraded",
+		},
+	}).active;
+	assert.equal(resolvePulseHealthTone(degradedNoCount), "warning");
+	assert.equal(formatPulseActivitySummary(degradedNoCount), "degraded");
+
+	const stoppedIdle = makePulse({
+		active: {
+			criticalAlerts: 0,
+			warningAlerts: 0,
+			controllerHealth: "stopped",
+		},
+	}).active;
+	assert.equal(resolvePulseHealthTone(stoppedIdle), "neutral");
+	assert.equal(formatPulseActivitySummary(stoppedIdle), null);
+});
+
+test("incidents stamp invalidation wakes camelCase LiveQueryRegistry families", async () => {
+	const clock = new FakeScheduler();
+	const registry = new LiveQueryRegistry({
+		now: clock.now,
+		setTimer: clock.setTimer,
+		clearTimer: clock.clearTimer,
+		hidden: () => false,
+		bindBrowserVisibility: false,
+	});
+
+	let statusLoads = 0;
+	let pipeRunLoads = 0;
+	let batchNotifLoads = 0;
+
+	const s1 = registry.subscribe(
+		JSON.stringify(["controllerStatus"]),
+		"controllerStatus",
+		{
+			load: async () => ({ loads: ++statusLoads }),
+			isLive: () => false,
+			onChange: () => {},
+		},
+	);
+	const s2 = registry.subscribe(
+		JSON.stringify(["pipelineRun", "pr-1"]),
+		"pipelineRun",
+		{
+			load: async () => ({ loads: ++pipeRunLoads }),
+			isLive: () => false,
+			onChange: () => {},
+		},
+	);
+	const s3 = registry.subscribe(
+		JSON.stringify(["batchNotifications"]),
+		"batchNotifications",
+		{
+			load: async () => ({ loads: ++batchNotifLoads }),
+			isLive: () => false,
+			onChange: () => {},
+		},
+	);
+
+	await flushMicrotasks();
+	assert.equal(statusLoads, 1);
+	assert.equal(pipeRunLoads, 1);
+	assert.equal(batchNotifLoads, 1);
+
+	const keys = diffPulseDomains(
+		makePulse({ stamps: { incidents: "inc-1" } }),
+		makePulse({ stamps: { incidents: "inc-2" } }),
+	);
+	registry.invalidateQueries(keys);
+	await flushMicrotasks();
+
+	assert.equal(statusLoads, 2);
+	assert.equal(pipeRunLoads, 2);
+	assert.equal(batchNotifLoads, 2);
+
+	s1.unsubscribe();
+	s2.unsubscribe();
+	s3.unsubscribe();
 });
 
 test("LivePoller with silenceMs: Infinity never enters outOfDate after 30 minutes", async () => {
@@ -407,7 +528,7 @@ test("PulseMonitor coordinates multiple visible tabs over BroadcastChannel, paus
 
 	const fetchPulse = async (): Promise<ApiPulseSnapshot> => {
 		pulseNetworkCalls += 1;
-		if (shouldFail) throw new Error("ECONNREFUSED /api/pulse");
+		if (shouldFail) throw new StudioStreamError("ECONNREFUSED /api/pulse");
 		return currentPulse;
 	};
 

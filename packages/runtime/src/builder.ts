@@ -3,6 +3,7 @@ import type { GoldenTargets } from "@aqven/shared";
 import type { z } from "zod";
 import { type BoundCheckNamespace, createBoundCheck } from "./checks";
 import { type EvaluateComponents, evaluateProbe } from "./components";
+import { RuntimeConfigError } from "./errors";
 import { type BoundMetricNamespace, createBoundMetric } from "./metrics";
 import type { CustomPartitionSpec } from "./partition";
 import type { ProbeDefinition, ProbeEvaluateContext } from "./runtime";
@@ -240,7 +241,9 @@ export function defineProbe<
 	const { evaluate, golden, id, ...rest } = config;
 	const resolvedId = id ?? config.workflow?.id;
 	if (!resolvedId) {
-		throw new Error("defineProbe requires either probe.id or workflow.id");
+		throw new RuntimeConfigError(
+			"defineProbe requires either probe.id or workflow.id",
+		);
 	}
 	const resolvedGolden = golden
 		? {

@@ -1,3 +1,4 @@
+import { AqvenStateError } from "@aqven/core";
 import type {
 	CheckStatus,
 	PipelineBarrierErrorPolicy,
@@ -430,7 +431,7 @@ export interface PipelineDefinition<TInput = unknown, TResult = unknown> {
 	evaluate?: (ctx: ProbeEvaluateContext) => Promise<void>;
 }
 
-export class StageBlockedError extends Error {
+export class StageBlockedError extends AqvenStateError {
 	readonly stageId: string;
 	readonly failedChecks: string[];
 
@@ -438,6 +439,7 @@ export class StageBlockedError extends Error {
 		super(
 			detail ??
 				`Pipeline halted at stage "${stageId}": failed checks [${failedChecks.join(", ")}]`,
+			{ code: "stage_blocked" },
 		);
 		this.name = "StageBlockedError";
 		this.stageId = stageId;

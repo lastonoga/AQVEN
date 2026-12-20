@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import {
+	computeJitteredBackoffMs,
+	isNetworkConnectivityError,
+} from "@aqven/core";
 import type { PipelineStageBarrierMode } from "@aqven/db";
 import type { Journal } from "@aqven/journal";
 import {
@@ -9,6 +13,7 @@ import {
 	pollAndHydrateBatchJobs,
 } from "../batch-engine";
 import type { AqvenBatchConfig, BatchTransport } from "../batch-types";
+import { hasOpenBatchJobs } from "../repositories/batch-repository";
 import type { ProbeRuntime } from "../runtime";
 import { buildStageAncestorMap } from "./builder";
 import {
@@ -153,7 +158,10 @@ export class StageWaveSession {
 	private expectedInWave: number;
 	private settledInWave = 0;
 	private readonly waitingInWave = new Map<string, StageWaveItemInfo>();
-	private waveResolvers: Array<(directive: WavePassDirective) => void> = [];
+	private waveWaiters: Array<{
+		resolve: (directive: WavePassDirective) => void;
+		reject: (reason: unknown) => void;
+	}> = [];
 	private flushing = false;
 	readonly deferForUpstreamBatch: boolean;
 
@@ -208,8 +216,8 @@ export class StageWaveSession {
 		if (info) {
 			this.waitingInWave.set(itemToken, info);
 		}
-		const waitPromise = new Promise<WavePassDirective>((resolve) => {
-			this.waveResolvers.push(resolve);
+		const waitPromise = new Promise<WavePassDirective>((resolve, reject) => {
+			this.waveWaiters.push({ resolve, reject });
 		});
 		this.settledInWave += 1;
 		this.maybeFinalizeWave();
@@ -233,9 +241,9 @@ export class StageWaveSession {
 		if (this.settledInWave < this.expectedInWave) return;
 
 		if (this.waitingInWave.size === 0) {
-			const resolvers = this.waveResolvers;
-			this.waveResolvers = [];
-			for (const resolve of resolvers) resolve("done");
+			const waiters = this.waveWaiters;
+			this.waveWaiters = [];
+			for (const waiter of waiters) waiter.resolve("done");
 			return;
 		}
 
@@ -253,8 +261,8 @@ export class StageWaveSession {
 			pollIntervalMs,
 		} = this.coordinator.options;
 		const waitingItems = [...this.waitingInWave.values()];
-		const resolvers = this.waveResolvers;
-		this.waveResolvers = [];
+		const waiters = this.waveWaiters;
+		this.waveWaiters = [];
 
 		try {
 			const hasLinkedInFlight = this.collector.existingJobIds.length > 0;
@@ -289,7 +297,7 @@ export class StageWaveSession {
 				this.settledInWave = 0;
 				this.expectedInWave = this.activeParticipants.size;
 				this.flushing = false;
-				for (const resolve of resolvers) resolve("next_wave");
+				for (const waiter of waiters) waiter.resolve("next_wave");
 				return;
 			}
 
@@ -316,30 +324,50 @@ export class StageWaveSession {
 				this.activeParticipants.clear();
 				this.waitingInWave.clear();
 				this.flushing = false;
-				for (const resolve of resolvers) resolve("detach");
+				for (const waiter of waiters) waiter.resolve("detach");
 				return;
 			}
 
+			let transientPollErrors = 0;
 			for (;;) {
-				const pollSummary = await pollAndHydrateBatchJobs({
-					client: runtime.client,
-					batchConfig,
-					transportOverride,
-					pipelineRunId,
-				});
-				const openCheck = (
-					await runtime.client.execute({
-						sql: `SELECT COUNT(*) AS n FROM batch_jobs
-						      WHERE pipeline_run_id = ? AND stage_id = ?
-						        AND status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')`,
-						args: [pipelineRunId, this.stageId],
-					})
-				).rows[0];
-				const openCount = Number(openCheck?.n ?? 0);
-				if (openCount === 0 && pollSummary.stillOpenJobIds.length === 0) {
+				let pollSummary:
+					| Awaited<ReturnType<typeof pollAndHydrateBatchJobs>>
+					| undefined;
+				try {
+					pollSummary = await pollAndHydrateBatchJobs({
+						client: runtime.client,
+						batchConfig,
+						transportOverride,
+						pipelineRunId,
+					});
+					transientPollErrors = 0;
+				} catch (pollErr) {
+					if (!isNetworkConnectivityError(pollErr)) {
+						throw pollErr;
+					}
+					transientPollErrors += 1;
+					const backoffMs = computeJitteredBackoffMs(transientPollErrors, {
+						baseMs: Math.max(250, pollIntervalMs),
+						maxMs: 120_000,
+					});
+					await new Promise<void>((r) => setTimeout(r, backoffMs));
+					continue;
+				}
+
+				const stillHasOpenStageBatches = await hasOpenBatchJobs(
+					runtime.client,
+					{
+						pipelineRunId,
+						stageId: this.stageId,
+					},
+				);
+				if (
+					!stillHasOpenStageBatches &&
+					(pollSummary?.stillOpenJobIds.length ?? 0) === 0
+				) {
 					break;
 				}
-				if (openCount === 0) {
+				if (!stillHasOpenStageBatches) {
 					break;
 				}
 				await new Promise<void>((r) => setTimeout(r, pollIntervalMs));
@@ -358,7 +386,7 @@ export class StageWaveSession {
 				this.activeParticipants.clear();
 				this.waitingInWave.clear();
 				this.flushing = false;
-				for (const resolve of resolvers) resolve("detach");
+				for (const waiter of waiters) waiter.resolve("detach");
 				return;
 			}
 
@@ -380,15 +408,14 @@ export class StageWaveSession {
 			this.settledInWave = 0;
 			this.expectedInWave = this.activeParticipants.size;
 			this.flushing = false;
-			for (const resolve of resolvers) resolve("next_wave");
+			for (const waiter of waiters) waiter.resolve("next_wave");
 		} catch (err) {
 			this.activeParticipants.clear();
 			this.waitingInWave.clear();
 			this.flushing = false;
-			for (const resolve of resolvers) resolve("done");
-			console.error(
-				`[batch-wave] Stage "${this.stageId}" wave flush failed: ${err instanceof Error ? err.message : String(err)}`,
-			);
+			for (const waiter of waiters) {
+				waiter.reject(err);
+			}
 		}
 	}
 }

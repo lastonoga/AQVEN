@@ -3,10 +3,12 @@
  * (`RemoteLlmQueue` / `createRemoteLlmQueueFromEnv`).
  *
  * Uses a keep-alive `node:http.Agent` over Unix domain sockets, Windows Named
- * Pipes, or loopback TCP for sub-millisecond RPC and live SSE job streaming.
+ * Pipes, or loopback TCP with universal RPC timeouts and a `30s` SSE idle
+ * watchdog + auto-reconnect loop in `waitForJob`.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { AqvenTransportError, computeJitteredBackoffMs } from "@aqven/core";
 import type { ControllerTransport } from "@aqven/db/enums";
 import type {
 	BatchRetryRequest,
@@ -22,11 +24,13 @@ import type {
 	PipelineRetryRequest,
 	PipelineRetryResult,
 } from "@aqven/shared";
+import { ControllerTransportError } from "../errors";
 import type {
 	ControllerClientPort,
 	JobEventFrame,
 	OrchestratorJobSpec,
 	SubmitJobResult,
+	WorkerEventAck,
 	WorkerToControllerIpcMessage,
 } from "../ports/controller-port";
 import type {
@@ -38,6 +42,11 @@ import type {
 } from "../ports/llm-port";
 import { TERMINAL_JOB_PHASES } from "./job-store";
 import type { ControllerConnectionInfo } from "./paths";
+
+export const DEFAULT_FAST_RPC_TIMEOUT_MS = 15_000;
+export const DEFAULT_HEALTH_RPC_TIMEOUT_MS = 4_000;
+export const DEFAULT_RECONCILE_RPC_TIMEOUT_MS = 30_000;
+export const DEFAULT_SSE_IDLE_WATCHDOG_MS = 30_000;
 
 export interface ParsedEndpointTarget {
 	transport: ControllerTransport;
@@ -74,14 +83,40 @@ export function parseWireEndpoint(
 	return { transport: "unix", socketPath: wireOrEndpoint };
 }
 
-export class ControllerRpcError extends Error {
-	constructor(
-		public readonly status: number,
-		message: string,
-	) {
-		super(message);
+export class ControllerRpcError extends AqvenTransportError {
+	readonly status: number;
+
+	constructor(status: number, message: string, code?: string) {
+		super(message, {
+			code: code ?? "",
+			httpStatus: status,
+		});
 		this.name = "ControllerRpcError";
+		this.status = status;
 	}
+}
+
+function abortSleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) {
+		return Promise.reject(
+			signal.reason ?? new DOMException("waitForJob aborted", "AbortError"),
+		);
+	}
+	return new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(() => {
+			if (signal) signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(
+				signal?.reason ?? new DOMException("waitForJob aborted", "AbortError"),
+			);
+		};
+		if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+	});
 }
 
 export class ControllerClient implements ControllerClientPort {
@@ -191,7 +226,14 @@ export class ControllerClient implements ControllerClientPort {
 								typeof (parsed as { error?: unknown }).error === "string"
 									? (parsed as { error: string }).error
 									: `Controller RPC ${method} ${pathWithQuery} failed (${status})`;
-							finish(() => reject(new ControllerRpcError(status, msg)));
+							const code =
+								parsed &&
+								typeof parsed === "object" &&
+								"code" in parsed &&
+								typeof (parsed as { code?: unknown }).code === "string"
+									? (parsed as { code: string }).code
+									: undefined;
+							finish(() => reject(new ControllerRpcError(status, msg, code)));
 						}
 					});
 				},
@@ -216,7 +258,7 @@ export class ControllerClient implements ControllerClientPort {
 					req.destroy();
 					finish(() =>
 						reject(
-							new Error(
+							new ControllerTransportError(
 								`Controller RPC ${method} ${pathWithQuery} timed out after ${options.timeoutMs}ms`,
 							),
 						),
@@ -231,7 +273,9 @@ export class ControllerClient implements ControllerClientPort {
 		});
 	}
 
-	health(timeoutMs = 2_000): Promise<ControllerHealthSummary> {
+	health(
+		timeoutMs = DEFAULT_HEALTH_RPC_TIMEOUT_MS,
+	): Promise<ControllerHealthSummary> {
 		return this.requestJson<ControllerHealthSummary>(
 			"GET",
 			"/internal/health",
@@ -244,17 +288,27 @@ export class ControllerClient implements ControllerClientPort {
 		spec: OrchestratorJobSpec,
 		options?: { priority?: number; maxCrashes?: number; expectedHash?: string },
 	): Promise<SubmitJobResult> {
-		return this.requestJson<SubmitJobResult>("POST", "/internal/jobs", {
-			spec,
-			...options,
-		});
+		return this.requestJson<SubmitJobResult>(
+			"POST",
+			"/internal/jobs",
+			{
+				spec,
+				...options,
+			},
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+		);
 	}
 
 	async getJob(jobIdOrPrefix: string): Promise<OrchestratorJobSummary | null> {
 		try {
 			const res = await this.requestJson<{
 				job: OrchestratorJobSummary | null;
-			}>("GET", `/internal/jobs/${encodeURIComponent(jobIdOrPrefix)}`);
+			}>(
+				"GET",
+				`/internal/jobs/${encodeURIComponent(jobIdOrPrefix)}`,
+				undefined,
+				{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+			);
 			return res.job;
 		} catch (err) {
 			if (err instanceof ControllerRpcError && err.status === 404) {
@@ -280,6 +334,8 @@ export class ControllerClient implements ControllerClientPort {
 		const res = await this.requestJson<{ jobs: OrchestratorJobSummary[] }>(
 			"GET",
 			`/internal/jobs${qs ? `?${qs}` : ""}`,
+			undefined,
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
 		);
 		return res.jobs;
 	}
@@ -287,7 +343,11 @@ export class ControllerClient implements ControllerClientPort {
 	setDesiredState(
 		jobIdOrTargetId: string,
 		desiredState: "running" | "paused" | "cancelled",
-		options?: { byRunId?: boolean; byPipelineRunId?: boolean },
+		options?: {
+			byRunId?: boolean;
+			byPipelineRunId?: boolean;
+			byMatrixId?: boolean;
+		},
 	): Promise<{ updatedJobIds: string[] }> {
 		return this.requestJson<{ updatedJobIds: string[] }>(
 			"POST",
@@ -296,21 +356,35 @@ export class ControllerClient implements ControllerClientPort {
 				desiredState,
 				byRunId: options?.byRunId === true,
 				byPipelineRunId: options?.byPipelineRunId === true,
+				byMatrixId: options?.byMatrixId === true,
 			},
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
 		);
 	}
 
-	async waitForJob(
+	async retryJob(jobIdOrPrefix: string): Promise<OrchestratorJobSummary> {
+		const res = await this.requestJson<{ job: OrchestratorJobSummary }>(
+			"POST",
+			`/internal/jobs/${encodeURIComponent(jobIdOrPrefix)}/retry`,
+			{},
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+		);
+		return res.job;
+	}
+
+	private streamJobOnce(
 		jobId: string,
+		idleWatchdogMs: number,
+		isDone: (phase: string) => boolean,
 		options?: {
 			signal?: AbortSignal;
 			onEvent?: (frame: JobEventFrame) => void;
 		},
-	): Promise<OrchestratorJobSummary> {
-		const isDone = (phase: string) =>
-			TERMINAL_JOB_PHASES.has(phase as never) || phase === "waiting_batch";
-
-		return new Promise<OrchestratorJobSummary>((resolve, reject) => {
+	): Promise<
+		| { kind: "settled"; job: OrchestratorJobSummary }
+		| { kind: "disconnected"; lastJob: OrchestratorJobSummary | null }
+	> {
+		return new Promise((resolve, reject) => {
 			if (options?.signal?.aborted) {
 				reject(
 					options.signal.reason ??
@@ -319,10 +393,24 @@ export class ControllerClient implements ControllerClientPort {
 				return;
 			}
 
-			let settled = false;
+			let finished = false;
+			let idleTimer: NodeJS.Timeout | undefined;
+			let lastJob: OrchestratorJobSummary | null = null;
+
+			const armIdleWatchdog = () => {
+				if (idleTimer) clearTimeout(idleTimer);
+				if (idleWatchdogMs <= 0) return;
+				idleTimer = setTimeout(() => {
+					req.destroy();
+					finish(() => resolve({ kind: "disconnected", lastJob }));
+				}, idleWatchdogMs);
+				idleTimer.unref?.();
+			};
+
 			const finish = (fn: () => void) => {
-				if (settled) return;
-				settled = true;
+				if (finished) return;
+				finished = true;
+				if (idleTimer) clearTimeout(idleTimer);
 				if (options?.signal) {
 					options.signal.removeEventListener("abort", onAbort);
 				}
@@ -356,10 +444,12 @@ export class ControllerClient implements ControllerClientPort {
 						return;
 					}
 
+					armIdleWatchdog();
 					let buffer = "";
-					let lastJob: OrchestratorJobSummary | null = null;
 
 					const processChunk = (text: string) => {
+						// Reset 30s SSE watchdog on ANY incoming chunk (`: ping\n\n` or `data: ...\n\n`)
+						armIdleWatchdog();
 						buffer += text;
 						let idx = buffer.indexOf("\n\n");
 						while (idx >= 0) {
@@ -377,7 +467,7 @@ export class ControllerClient implements ControllerClientPort {
 									options?.onEvent?.(frame);
 									if (frame.type === "settled" || isDone(frame.job.phase)) {
 										req.destroy();
-										finish(() => resolve(frame.job));
+										finish(() => resolve({ kind: "settled", job: frame.job }));
 										return;
 									}
 								} catch {
@@ -390,24 +480,25 @@ export class ControllerClient implements ControllerClientPort {
 					res.setEncoding("utf8");
 					res.on("data", processChunk);
 					res.on("end", () => {
-						if (settled) return;
+						if (finished) return;
 						if (lastJob && isDone(lastJob.phase)) {
-							finish(() => resolve(lastJob as OrchestratorJobSummary));
+							finish(() =>
+								resolve({
+									kind: "settled",
+									job: lastJob as OrchestratorJobSummary,
+								}),
+							);
 							return;
 						}
-						void this.getJob(jobId).then(
-							(polled) => {
-								if (polled) finish(() => resolve(polled));
-								else
-									finish(() =>
-										reject(new Error(`Job ${jobId} disappeared during wait`)),
-									);
-							},
-							(err) => finish(() => reject(err)),
-						);
+						finish(() => resolve({ kind: "disconnected", lastJob }));
+					});
+					res.on("error", () => {
+						finish(() => resolve({ kind: "disconnected", lastJob }));
 					});
 				},
 			);
+
+			armIdleWatchdog();
 
 			const onAbort = () => {
 				req.destroy();
@@ -423,17 +514,118 @@ export class ControllerClient implements ControllerClientPort {
 			}
 
 			req.on("error", (err) => {
-				if (!settled) finish(() => reject(err));
+				if (options?.signal?.aborted) {
+					onAbort();
+					return;
+				}
+				finish(() => reject(err));
 			});
 			req.end();
 		});
 	}
 
-	postWorkerEvent(msg: WorkerToControllerIpcMessage): Promise<{ ok: true }> {
-		return this.requestJson<{ ok: true }>(
+	/**
+	 * Streams SSE job frames with a `30s` ping idle watchdog and automatic
+	 * reconnection until `isDone(job.phase)` (`succeeded | failed | cancelled | waiting_batch`).
+	 * Never resolves a non-terminal `{ phase: "running" }` snapshot on socket drop.
+	 */
+	async waitForJob(
+		jobId: string,
+		options?: {
+			signal?: AbortSignal;
+			idleWatchdogMs?: number;
+			onEvent?: (frame: JobEventFrame) => void;
+		},
+	): Promise<OrchestratorJobSummary> {
+		const isDone = (phase: string) =>
+			TERMINAL_JOB_PHASES.has(phase as never) || phase === "waiting_batch";
+		const idleWatchdogMs =
+			options?.idleWatchdogMs ?? DEFAULT_SSE_IDLE_WATCHDOG_MS;
+
+		let consecutiveTransportErrors = 0;
+
+		for (;;) {
+			if (options?.signal?.aborted) {
+				throw (
+					options.signal.reason ??
+					new DOMException("waitForJob aborted", "AbortError")
+				);
+			}
+
+			try {
+				const outcome = await this.streamJobOnce(
+					jobId,
+					idleWatchdogMs,
+					isDone,
+					options,
+				);
+				consecutiveTransportErrors = 0;
+				if (outcome.kind === "settled") {
+					return outcome.job;
+				}
+			} catch (err) {
+				if (options?.signal?.aborted) throw err;
+				if (
+					err instanceof ControllerRpcError &&
+					(err.status === 401 || err.status === 404)
+				) {
+					throw err;
+				}
+				consecutiveTransportErrors += 1;
+				if (consecutiveTransportErrors > 10) {
+					throw err;
+				}
+			}
+
+			// SSE socket dropped or idle-timed-out before seeing terminal frame:
+			// verify job state via RPC and reconnect if still non-terminal!
+			try {
+				const polled = await this.getJob(jobId);
+				consecutiveTransportErrors = 0;
+				if (!polled) {
+					throw new ControllerTransportError(
+						`Job ${jobId} disappeared during wait`,
+					);
+				}
+				if (isDone(polled.phase)) {
+					options?.onEvent?.({ type: "settled", job: polled });
+					return polled;
+				}
+			} catch (pollErr) {
+				if (options?.signal?.aborted) throw pollErr;
+				if (pollErr instanceof ControllerTransportError) {
+					consecutiveTransportErrors += 1;
+					if (
+						pollErr.message.includes("disappeared") ||
+						consecutiveTransportErrors > 10
+					) {
+						throw pollErr;
+					}
+				} else {
+					consecutiveTransportErrors += 1;
+					if (consecutiveTransportErrors > 10) {
+						throw pollErr;
+					}
+				}
+			}
+
+			const delayMs = computeJitteredBackoffMs(
+				Math.max(1, consecutiveTransportErrors),
+				{
+					baseMs: 150,
+					maxMs: 2_000,
+				},
+			);
+			await abortSleep(delayMs, options?.signal);
+		}
+	}
+
+	postWorkerEvent(msg: WorkerToControllerIpcMessage): Promise<WorkerEventAck> {
+		return this.requestJson<WorkerEventAck>(
 			"POST",
 			`/internal/workers/${encodeURIComponent(msg.jobId)}/event`,
 			msg,
+			{ timeoutMs: 10_000 },
 		);
 	}
 
@@ -458,6 +650,8 @@ export class ControllerClient implements ControllerClientPort {
 		return this.requestJson<ControllerLogsResponse>(
 			"GET",
 			`/internal/logs${qs ? `?${qs}` : ""}`,
+			undefined,
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
 		);
 	}
 
@@ -466,6 +660,7 @@ export class ControllerClient implements ControllerClientPort {
 			"POST",
 			"/internal/reconcile",
 			{},
+			{ timeoutMs: DEFAULT_RECONCILE_RPC_TIMEOUT_MS },
 		);
 	}
 
@@ -474,6 +669,7 @@ export class ControllerClient implements ControllerClientPort {
 			"POST",
 			"/internal/batch/sync",
 			request ?? {},
+			{ timeoutMs: 30 * 60_000 },
 		);
 	}
 
@@ -485,6 +681,7 @@ export class ControllerClient implements ControllerClientPort {
 			"POST",
 			`/internal/batch/${encodeURIComponent(batchJobId)}/retry`,
 			request ?? {},
+			{ timeoutMs: 120_000 },
 		);
 	}
 
@@ -495,6 +692,7 @@ export class ControllerClient implements ControllerClientPort {
 			"POST",
 			`/internal/batch/${encodeURIComponent(batchJobId)}/cancel`,
 			{},
+			{ timeoutMs: DEFAULT_RECONCILE_RPC_TIMEOUT_MS },
 		);
 	}
 
@@ -506,6 +704,7 @@ export class ControllerClient implements ControllerClientPort {
 			"POST",
 			`/internal/pipelines/${encodeURIComponent(pipelineRunId)}/retry`,
 			request ?? {},
+			{ timeoutMs: 30 * 60_000 },
 		);
 	}
 
@@ -526,11 +725,17 @@ export class ControllerClient implements ControllerClientPort {
 			"POST",
 			`/internal/hitl/${targetType}/${encodeURIComponent(targetId)}/resume`,
 			request,
+			{ timeoutMs: 30 * 60_000 },
 		);
 	}
 
 	async shutdown(): Promise<void> {
-		await this.requestJson<{ ok: true }>("POST", "/internal/shutdown", {});
+		await this.requestJson<{ ok: true }>(
+			"POST",
+			"/internal/shutdown",
+			{},
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+		);
 	}
 }
 
@@ -584,17 +789,22 @@ export class RemoteLlmQueue implements LlmQueuePort {
 				if (released) return;
 				released = true;
 				await this.client
-					.requestJson("POST", "/internal/llm/release", {
-						workerId: this.workerId,
-						leaseId: res.leaseId,
-						routeKey: key,
-						...(outcome?.failureClass
-							? { failureClass: outcome.failureClass }
-							: {}),
-						...(outcome?.responseHeaders
-							? { responseHeaders: outcome.responseHeaders }
-							: {}),
-					})
+					.requestJson(
+						"POST",
+						"/internal/llm/release",
+						{
+							workerId: this.workerId,
+							leaseId: res.leaseId,
+							routeKey: key,
+							...(outcome?.failureClass
+								? { failureClass: outcome.failureClass }
+								: {}),
+							...(outcome?.responseHeaders
+								? { responseHeaders: outcome.responseHeaders }
+								: {}),
+						},
+						{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+					)
 					.catch(() => {
 						// Best-effort if controller is shutting down; pod exit also reclaims leases
 					});
@@ -661,6 +871,7 @@ export class RemoteLlmQueue implements LlmQueuePort {
 					? { responseHeaders: signal.responseHeaders }
 					: {}),
 			},
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
 		);
 		return res.waitMs;
 	}
@@ -679,6 +890,8 @@ export class RemoteLlmQueue implements LlmQueuePort {
 		const res = await this.client.requestJson<{ routes: RouteDetailedStats[] }>(
 			"GET",
 			"/internal/llm/stats",
+			undefined,
+			{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
 		);
 		return res.routes;
 	}

@@ -3,6 +3,11 @@
  * (resubmit to another batch provider pin or quarantine to real-time sync queue).
  */
 import type { Client } from "@libsql/client";
+import { BatchExecutionError } from "../errors";
+import {
+	type UnrecoveredFailedBatchItemsFilter,
+	hasUnrecoveredFailedBatchItems,
+} from "../repositories/batch-repository";
 import { buildPendingChunkFromStoredItems } from "./admission";
 import { persistAndSubmitBatchChunk } from "./collector";
 import { candidateProvidersForModel, resolveTransportById } from "./router";
@@ -12,51 +17,13 @@ import type {
 	BatchTransport,
 } from "./types";
 
+export {
+	hasUnrecoveredFailedBatchItems,
+	type UnrecoveredFailedBatchItemsFilter,
+};
+
 function nowIso(): string {
 	return new Date().toISOString();
-}
-
-export async function hasUnrecoveredFailedBatchItems(
-	client: Client,
-	filter: { pipelineRunId: string; stageId?: string },
-): Promise<boolean> {
-	const clauses = [
-		"i.pipeline_run_id = ?",
-		"i.status = 'failed'",
-		`NOT EXISTS (
-		   SELECT 1 FROM pipeline_stage_results psr
-		   WHERE psr.run_id = i.run_id
-		     AND psr.stage_id = i.stage_id
-		     AND psr.status IN ('done', 'skipped')
-		 )`,
-		`NOT EXISTS (
-		   SELECT 1 FROM batch_job_items i2
-		   JOIN batch_jobs j2 ON j2.batch_job_id = i2.batch_job_id
-		   WHERE i2.run_id = i.run_id
-		     AND i2.stage_id = i.stage_id
-		     AND (
-		       i2.request_hash = i.request_hash
-		       OR (i2.model_requested = i.model_requested AND i2.rowid > i.rowid)
-		     )
-		     AND (
-		       i2.status IN ('completed', 'quarantined')
-		       OR (
-		         i2.status IN ('pending', 'submitted')
-		         AND j2.status IN ('collecting', 'submitting', 'validating', 'in_progress', 'finalizing')
-		       )
-		     )
-		 )`,
-	];
-	const args: string[] = [filter.pipelineRunId];
-	if (filter.stageId) {
-		clauses.push("i.stage_id = ?");
-		args.push(filter.stageId);
-	}
-	const res = await client.execute({
-		sql: `SELECT COUNT(*) AS n FROM batch_job_items i WHERE ${clauses.join(" AND ")}`,
-		args,
-	});
-	return Number(res.rows[0]?.n ?? 0) > 0;
 }
 
 export interface RetryFailedBatchJobOptions {
@@ -90,7 +57,9 @@ export async function retryFailedBatchJob(
 	});
 	const jobRow = jobRes.rows[0];
 	if (!jobRow) {
-		throw new Error(`Batch job "${options.batchJobId}" not found`);
+		throw new BatchExecutionError(
+			`Batch job "${options.batchJobId}" not found`,
+		);
 	}
 	const currentStatus = String(jobRow.status);
 	if (
@@ -98,7 +67,7 @@ export async function retryFailedBatchJob(
 		currentStatus !== "expired" &&
 		currentStatus !== "cancelled"
 	) {
-		throw new Error(
+		throw new BatchExecutionError(
 			`Batch job "${options.batchJobId}" is in status "${currentStatus}" — only failed, expired, or cancelled batches can be retried`,
 		);
 	}
@@ -115,7 +84,7 @@ export async function retryFailedBatchJob(
 	).rows;
 
 	if (itemRows.length === 0) {
-		throw new Error(
+		throw new BatchExecutionError(
 			`Batch job "${options.batchJobId}" has no saved batch_job_items to retry`,
 		);
 	}
@@ -164,7 +133,7 @@ export async function retryFailedBatchJob(
 		options.transportOverride,
 	);
 	if (!transport) {
-		throw new Error(
+		throw new BatchExecutionError(
 			`Batch transport "${targetTransportId}" is not configured in aqven.config.ts`,
 		);
 	}

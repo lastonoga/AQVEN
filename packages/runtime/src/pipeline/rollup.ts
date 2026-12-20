@@ -2,9 +2,10 @@ import { execSync } from "node:child_process";
 import path from "node:path";
 import type { PipelineRunStatus } from "@aqven/db";
 import type { AqvenBatchConfig, BatchTransport } from "../batch-types";
-import { type AqvenConfig, projectEmbedderOf } from "../config";
+import { type AqvenConfig, type Embedder, projectEmbedderOf } from "../config";
 import { createCachedEmbedder } from "../lifecycle";
 import { computeCampaignRollupSnapshot } from "../repositories/campaign-rollup";
+import { buildWaitingBatchCampaignWhereSql as buildCanonicalWaitingBatchCampaignWhereSql } from "../repositories/pipeline-repository";
 import type { ProbeRuntime } from "../runtime";
 import { isRateLimitError } from "../stability-pool";
 import type {
@@ -32,9 +33,16 @@ export function resolveEvaluateEmbedder(
 ): ReturnType<typeof createCachedEmbedder> | undefined {
 	if (runtime.embedder) return runtime.embedder;
 	const rawEmbedder = projectEmbedderOf(projectConfig);
-	return rawEmbedder
-		? createCachedEmbedder(runtime.client, rawEmbedder)
-		: undefined;
+	if (!rawEmbedder) return undefined;
+	const wrapEmbedder = (
+		runtime as ProbeRuntime & {
+			wrapEmbedderForQueue?: (embedder: Embedder) => Embedder;
+		}
+	).wrapEmbedderForQueue;
+	return createCachedEmbedder(
+		runtime.client,
+		wrapEmbedder ? wrapEmbedder(rawEmbedder) : rawEmbedder,
+	);
 }
 
 export function resolveEffectiveBatchConfig(
@@ -216,9 +224,24 @@ export async function runAdaptiveItemWindow<TItem>(options: {
 
 	await new Promise<void>((resolve, reject) => {
 		let settled = false;
+		let fatalError: unknown;
+		let hasFatalError = false;
+		const maybeFinish = () => {
+			if (settled || inFlight > 0) return;
+			if (hasFatalError) {
+				settled = true;
+				reject(fatalError);
+				return;
+			}
+			if (cursor >= items.length || (shouldStopLaunching?.() ?? false)) {
+				settled = true;
+				resolve();
+			}
+		};
 		const pump = () => {
 			if (settled) return;
 			while (
+				!hasFatalError &&
 				cursor < items.length &&
 				inFlight < activeLimit &&
 				!(shouldStopLaunching?.() ?? false)
@@ -247,20 +270,14 @@ export async function runAdaptiveItemWindow<TItem>(options: {
 					})
 					.catch((err) => {
 						inFlight -= 1;
-						if (!settled) {
-							settled = true;
-							reject(err);
+						if (!hasFatalError) {
+							hasFatalError = true;
+							fatalError = err;
 						}
+						maybeFinish();
 					});
 			}
-			if (
-				!settled &&
-				inFlight === 0 &&
-				(cursor >= items.length || (shouldStopLaunching?.() ?? false))
-			) {
-				settled = true;
-				resolve();
-			}
+			maybeFinish();
 		};
 		pump();
 	});
@@ -270,63 +287,8 @@ export function buildWaitingBatchCampaignWhereSql(pipelineRunId?: string): {
 	whereSql: string;
 	args: string[];
 } {
-	const clauses = [
-		`(
-			status = 'waiting_batch'
-			OR (
-				status IN ('running', 'aborted', 'error')
-				AND (
-					EXISTS (
-						SELECT 1 FROM pipeline_stage_results psr
-						WHERE psr.pipeline_run_id = pipeline_runs.pipeline_run_id
-						  AND psr.status = 'waiting_batch'
-					)
-					OR EXISTS (
-						SELECT 1 FROM runs rw
-						WHERE rw.pipeline_run_id = pipeline_runs.pipeline_run_id
-						  AND rw.status = 'suspended'
-						  AND json_extract(rw.suspend_json, '$.reasonCode') = 'waiting_batch'
-					)
-					OR EXISTS (
-						SELECT 1 FROM batch_job_items bji
-						JOIN runs r2 ON r2.run_id = bji.run_id
-						WHERE bji.pipeline_run_id = pipeline_runs.pipeline_run_id
-						  AND bji.status = 'completed'
-						  AND r2.status IN ('running', 'aborted')
-						  AND NOT EXISTS (
-							SELECT 1 FROM pipeline_stage_results psr3
-							WHERE psr3.run_id = bji.run_id
-							  AND psr3.stage_id = bji.stage_id
-							  AND psr3.status IN ('done', 'skipped')
-						  )
-					)
-					OR (
-						EXISTS (
-							SELECT 1 FROM batch_jobs bj2
-							WHERE bj2.pipeline_run_id = pipeline_runs.pipeline_run_id
-						)
-						AND (
-							EXISTS (
-								SELECT 1 FROM runs r3
-								WHERE r3.pipeline_run_id = pipeline_runs.pipeline_run_id
-								  AND r3.probe_id = pipeline_runs.pipeline_id
-								  AND r3.status IN ('running', 'evaluating')
-							)
-							OR EXISTS (
-								SELECT 1 FROM pipeline_stage_results psr4
-								WHERE psr4.pipeline_run_id = pipeline_runs.pipeline_run_id
-								  AND psr4.status IN ('running', 'waiting_barrier')
-							)
-						)
-					)
-				)
-			)
-		)`,
-	];
-	const args: string[] = [];
-	if (pipelineRunId) {
-		clauses.push("(pipeline_run_id = ? OR pipeline_run_id LIKE ?)");
-		args.push(pipelineRunId, `${pipelineRunId}%`);
-	}
-	return { whereSql: clauses.join(" AND "), args };
+	return buildCanonicalWaitingBatchCampaignWhereSql(
+		pipelineRunId,
+		"pipeline_runs",
+	);
 }

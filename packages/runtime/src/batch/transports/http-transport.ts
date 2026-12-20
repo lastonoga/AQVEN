@@ -3,7 +3,12 @@
  * ordered streaming-friendly submission body serializer, and multi-format result
  * row normalizer.
  */
+import {
+	computeJitteredBackoffMs,
+	isNetworkConnectivityError,
+} from "@aqven/core";
 import type { BatchJobStatus } from "@aqven/db";
+import { BatchExecutionError } from "../../errors";
 import { extractOffendingCustomId } from "../collector";
 import type {
 	BatchEndpointKind,
@@ -20,6 +25,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const DEFAULT_SUBMIT_TIMEOUT_MS = 180_000;
+const DEFAULT_STATUS_TIMEOUT_MS = 30_000;
+const DEFAULT_RESULTS_PAGE_TIMEOUT_MS = 120_000;
+const DEFAULT_CANCEL_TIMEOUT_MS = 15_000;
+const DEFAULT_CHUNK_IDLE_TIMEOUT_MS = 30_000;
+const MAX_RESULTS_PAGE_ATTEMPTS = 3;
+
 export interface HttpBatchTransportOptions {
 	id?: string;
 	baseUrl: string;
@@ -30,22 +42,161 @@ export interface HttpBatchTransportOptions {
 	resolveBatchModelId?: BatchTransport["resolveBatchModelId"];
 	buildProviderField?: (providerPin: string) => Record<string, unknown>;
 	fetch?: typeof globalThis.fetch;
+	submitTimeoutMs?: number;
+	statusTimeoutMs?: number;
+	resultsPageTimeoutMs?: number;
+	cancelTimeoutMs?: number;
+	chunkIdleTimeoutMs?: number;
 }
 
-function normalizeRemoteBatchStatus(
+export function normalizeRemoteBatchStatus(
 	raw: unknown,
+	options?: { hasErrorPayload?: boolean; settling?: boolean },
 ): Exclude<BatchJobStatus, "collecting" | "submitting"> {
-	const s = String(raw ?? "").toLowerCase();
-	if (s === "validating") return "validating";
-	if (s === "in_progress" || s === "cancelling" || s === "queued") {
+	const s = String(raw ?? "")
+		.trim()
+		.toLowerCase();
+	if (s === "validating" || s === "pending_validation") return "validating";
+	if (
+		s === "in_progress" ||
+		s === "queued" ||
+		s === "running" ||
+		s === "processing"
+	) {
 		return "in_progress";
 	}
 	if (s === "finalizing") return "finalizing";
-	if (s === "completed") return "completed";
-	if (s === "failed") return "failed";
-	if (s === "expired") return "expired";
-	if (s === "cancelled" || s === "canceled") return "cancelled";
-	return "in_progress";
+	if (s === "cancelling" || s === "canceling") {
+		return options?.settling ? "finalizing" : "cancelled";
+	}
+	if (
+		s === "completed" ||
+		s === "succeeded" ||
+		(s === "ended" && !options?.hasErrorPayload)
+	) {
+		return "completed";
+	}
+	if (s === "failed" || s === "errored" || s === "error" || s === "rejected") {
+		return "failed";
+	}
+	if (s === "expired" || s === "timed_out" || s === "timeout") {
+		return "expired";
+	}
+	if (s === "cancelled" || s === "canceled" || s === "aborted") {
+		return "cancelled";
+	}
+	if (options?.hasErrorPayload) {
+		return "failed";
+	}
+	if (s.length === 0) {
+		throw new BatchExecutionError(
+			"Batch provider response omitted required batch status field",
+			{ code: "invalid_batch_status", retryable: false },
+		);
+	}
+	throw new BatchExecutionError(
+		`Unrecognized remote batch status "${String(raw)}"`,
+		{ code: "unknown_batch_status", retryable: false },
+	);
+}
+
+function composeRequestSignal(
+	callerSignal: AbortSignal | undefined,
+	timeoutMs: number,
+): AbortSignal {
+	const timeoutSignal = AbortSignal.timeout(Math.max(50, timeoutMs));
+	return callerSignal
+		? AbortSignal.any([callerSignal, timeoutSignal])
+		: timeoutSignal;
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+	return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+async function readResponseTextWithChunkIdleTimeout(
+	resp: Response,
+	idleTimeoutMs: number,
+	signal?: AbortSignal,
+): Promise<string> {
+	const effectiveIdleMs = Math.max(50, idleTimeoutMs);
+	const makeIdleTimer = () => {
+		let handle: ReturnType<typeof setTimeout> | undefined;
+		const promise = new Promise<never>((_, reject) => {
+			handle = setTimeout(() => {
+				reject(
+					new BatchExecutionError(
+						`Batch HTTP response body stream timed out after ${effectiveIdleMs}ms idle`,
+						{
+							code: "timeout",
+							retryable: true,
+							httpStatus: 408,
+						},
+					),
+				);
+			}, effectiveIdleMs);
+			handle.unref?.();
+		});
+		return {
+			promise,
+			clear: () => {
+				if (handle !== undefined) clearTimeout(handle);
+			},
+		};
+	};
+
+	const stream = resp.body;
+	if (!stream || typeof stream.getReader !== "function") {
+		const idle = makeIdleTimer();
+		try {
+			if (typeof resp.text === "function") {
+				return await Promise.race([resp.text(), idle.promise]);
+			}
+			if (typeof resp.json === "function") {
+				const parsed = await Promise.race([resp.json(), idle.promise]);
+				return JSON.stringify(parsed);
+			}
+			return "";
+		} finally {
+			idle.clear();
+		}
+	}
+
+	const reader = stream.getReader();
+	const decoder = new TextDecoder("utf-8");
+	const chunks: string[] = [];
+	try {
+		for (;;) {
+			if (signal?.aborted) {
+				await reader.cancel(signal.reason).catch(() => {});
+				throw signal.reason instanceof Error
+					? signal.reason
+					: new BatchExecutionError("Batch response body read aborted", {
+							code: "abort",
+							retryable: false,
+						});
+			}
+			const idle = makeIdleTimer();
+			let step: ReadableStreamReadResult<Uint8Array>;
+			try {
+				step = await Promise.race([reader.read(), idle.promise]);
+			} catch (err) {
+				await reader.cancel().catch(() => {});
+				throw err;
+			} finally {
+				idle.clear();
+			}
+			if (step.done) break;
+			if (step.value) {
+				chunks.push(decoder.decode(step.value, { stream: true }));
+			}
+		}
+		const tail = decoder.decode();
+		if (tail.length > 0) chunks.push(tail);
+		return chunks.join("");
+	} finally {
+		reader.releaseLock();
+	}
 }
 
 function toIsoTimestamp(value: unknown): string | undefined {
@@ -213,22 +364,30 @@ export function serializeOrderedBatchSubmitBody(input: {
 	callbackUrl?: string;
 	requests: readonly BatchRequestItem[];
 }): string {
-	const ordered: Record<string, unknown> = {
-		endpoint: input.endpoint,
-		model: input.model,
-	};
+	const headerEntries: Array<[string, unknown]> = [
+		["endpoint", input.endpoint],
+		["model", input.model],
+	];
 	if (input.provider) {
-		ordered.provider = input.provider;
+		headerEntries.push(["provider", input.provider]);
 	}
-	ordered.completion_window = input.completionWindow;
+	headerEntries.push(["completion_window", input.completionWindow]);
 	if (input.callbackUrl) {
-		ordered.callback_url = input.callbackUrl;
+		headerEntries.push(["callback_url", input.callbackUrl]);
 	}
-	ordered.requests = input.requests.map((r) => ({
-		custom_id: r.customId,
-		body: r.body,
-	}));
-	return JSON.stringify(ordered);
+	const headerPrefix = headerEntries
+		.map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`)
+		.join(",");
+	const requestsJson = input.requests
+		.map((r) => {
+			const bodyJson =
+				typeof r.requestJson === "string" && r.requestJson.length > 0
+					? r.requestJson
+					: JSON.stringify(r.body);
+			return `{"custom_id":${JSON.stringify(r.customId)},"body":${bodyJson}}`;
+		})
+		.join(",");
+	return `{${headerPrefix},"requests":[${requestsJson}]}`;
 }
 
 export function createHttpBatchTransport(
@@ -237,14 +396,25 @@ export function createHttpBatchTransport(
 	const id = options.id ?? "http-batch";
 	const baseUrl = options.baseUrl.replace(/\/+$/, "");
 	const fetchFn = options.fetch ?? globalThis.fetch;
+	const submitTimeoutMs = options.submitTimeoutMs ?? DEFAULT_SUBMIT_TIMEOUT_MS;
+	const statusTimeoutMs = options.statusTimeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
+	const resultsPageTimeoutMs =
+		options.resultsPageTimeoutMs ?? DEFAULT_RESULTS_PAGE_TIMEOUT_MS;
+	const cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CANCEL_TIMEOUT_MS;
+	const chunkIdleTimeoutMs =
+		options.chunkIdleTimeoutMs ?? DEFAULT_CHUNK_IDLE_TIMEOUT_MS;
 
-	const buildHeaders = (jsonBody = false): Record<string, string> => {
+	const buildHeaders = (
+		jsonBody = false,
+		extraHeaders?: Record<string, string>,
+	): Record<string, string> => {
 		const apiKey =
 			typeof options.apiKey === "function" ? options.apiKey() : options.apiKey;
 		return {
 			Accept: "application/json",
 			...(jsonBody ? { "Content-Type": "application/json" } : {}),
 			...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+			...(extraHeaders ?? {}),
 			...(options.headers ?? {}),
 		};
 	};
@@ -276,22 +446,43 @@ export function createHttpBatchTransport(
 				requests: input.requests,
 			});
 
+			const idempotencyKey =
+				typeof input.idempotencyKey === "string" &&
+				input.idempotencyKey.length > 0
+					? input.idempotencyKey
+					: input.batchJobId;
+			const reqSignal = composeRequestSignal(input.signal, submitTimeoutMs);
+
 			const resp = await fetchFn(`${baseUrl}/batches`, {
 				method: "POST",
-				headers: buildHeaders(true),
+				headers: buildHeaders(
+					true,
+					idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+				),
 				body: wireBody,
-				...(input.signal ? { signal: input.signal } : {}),
+				signal: reqSignal,
 			});
-			const rawText = await resp.text();
+			const rawText = await readResponseTextWithChunkIdleTimeout(
+				resp,
+				chunkIdleTimeoutMs,
+				reqSignal,
+			);
 			if (!resp.ok) {
-				throw new Error(
+				throw new BatchExecutionError(
 					`Batch submit failed (HTTP ${resp.status}): ${rawText.slice(0, 2000)}`,
+					{
+						httpStatus: resp.status,
+						retryable: isRetryableHttpStatus(resp.status),
+					},
 				);
 			}
 			const parsed = JSON.parse(rawText) as Record<string, unknown>;
+			const hasErrorPayload = Boolean(parsed.error);
 			return {
 				externalBatchId: String(parsed.id ?? ""),
-				status: normalizeRemoteBatchStatus(parsed.status),
+				status: normalizeRemoteBatchStatus(parsed.status, {
+					hasErrorPayload,
+				}),
 				batchModelId:
 					typeof parsed.model === "string" ? parsed.model : resolvedModel,
 				...(typeof parsed.provider === "string"
@@ -309,18 +500,27 @@ export function createHttpBatchTransport(
 			externalBatchId: string,
 			reqOpts?: { signal?: AbortSignal },
 		): Promise<BatchStatusOutput> {
+			const reqSignal = composeRequestSignal(reqOpts?.signal, statusTimeoutMs);
 			const resp = await fetchFn(
 				`${baseUrl}/batches/${encodeURIComponent(externalBatchId)}`,
 				{
 					method: "GET",
 					headers: buildHeaders(false),
-					...(reqOpts?.signal ? { signal: reqOpts.signal } : {}),
+					signal: reqSignal,
 				},
 			);
-			const rawText = await resp.text();
+			const rawText = await readResponseTextWithChunkIdleTimeout(
+				resp,
+				chunkIdleTimeoutMs,
+				reqSignal,
+			);
 			if (!resp.ok) {
-				throw new Error(
+				throw new BatchExecutionError(
 					`Batch status poll failed (HTTP ${resp.status}): ${rawText.slice(0, 2000)}`,
+					{
+						httpStatus: resp.status,
+						retryable: isRetryableHttpStatus(resp.status),
+					},
 				);
 			}
 			const parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -341,10 +541,25 @@ export function createHttpBatchTransport(
 						? parsed.error
 						: undefined;
 			const offendingCustomId = extractOffendingCustomId(errorMessage);
+			const totalCount =
+				typeof counts?.total === "number" ? counts.total : undefined;
+			const completedCount =
+				typeof counts?.completed === "number" ? counts.completed : 0;
+			const failedCount =
+				typeof counts?.failed === "number" ? counts.failed : 0;
+			const settling =
+				totalCount !== undefined &&
+				totalCount > 0 &&
+				completedCount > 0 &&
+				completedCount + failedCount < totalCount;
+			const hasErrorPayload = Boolean(errorMessage || errObj);
 
 			return {
 				externalBatchId: String(parsed.id ?? externalBatchId),
-				status: normalizeRemoteBatchStatus(parsed.status),
+				status: normalizeRemoteBatchStatus(parsed.status, {
+					hasErrorPayload,
+					settling,
+				}),
 				...(typeof counts?.total === "number"
 					? { totalRequests: counts.total }
 					: {}),
@@ -375,38 +590,104 @@ export function createHttpBatchTransport(
 			reqOpts?: { signal?: AbortSignal },
 		): Promise<readonly BatchResultItem[]> {
 			const allItems: BatchResultItem[] = [];
+			const seenCursors = new Set<string>();
 			let cursor: string | undefined;
 
 			for (;;) {
 				const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-				const resp = await fetchFn(
-					`${baseUrl}/batches/${encodeURIComponent(externalBatchId)}/results${qs}`,
-					{
-						method: "GET",
-						headers: buildHeaders(false),
-						...(reqOpts?.signal ? { signal: reqOpts.signal } : {}),
-					},
-				);
-				if (resp.status === 404 && !cursor) {
-					const jobResp = await fetchFn(
-						`${baseUrl}/batches/${encodeURIComponent(externalBatchId)}`,
-						{
-							method: "GET",
-							headers: buildHeaders(false),
-							...(reqOpts?.signal ? { signal: reqOpts.signal } : {}),
-						},
-					);
-					const jobJson = (await jobResp.json()) as Record<string, unknown>;
-					const inline = Array.isArray(jobJson.results) ? jobJson.results : [];
-					return inline.map(normalizeRawBatchResultRow);
+				let page: Record<string, unknown> | undefined;
+				let inlineResults: BatchResultItem[] | undefined;
+
+				for (
+					let attempt = 1;
+					attempt <= MAX_RESULTS_PAGE_ATTEMPTS;
+					attempt += 1
+				) {
+					try {
+						const pageSignal = composeRequestSignal(
+							reqOpts?.signal,
+							resultsPageTimeoutMs,
+						);
+						const resp = await fetchFn(
+							`${baseUrl}/batches/${encodeURIComponent(externalBatchId)}/results${qs}`,
+							{
+								method: "GET",
+								headers: buildHeaders(false),
+								signal: pageSignal,
+							},
+						);
+						if (resp.status === 404 && !cursor) {
+							const fallbackSignal = composeRequestSignal(
+								reqOpts?.signal,
+								resultsPageTimeoutMs,
+							);
+							const jobResp = await fetchFn(
+								`${baseUrl}/batches/${encodeURIComponent(externalBatchId)}`,
+								{
+									method: "GET",
+									headers: buildHeaders(false),
+									signal: fallbackSignal,
+								},
+							);
+							const jobRawText = await readResponseTextWithChunkIdleTimeout(
+								jobResp,
+								chunkIdleTimeoutMs,
+								fallbackSignal,
+							);
+							if (!jobResp.ok) {
+								throw new BatchExecutionError(
+									`Batch results fallback fetch failed (HTTP ${jobResp.status}): ${jobRawText.slice(0, 2000)}`,
+									{
+										httpStatus: jobResp.status,
+										retryable: isRetryableHttpStatus(jobResp.status),
+									},
+								);
+							}
+							const jobJson = JSON.parse(jobRawText) as Record<string, unknown>;
+							const inline = Array.isArray(jobJson.results)
+								? jobJson.results
+								: [];
+							inlineResults = inline.map(normalizeRawBatchResultRow);
+							break;
+						}
+						const rawText = await readResponseTextWithChunkIdleTimeout(
+							resp,
+							chunkIdleTimeoutMs,
+							pageSignal,
+						);
+						if (!resp.ok) {
+							throw new BatchExecutionError(
+								`Batch results fetch failed (HTTP ${resp.status}): ${rawText.slice(0, 2000)}`,
+								{
+									httpStatus: resp.status,
+									retryable: isRetryableHttpStatus(resp.status),
+								},
+							);
+						}
+						page = JSON.parse(rawText) as Record<string, unknown>;
+						break;
+					} catch (pageErr) {
+						if (
+							!reqOpts?.signal?.aborted &&
+							attempt < MAX_RESULTS_PAGE_ATTEMPTS &&
+							isNetworkConnectivityError(pageErr)
+						) {
+							const backoffMs = computeJitteredBackoffMs(attempt, {
+								baseMs: 500,
+								maxMs: 5_000,
+							});
+							await new Promise<void>((r) => setTimeout(r, backoffMs));
+							continue;
+						}
+						throw pageErr;
+					}
 				}
-				const rawText = await resp.text();
-				if (!resp.ok) {
-					throw new Error(
-						`Batch results fetch failed (HTTP ${resp.status}): ${rawText.slice(0, 2000)}`,
-					);
+
+				if (inlineResults !== undefined) {
+					return inlineResults;
 				}
-				const page = JSON.parse(rawText) as Record<string, unknown>;
+				if (!page) break;
+
 				const rows = Array.isArray(page.data)
 					? page.data
 					: Array.isArray(page.results)
@@ -422,6 +703,13 @@ export function createHttpBatchTransport(
 					typeof nextCursor === "string" &&
 					nextCursor.length > 0
 				) {
+					if (seenCursors.has(nextCursor)) {
+						throw new BatchExecutionError(
+							`Batch results pagination cursor cycle detected ("${nextCursor}")`,
+							{ code: "batch_pagination_cycle", retryable: false },
+						);
+					}
+					seenCursors.add(nextCursor);
 					cursor = nextCursor;
 				} else {
 					break;
@@ -435,18 +723,27 @@ export function createHttpBatchTransport(
 			externalBatchId: string,
 			reqOpts?: { signal?: AbortSignal },
 		): Promise<void> {
+			const reqSignal = composeRequestSignal(reqOpts?.signal, cancelTimeoutMs);
 			const resp = await fetchFn(
 				`${baseUrl}/batches/${encodeURIComponent(externalBatchId)}/cancel`,
 				{
 					method: "POST",
 					headers: buildHeaders(false),
-					...(reqOpts?.signal ? { signal: reqOpts.signal } : {}),
+					signal: reqSignal,
 				},
 			);
 			if (!resp.ok && resp.status !== 409) {
-				const rawText = await resp.text();
-				throw new Error(
+				const rawText = await readResponseTextWithChunkIdleTimeout(
+					resp,
+					chunkIdleTimeoutMs,
+					reqSignal,
+				);
+				throw new BatchExecutionError(
 					`Batch cancel failed (HTTP ${resp.status}): ${rawText.slice(0, 2000)}`,
+					{
+						httpStatus: resp.status,
+						retryable: isRetryableHttpStatus(resp.status),
+					},
 				);
 			}
 		},

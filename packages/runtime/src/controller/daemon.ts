@@ -1,16 +1,20 @@
 /**
- * Unified Controller Daemon (`startControllerDaemon`).
+ * Unified Controller Daemon v2 (`startControllerDaemon`).
  *
- * Wires SQLite `createPlatformDb`, singleton `controller_lease`, `JobStore`,
- * Central `LlmBroker`, `WorkerHost`, `Reconciler`, and `ControllerTransportServer`,
- * writes `.aqven/controller.json` atomically, enforces the `15 min` idle TTL
- * (resetting while active jobs, `waiting_batch` campaigns, or SSE watchers
- * exist), and drains cleanly on `SIGTERM`/`SIGINT` or self-fencing.
+ * Pure control-plane process (`0` in-process `ProbeRuntime` instances):
+ * - Wires SQLite `createPlatformDb`, singleton `controller_lease` (with `startSignature`),
+ *   `JobStore`, Central `LlmBroker`, `WorkerHost`, `Reconciler`, and `ControllerTransportServer`
+ * - Enforces monotonic `performance.now()` `idle_ttl` (immune to macOS sleep clock jumps)
+ * - Dispatches `syncBatches`, `retryPipeline`, and `resumeHitl` onto isolated Worker Pods
+ *   using event-driven `Reconciler` job notifications + client-disconnect `AbortSignal`
+ *   (zero `50ms` SQLite busy-polling!)
+ * - Surfaces live `Watchdog` `healthState` and `alerts` in `/internal/health`.
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { AqvenStateError } from "@aqven/core";
 import { createPlatformDb } from "@aqven/db";
 import type { ControllerTransport } from "@aqven/db/enums";
 import type { ControllerHealthSummary } from "@aqven/shared";
@@ -20,18 +24,17 @@ import {
 	retryBatchJobById,
 } from "../api/batches";
 import { type AqvenConfig, loadAqvenConfig, queueOptionsOf } from "../config";
-import { createProbeRuntime } from "../execution";
-import { parseArgs } from "../parse-args";
 import {
-	discoverPipelines,
-	resolvePipelinesDir,
-	resumePipelineHitl,
-	retryPipelineRun,
-	syncPipelineBatches,
-} from "../pipeline";
-import { discoverProbes } from "../registry";
+	ControllerTransportError,
+	NonRetryableJobError,
+	isRuntimeJobErrorCode,
+} from "../errors";
+import { parseArgs } from "../parse-args";
+import { discoverPipelines, resolvePipelinesDir } from "../pipeline";
+import { AmbiguousEntityIdError, EntityNotFoundError } from "../repositories";
 import { ControllerEventLogger, queryControllerLogs } from "./event-log";
-import { JobStore } from "./job-store";
+import type { OrchestratorJobRecord } from "./job-store";
+import { JobStore, TERMINAL_JOB_PHASES } from "./job-store";
 import { acquireControllerLease } from "./lease";
 import { LlmBroker } from "./llm-rpc";
 import {
@@ -48,13 +51,14 @@ import { WorkerHost } from "./worker-host";
 
 export const DEFAULT_IDLE_TTL_MS = 15 * 60_000;
 
-export class ControllerLeaseHeldError extends Error {
+export class ControllerLeaseHeldError extends AqvenStateError {
 	constructor(
 		public readonly holderPid: number,
 		public readonly holderControllerId: string,
 	) {
 		super(
 			`Controller lease is already held by controller ${holderControllerId} (pid ${holderPid})`,
+			{ code: "controller_lease_held", httpStatus: 409 },
 		);
 		this.name = "ControllerLeaseHeldError";
 	}
@@ -68,9 +72,11 @@ export interface StartControllerDaemonOptions {
 	idleTtlMs?: number;
 	leaseTtlMs?: number;
 	leaseHeartbeatMs?: number;
+	forceTakeover?: boolean;
 	activeTickMs?: number;
 	idleTickMs?: number;
 	workerHeartbeatTimeoutMs?: number;
+	workerStallTimeoutMs?: number;
 	healthyCrashResetMs?: number;
 	baseBackoffMs?: number;
 	maxBackoffMs?: number;
@@ -117,6 +123,7 @@ export async function startControllerDaemon(
 	const controllerId = `ctl-${randomUUID()}`;
 	const authToken = randomBytes(32).toString("hex");
 	const startedAtMs = Date.now();
+	const startedAtMono = performance.now();
 	const startedAtIso = new Date(startedAtMs).toISOString();
 
 	const refs: {
@@ -132,6 +139,7 @@ export async function startControllerDaemon(
 		authToken,
 		ttlMs: options.leaseTtlMs,
 		heartbeatMs: options.leaseHeartbeatMs,
+		forceTakeover: options.forceTakeover === true,
 		onFenceLost: () => {
 			void refs.stopFn?.("fence_lost");
 		},
@@ -173,9 +181,9 @@ export async function startControllerDaemon(
 	const jobStore = new JobStore(client);
 	const llmBroker = new LlmBroker(queueOptionsOf(config ?? {}));
 
-	let lastActivityMs = Date.now();
+	let lastActivityMono = performance.now();
 	const touchActivity = () => {
-		lastActivityMs = Date.now();
+		lastActivityMono = performance.now();
 	};
 
 	const workerHost = new WorkerHost({
@@ -219,6 +227,7 @@ export async function startControllerDaemon(
 		activeTickMs: options.activeTickMs,
 		idleTickMs: options.idleTickMs,
 		workerHeartbeatTimeoutMs: options.workerHeartbeatTimeoutMs,
+		workerStallTimeoutMs: options.workerStallTimeoutMs,
 		healthyCrashResetMs: options.healthyCrashResetMs,
 		baseBackoffMs: options.baseBackoffMs,
 		maxBackoffMs: options.maxBackoffMs,
@@ -233,9 +242,13 @@ export async function startControllerDaemon(
 	refs.reconciler = reconciler;
 
 	const getHealth = async (): Promise<ControllerHealthSummary> => {
-		const activeJobs = await jobStore.listJobs({ activeOnly: true });
+		const [activeJobs, watchdog] = await Promise.all([
+			jobStore.listJobs({ activeOnly: true }),
+			reconciler.evaluateWatchdog().catch(() => null),
+		]);
 		return {
 			ok: true,
+			...(watchdog ? { healthState: watchdog.healthState } : {}),
 			controllerId,
 			epoch: lease.epoch,
 			pid: process.pid,
@@ -247,9 +260,150 @@ export async function startControllerDaemon(
 			activeWorkers: workerHost.activeCount(),
 			activeJobs: activeJobs.length,
 			startedAt: startedAtIso,
-			uptimeMs: Math.max(0, Date.now() - startedAtMs),
+			uptimeMs: Math.max(0, Math.round(performance.now() - startedAtMono)),
 			llmRoutes: llmBroker.liveStats(),
+			...(watchdog ? { alerts: watchdog.alerts } : {}),
 		};
+	};
+
+	const assertSettledJobResult = (
+		record: OrchestratorJobRecord,
+		kind: string,
+	): OrchestratorJobRecord => {
+		if (record.phase === "failed") {
+			const message =
+				record.error ?? `Orchestrator job "${record.jobId}" (${kind}) failed`;
+			const errorCode =
+				record.statusJson &&
+				typeof record.statusJson === "object" &&
+				!Array.isArray(record.statusJson)
+					? (record.statusJson as { errorCode?: unknown }).errorCode
+					: undefined;
+			if (isRuntimeJobErrorCode(errorCode)) {
+				throw new NonRetryableJobError(errorCode, message);
+			}
+			throw new ControllerTransportError(message);
+		}
+		if (record.phase === "cancelled") {
+			throw new ControllerTransportError(
+				record.error ??
+					`Orchestrator job "${record.jobId}" (${kind}) was cancelled`,
+			);
+		}
+		return record;
+	};
+
+	/**
+	 * Event-driven job execution waiter (zero 50ms SQLite busy-polling!).
+	 * Subscribes to `Reconciler` job-event frames with a 2s safety fallback check
+	 * and unsubscribes immediately if the caller disconnects (`signal` aborts).
+	 */
+	const runManagedJobAndWait = async (
+		spec: import("../ports/controller-port").OrchestratorJobSpec,
+		ids?: {
+			pipelineRunId?: string;
+			runId?: string;
+			signal?: AbortSignal;
+		},
+	): Promise<OrchestratorJobRecord> => {
+		if (ids?.signal?.aborted) {
+			throw (
+				ids.signal.reason ??
+				new DOMException("RPC client disconnected", "AbortError")
+			);
+		}
+
+		const created = await jobStore.createJob({
+			spec,
+			...(ids?.pipelineRunId ? { pipelineRunId: ids.pipelineRunId } : {}),
+			...(ids?.runId ? { runId: ids.runId } : {}),
+		});
+
+		const isSettled = (phase: string) =>
+			TERMINAL_JOB_PHASES.has(phase as never) || phase === "waiting_batch";
+
+		if (isSettled(created.phase)) {
+			return assertSettledJobResult(created, spec.kind);
+		}
+
+		await new Promise<void>((resolve, reject) => {
+			let done = false;
+			const refs: {
+				unsubscribe?: () => void;
+				safetyTimer?: NodeJS.Timeout;
+			} = {};
+
+			const cleanup = () => {
+				if (done) return;
+				done = true;
+				refs.unsubscribe?.();
+				if (refs.safetyTimer) clearInterval(refs.safetyTimer);
+				if (ids?.signal) {
+					ids.signal.removeEventListener("abort", onAbort);
+				}
+			};
+
+			const checkSettledInDb = () => {
+				void jobStore.getJob(created.jobId).then(
+					(cur) => {
+						if (done) return;
+						if (!cur) {
+							cleanup();
+							reject(
+								new ControllerTransportError(
+									`Orchestrator job "${created.jobId}" disappeared`,
+								),
+							);
+							return;
+						}
+						if (isSettled(cur.phase)) {
+							cleanup();
+							resolve();
+						}
+					},
+					(err) => {
+						if (!done) {
+							cleanup();
+							reject(err);
+						}
+					},
+				);
+			};
+
+			const onAbort = () => {
+				cleanup();
+				reject(
+					ids?.signal?.reason ??
+						new DOMException("RPC client disconnected", "AbortError"),
+				);
+			};
+
+			if (ids?.signal) {
+				ids.signal.addEventListener("abort", onAbort, { once: true });
+			}
+
+			refs.unsubscribe = reconciler.subscribeJobEvents((frame) => {
+				if (frame.job.jobId !== created.jobId) return;
+				if (frame.type === "settled" || isSettled(frame.job.phase)) {
+					cleanup();
+					resolve();
+				}
+			});
+
+			refs.safetyTimer = setInterval(checkSettledInDb, 2_000);
+			refs.safetyTimer.unref?.();
+
+			reconciler.wake();
+			checkSettledInDb();
+		});
+
+		const finalRecord = await jobStore.getJobWithSpec(created.jobId);
+		if (!finalRecord) {
+			throw new ControllerTransportError(
+				`Orchestrator job "${created.jobId}" disappeared`,
+			);
+		}
+		return assertSettledJobResult(finalRecord, spec.kind);
 	};
 
 	const transportServer = new ControllerTransportServer({
@@ -267,63 +421,62 @@ export async function startControllerDaemon(
 			onWakeReconciler: () => reconciler.wake(),
 			onActivity: touchActivity,
 			onWorkerEvent: (msg) => reconciler.handleWorkerMessage(msg),
-			syncBatches: async (req) => {
+			syncBatches: async (req, signal) => {
 				const effectiveProbesDir =
 					probesDir ?? path.join(paths.workspaceRoot, "probes");
-				const pipelines = existsSync(effectiveProbesDir)
-					? (
-							await discoverPipelines(
-								resolvePipelinesDir(effectiveProbesDir),
-								effectiveProbesDir,
-							)
-						).pipelines
-					: new Map();
-				const runtime = await createProbeRuntime({
-					dbUrl: paths.dbUrl,
-					probesDir: effectiveProbesDir,
-					llmQueue: llmBroker.queue,
-					...(config ? { config } : {}),
-				});
-				try {
-					const synced = await syncPipelineBatches(runtime, pipelines, {
+				const settled = await runManagedJobAndWait(
+					{
+						kind: "batch_sync",
 						...(req.pipelineRunId ? { pipelineRunId: req.pipelineRunId } : {}),
 						...(req.batchJobId ? { batchJobId: req.batchJobId } : {}),
 						resumeWaitingPipelines: req.resumeWaitingPipelines ?? true,
 						probesDir: effectiveProbesDir,
-					});
-					eventLog.info(
-						"rpc",
-						"sync_batches",
-						`RPC syncBatches polled ${synced.polledCount} batch(es): ${synced.completedJobIds.length} completed, ${synced.failedJobIds.length} failed, ${synced.resumedPipelines.length} campaign(s) resumed`,
-						{
-							pipelineRunId: req.pipelineRunId ?? null,
-							details: {
-								batchJobId: req.batchJobId ?? null,
-								polledBatches: synced.polledCount,
-								completedBatches: synced.completedJobIds.length,
-								failedBatches: synced.failedJobIds.length,
-								resumedPipelineRunIds: synced.resumedPipelines.map(
-									(p) => p.pipelineRunId,
-								),
-							},
-						},
-					);
-					const batches = await listBatchJobsOf(client, {
+					},
+					{
 						...(req.pipelineRunId ? { pipelineRunId: req.pipelineRunId } : {}),
-						batchConfig: config?.batch,
-					});
-					return {
-						polledBatches: synced.polledCount,
-						completedBatches: synced.completedJobIds.length,
-						failedBatches: synced.failedJobIds.length,
-						resumedPipelineRunIds: synced.resumedPipelines.map(
-							(p) => p.pipelineRunId,
-						),
-						batches,
-					};
-				} finally {
-					await runtime.close();
-				}
+						signal,
+					},
+				);
+				const synced = (settled.statusJson ?? {}) as {
+					polledCount?: number;
+					completedJobIds?: string[];
+					failedJobIds?: string[];
+					resumedPipelines?: Array<{ pipelineRunId: string }>;
+				};
+				const polledBatches = synced.polledCount ?? 0;
+				const completedBatches = synced.completedJobIds?.length ?? 0;
+				const failedBatches = synced.failedJobIds?.length ?? 0;
+				const resumedPipelineRunIds = (synced.resumedPipelines ?? []).map(
+					(p) => p.pipelineRunId,
+				);
+
+				eventLog.info(
+					"rpc",
+					"sync_batches",
+					`RPC syncBatches completed in Worker Pod (${polledBatches} polled, ${completedBatches} completed, ${failedBatches} failed, ${resumedPipelineRunIds.length} resumed)`,
+					{
+						jobId: settled.jobId,
+						pipelineRunId: req.pipelineRunId ?? null,
+						details: {
+							batchJobId: req.batchJobId ?? null,
+							polledBatches,
+							completedBatches,
+							failedBatches,
+							resumedPipelineRunIds,
+						},
+					},
+				);
+				const batches = await listBatchJobsOf(client, {
+					...(req.pipelineRunId ? { pipelineRunId: req.pipelineRunId } : {}),
+					batchConfig: config?.batch,
+				});
+				return {
+					polledBatches,
+					completedBatches,
+					failedBatches,
+					resumedPipelineRunIds,
+					batches,
+				};
 			},
 			retryBatch: async (batchJobId, req) => {
 				const effectiveProbesDir =
@@ -355,172 +508,163 @@ export async function startControllerDaemon(
 				});
 				return { batchJobId: cancelled.batchJobId, status: cancelled.status };
 			},
-			retryPipeline: async (pipelineRunId, req) => {
+			retryPipeline: async (pipelineRunId, req, signal) => {
 				const effectiveProbesDir = req.probesDir
 					? path.resolve(paths.workspaceRoot, req.probesDir)
 					: (probesDir ?? path.join(paths.workspaceRoot, "probes"));
 				const effectivePipelinesDir = req.pipelinesDir
 					? path.resolve(paths.workspaceRoot, req.pipelinesDir)
 					: resolvePipelinesDir(effectiveProbesDir);
-				const discovered = await discoverPipelines(
-					effectivePipelinesDir,
-					effectiveProbesDir,
-				);
 				const rows = await client.execute({
 					sql: `SELECT pipeline_run_id, pipeline_id FROM pipeline_runs
 					      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
 					      ORDER BY started_at DESC LIMIT 2`,
 					args: [pipelineRunId, pipelineRunId.length, pipelineRunId],
 				});
-				if (rows.rows.length !== 1) {
-					throw new Error(`Pipeline run "${pipelineRunId}" not found`);
+				if (rows.rows.length === 0) {
+					throw new EntityNotFoundError("pipeline_run", pipelineRunId);
+				}
+				if (
+					rows.rows.length > 1 &&
+					String(rows.rows[0]?.pipeline_run_id) !== pipelineRunId
+				) {
+					throw new AmbiguousEntityIdError(
+						"pipeline_run",
+						pipelineRunId,
+						rows.rows.map((r) => String(r.pipeline_run_id)),
+					);
 				}
 				const fullId = String(rows.rows[0]?.pipeline_run_id);
 				const pipeId = String(rows.rows[0]?.pipeline_id);
-				const loaded = discovered.pipelines.get(pipeId);
-				if (!loaded) {
-					const errDetail =
-						discovered.errors.length > 0
-							? ` (${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
-							: "";
-					throw new Error(`Pipeline "${pipeId}" not found on disk${errDetail}`);
-				}
-				const reqConfig =
-					effectiveProbesDir !== probesDir
-						? await loadAqvenConfig(effectiveProbesDir).catch(() => config)
-						: config;
-				const runtime = await createProbeRuntime({
-					dbUrl: paths.dbUrl,
-					probesDir: effectiveProbesDir,
-					llmQueue: llmBroker.queue,
-					...(reqConfig ? { config: reqConfig } : {}),
-				});
-				try {
-					const summary = await retryPipelineRun(
-						runtime,
-						loaded.definition,
-						{
-							pipelineRunId: fullId,
-							stageId: req.stageId,
-							itemKeys: req.itemKeys,
-							forceDanger: req.forceDanger === true,
-							...(req.modelOverride
-								? { modelOverride: req.modelOverride }
-								: {}),
-						},
-						effectiveProbesDir,
-					);
-					return {
-						pipelineRunId: summary.pipelineRunId,
-						pipelineId: summary.pipelineId,
-						matchedCount: summary.matchedCount,
-						status: summary.status,
-						retriedRunIds: summary.retriedItems.map((i) => i.runId),
-					};
-				} finally {
-					await runtime.close();
-				}
+				const settled = await runManagedJobAndWait(
+					{
+						kind: "checkpoint_retry",
+						targetType: "pipeline_retry",
+						targetId: fullId,
+						...(req.stageId ? { stageId: req.stageId } : {}),
+						...(req.itemKeys ? { itemKeys: req.itemKeys } : {}),
+						forceDanger: req.forceDanger === true,
+						...(req.modelOverride ? { modelOverride: req.modelOverride } : {}),
+						probesDir: effectiveProbesDir,
+						pipelinesDir: effectivePipelinesDir,
+					},
+					{ pipelineRunId: fullId, signal },
+				);
+				const summary = (settled.statusJson ?? {}) as {
+					pipelineRunId?: string;
+					pipelineId?: string;
+					matchedCount?: number;
+					status?: import("@aqven/db/enums").PipelineRunStatus;
+					retriedItems?: Array<{ runId: string }>;
+				};
+				return {
+					pipelineRunId: summary.pipelineRunId ?? fullId,
+					pipelineId: summary.pipelineId ?? pipeId,
+					matchedCount: summary.matchedCount ?? 0,
+					status: summary.status ?? "done",
+					retriedRunIds: (summary.retriedItems ?? []).map((i) => i.runId),
+				};
 			},
-			resumeHitl: async (targetType, targetId, req) => {
+			resumeHitl: async (targetType, targetId, req, signal) => {
 				const effectiveProbesDir = req.probesDir
 					? path.resolve(paths.workspaceRoot, req.probesDir)
 					: (probesDir ?? path.join(paths.workspaceRoot, "probes"));
 				const effectivePipelinesDir = req.pipelinesDir
 					? path.resolve(paths.workspaceRoot, req.pipelinesDir)
 					: resolvePipelinesDir(effectiveProbesDir);
-				const reqConfig =
-					effectiveProbesDir !== probesDir
-						? await loadAqvenConfig(effectiveProbesDir).catch(() => config)
-						: config;
-				const runtime = await createProbeRuntime({
-					dbUrl: paths.dbUrl,
-					probesDir: effectiveProbesDir,
-					llmQueue: llmBroker.queue,
-					...(reqConfig ? { config: reqConfig } : {}),
-				});
-				try {
-					if (targetType === "pipeline_run") {
-						const rows = await client.execute({
-							sql: `SELECT pipeline_run_id, pipeline_id FROM pipeline_runs
-							      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
-							      ORDER BY started_at DESC LIMIT 2`,
-							args: [targetId, targetId.length, targetId],
-						});
-						if (rows.rows.length !== 1) {
-							throw new Error(`Pipeline run "${targetId}" not found`);
-						}
-						const fullId = String(rows.rows[0]?.pipeline_run_id);
-						const pipeId = String(rows.rows[0]?.pipeline_id);
-						const discovered = await discoverPipelines(
-							effectivePipelinesDir,
-							effectiveProbesDir,
-						);
-						const loaded = discovered.pipelines.get(pipeId);
-						if (!loaded) {
-							const errDetail =
-								discovered.errors.length > 0
-									? ` (${discovered.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
-									: "";
-							throw new Error(
-								`Pipeline "${pipeId}" not found on disk${errDetail}`,
-							);
-						}
-						const summary = await resumePipelineHitl(
-							runtime,
-							loaded.definition,
-							{
-								pipelineRunId: fullId,
-								action: req.action,
-								resumeData: req.resumeData,
-								stageId: req.stageId,
-								reasonCode: req.reasonCode,
-								itemKeys: req.itemKeys,
-							},
-							effectiveProbesDir,
-						);
-						return {
-							matchedCount: summary.matchedCount,
-							status: summary.status,
-							resumedRunIds: summary.resumedItems.map((i) => i.runId),
-						};
-					}
-
-					const runRows = await client.execute({
-						sql: `SELECT run_id, probe_id FROM runs
-						      WHERE run_id = ? OR substr(run_id, 1, ?) = ?
+				if (targetType === "pipeline_run") {
+					const rows = await client.execute({
+						sql: `SELECT pipeline_run_id FROM pipeline_runs
+						      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
 						      ORDER BY started_at DESC LIMIT 2`,
 						args: [targetId, targetId.length, targetId],
 					});
-					if (runRows.rows.length !== 1) {
-						throw new Error(`Run "${targetId}" not found`);
+					if (rows.rows.length === 0) {
+						throw new EntityNotFoundError("pipeline_run", targetId);
 					}
-					const fullRunId = String(runRows.rows[0]?.run_id);
-					const probeId = String(runRows.rows[0]?.probe_id);
-					const discoveredProbes = await discoverProbes(effectiveProbesDir);
-					const loadedProbe = discoveredProbes.probes.get(probeId);
-					if (!loadedProbe) {
-						const errDetail =
-							discoveredProbes.errors.length > 0
-								? ` (${discoveredProbes.errors.map((e) => `${e.dir}: ${e.error}`).join("; ")})`
-								: "";
-						throw new Error(`Probe "${probeId}" not found on disk${errDetail}`);
+					if (
+						rows.rows.length > 1 &&
+						String(rows.rows[0]?.pipeline_run_id) !== targetId
+					) {
+						throw new AmbiguousEntityIdError(
+							"pipeline_run",
+							targetId,
+							rows.rows.map((r) => String(r.pipeline_run_id)),
+						);
 					}
-					const summary = await runtime.resumeHitlProbe(
-						loadedProbe.definition,
+					const fullId = String(rows.rows[0]?.pipeline_run_id);
+					const settled = await runManagedJobAndWait(
 						{
-							runId: fullRunId,
-							action: req.action,
-							resumeData: req.resumeData,
+							kind: "hitl_resume",
+							targetType: "pipeline_run",
+							targetId: fullId,
+							...(req.action ? { action: req.action } : {}),
+							...(req.resumeData !== undefined
+								? { resumeData: req.resumeData }
+								: {}),
+							...(req.stageId ? { stageId: req.stageId } : {}),
+							...(req.reasonCode ? { reasonCode: req.reasonCode } : {}),
+							...(req.itemKeys ? { itemKeys: req.itemKeys } : {}),
+							probesDir: effectiveProbesDir,
+							pipelinesDir: effectivePipelinesDir,
 						},
+						{ pipelineRunId: fullId, signal },
 					);
-					return {
-						matchedCount: 1,
-						status: summary.status,
-						resumedRunIds: [summary.runId],
+					const summary = (settled.statusJson ?? {}) as {
+						matchedCount?: number;
+						status?: string;
+						resumedItems?: Array<{ runId: string }>;
 					};
-				} finally {
-					await runtime.close();
+					return {
+						matchedCount: summary.matchedCount ?? 0,
+						status: summary.status ?? "done",
+						resumedRunIds: (summary.resumedItems ?? []).map((i) => i.runId),
+					};
 				}
+
+				const runRows = await client.execute({
+					sql: `SELECT run_id FROM runs
+					      WHERE run_id = ? OR substr(run_id, 1, ?) = ?
+					      ORDER BY started_at DESC LIMIT 2`,
+					args: [targetId, targetId.length, targetId],
+				});
+				if (runRows.rows.length === 0) {
+					throw new EntityNotFoundError("run", targetId);
+				}
+				if (
+					runRows.rows.length > 1 &&
+					String(runRows.rows[0]?.run_id) !== targetId
+				) {
+					throw new AmbiguousEntityIdError(
+						"run",
+						targetId,
+						runRows.rows.map((r) => String(r.run_id)),
+					);
+				}
+				const fullRunId = String(runRows.rows[0]?.run_id);
+				const settled = await runManagedJobAndWait(
+					{
+						kind: "hitl_resume",
+						targetType: "run",
+						targetId: fullRunId,
+						...(req.action ? { action: req.action } : {}),
+						...(req.resumeData !== undefined
+							? { resumeData: req.resumeData }
+							: {}),
+						probesDir: effectiveProbesDir,
+						pipelinesDir: effectivePipelinesDir,
+					},
+					{ runId: fullRunId, signal },
+				);
+				const summary = (settled.statusJson ?? {}) as {
+					runId?: string;
+					status?: string;
+				};
+				return {
+					matchedCount: 1,
+					status: summary.status ?? "done",
+					resumedRunIds: [summary.runId ?? fullRunId],
+				};
 			},
 			getLogs: (query) => queryControllerLogs(client, query),
 			reconcileNow: () => reconciler.runDiagnosticCheck(),
@@ -545,6 +689,7 @@ export async function startControllerDaemon(
 		controllerId,
 		epoch: lease.epoch,
 		pid: process.pid,
+		startSignature: leaseOutcome.snapshot.startSignature,
 		transport: paths.transport,
 		endpoint: boundEndpoint,
 		authToken,
@@ -597,7 +742,7 @@ export async function startControllerDaemon(
 				} catch {
 					return;
 				}
-				if (Date.now() - lastActivityMs >= idleTtlMs) {
+				if (performance.now() - lastActivityMono >= idleTtlMs) {
 					await refs.stopFn?.("idle_ttl");
 				}
 			})();
@@ -646,11 +791,12 @@ export async function startControllerDaemon(
 			await eventLog.close();
 
 			const onDisk = readControllerInfo(paths.infoFile);
-			if (onDisk?.controllerId === controllerId) {
+			const ownsEndpoint = onDisk?.controllerId === controllerId;
+			if (ownsEndpoint) {
 				removeFileQuietly(paths.infoFile);
 			}
 
-			await transportServer.close();
+			await transportServer.close({ unlinkSocket: ownsEndpoint });
 			await lease.release();
 			try {
 				client.close();
@@ -698,12 +844,14 @@ if (isMainModule) {
 		idleRaw !== undefined && Number.isFinite(Number(idleRaw))
 			? Number(idleRaw)
 			: DEFAULT_IDLE_TTL_MS;
+	const forceTakeover = parsed.flags.get("--force-takeover") === "true";
 
 	startControllerDaemon({
 		workspaceRoot: parsed.flags.get("--workspace-root"),
 		dbUrl: parsed.flags.get("--db-url"),
 		probesDir: parsed.flags.get("--probes-dir"),
 		idleTtlMs,
+		forceTakeover,
 		installSignalHandlers: true,
 	})
 		.then((daemon) => daemon.stopped)

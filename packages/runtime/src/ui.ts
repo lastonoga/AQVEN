@@ -43,6 +43,7 @@ import type { Client } from "@libsql/client";
 import type { Context, Next } from "hono";
 import { deriveHeadline, parseContractMetrics } from "./api/journal";
 import { type AqvenConfig, loadAqvenConfig, projectEmbedderOf } from "./config";
+import { RuntimeValidationError } from "./errors";
 import {
 	type LifecycleContext,
 	createLifecycleRegistry,
@@ -6635,7 +6636,9 @@ async function matrixPage(
 			cells: item.cells.map((cell) => {
 				const run = runsById.get(cell.runId);
 				if (!run)
-					throw new Error(`Stored report references missing run ${cell.runId}`);
+					throw new RuntimeValidationError(
+						`Stored report references missing run ${cell.runId}`,
+					);
 				return {
 					...cell,
 					run,
@@ -7084,7 +7087,9 @@ async function matrixFieldsDataPage(
 				item.runs > 0 && item.present === item.runs ? "stable" : "flaky";
 			const cells = item.cells.map((cell) => {
 				if (!runsById.has(cell.runId)) {
-					throw new Error(`Stored report references missing run ${cell.runId}`);
+					throw new RuntimeValidationError(
+						`Stored report references missing run ${cell.runId}`,
+					);
 				}
 				return cell;
 			});
@@ -7897,7 +7902,7 @@ function cachedRunGoldenEmbedder(
 			const batchPromise = base(missing.map((entry) => entry.text)).then(
 				(vectors) => {
 					if (vectors.length !== missing.length) {
-						throw new Error(
+						throw new RuntimeValidationError(
 							`embedder returned ${vectors.length} vectors for ${missing.length} texts`,
 						);
 					}
@@ -7907,7 +7912,11 @@ function cachedRunGoldenEmbedder(
 			for (const [index, key] of keys.entries()) {
 				const vectorPromise = batchPromise.then((vectors) => {
 					const vector = vectors[index];
-					if (!vector) throw new Error("embedder returned a missing vector");
+					if (!vector) {
+						throw new RuntimeValidationError(
+							"embedder returned a missing vector",
+						);
+					}
 					return vector;
 				});
 				runGoldenEmbeddingCache.set(key, vectorPromise);
@@ -7923,7 +7932,9 @@ function cachedRunGoldenEmbedder(
 		return Promise.all(
 			results.map((entry) => {
 				const cached = entry.cached ?? runGoldenEmbeddingCache.get(entry.key);
-				if (!cached) throw new Error("embedding cache entry is missing");
+				if (!cached) {
+					throw new RuntimeValidationError("embedding cache entry is missing");
+				}
 				return cached;
 			}),
 		);
@@ -9563,7 +9574,7 @@ async function actionForm(
 	const result: Record<string, string> = {};
 	for (const [key, value] of Object.entries(body)) {
 		if (!allowedKeys.has(key) || typeof value !== "string") {
-			throw new Error(`Invalid form field: ${key}`);
+			throw new RuntimeValidationError(`Invalid form field: ${key}`);
 		}
 		result[key] = value;
 	}
@@ -9579,7 +9590,9 @@ function integerField(
 ): number {
 	const parsed = value === undefined ? fallback : Number(value);
 	if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
-		throw new Error(`${name} must be an integer ${min}..${max}`);
+		throw new RuntimeValidationError(
+			`${name} must be an integer ${min}..${max}`,
+		);
 	}
 	return parsed;
 }
@@ -10039,7 +10052,9 @@ export async function startUiServer(options: {
 		const rows = detail.cells.map((cell) => {
 			const run = runsById.get(cell.runId);
 			if (!run)
-				throw new Error(`Stored report references missing run ${cell.runId}`);
+				throw new RuntimeValidationError(
+					`Stored report references missing run ${cell.runId}`,
+				);
 			return {
 				...cell,
 				outcome: {
@@ -10605,14 +10620,18 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 		const definition = options.probes?.get(probeId)?.definition;
 		const probeHash = currentProbeHash(definition);
 		if (!definition || !probeHash) {
-			throw new Error("The probe is not registered with a current probe_hash");
+			throw new RuntimeValidationError(
+				"The probe is not registered with a current probe_hash",
+			);
 		}
 		const knownDataset = await client.execute({
 			sql: "SELECT dataset_ref FROM runs WHERE dataset_ref = ? LIMIT 1",
 			args: [dataset],
 		});
 		if (!dataset || knownDataset.rows.length === 0) {
-			throw new Error("Choose a dataset from the recorded dataset catalog");
+			throw new RuntimeValidationError(
+				"Choose a dataset from the recorded dataset catalog",
+			);
 		}
 		return { probeHash };
 	};
@@ -10630,10 +10649,12 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 			const probeId = form.probeId ?? "";
 			const kind = form.kind;
 			if (!kind || !isOneOf(RUN_KINDS, kind)) {
-				throw new Error(`kind must be ${RUN_KINDS.join(" or ")}`);
+				throw new RuntimeValidationError(
+					`kind must be ${RUN_KINDS.join(" or ")}`,
+				);
 			}
 			if (form.confirm !== undefined && form.confirm !== "true") {
-				throw new Error("confirm must be true when present");
+				throw new RuntimeValidationError("confirm must be true when present");
 			}
 			const dataset = form.dataset ?? "";
 			const { probeHash } = await launchContext(probeId, dataset);
@@ -10671,7 +10692,7 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 			]);
 			const probeId = form.probeId ?? "";
 			if (form.confirm !== undefined && form.confirm !== "true") {
-				throw new Error("confirm must be true when present");
+				throw new RuntimeValidationError("confirm must be true when present");
 			}
 			const dataset = form.dataset ?? "";
 			const { probeHash } = await launchContext(probeId, dataset);
@@ -10727,7 +10748,7 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 			const form = await actionForm(c, ["runId", "matrix", "back"]);
 			const runId = form.runId ?? "";
 			if (form.matrix !== undefined && form.matrix !== "true") {
-				throw new Error("matrix must be true when present");
+				throw new RuntimeValidationError("matrix must be true when present");
 			}
 			if (form.matrix === "true") await actions.stopMatrix(runId);
 			else await actions.stop(runId);
@@ -10743,10 +10764,14 @@ ${jsonBlock(JSON.parse(text), 2_000_000, prefs.json)}`,
 				(form.matrix !== undefined && form.matrix !== "true") ||
 				(form.restart !== undefined && form.restart !== "true")
 			) {
-				throw new Error("matrix/restart must be true when present");
+				throw new RuntimeValidationError(
+					"matrix/restart must be true when present",
+				);
 			}
 			if (form.matrix === "true" && form.restart === "true") {
-				throw new Error("Matrix Resume failed does not accept restart");
+				throw new RuntimeValidationError(
+					"Matrix Resume failed does not accept restart",
+				);
 			}
 			if (form.matrix === "true") await actions.resumeMatrix(runId);
 			else await actions.resume(runId, form.restart === "true");

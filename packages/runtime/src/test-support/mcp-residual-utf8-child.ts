@@ -1,8 +1,11 @@
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { SimulationError } from "../errors";
 import { createPlatformMcpServer } from "../mcp";
 
 const [dbUrl, selectorArg] = process.argv.slice(2);
-if (!dbUrl || !selectorArg) throw new Error("dbUrl and selectors are required");
+if (!dbUrl || !selectorArg) {
+	throw new SimulationError("dbUrl and selectors are required");
+}
 const selectors = selectorArg === "none" ? [] : selectorArg.split(",");
 const server = createPlatformMcpServer({ dbUrl });
 const client = new Client({ name: "residual-utf8-probe", version: "1.0.0" });

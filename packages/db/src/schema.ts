@@ -178,6 +178,12 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
   actual_cost_usd     REAL,
   error               TEXT,
   metadata_json       TEXT,
+  idempotency_key     TEXT,
+  submit_lease_epoch  INTEGER,
+  submit_claimed_at   TEXT,
+  submit_attempts     INTEGER NOT NULL DEFAULT 0,
+  next_submit_at      TEXT,
+  superseded_at       TEXT,
   created_at          TEXT NOT NULL DEFAULT (${TS}),
   submitted_at        TEXT,
   last_polled_at      TEXT,
@@ -457,6 +463,11 @@ CREATE TABLE IF NOT EXISTS orchestrator_jobs (
   pipeline_run_id      TEXT REFERENCES pipeline_runs(pipeline_run_id),
   item_key             TEXT,
   stage_id             TEXT,
+  lock_key             TEXT,
+  attempt_seq          INTEGER NOT NULL DEFAULT 0,
+  spec_generation      INTEGER NOT NULL DEFAULT 1,
+  observed_generation  INTEGER NOT NULL DEFAULT 0,
+  spawned_at           TEXT,
   lease_epoch          INTEGER,
   worker_id            TEXT,
   worker_pid           INTEGER,
@@ -493,6 +504,9 @@ CREATE TABLE IF NOT EXISTS controller_events (
   component        TEXT NOT NULL ${checkIn("component", CONTROLLER_LOG_COMPONENTS)},
   action           TEXT NOT NULL,
   message          TEXT NOT NULL,
+  fingerprint      TEXT,
+  repeat_count     INTEGER NOT NULL DEFAULT 1,
+  last_seen_at     TEXT,
   job_id           TEXT,
   run_id           TEXT,
   pipeline_run_id  TEXT,
@@ -507,4 +521,31 @@ CREATE INDEX IF NOT EXISTS idx_controller_events_filter
   ON controller_events(component, level, event_id DESC);
 CREATE INDEX IF NOT EXISTS idx_controller_events_job
   ON controller_events(job_id, event_id DESC) WHERE job_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS controller_incidents (
+  incident_key        TEXT PRIMARY KEY,
+  code                TEXT NOT NULL,
+  severity            TEXT NOT NULL CHECK (severity IN ('critical', 'warning', 'info')),
+  status              TEXT NOT NULL CHECK (status IN ('active', 'resolved')),
+  target_type         TEXT NOT NULL,
+  target_id           TEXT NOT NULL,
+  pipeline_run_id     TEXT,
+  run_id              TEXT,
+  job_id              TEXT,
+  batch_job_id        TEXT,
+  summary             TEXT NOT NULL,
+  details_json        TEXT CHECK (details_json IS NULL OR json_valid(details_json)),
+  auto_healing_action TEXT,
+  suggested_action    TEXT,
+  occurrences         INTEGER NOT NULL DEFAULT 1,
+  detected_at         TEXT NOT NULL DEFAULT (${TS}),
+  last_transition_at  TEXT NOT NULL DEFAULT (${TS}),
+  updated_at          TEXT NOT NULL DEFAULT (${TS}),
+  resolved_at         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_controller_incidents_active
+  ON controller_incidents(status, severity, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_controller_incidents_pipeline
+  ON controller_incidents(pipeline_run_id, status) WHERE pipeline_run_id IS NOT NULL;
 `;

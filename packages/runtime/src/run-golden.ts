@@ -26,6 +26,7 @@ import {
 	isEmbeddingAdapterLike,
 	resolveEmbedder,
 } from "./embedding-cache";
+import { RuntimeStateError } from "./errors";
 import {
 	type GoldenState,
 	type LifecycleContext,
@@ -1029,7 +1030,7 @@ export async function persistRunGoldenReport(
 			probeDir: ctx.recomputeWorker.probeDir,
 			recompute: false,
 		});
-		if (!outcome.ok) throw new Error(outcome.message);
+		if (!outcome.ok) throw new RuntimeStateError(outcome.message);
 		return;
 	}
 	const definition = ctx.probes?.get(probeId)?.definition;

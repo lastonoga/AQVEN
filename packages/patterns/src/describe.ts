@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PatternConfigError } from "./errors";
 
 /**
  * promptedEnum — first-class enum declaration pairing literal values with
@@ -30,7 +31,7 @@ export function promptedEnum<V extends string>(
 	entries: PromptedEnumEntry<V>[],
 ): PromptedEnum<V> {
 	if (entries.length === 0) {
-		throw new Error("promptedEnum requires at least one entry");
+		throw new PatternConfigError("promptedEnum requires at least one entry");
 	}
 	const schema = z
 		.union(

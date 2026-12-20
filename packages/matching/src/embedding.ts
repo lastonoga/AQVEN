@@ -1,4 +1,10 @@
-import { contentHash } from "@aqven/core";
+import {
+	AttemptTimeoutError,
+	classifyError,
+	computeJitteredBackoffMs,
+	contentHash,
+	isNetworkConnectivityError,
+} from "@aqven/core";
 import {
 	type FactoryDescriptor,
 	type FieldMatcher,
@@ -12,6 +18,11 @@ import {
 	fieldMatcherBrand,
 } from "./declarations";
 import {
+	EmbeddingContractError,
+	MatcherConfigError,
+	MatcherExecutionError,
+} from "./errors";
+import {
 	assertNullishPolicy,
 	assertThreshold,
 	resolveNullishComparison,
@@ -19,10 +30,22 @@ import {
 
 export type EmbeddingVector = number[];
 
+export const DEFAULT_EMBEDDING_TIMEOUT_MS = 60_000;
+export const QUEUE_WRAPPED_EMBEDDER_SYMBOL = Symbol.for(
+	"aqven.matching.queueWrappedEmbedder",
+);
+
+export interface EmbedderCallOptions {
+	abortSignal?: AbortSignal;
+}
+
 /** Structural match for VoltAgent `EmbeddingAdapter` (e.g. `AiSdkEmbeddingAdapter`). */
 export interface EmbeddingAdapterLike {
-	embed(text: string): Promise<number[]>;
-	embedBatch?(texts: string[]): Promise<number[][]>;
+	embed(text: string, options?: EmbedderCallOptions): Promise<number[]>;
+	embedBatch?(
+		texts: string[],
+		options?: EmbedderCallOptions,
+	): Promise<number[][]>;
 	getDimensions(): number | undefined;
 	getModelName(): string;
 }
@@ -34,12 +57,13 @@ export interface AiSdkEmbeddingModelLike {
 	readonly specificationVersion?: string;
 	doEmbed(options: {
 		values: string[];
+		abortSignal?: AbortSignal;
 	}): Promise<{ embeddings: number[][] }>;
 }
 
 /** The optional model/identity labels participate in cache identity. */
 export type Embedder = {
-	(texts: string[]): Promise<number[][]>;
+	(texts: string[], options?: EmbedderCallOptions): Promise<number[][]>;
 	readonly model?: unknown;
 	readonly identity?: string;
 };
@@ -60,6 +84,8 @@ export interface EmbeddingVectorCache {
 export interface EmbeddingPreparationOptions {
 	embedder: EmbedderInput;
 	cache?: EmbeddingVectorCache;
+	timeoutMs?: number;
+	maxRetries?: number;
 }
 
 export interface DeferredEmbeddingMatcherOptions {
@@ -168,12 +194,23 @@ export function resolveEmbedder(input: EmbedderInput): Embedder {
 		const model = input.getModelName();
 		const identity = adapterIdentityLabel(input);
 		return Object.assign(
-			async (texts: string[]): Promise<number[][]> => {
+			async (
+				texts: string[],
+				callOpts?: EmbedderCallOptions,
+			): Promise<number[][]> => {
 				if (texts.length === 0) return [];
 				if (typeof input.embedBatch === "function") {
-					return input.embedBatch(texts);
+					return callOpts !== undefined
+						? input.embedBatch(texts, callOpts)
+						: input.embedBatch(texts);
 				}
-				return Promise.all(texts.map((text) => input.embed(text)));
+				return Promise.all(
+					texts.map((text) =>
+						callOpts !== undefined
+							? input.embed(text, callOpts)
+							: input.embed(text),
+					),
+				);
 			},
 			{ model, identity },
 		);
@@ -182,11 +219,19 @@ export function resolveEmbedder(input: EmbedderInput): Embedder {
 		const model = input.modelId;
 		const identity = aisdkModelIdentityLabel(input);
 		return Object.assign(
-			async (texts: string[]): Promise<number[][]> => {
+			async (
+				texts: string[],
+				callOpts?: EmbedderCallOptions,
+			): Promise<number[][]> => {
 				if (texts.length === 0) return [];
-				const result = await input.doEmbed({ values: texts });
+				const result = await input.doEmbed({
+					values: texts,
+					...(callOpts?.abortSignal
+						? { abortSignal: callOpts.abortSignal }
+						: {}),
+				});
 				if (!result || !Array.isArray(result.embeddings)) {
-					throw new Error(
+					throw new EmbeddingContractError(
 						"AI SDK EmbeddingModel.doEmbed must return { embeddings: number[][] }",
 					);
 				}
@@ -195,7 +240,7 @@ export function resolveEmbedder(input: EmbedderInput): Embedder {
 			{ model, identity },
 		);
 	}
-	throw new Error(
+	throw new EmbeddingContractError(
 		"embeddingMatcher requires an embedder function, EmbeddingAdapter, or AI SDK EmbeddingModel",
 	);
 }
@@ -212,7 +257,7 @@ export function embedderIdentityKey(embedder: EmbedderInput): string {
 			const model = embedder.modelId || "unlabelled";
 			return contentHash(`${model}\n${aisdkModelIdentityLabel(embedder)}`);
 		}
-		throw new Error(
+		throw new EmbeddingContractError(
 			"embedderIdentityKey requires an embedder function, EmbeddingAdapter, or AI SDK EmbeddingModel",
 		);
 	}
@@ -235,13 +280,13 @@ function validateVector(
 	text: string,
 ): asserts vector is EmbeddingVector {
 	if (!Array.isArray(vector) || vector.length === 0) {
-		throw new Error(
+		throw new EmbeddingContractError(
 			`embedding vector for ${JSON.stringify(text)} must be non-empty`,
 		);
 	}
 	for (const entry of vector) {
 		if (typeof entry !== "number" || !Number.isFinite(entry)) {
-			throw new Error(
+			throw new EmbeddingContractError(
 				`embedding vector for ${JSON.stringify(text)} must contain only finite numeric entries`,
 			);
 		}
@@ -249,7 +294,7 @@ function validateVector(
 	let norm = 0;
 	for (const entry of vector) norm += entry ** 2;
 	if (!Number.isFinite(norm) || norm === 0) {
-		throw new Error(
+		throw new EmbeddingContractError(
 			`embedding vector for ${JSON.stringify(text)} must have a finite nonzero norm`,
 		);
 	}
@@ -261,7 +306,7 @@ function validateDimension(
 	text: string,
 ): void {
 	if (vector.length !== expected) {
-		throw new Error(
+		throw new MatcherExecutionError(
 			`embedding vector dimension mismatch for ${JSON.stringify(text)}: expected ${expected}, received ${vector.length}`,
 		);
 	}
@@ -272,7 +317,7 @@ function validateAlignedVectors(
 	vectors: readonly unknown[],
 ): asserts vectors is EmbeddingVector[] {
 	if (vectors.length !== texts.length) {
-		throw new Error(
+		throw new EmbeddingContractError(
 			`embedder returned ${vectors.length} vectors for ${texts.length} texts`,
 		);
 	}
@@ -285,12 +330,80 @@ function validateAlignedVectors(
 	}
 }
 
+async function invokeEmbedderWithTimeoutAndRetry(
+	embedder: Embedder,
+	batchTexts: string[],
+	options?: { timeoutMs?: number; maxRetries?: number },
+): Promise<unknown> {
+	const alreadyQueueWrapped = Boolean(
+		(embedder as unknown as Record<symbol, unknown>)[
+			QUEUE_WRAPPED_EMBEDDER_SYMBOL
+		],
+	);
+	if (
+		alreadyQueueWrapped &&
+		options?.timeoutMs === undefined &&
+		options?.maxRetries === undefined
+	) {
+		return embedder(batchTexts);
+	}
+
+	const timeoutMs = options?.timeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
+	const maxRetries = Math.max(0, options?.maxRetries ?? 2);
+	let attempt = 0;
+
+	for (;;) {
+		const controller = new AbortController();
+		let timedOutErr: AttemptTimeoutError | undefined;
+		let rejectTimer: (err: Error) => void = () => {};
+		const timeoutPromise = new Promise<never>((_resolve, reject) => {
+			rejectTimer = reject;
+		});
+		const timer = setTimeout(() => {
+			timedOutErr = new AttemptTimeoutError({
+				class: "timeout",
+				retryable: true,
+				message: `Embedder call timed out after ${timeoutMs}ms`,
+				causeChain: [],
+			});
+			controller.abort(timedOutErr);
+			rejectTimer(timedOutErr);
+		}, timeoutMs);
+		timer.unref?.();
+
+		const callPromise = Promise.resolve(
+			embedder(batchTexts, { abortSignal: controller.signal }),
+		);
+		callPromise.catch(() => {});
+
+		try {
+			return await Promise.race([callPromise, timeoutPromise]).finally(() =>
+				clearTimeout(timer),
+			);
+		} catch (error) {
+			const effectiveErr = timedOutErr ?? error;
+			const classified = classifyError(effectiveErr);
+			if (attempt < maxRetries && isNetworkConnectivityError(classified)) {
+				attempt += 1;
+				const backoffMs = computeJitteredBackoffMs(attempt, {
+					baseMs: 400,
+					maxMs: 10_000,
+				});
+				await new Promise((r) => setTimeout(r, backoffMs));
+				continue;
+			}
+			throw effectiveErr;
+		}
+	}
+}
+
 /** Embed cache misses with per-(embedder identity,text) in-flight sharing.
  * Entries are removed on both success and failure, so retries never reuse a
  * rejected promise. */
 async function embedMissingDeduped(
 	embedder: Embedder,
 	missing: readonly string[],
+	options?: { timeoutMs?: number; maxRetries?: number },
 ): Promise<Map<string, EmbeddingVector>> {
 	const identity = embedderIdentityKey(embedder);
 	const out = new Map<string, EmbeddingVector>();
@@ -330,9 +443,15 @@ async function embedMissingDeduped(
 			settle.set(text, { resolve, reject });
 		}
 		try {
-			const fresh: unknown = await embedder([...pending]);
+			const fresh: unknown = await invokeEmbedderWithTimeoutAndRetry(
+				embedder,
+				[...pending],
+				options,
+			);
 			if (!Array.isArray(fresh)) {
-				throw new Error("embedder must return an array of vectors");
+				throw new EmbeddingContractError(
+					"embedder must return an array of vectors",
+				);
 			}
 			validateAlignedVectors(pending, fresh);
 			pending.forEach((text, index) => {
@@ -363,7 +482,9 @@ export async function prepareEmbeddingVectors(
 ): Promise<PreparedEmbeddingVectors> {
 	for (const text of texts) {
 		if (typeof text !== "string") {
-			throw new Error("embedding preparation accepts only string values");
+			throw new EmbeddingContractError(
+				"embedding preparation accepts only string values",
+			);
 		}
 	}
 	const unique = [...new Set(texts.filter((text) => text.trim().length > 0))];
@@ -384,11 +505,16 @@ export async function prepareEmbeddingVectors(
 	const missing = unique.filter((text) => !aligned.has(text));
 	const entries: Array<{ text: string; vector: EmbeddingVector }> = [];
 	if (missing.length > 0) {
-		const fresh = await embedMissingDeduped(embedder, missing);
+		const fresh = await embedMissingDeduped(embedder, missing, {
+			timeoutMs: options.timeoutMs,
+			maxRetries: options.maxRetries,
+		});
 		for (const text of missing) {
 			const vector = fresh.get(text);
 			if (vector === undefined) {
-				throw new Error(`missing embedding vector for ${JSON.stringify(text)}`);
+				throw new EmbeddingContractError(
+					`missing embedding vector for ${JSON.stringify(text)}`,
+				);
 			}
 			entries.push({ text, vector });
 			aligned.set(text, vector);
@@ -415,7 +541,7 @@ export function cosineSimilarity(
 	validateVector(left, "left");
 	validateVector(right, "right");
 	if (left.length !== right.length) {
-		throw new Error(
+		throw new MatcherExecutionError(
 			`embedding vector dimension mismatch: ${left.length} !== ${right.length}`,
 		);
 	}
@@ -431,7 +557,7 @@ export function cosineSimilarity(
 	}
 	const score = dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm));
 	if (!Number.isFinite(score)) {
-		throw new Error("cosine similarity must be finite");
+		throw new MatcherExecutionError("cosine similarity must be finite");
 	}
 	return score;
 }
@@ -459,12 +585,14 @@ function assertFiniteVector(
 	vector: unknown,
 ): asserts vector is EmbeddingVector {
 	if (!Array.isArray(vector) || vector.length === 0) {
-		throw new Error("embedding vector must be a non-empty array");
+		throw new EmbeddingContractError(
+			"embedding vector must be a non-empty array",
+		);
 	}
 	for (let i = 0; i < vector.length; i += 1) {
 		const entry = vector[i];
 		if (typeof entry !== "number" || !Number.isFinite(entry)) {
-			throw new Error(
+			throw new EmbeddingContractError(
 				"embedding vector must contain only finite numeric entries",
 			);
 		}
@@ -600,7 +728,9 @@ function preparedEmbeddingMatcher<Extracted>(
 
 				const prepared = context.prepared;
 				if (!prepared || !(prepared.vectors instanceof Map)) {
-					throw new Error("embeddingMatcher.compare requires prepared vectors");
+					throw new MatcherExecutionError(
+						"embeddingMatcher.compare requires prepared vectors",
+					);
 				}
 				const memo = getPreparedCosineMemo(prepared);
 				const leftIdx = memo.indexByText.get(leftText);
@@ -662,12 +792,12 @@ function deferredEmbeddingMatcher<Extracted>(
 			[fieldMatcherBrand]: true as const,
 			[deferredEmbeddingMatcherBrand]: true as const,
 			prepare: async () => {
-				throw new Error(
+				throw new MatcherExecutionError(
 					"deferred embeddingMatcher must be bound before preparation",
 				);
 			},
 			compare: () => {
-				throw new Error(
+				throw new MatcherExecutionError(
 					"deferred embeddingMatcher must be bound before compare",
 				);
 			},
@@ -678,7 +808,7 @@ function deferredEmbeddingMatcher<Extracted>(
 					resources.embedder === undefined ||
 					resources.embedder === null
 				) {
-					throw new Error(
+					throw new EmbeddingContractError(
 						"bindEmbeddingMatcher requires resources with an embedder",
 					);
 				}
@@ -732,12 +862,14 @@ export function bindEmbeddingMatcher<Extracted>(
 	resources: EmbeddingPreparationOptions,
 ): FieldMatcher<Extracted, PreparedEmbeddingVectors> {
 	if (!isDeferredEmbeddingMatcher(deferred)) {
-		throw new Error(
+		throw new MatcherConfigError(
 			"bindEmbeddingMatcher requires a genuine deferred embedding matcher",
 		);
 	}
 	if (!resources || typeof resources !== "object") {
-		throw new Error("bindEmbeddingMatcher requires resources with an embedder");
+		throw new EmbeddingContractError(
+			"bindEmbeddingMatcher requires resources with an embedder",
+		);
 	}
 	const descriptor = factoryProvenance(deferred);
 	if (
@@ -745,7 +877,7 @@ export function bindEmbeddingMatcher<Extracted>(
 		typeof descriptor.options.threshold !== "number" ||
 		typeof descriptor.thresholdExplicit !== "boolean"
 	) {
-		throw new Error(
+		throw new MatcherConfigError(
 			"bindEmbeddingMatcher requires a deferred embedding descriptor",
 		);
 	}

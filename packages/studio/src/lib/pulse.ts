@@ -16,7 +16,7 @@
  * - Honest connection state (`connecting` | `live` | `reconnecting` | `mocks`)
  *   with automatic `refreshAll()` recovery after any API outage.
  */
-import type { ApiPulseSnapshot } from "@aqven/shared";
+import type { ApiPulseSnapshot, Tone } from "@aqven/shared";
 import { useCallback, useEffect, useState } from "react";
 import {
 	type ApiMode,
@@ -27,6 +27,11 @@ import {
 	resolveApi,
 	subscribeApiMode,
 } from "./api";
+import {
+	controllerAlertSeverityTone,
+	controllerHealthMeta,
+	controllerHealthTone,
+} from "./tones";
 
 export const PULSE_ACTIVE_MS = 1_500;
 export const PULSE_IDLE_MS = 3_000;
@@ -44,6 +49,7 @@ export const PULSE_DOMAINS: readonly PulseDomain[] = [
 	"reports",
 	"definitions",
 	"controller",
+	"incidents",
 ];
 
 export const PULSE_DOMAIN_KEYS: Record<PulseDomain, readonly string[]> = {
@@ -111,6 +117,13 @@ export const PULSE_DOMAIN_KEYS: Record<PulseDomain, readonly string[]> = {
 		"controllerLogs",
 		"runControl",
 	],
+	incidents: [
+		"controller-status",
+		"pipelines",
+		"pipeline-run",
+		"batches",
+		"batch-notifications",
+	],
 };
 
 /**
@@ -133,8 +146,8 @@ export function diffPulseDomains(
 }
 
 /**
- * True when any run, pipeline, waiting-batch campaign, or provider batch is
- * actively in flight (drives the 1.5s fast cadence and header live indicator).
+ * True when any run, pipeline, waiting-batch campaign, provider batch, or
+ * active controller alert requires the 1.5s fast pulse cadence.
  */
 export function hasActivePulseWork(
 	active: ApiPulseSnapshot["active"] | null | undefined,
@@ -144,21 +157,66 @@ export function hasActivePulseWork(
 		active.runningRuns +
 			active.runningPipelines +
 			active.waitingBatchPipelines +
-			active.activeBatches >
+			active.activeBatches +
+			(active.criticalAlerts ?? 0) +
+			(active.warningAlerts ?? 0) >
 		0
 	);
 }
 
 /**
- * Formats a compact header badge label when CLI/UI/batch work is in flight
- * (e.g. `"live · 1 pipeline"`, `"live · 2 runs"`, `"live · 1 batch"`), or
- * returns `null` when idle.
+ * Resolves the honest indicator tone for the global runtime badge from
+ * `pulse.active.controllerHealth`, `criticalAlerts`, and `warningAlerts`
+ * via `@aqven/db/enums` tone maps (`error` when criticalAlerts > 0 or health is
+ * critical, `warning` when warningAlerts > 0 or health is degraded, `success`
+ * only when healthy).
+ */
+export function resolvePulseHealthTone(
+	active: ApiPulseSnapshot["active"] | null | undefined,
+): Tone {
+	if (!active) return "success";
+	if ((active.criticalAlerts ?? 0) > 0) {
+		return controllerAlertSeverityTone("critical");
+	}
+	const healthTone = active.controllerHealth
+		? controllerHealthTone(active.controllerHealth)
+		: "success";
+	if (healthTone === "error") return "error";
+	if ((active.warningAlerts ?? 0) > 0 || healthTone === "warning") {
+		return "warning";
+	}
+	return healthTone;
+}
+
+/**
+ * Formats a compact header badge label when CLI/UI/batch work is in flight or
+ * when controller health / incident alerts are active (e.g.
+ * `"degraded · 2 alerts"`, `"live · 1 pipeline"`, `"live · 2 runs"`), or
+ * returns `null` when healthy and idle.
  */
 export function formatPulseActivitySummary(
 	active: ApiPulseSnapshot["active"] | null | undefined,
 ): string | null {
-	if (!active || !hasActivePulseWork(active)) return null;
+	if (!active) return null;
+	const criticalAlerts = Math.max(0, active.criticalAlerts ?? 0);
+	const warningAlerts = Math.max(0, active.warningAlerts ?? 0);
+	const totalAlerts = criticalAlerts + warningAlerts;
+	const healthTone = resolvePulseHealthTone(active);
+	const hasWork =
+		active.runningRuns +
+			active.runningPipelines +
+			active.waitingBatchPipelines +
+			active.activeBatches >
+		0;
+
+	if (!hasWork && totalAlerts === 0 && healthTone === "success") {
+		return null;
+	}
+
 	const parts: string[] = [];
+	if (totalAlerts > 0) {
+		parts.push(`${totalAlerts} ${totalAlerts === 1 ? "alert" : "alerts"}`);
+	}
 	const pipelines =
 		active.runningPipelines +
 		(active.activeBatches === 0 ? active.waitingBatchPipelines : 0);
@@ -175,6 +233,18 @@ export function formatPulseActivitySummary(
 			`${active.activeBatches} ${active.activeBatches === 1 ? "batch" : "batches"}`,
 		);
 	}
+
+	if (healthTone === "error" || healthTone === "warning") {
+		return parts.length > 0 ? `degraded · ${parts.join(" · ")}` : "degraded";
+	}
+
+	if (active.controllerHealth && healthTone === "neutral") {
+		const rawLabel = controllerHealthMeta(
+			active.controllerHealth,
+		).label.toLowerCase();
+		return parts.length > 0 ? `${rawLabel} · ${parts.join(" · ")}` : null;
+	}
+
 	return parts.length > 0 ? `live · ${parts.join(" · ")}` : null;
 }
 

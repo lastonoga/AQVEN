@@ -250,14 +250,7 @@ export interface RunSummary {
 	rateLimitedRetries?: number;
 }
 
-export class SmokeGateError extends Error {
-	constructor(probeId: string) {
-		super(
-			`Full run of "${probeId}" is blocked: no done smoke run exists for this probe_hash. Run a smoke first, or pass --force (it will be recorded).`,
-		);
-		this.name = "SmokeGateError";
-	}
-}
+export { SmokeGateError } from "../errors";
 
 export interface ProbeRuntimeOptions {
 	dbUrl?: string;

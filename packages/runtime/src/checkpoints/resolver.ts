@@ -4,6 +4,7 @@
  */
 import type { Client } from "@libsql/client";
 import type { WorkflowStateEntry } from "@voltagent/core";
+import { CheckpointStateError } from "../errors";
 import {
 	CHECKPOINT_PAYLOADS_TABLE,
 	type CheckpointToken,
@@ -88,7 +89,7 @@ export class CheckpointPayloadResolver {
 				});
 				text = row.rows[0] ? String(row.rows[0].payload) : null;
 				if (text === null) {
-					throw new Error(
+					throw new CheckpointStateError(
 						`Checkpoint payload missing for execution ${executionId}: hash ${token.h}`,
 					);
 				}
@@ -125,12 +126,12 @@ export class CheckpointPayloadResolver {
 				}
 			}
 			if (text === null) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`Checkpoint journal reference missing for execution ${executionId}: ${JSON.stringify(token)}`,
 				);
 			}
 			if (sha256(text) !== token.h) {
-				throw new Error(
+				throw new CheckpointStateError(
 					`Checkpoint payload hash mismatch for execution ${executionId}: expected ${token.h}`,
 				);
 			}

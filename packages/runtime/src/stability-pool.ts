@@ -16,6 +16,8 @@
  * order as the legacy stabilize loop (byte-identical behaviour).
  */
 
+import { RuntimeStateError } from "./errors";
+
 export interface RepExecutionResult<TResult = void> {
 	status: "passed" | "error";
 	error?: unknown;
@@ -150,7 +152,7 @@ export class AdaptiveRepPool<TTask, TResult = void> {
 		{ signal }: { signal?: AbortSignal } = {},
 	): Promise<ScheduledRep<TTask, TResult>[]> {
 		if (this.runInProgress) {
-			throw new Error("AdaptiveRepPool run already in progress");
+			throw new RuntimeStateError("AdaptiveRepPool run already in progress");
 		}
 		this.runInProgress = true;
 		try {

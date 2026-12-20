@@ -25,6 +25,8 @@
  * throws; duplicates/unknown ids are exactCover's job, not re-checked here).
  */
 
+import { PatternConfigError, PatternContractError } from "./errors";
+
 export interface PartitionResult<Kept, Audit> {
 	kept: Kept[];
 	dropped: Audit[];
@@ -70,12 +72,12 @@ export function applyPartition<
 	const dropsList = config.decisions.drops ?? [];
 	const reviewsList = config.decisions.reviews ?? [];
 	if (mergesList.length > 0 && (!config.idsOf || !config.onMerge)) {
-		throw new Error(
+		throw new PatternConfigError(
 			"applyPartition requires idsOf and onMerge when decisions.merges is non-empty",
 		);
 	}
 	if (dropsList.length > 0 && (!config.idOfDecision.drop || !config.onDrop)) {
-		throw new Error(
+		throw new PatternConfigError(
 			"applyPartition requires idOfDecision.drop and onDrop when decisions.drops is non-empty",
 		);
 	}
@@ -83,7 +85,7 @@ export function applyPartition<
 		reviewsList.length > 0 &&
 		(!config.idOfDecision.review || !config.onReview)
 	) {
-		throw new Error(
+		throw new PatternConfigError(
 			"applyPartition requires idOfDecision.review and onReview when decisions.reviews is non-empty",
 		);
 	}
@@ -150,7 +152,7 @@ export function applyPartition<
 			continue;
 		}
 		const review = reviews.get(id);
-		if (!review) throw new Error(`Missing decision for: ${id}`);
+		if (!review) throw new PatternContractError(`Missing decision for: ${id}`);
 		needsReview.push(
 			(config.onReview as (item: Item, review: Review) => Audit)(
 				original,

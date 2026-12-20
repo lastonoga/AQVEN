@@ -214,6 +214,7 @@ export const ORCHESTRATOR_JOB_KINDS = list(
 	"pipeline_item_stage",
 	"hitl_resume",
 	"checkpoint_retry",
+	"batch_sync",
 );
 export type OrchestratorJobKind = (typeof ORCHESTRATOR_JOB_KINDS)[number];
 
@@ -232,6 +233,7 @@ export const ORCHESTRATOR_JOB_PHASES = list(
 	"paused",
 	"waiting_batch",
 	"waiting_children",
+	"network_wait",
 	"crash_loop_backoff",
 	"succeeded",
 	"failed",
@@ -256,6 +258,60 @@ export type ControllerLogComponent = (typeof CONTROLLER_LOG_COMPONENTS)[number];
 
 export const LLM_ROUTE_STATES = list("active", "cooling_down", "circuit_open");
 export type LlmRouteState = (typeof LLM_ROUTE_STATES)[number];
+
+export const CONTROLLER_HEALTH_STATES = list(
+	"healthy",
+	"degraded",
+	"critical",
+	"stopped",
+);
+export type ControllerHealthState = (typeof CONTROLLER_HEALTH_STATES)[number];
+
+export const CONTROLLER_ALERT_SEVERITIES = list("critical", "warning", "info");
+export type ControllerAlertSeverity =
+	(typeof CONTROLLER_ALERT_SEVERITIES)[number];
+
+export const CONTROLLER_ALERT_STATUSES = list("active", "resolved");
+export type ControllerAlertStatus = (typeof CONTROLLER_ALERT_STATUSES)[number];
+
+export const CONTROLLER_ALERT_TARGET_TYPES = list(
+	"controller",
+	"orchestrator_job",
+	"pipeline_run",
+	"run",
+	"batch_job",
+	"llm_route",
+);
+export type ControllerAlertTargetType =
+	(typeof CONTROLLER_ALERT_TARGET_TYPES)[number];
+
+export const CONTROLLER_ALERT_CODES = list(
+	"waiting_batch_deadlock",
+	"batch_stuck_submitting",
+	"batch_collecting_starved",
+	"campaign_parked_batch_failure",
+	"batch_expired_unsettled",
+	"batch_poll_stale",
+	"worker_progress_stalled",
+	"job_spawn_stalled",
+	"job_crash_loop_backoff",
+	"network_outage_hold",
+	"pipeline_job_status_divergence",
+	"waiting_barrier_deadlock",
+	"llm_route_circuit_open",
+	"llm_route_rate_limited",
+	"controller_stopped_with_active_work",
+);
+export type ControllerAlertCode = (typeof CONTROLLER_ALERT_CODES)[number];
+
+export const WORKER_HEARTBEAT_DIRECTIVES = list(
+	"ok",
+	"pause",
+	"unpause",
+	"abort",
+);
+export type WorkerHeartbeatDirective =
+	(typeof WORKER_HEARTBEAT_DIRECTIVES)[number];
 
 /** Type guard helper for rendering paths that must not drop unknowns. */
 export const isOneOf = <T extends readonly string[]>(

@@ -3,13 +3,14 @@ import {
 	CONTROLLER_LOG_LEVELS,
 	type ReportKind,
 } from "@aqven/db/enums";
-import type {
-	AcceptanceRecordView,
-	AcceptanceView,
-	CompareResult,
-	Freshness,
-	PipelineAcceptanceRecordView,
-	RunSummary,
+import {
+	type AcceptanceRecordView,
+	type AcceptanceView,
+	type CompareResult,
+	type Freshness,
+	type PipelineAcceptanceRecordView,
+	type RunSummary,
+	StudioApiError,
 } from "@aqven/shared";
 import type { CompareScenario, RunQuery, StudioApi } from "../lib/api";
 import { statusMeta } from "../lib/tones";
@@ -507,20 +508,26 @@ export const mockApi: StudioApi = {
 	},
 	async launchRun() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — the mock never launches runs (project rule); use the live API.",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async launchMatrix() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — the mock never launches a stability matrix (project rule); use the live API.",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async runAction(_runId, action) {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			`Mock mode — run ${action} requires the live API (no process is signalled or relaunched in mocks).`,
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async listPipelines() {
@@ -541,14 +548,18 @@ export const mockApi: StudioApi = {
 	},
 	async resumePipelineHitl() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — HITL resume requires the live API (no workflow is resumed in mocks).",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async resumeRunHitl() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — HITL resume requires the live API (no workflow is resumed in mocks).",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async getControllerStatus() {
@@ -582,17 +593,59 @@ export const mockApi: StudioApi = {
 	},
 	async reconcileController() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — controller reconciliation requires the live API.",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async controllerLifecycle(action) {
 		await delay(200);
-		throw new Error(`Mock mode — controller ${action} requires the live API.`);
+		throw new StudioApiError(
+			501,
+			`Mock mode — controller ${action} requires the live API.`,
+			{ code: "studio_mock_unsupported" },
+		);
 	},
 	async setControllerJobDesiredState(_jobId, desiredState) {
 		await delay(200);
-		throw new Error(`Mock mode — job ${desiredState} requires the live API.`);
+		throw new StudioApiError(
+			501,
+			`Mock mode — job ${desiredState} requires the live API.`,
+			{ code: "studio_mock_unsupported" },
+		);
+	},
+	async retryControllerJob() {
+		await delay(200);
+		throw new StudioApiError(
+			501,
+			"Mock mode — retrying an orchestrator job requires the live API.",
+			{ code: "studio_mock_unsupported" },
+		);
+	},
+	async pausePipelineRun() {
+		await delay(200);
+		throw new StudioApiError(
+			501,
+			"Mock mode — pausing a pipeline campaign requires the live API.",
+			{ code: "studio_mock_unsupported" },
+		);
+	},
+	async resumePausedPipelineRun() {
+		await delay(200);
+		throw new StudioApiError(
+			501,
+			"Mock mode — resuming a paused pipeline campaign requires the live API.",
+			{ code: "studio_mock_unsupported" },
+		);
+	},
+	async recoverPipelineBatches() {
+		await delay(200);
+		throw new StudioApiError(
+			501,
+			"Mock mode — recovering pipeline batches requires the live API.",
+			{ code: "studio_mock_unsupported" },
+		);
 	},
 	async getPipelineAcceptance(pipelineId, query) {
 		await delay();
@@ -622,14 +675,18 @@ export const mockApi: StudioApi = {
 	},
 	async launchPipeline() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — the mock never launches pipeline campaigns (project rule); use the live API.",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async stopPipelineRun() {
 		await delay(200);
-		throw new Error(
+		throw new StudioApiError(
+			501,
 			"Mock mode — stopping a pipeline campaign requires the live API.",
+			{ code: "studio_mock_unsupported" },
 		);
 	},
 	async recomputeEvaluation(scope, id) {

@@ -30,6 +30,7 @@ import { z } from "zod";
 import { inspectZodMediaFields } from "./batch-validate";
 import { componentName } from "./components";
 import { type AqvenConfig, projectEmbedderOf } from "./config";
+import { RuntimeValidationError } from "./errors";
 import { serializeWorkflowGraph } from "./graph";
 import type { ProbeDefinition } from "./runtime";
 import { sampleFromJsonSchema } from "./selftest/json-schema-sample";
@@ -491,7 +492,9 @@ function inspectAmbiguousMetricKeys(
 			{
 				get() {
 					return () => {
-						throw new Error("journal unavailable during static validation");
+						throw new RuntimeValidationError(
+							"journal unavailable during static validation",
+						);
 					};
 				},
 			},
@@ -1106,7 +1109,9 @@ function createStubInference(
 		instructions: agentInfo.instructions ?? "",
 		model: agentInfo.model ?? "",
 		generateText: async () => {
-			throw new Error("stub agent cannot generateText during validation");
+			throw new RuntimeValidationError(
+				"stub agent cannot generateText during validation",
+			);
 		},
 	};
 	let materialized: Record<string, unknown>;
@@ -1769,7 +1774,9 @@ async function validateGolden(
 			const goldenItems = await loadGoldenItems(
 				effectiveBinding,
 				async () => {
-					throw new Error("set bindings are checked against the live DB");
+					throw new RuntimeValidationError(
+						"set bindings are checked against the live DB",
+					);
 				},
 				stability,
 			);

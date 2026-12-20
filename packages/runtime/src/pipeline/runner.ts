@@ -1,5 +1,6 @@
 import { resolvePolicy } from "@aqven/core";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../config";
+import { EmptyPipelineItemsError } from "../errors";
 import { type ProbeRuntime, SmokeGateError } from "../runtime";
 import {
 	type ResolvedCampaignBatchMode,
@@ -70,9 +71,7 @@ export async function runPipeline(
 
 	const items = await resolvePipelineItems(runtime, effectivePipeline, options);
 	if (items.length === 0) {
-		throw new Error(
-			`Pipeline "${effectivePipeline.id}" prepared 0 items from "${options.datasetRef}"`,
-		);
+		throw new EmptyPipelineItemsError(effectivePipeline.id, options.datasetRef);
 	}
 
 	const projectConfig =

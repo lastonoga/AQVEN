@@ -19,11 +19,12 @@ import type {
 	WorkerToControllerIpcMessage,
 } from "../ports/controller-port";
 
-export const DEFAULT_STOP_GRACE_MS = 1_500;
+export const DEFAULT_STOP_GRACE_MS = 5_000;
 
 export interface WorkerExitEvent {
 	jobId: string;
 	workerId: string;
+	attemptSeq?: number;
 	pid: number;
 	code: number | null;
 	signal: NodeJS.Signals | null;
@@ -31,6 +32,7 @@ export interface WorkerExitEvent {
 
 export interface SpawnWorkerOptions {
 	jobId: string;
+	attemptSeq?: number;
 	codeGeneration: number;
 	controllerEndpointWire: string;
 	authToken: string;
@@ -42,10 +44,12 @@ export interface SpawnWorkerOptions {
 export interface ManagedWorkerPod {
 	jobId: string;
 	workerId: string;
+	attemptSeq?: number;
 	pid: number;
 	codeGeneration: number;
 	child: ChildProcess;
 	spawnedAt: number;
+	spawnedAtMono: number;
 	exitPromise: Promise<WorkerExitEvent>;
 }
 
@@ -143,8 +147,26 @@ export class WorkerHost {
 
 	spawnWorker(options: SpawnWorkerOptions): ManagedWorkerPod {
 		const existing = this.pods.get(options.jobId);
-		if (existing && this.isAlive(options.jobId)) {
+		if (
+			existing &&
+			this.isAlive(options.jobId) &&
+			(options.attemptSeq === undefined ||
+				existing.attemptSeq === options.attemptSeq)
+		) {
 			return existing;
+		}
+		if (existing) {
+			this.pods.delete(options.jobId);
+			if (
+				existing.child.exitCode === null &&
+				existing.child.signalCode === null
+			) {
+				try {
+					existing.child.kill("SIGTERM");
+				} catch {
+					// Already exiting
+				}
+			}
 		}
 
 		const workerId = `wrk-${randomUUID()}`;
@@ -157,6 +179,9 @@ export class WorkerHost {
 			AQVEN_CONTROLLER_TOKEN: options.authToken,
 			AQVEN_WORKER_ID: workerId,
 			AQVEN_JOB_ID: options.jobId,
+			...(options.attemptSeq !== undefined
+				? { AQVEN_JOB_ATTEMPT: String(options.attemptSeq) }
+				: {}),
 			AQVEN_DB_URL: options.dbUrl,
 			PLATFORM_DB_URL: options.dbUrl,
 			AQVEN_WORKSPACE_ROOT: options.workspaceRoot,
@@ -204,6 +229,9 @@ export class WorkerHost {
 				const event: WorkerExitEvent = {
 					jobId: options.jobId,
 					workerId,
+					...(options.attemptSeq !== undefined
+						? { attemptSeq: options.attemptSeq }
+						: {}),
 					pid,
 					code,
 					signal,
@@ -219,10 +247,14 @@ export class WorkerHost {
 		const managed: ManagedWorkerPod = {
 			jobId: options.jobId,
 			workerId,
+			...(options.attemptSeq !== undefined
+				? { attemptSeq: options.attemptSeq }
+				: {}),
 			pid,
 			codeGeneration: options.codeGeneration,
 			child,
 			spawnedAt: Date.now(),
+			spawnedAtMono: performance.now(),
 			exitPromise,
 		};
 		this.pods.set(options.jobId, managed);

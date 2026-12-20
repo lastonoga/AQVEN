@@ -11,6 +11,7 @@ import {
 	type NamedComponent,
 	coverage,
 } from "./components";
+import { RuntimeValidationError } from "./errors";
 import { formatCallbackExpr, markAutoDerived } from "./expr-format";
 
 export type EmptyCollectionPolicy = "pass" | "fail" | "skip";
@@ -304,10 +305,12 @@ export function cardinality<
 ): NamedComponent<CheckFn<TResult, TInput>> {
 	const { min, max } = options;
 	if (min === undefined && max === undefined) {
-		throw new Error("check.cardinality requires at least one of min or max");
+		throw new RuntimeValidationError(
+			"check.cardinality requires at least one of min or max",
+		);
 	}
 	if (min !== undefined && max !== undefined && min > max) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`check.cardinality min (${min}) cannot exceed max (${max})`,
 		);
 	}
@@ -480,10 +483,14 @@ export function uniqueBy<
 	options: UniqueByCheckOptions<TResult, TItem, TKey, TInput>,
 ): NamedComponent<CheckFn<TResult, TInput>> {
 	if (!options.key && !options.keys) {
-		throw new Error("check.uniqueBy requires either key or keys");
+		throw new RuntimeValidationError(
+			"check.uniqueBy requires either key or keys",
+		);
 	}
 	if (options.key && options.keys) {
-		throw new Error("check.uniqueBy accepts either key or keys, not both");
+		throw new RuntimeValidationError(
+			"check.uniqueBy accepts either key or keys, not both",
+		);
 	}
 	const nullish = options.nullish ?? "skip";
 	const itemsExpr = expr(options.items);
@@ -622,10 +629,14 @@ export function foreignKey<
 	options: ForeignKeyCheckOptions<TResult, TFrom, TTo, TKey, TInput>,
 ): NamedComponent<CheckFn<TResult, TInput>> {
 	if (!options.ref && !options.refs) {
-		throw new Error("check.foreignKey requires either ref or refs");
+		throw new RuntimeValidationError(
+			"check.foreignKey requires either ref or refs",
+		);
 	}
 	if (options.ref && options.refs) {
-		throw new Error("check.foreignKey accepts either ref or refs, not both");
+		throw new RuntimeValidationError(
+			"check.foreignKey accepts either ref or refs, not both",
+		);
 	}
 	const nullish = options.nullish ?? "skip";
 	const fromExpr = expr(options.from);
@@ -1419,7 +1430,7 @@ export function groundedQuote<
 		minContainment < 0 ||
 		minContainment > 1
 	) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`check.groundedQuote minContainment must be between 0 and 1; received ${minContainment}`,
 		);
 	}

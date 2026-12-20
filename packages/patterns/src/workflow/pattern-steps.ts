@@ -5,6 +5,7 @@ import {
 } from "@voltagent/core";
 import { buildCriticLoop } from "../critic-loop";
 import { type DivergentConfig, buildDivergent } from "../divergent";
+import { PatternConfigError } from "../errors";
 import type { InferenceDefinition } from "../inference/index";
 import { type MergeRuntimeResources, buildMerge } from "../merge";
 import {
@@ -43,7 +44,7 @@ export function appendAgentStep(
 			map?: (output: unknown, context: unknown) => unknown;
 		};
 		if (typeof stepConfig.inference?.run !== "function") {
-			throw new Error(
+			throw new PatternConfigError(
 				`andAgent "${stepConfig.id}" requires a materialized InferenceDefinition with run()`,
 			);
 		}

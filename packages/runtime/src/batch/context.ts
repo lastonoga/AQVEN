@@ -3,6 +3,7 @@
  * barrier tracker, and call-option tool inspection.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { AqvenError } from "@aqven/core";
 import type { Client } from "@libsql/client";
 import type { BatchWaveCollector } from "./collector";
 import type { AqvenBatchConfig, BatchTransport } from "./types";
@@ -22,14 +23,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  *   `containment: "collect"` propagates it instead of recording an item error)
  *   and VoltAgent's `workflow.run` exits the pass cleanly without error logs.
  */
-export class BatchPendingSignal extends Error {
+export class BatchPendingSignal extends AqvenError {
 	readonly isAqvenBatchPending = true as const;
-	readonly isRetryable = false as const;
+	declare readonly retryable: false;
+	declare readonly isRetryable: false;
 	readonly stageId: string;
 	readonly requestHash: string;
 
 	constructor(stageId: string, requestHash: string) {
-		super("WORKFLOW_CANCELLED");
+		super("batch_pending_signal", "WORKFLOW_CANCELLED", { retryable: false });
 		this.name = "AbortError";
 		this.stageId = stageId;
 		this.requestHash = requestHash;

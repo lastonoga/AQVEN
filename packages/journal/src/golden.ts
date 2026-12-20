@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import { stableStringify } from "@aqven/core";
 import type { Verdict } from "@aqven/db";
 import type { Client } from "@libsql/client";
+import {
+	GoldenSetNotFoundError,
+	GoldenSetStateError,
+	GoldenValidationError,
+} from "./errors";
 
 // The verdict vocabulary is owned by @aqven/db (VERDICTS); re-exported
 // here so existing journal consumers keep a single import site.
@@ -47,7 +52,9 @@ export class GoldenStore {
 
 	async addVerdict(input: VerdictInput): Promise<string> {
 		if (input.verdict === "fix" && input.correction === undefined) {
-			throw new Error("verdict 'fix' requires a correction payload");
+			throw new GoldenValidationError(
+				"verdict 'fix' requires a correction payload",
+			);
 		}
 		const verdictId = randomUUID();
 		await this.client.execute({
@@ -156,7 +163,8 @@ export class GoldenStore {
 			args: [goldenId],
 		});
 		if (result.rowsAffected === 0) {
-			throw new Error(
+			throw new GoldenSetStateError(
+				goldenId,
 				`Golden set ${goldenId} not found or already approved (append-only)`,
 			);
 		}
@@ -167,7 +175,7 @@ export class GoldenStore {
 		goldenId: string,
 	): Promise<{ goldenId: string; version: number }> {
 		const source = await this.getGoldenSet({ goldenId });
-		if (!source) throw new Error(`Golden set ${goldenId} not found`);
+		if (!source) throw new GoldenSetNotFoundError(goldenId);
 		const fork = await this.createGoldenSet(source.name);
 		await this.addGoldenItems(
 			fork.goldenId,
@@ -250,10 +258,12 @@ export class GoldenStore {
 			args: [goldenId],
 		});
 		const status = result.rows[0]?.status;
-		if (status === undefined)
-			throw new Error(`Golden set ${goldenId} not found`);
+		if (status === undefined) {
+			throw new GoldenSetNotFoundError(goldenId);
+		}
 		if (status !== "draft") {
-			throw new Error(
+			throw new GoldenSetStateError(
+				goldenId,
 				`Golden set ${goldenId} is approved and immutable; fork it instead`,
 			);
 		}

@@ -19,6 +19,7 @@ import {
 	hasDeferredMatcher,
 	mergeItems,
 } from "@aqven/matching";
+import { PatternConfigError, PatternContractError } from "./errors";
 
 type OutputGuard<OutputValue> = [OutputValue] extends [object]
 	? [Extract<OutputValue, readonly unknown[]>] extends [never]
@@ -330,10 +331,10 @@ export function outputById<Item, OutputValue extends object>(
 		(typeof options.by !== "function" &&
 			!["string", "number", "symbol"].includes(typeof options.by))
 	) {
-		throw new Error("outputById requires an Item key or selector");
+		throw new PatternConfigError("outputById requires an Item key or selector");
 	}
 	if (typeof options.schema?.parse !== "function") {
-		throw new Error("outputById requires schema.parse");
+		throw new PatternConfigError("outputById requires schema.parse");
 	}
 	const idOf = (item: Item, label: string): string => {
 		const selected: unknown =
@@ -341,7 +342,9 @@ export function outputById<Item, OutputValue extends object>(
 				? options.by(item)
 				: (item as unknown as Record<PropertyKey, unknown>)[options.by];
 		if (typeof selected !== "string") {
-			throw new Error(`${label} selected by output.by must be a string`);
+			throw new PatternContractError(
+				`${label} selected by output.by must be a string`,
+			);
 		}
 		return selected;
 	};
@@ -350,7 +353,9 @@ export function outputById<Item, OutputValue extends object>(
 		for (const [index, group] of result.matched.entries()) {
 			const first = group.items[0];
 			if (first === undefined) {
-				throw new Error(`matched group ${index} cannot be materialized empty`);
+				throw new PatternContractError(
+					`matched group ${index} cannot be materialized empty`,
+				);
 			}
 			components.push({
 				id: idOf(first, `matched group ${index}`),
@@ -388,7 +393,7 @@ function assertJsonDurable(value: unknown, label: string): void {
 		return out;
 	};
 	const fail = (reason: string): never => {
-		throw new Error(
+		throw new PatternContractError(
 			`${label} is not JSON-durable: ${reason} at ${formatPath()}`,
 		);
 	};
@@ -449,7 +454,9 @@ function preparedRecord(
 	value: unknown,
 	label: string,
 ): Record<string, unknown> {
-	if (!isRecord(value)) throw new Error(`${label} must be an object`);
+	if (!isRecord(value)) {
+		throw new PatternContractError(`${label} must be an object`);
+	}
 	return value;
 }
 
@@ -459,14 +466,14 @@ function preparedArray(
 	label: string,
 ): unknown[] {
 	if (!owns(value, key) || !Array.isArray(value[key])) {
-		throw new Error(`${label}.${key} must be an array`);
+		throw new PatternContractError(`${label}.${key} must be an array`);
 	}
 	return value[key];
 }
 
 function preparedNumber(value: unknown, label: string): number {
 	if (typeof value !== "number" || !Number.isFinite(value)) {
-		throw new Error(`${label} must be finite`);
+		throw new PatternContractError(`${label} must be finite`);
 	}
 	return value;
 }
@@ -478,7 +485,7 @@ function preparedCount(value: unknown, label: string, expected?: number): void {
 		value < 0 ||
 		(expected !== undefined && value !== expected)
 	) {
-		throw new Error(
+		throw new PatternContractError(
 			`${label} must be a non-negative integer${expected === undefined ? "" : ` equal to ${expected}`}`,
 		);
 	}
@@ -497,7 +504,7 @@ function preparedItemRef(value: unknown, label: string): PreparedItemRef {
 	const ref = preparedRecord(value, label);
 	preparedCount(ref.index, `${label}.index`);
 	if (typeof ref.writerId !== "string") {
-		throw new Error(`${label}.writerId must be a string`);
+		throw new PatternContractError(`${label}.writerId must be a string`);
 	}
 	return ref as unknown as PreparedItemRef;
 }
@@ -505,7 +512,9 @@ function preparedItemRef(value: unknown, label: string): PreparedItemRef {
 function preparedIndexed(value: unknown, label: string): PreparedIndexed {
 	preparedItemRef(value, label);
 	const record = value as Record<string, unknown>;
-	if (!owns(record, "item")) throw new Error(`${label}.item is required`);
+	if (!owns(record, "item")) {
+		throw new PatternContractError(`${label}.item is required`);
+	}
 	return record as unknown as PreparedIndexed;
 }
 
@@ -562,7 +571,7 @@ function resolvePreparedRef(
 				(ref as unknown as Record<string, unknown>).item,
 			))
 	) {
-		throw new Error(
+		throw new PatternContractError(
 			`${label} must resolve to the declared input index and writerId`,
 		);
 	}
@@ -579,7 +588,7 @@ function resolvePreparedItem(
 		source.writerId !== indexed.writerId ||
 		!durableEqual(source.item, indexed.item)
 	) {
-		throw new Error(
+		throw new PatternContractError(
 			`${label} must resolve to the declared input index, writerId and item`,
 		);
 	}
@@ -625,7 +634,7 @@ function validatePreparedFieldsMap(
 		keys.length !== configuredFields.size ||
 		fieldNames.some((name) => !owns(fields, name))
 	) {
-		throw new Error(
+		throw new PatternContractError(
 			`${parentLabel}.fields must contain exactly every configured field; missing or extra keys are invalid`,
 		);
 	}
@@ -636,12 +645,14 @@ function validatePreparedFieldsMap(
 		const name = keys[i] as string;
 		const fieldLabel = `${parentLabel}.fields.${name}`;
 		if (!configuredFields.has(name)) {
-			throw new Error(`${fieldLabel} is not a configured/declared field`);
+			throw new PatternContractError(
+				`${fieldLabel} is not a configured/declared field`,
+			);
 		}
 		const field = preparedRecord(fields[name], fieldLabel);
 		for (const key of REQUIRED_COMPARISON_FIELD_KEYS) {
 			if (!owns(field, key)) {
-				throw new Error(`${fieldLabel}.${key} is required`);
+				throw new PatternContractError(`${fieldLabel}.${key} is required`);
 			}
 		}
 		const score = preparedNumber(field.score, `${fieldLabel}.score`);
@@ -653,13 +664,15 @@ function validatePreparedFieldsMap(
 			typeof field.passed !== "boolean" ||
 			field.passed !== score >= threshold
 		) {
-			throw new Error(`${fieldLabel}.passed is inconsistent`);
+			throw new PatternContractError(`${fieldLabel}.passed is inconsistent`);
 		}
 		if (
 			field.notApplicable !== undefined &&
 			typeof field.notApplicable !== "boolean"
 		) {
-			throw new Error(`${fieldLabel}.notApplicable must be boolean`);
+			throw new PatternContractError(
+				`${fieldLabel}.notApplicable must be boolean`,
+			);
 		}
 		if (field.notApplicable !== true) {
 			applicableCount += 1;
@@ -723,10 +736,14 @@ function assertPreparedResult<Item>(
 			resolvePreparedRef(items, right, `${comparisonLabel}.right`);
 			const pair = `${left.index}:${right.index}`;
 			if (validatedComparisons.has(pair)) {
-				throw new Error(`${comparisonLabel} duplicates comparison ${pair}`);
+				throw new PatternContractError(
+					`${comparisonLabel} duplicates comparison ${pair}`,
+				);
 			}
 			if (typeof comparison.match !== "boolean") {
-				throw new Error(`${comparisonLabel}.match must be boolean`);
+				throw new PatternContractError(
+					`${comparisonLabel}.match must be boolean`,
+				);
 			}
 			preparedNumber(comparison.score, `${comparisonLabel}.score`);
 			validatePreparedFieldsMap(
@@ -746,7 +763,9 @@ function assertPreparedResult<Item>(
 	const unmatchedIndices = new Set<number>();
 	for (const [index, item] of unmatched.entries()) {
 		if (unmatchedIndices.has(item.index)) {
-			throw new Error(`${label}.unmatched contains duplicate indices`);
+			throw new PatternContractError(
+				`${label}.unmatched contains duplicate indices`,
+			);
 		}
 		unmatchedIndices.add(item.index);
 		resolvePreparedItem(items, item, `${label}.unmatched[${index}]`);
@@ -759,15 +778,17 @@ function assertPreparedResult<Item>(
 		const groupLabel = `${label}.matched[${groupIndex}]`;
 		const group = preparedRecord(rawGroup, groupLabel);
 		if (typeof group.groupId !== "string") {
-			throw new Error(`${groupLabel}.groupId must be a string`);
+			throw new PatternContractError(`${groupLabel}.groupId must be a string`);
 		}
 		if (groupIds.has(group.groupId)) {
-			throw new Error(`${groupLabel}.groupId is duplicated`);
+			throw new PatternContractError(`${groupLabel}.groupId is duplicated`);
 		}
 		groupIds.add(group.groupId);
 		const groupItems = preparedArray(group, "items", groupLabel);
 		if (groupItems.length < 2) {
-			throw new Error(`${groupLabel}.items must contain at least two items`);
+			throw new PatternContractError(
+				`${groupLabel}.items must contain at least two items`,
+			);
 		}
 		matchedItemCount += groupItems.length;
 		const componentIndices = new Set<number>();
@@ -776,7 +797,7 @@ function assertPreparedResult<Item>(
 				durableEqual(candidate.item, item),
 			);
 			if (remainingIndex < 0) {
-				throw new Error(
+				throw new PatternContractError(
 					`${groupLabel}.items contains a foreign or duplicate item`,
 				);
 			}
@@ -791,7 +812,9 @@ function assertPreparedResult<Item>(
 		).entries()) {
 			const relationLabel = `${groupLabel}.relations[${relationIndex}]`;
 			if (!isRecord(relation) || relation.match !== true) {
-				throw new Error(`${relationLabel} must be a matching relation`);
+				throw new PatternContractError(
+					`${relationLabel} must be a matching relation`,
+				);
 			}
 			const left = preparedItemRef(relation.left, `${relationLabel}.left`);
 			const right = preparedItemRef(relation.right, `${relationLabel}.right`);
@@ -799,14 +822,16 @@ function assertPreparedResult<Item>(
 			resolvePreparedRef(items, right, `${relationLabel}.right`);
 			const pair = `${left.index}:${right.index}`;
 			if (relationPairs.has(pair)) {
-				throw new Error(`${relationLabel} is duplicated`);
+				throw new PatternContractError(`${relationLabel} is duplicated`);
 			}
 			relationPairs.add(pair);
 			if (
 				!componentIndices.has(left.index) ||
 				!componentIndices.has(right.index)
 			) {
-				throw new Error(`${relationLabel} belongs to a different component`);
+				throw new PatternContractError(
+					`${relationLabel} belongs to a different component`,
+				);
 			}
 			if (isOmittedComparisonsMode) {
 				const relScore = preparedNumber(
@@ -821,12 +846,14 @@ function assertPreparedResult<Item>(
 					relationByField,
 				);
 				if (summary.applicableCount === 0 || !summary.allApplicablePassed) {
-					throw new Error(
+					throw new PatternContractError(
 						`${relationLabel} fields are inconsistent with match=true`,
 					);
 				}
 				if (relScore !== summary.minApplicableScore) {
-					throw new Error(`${relationLabel}.score is inconsistent with fields`);
+					throw new PatternContractError(
+						`${relationLabel}.score is inconsistent with fields`,
+					);
 				}
 			} else {
 				const retainedComparison = validatedComparisons.get(pair);
@@ -834,7 +861,7 @@ function assertPreparedResult<Item>(
 					!retainedComparison ||
 					!durableEqual(retainedComparison, relation)
 				) {
-					throw new Error(
+					throw new PatternContractError(
 						`${relationLabel} must reference a retained comparison`,
 					);
 				}
@@ -845,7 +872,7 @@ function assertPreparedResult<Item>(
 		remaining.length > 0 ||
 		matchedItemCount + unmatched.length !== items.length
 	) {
-		throw new Error(
+		throw new PatternContractError(
 			`${label} matched/unmatched items do not cover the exact input multiset`,
 		);
 	}
@@ -879,7 +906,7 @@ function assertPreparedResult<Item>(
 		Object.keys(actualByField).length !== fieldNames.length ||
 		fieldNames.some((name) => !owns(actualByField, name))
 	) {
-		throw new Error(
+		throw new PatternContractError(
 			`${label}.stats.byField must cover exactly configured fields`,
 		);
 	}
@@ -904,7 +931,7 @@ function assertPreparedResult<Item>(
 			);
 			const compCount = aggregate.comparisonCount as number;
 			if (compCount < relAgg.count || compCount > expectedPairCount) {
-				throw new Error(
+				throw new PatternContractError(
 					`${label}.stats.byField.${name}.comparisonCount is inconsistent with retained relations`,
 				);
 			}
@@ -914,7 +941,7 @@ function assertPreparedResult<Item>(
 			);
 			const matchCount = aggregate.matchCount as number;
 			if (matchCount < relAgg.matches || matchCount > compCount) {
-				throw new Error(
+				throw new PatternContractError(
 					`${label}.stats.byField.${name}.matchCount is inconsistent with retained relations`,
 				);
 			}
@@ -932,7 +959,7 @@ function assertPreparedResult<Item>(
 			);
 			if (compCount === 0) {
 				if (meanScore !== 0 || minScore !== 0 || maxScore !== 0) {
-					throw new Error(
+					throw new PatternContractError(
 						`${label}.stats.byField.${name} zero-comparison scores must be 0`,
 					);
 				}
@@ -942,7 +969,7 @@ function assertPreparedResult<Item>(
 					meanScore < minScore - eps ||
 					meanScore > maxScore + eps
 				) {
-					throw new Error(
+					throw new PatternContractError(
 						`${label}.stats.byField.${name} score bounds are inconsistent`,
 					);
 				}
@@ -950,7 +977,7 @@ function assertPreparedResult<Item>(
 					relAgg.count > 0 &&
 					(minScore > relAgg.min + eps || maxScore < relAgg.max - eps)
 				) {
-					throw new Error(
+					throw new PatternContractError(
 						`${label}.stats.byField.${name} score bounds conflict with retained relations`,
 					);
 				}
@@ -961,7 +988,7 @@ function assertPreparedResult<Item>(
 
 	for (const name of byField.keys()) {
 		if (!owns(actualByField, name)) {
-			throw new Error(
+			throw new PatternContractError(
 				`${label}.stats.byField is missing comparison field ${name}`,
 			);
 		}
@@ -1000,7 +1027,7 @@ function assertPreparedResult<Item>(
 					`${label}.stats.byField.${name}.${key}`,
 				) !== expected[key]
 			) {
-				throw new Error(
+				throw new PatternContractError(
 					`${label}.stats.byField.${name}.${key} is inconsistent`,
 				);
 			}
@@ -1020,11 +1047,13 @@ function isBareMatcher(value: unknown): value is AnyFieldMatcher {
 
 function validateField(name: string, entry: MergeFieldEntry<unknown>): void {
 	if (!isRecord(entry)) {
-		throw new Error(`andMerge field ${JSON.stringify(name)} must be an object`);
+		throw new PatternConfigError(
+			`andMerge field ${JSON.stringify(name)} must be an object`,
+		);
 	}
 	if (isBareMatcher(entry)) {
 		if (entry.prepare !== undefined && typeof entry.prepare !== "function") {
-			throw new Error(
+			throw new PatternConfigError(
 				`andMerge field ${JSON.stringify(name)} matcher prepare must be a function`,
 			);
 		}
@@ -1032,12 +1061,12 @@ function validateField(name: string, entry: MergeFieldEntry<unknown>): void {
 	}
 	const rule = entry as AnyFieldRule<unknown>;
 	if (rule.select !== undefined && typeof rule.select !== "function") {
-		throw new Error(
+		throw new PatternConfigError(
 			`andMerge field ${JSON.stringify(name)} select must be a function`,
 		);
 	}
 	if (rule.extractor !== undefined && typeof rule.extractor !== "function") {
-		throw new Error(
+		throw new PatternConfigError(
 			`andMerge field ${JSON.stringify(name)} extractor must be a function`,
 		);
 	}
@@ -1045,7 +1074,7 @@ function validateField(name: string, entry: MergeFieldEntry<unknown>): void {
 		rule.extractor?.prepare !== undefined &&
 		typeof rule.extractor.prepare !== "function"
 	) {
-		throw new Error(
+		throw new PatternConfigError(
 			`andMerge field ${JSON.stringify(name)} extractor prepare must be a function`,
 		);
 	}
@@ -1054,7 +1083,7 @@ function validateField(name: string, entry: MergeFieldEntry<unknown>): void {
 		rule.matcher[fieldMatcherBrand] !== true ||
 		typeof rule.matcher.compare !== "function"
 	) {
-		throw new Error(
+		throw new PatternConfigError(
 			`andMerge field ${JSON.stringify(name)} matcher must be a branded FieldMatcher`,
 		);
 	}
@@ -1062,7 +1091,7 @@ function validateField(name: string, entry: MergeFieldEntry<unknown>): void {
 		rule.matcher.prepare !== undefined &&
 		typeof rule.matcher.prepare !== "function"
 	) {
-		throw new Error(
+		throw new PatternConfigError(
 			`andMerge field ${JSON.stringify(name)} matcher prepare must be a function`,
 		);
 	}
@@ -1080,7 +1109,7 @@ function validateClustering(clustering: unknown): void {
 	) {
 		return;
 	}
-	throw new Error(
+	throw new PatternConfigError(
 		`andMerge clustering must be "connected", "complete", or { mode: "bounded", maxSize >= 1 }`,
 	);
 }
@@ -1093,43 +1122,57 @@ function validateConfig<Item, OutputValue extends object>(
 	},
 ): void {
 	if (!isRecord(config) || !nonblank(config.id)) {
-		throw new Error("andMerge requires a nonblank id");
+		throw new PatternConfigError("andMerge requires a nonblank id");
 	}
 	if (config.items !== undefined && typeof config.items !== "function") {
-		throw new Error("andMerge items must be a function");
+		throw new PatternConfigError("andMerge items must be a function");
 	}
 	const hasFields = config.fields !== undefined;
 	const hasStrategy = config.strategy !== undefined;
 	if (hasFields === hasStrategy) {
-		throw new Error("andMerge requires exactly one of fields or strategy");
+		throw new PatternConfigError(
+			"andMerge requires exactly one of fields or strategy",
+		);
 	}
 	if (
 		config.includeComparisons !== undefined &&
 		typeof config.includeComparisons !== "boolean"
 	) {
-		throw new Error("andMerge includeComparisons must be a boolean");
+		throw new PatternConfigError(
+			"andMerge includeComparisons must be a boolean",
+		);
 	}
 	if (config.output !== undefined && typeof config.output !== "function") {
-		throw new Error("andMerge output must be an OutputMaterializer");
+		throw new PatternConfigError(
+			"andMerge output must be an OutputMaterializer",
+		);
 	}
 	if (hasStrategy) {
 		if (config.clustering !== undefined) {
-			throw new Error("andMerge clustering cannot be used with strategy");
+			throw new PatternConfigError(
+				"andMerge clustering cannot be used with strategy",
+			);
 		}
 		if (config.groupIdPrefix !== undefined) {
-			throw new Error("andMerge groupIdPrefix cannot be used with strategy");
+			throw new PatternConfigError(
+				"andMerge groupIdPrefix cannot be used with strategy",
+			);
 		}
 		if (typeof config.strategy !== "function") {
-			throw new Error("andMerge strategy must be a function");
+			throw new PatternConfigError("andMerge strategy must be a function");
 		}
 		return;
 	}
 	validateClustering(config.clustering);
 	if (config.groupIdPrefix !== undefined && !nonblank(config.groupIdPrefix)) {
-		throw new Error("andMerge groupIdPrefix must be a nonblank string");
+		throw new PatternConfigError(
+			"andMerge groupIdPrefix must be a nonblank string",
+		);
 	}
 	if (!isRecord(config.fields) || Object.keys(config.fields).length === 0) {
-		throw new Error("andMerge fields must declare at least one field");
+		throw new PatternConfigError(
+			"andMerge fields must declare at least one field",
+		);
 	}
 	for (const [name, rule] of Object.entries(config.fields)) {
 		validateField(name, rule as MergeFieldEntry<unknown>);
@@ -1147,7 +1190,7 @@ function logicOf<Item, OutputValue extends object>(
 ): MergeLogic<Item> {
 	if (config.strategy !== undefined) return { strategy: config.strategy };
 	const fallbackEmbedder: Embedder = async () => {
-		throw new Error(
+		throw new PatternConfigError(
 			`andMerge "${config.id}" embeddingMatcher requires aqven.config resources.embedder`,
 		);
 	};
@@ -1239,7 +1282,7 @@ export function buildMerge<
 				execute: async (context): Promise<MergeResult<Item>> => {
 					const rawItems = await resolveItems(context);
 					if (!Array.isArray(rawItems)) {
-						throw new Error(
+						throw new PatternContractError(
 							"andMerge requires the current data to be an array",
 						);
 					}
@@ -1278,7 +1321,9 @@ export function buildMerge<
 			} else {
 				const rawItems = await resolveItems(context);
 				if (!Array.isArray(rawItems)) {
-					throw new Error("andMerge requires the current data to be an array");
+					throw new PatternContractError(
+						"andMerge requires the current data to be an array",
+					);
 				}
 				assertJsonDurable(rawItems, `${config.id} input`);
 				result = await mergeItems(
@@ -1291,10 +1336,12 @@ export function buildMerge<
 				? await config.output(result)
 				: result;
 			if (!isRecord(authored)) {
-				throw new Error("andMerge output must be a non-array object");
+				throw new PatternContractError(
+					"andMerge output must be a non-array object",
+				);
 			}
 			if ("merge" in authored) {
-				throw new Error(
+				throw new PatternContractError(
 					"andMerge authored output may not define the reserved merge property",
 				);
 			}

@@ -1,13 +1,37 @@
-import { TONE_TEXT, Tip } from "@/components/core";
+import {
+	StatusBadge,
+	TONE_BADGE_SOFT,
+	TONE_SURFACE,
+	TONE_TEXT,
+	Tip,
+} from "@/components/core";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { refreshAll } from "@/lib/api";
+import {
+	activeAlertsOf,
+	refreshAll,
+	resolveAlertActionDescriptor,
+	resolveAlertTargetHref,
+	useApiMode,
+	useControllerStatus,
+	useExecuteControllerAlertAction,
+} from "@/lib/api";
 import {
 	type UsePulseStatusResult,
 	formatPulseActivitySummary,
 	hasActivePulseWork,
+	resolvePulseHealthTone,
 	usePulseStatus,
 } from "@/lib/pulse";
+import {
+	controllerAlertCodeMeta,
+	controllerAlertSeverityTone,
+	controllerHealthMeta,
+} from "@/lib/tones";
 import { cn } from "@/lib/utils";
+import type { ControllerAlertItem, Tone } from "@aqven/shared";
+import { ArrowRight, LoaderCircle, ShieldAlert, Wrench } from "lucide-react";
 /**
  * AppShell — real application navigation (NOT the mockup screen tabs).
  * Top nav by entity: Overview / Probes / Datasets; entity screens carry
@@ -16,7 +40,7 @@ import { cn } from "@/lib/utils";
  * Phase D: a subtle adapter-mode badge (live API vs fixtures) sits right.
  */
 import { Suspense } from "react";
-import { NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet } from "react-router-dom";
 import { HitlNotificationsDropdown } from "./hitl-notifications-dropdown";
 import { ProbeValidationDropdown } from "./probe-validation-dropdown";
 
@@ -27,6 +51,14 @@ const NAV = [
 	{ to: "/datasets", label: "Datasets", end: false },
 	{ to: "/system", label: "System", end: false },
 ];
+
+const DOT_TONE_BG: Record<Tone, string> = {
+	success: "bg-success",
+	warning: "bg-warning",
+	error: "bg-error",
+	info: "bg-info",
+	neutral: "bg-muted-foreground",
+};
 
 export function ScreenSkeleton() {
 	return (
@@ -41,6 +73,12 @@ export function ScreenSkeleton() {
 }
 
 export function AppShell() {
+	const pulse = usePulseStatus();
+	const criticalCount = Math.max(0, pulse.active?.criticalAlerts ?? 0);
+	const showCriticalStrip =
+		pulse.connection === "live" &&
+		(criticalCount > 0 || resolvePulseHealthTone(pulse.active) === "error");
+
 	return (
 		<div className="min-h-screen bg-background text-foreground">
 			<header className="sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur">
@@ -83,12 +121,169 @@ export function AppShell() {
 					</fieldset>
 				</div>
 			</header>
+			{showCriticalStrip && (
+				<GlobalCriticalIncidentStrip criticalCount={criticalCount} />
+			)}
 			<main className="mx-auto w-full max-w-[1160px] px-4 py-6 text-[13px]">
 				<Suspense fallback={<ScreenSkeleton />}>
 					<Outlet />
 				</Suspense>
 			</main>
 		</div>
+	);
+}
+
+export function CriticalIncidentBannerView({
+	topAlert,
+	totalCriticalCount,
+	pending,
+	disabled,
+	errorMessage,
+	onExecuteAction,
+}: {
+	topAlert: ControllerAlertItem | null;
+	totalCriticalCount: number;
+	pending: boolean;
+	disabled: boolean;
+	errorMessage?: string | null;
+	onExecuteAction: (alert: ControllerAlertItem) => void;
+}) {
+	const actionDesc = topAlert ? resolveAlertActionDescriptor(topAlert) : null;
+	const target = topAlert
+		? resolveAlertTargetHref(topAlert)
+		: { to: "/system", label: "Open System & Controller" };
+	const codeMeta = topAlert ? controllerAlertCodeMeta(topAlert.code) : null;
+	const extraCount = Math.max(0, totalCriticalCount - 1);
+
+	return (
+		<div role="alert" className={cn("border-b px-4 py-2", TONE_SURFACE.error)}>
+			<div className="mx-auto flex w-full max-w-[1160px] flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs">
+				<div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+					<ShieldAlert
+						aria-hidden
+						className={cn("size-4 shrink-0", TONE_TEXT.error)}
+					/>
+					{topAlert ? (
+						<StatusBadge
+							domain="controllerAlertSeverity"
+							value={topAlert.severity}
+							size="xs"
+						/>
+					) : (
+						<Badge
+							variant="outline"
+							className={cn("h-4 px-1.5 text-[10px]", TONE_BADGE_SOFT.error)}
+						>
+							Critical
+						</Badge>
+					)}
+					{codeMeta && (
+						<Badge
+							variant="outline"
+							className={cn(
+								"h-4 px-1.5 font-mono text-[10px]",
+								TONE_BADGE_SOFT[codeMeta.tone],
+							)}
+						>
+							{codeMeta.label}
+						</Badge>
+					)}
+					<span className="min-w-[220px] flex-1 leading-snug font-medium break-words text-foreground">
+						{topAlert
+							? topAlert.summary
+							: `${Math.max(1, totalCriticalCount)} critical controller incident(s) require operator attention.`}
+					</span>
+					{extraCount > 0 && (
+						<Link
+							to="/system"
+							className={cn(
+								"shrink-0 font-mono text-[11px] font-semibold underline-offset-3 hover:underline",
+								TONE_TEXT.error,
+							)}
+						>
+							+{extraCount} more
+						</Link>
+					)}
+					{errorMessage && (
+						<span className={cn("text-[11px]", TONE_TEXT.error)}>
+							({errorMessage})
+						</span>
+					)}
+				</div>
+
+				<div className="flex shrink-0 flex-wrap items-center gap-2">
+					{topAlert && actionDesc && (
+						<Button
+							size="xs"
+							variant="destructive"
+							disabled={pending || disabled}
+							onClick={() => onExecuteAction(topAlert)}
+						>
+							{pending ? (
+								<LoaderCircle aria-hidden className="size-3 animate-spin" />
+							) : (
+								<Wrench aria-hidden className="size-3" />
+							)}
+							{actionDesc.label}
+						</Button>
+					)}
+					<Button size="xs" variant="outline" asChild>
+						<Link to={target.to}>
+							{target.label}
+							<ArrowRight aria-hidden className="size-3" />
+						</Link>
+					</Button>
+					{target.to !== "/system" && (
+						<Button size="xs" variant="outline" asChild>
+							<Link to="/system">System</Link>
+						</Button>
+					)}
+				</div>
+			</div>
+		</div>
+	);
+}
+
+function GlobalCriticalIncidentStrip({
+	criticalCount,
+}: {
+	criticalCount: number;
+}) {
+	const controllerStatus = useControllerStatus({
+		silenceMs: Number.POSITIVE_INFINITY,
+	});
+	const alertExecutor = useExecuteControllerAlertAction();
+	const mode = useApiMode();
+
+	const criticalAlerts = activeAlertsOf(controllerStatus.data?.alerts).filter(
+		(a) => controllerAlertSeverityTone(a.severity) === "error",
+	);
+	const topAlert = criticalAlerts[0] ?? null;
+	const effectiveCount = Math.max(criticalCount, criticalAlerts.length);
+
+	if (
+		controllerStatus.data &&
+		!controllerStatus.loading &&
+		criticalAlerts.length === 0 &&
+		criticalCount === 0
+	) {
+		return null;
+	}
+
+	return (
+		<CriticalIncidentBannerView
+			topAlert={topAlert}
+			totalCriticalCount={effectiveCount}
+			pending={
+				topAlert != null &&
+				alertExecutor.actingIncidentKey === topAlert.incidentKey
+			}
+			disabled={alertExecutor.pending || mode === "mocks"}
+			errorMessage={alertExecutor.error?.message ?? null}
+			onExecuteAction={(alert) => {
+				void alertExecutor.executeAlertAction(alert);
+			}}
+		/>
 	);
 }
 
@@ -106,6 +301,21 @@ function describePulseTip(pulse: UsePulseStatusResult): string {
 	const active = pulse.active;
 	if (active && hasActivePulseWork(active)) {
 		const details: string[] = [];
+		if ((active.criticalAlerts ?? 0) > 0) {
+			details.push(
+				`${active.criticalAlerts} critical ${active.criticalAlerts === 1 ? "alert" : "alerts"}`,
+			);
+		}
+		if ((active.warningAlerts ?? 0) > 0) {
+			details.push(
+				`${active.warningAlerts} warning ${active.warningAlerts === 1 ? "alert" : "alerts"}`,
+			);
+		}
+		if (active.controllerHealth) {
+			details.push(
+				`controller ${controllerHealthMeta(active.controllerHealth).label.toLowerCase()}`,
+			);
+		}
 		if (active.runningPipelines > 0) {
 			details.push(
 				`${active.runningPipelines} running ${active.runningPipelines === 1 ? "pipeline" : "pipelines"}`,
@@ -128,11 +338,14 @@ function describePulseTip(pulse: UsePulseStatusResult): string {
 		}
 		return `Connected to the runtime JSON API (${details.join(", ")}) — data refreshes live without a page reload.`;
 	}
+	if (active?.controllerHealth) {
+		return `Connected to the runtime JSON API (controller ${controllerHealthMeta(active.controllerHealth).label.toLowerCase()}) — data refreshes live without a page reload.`;
+	}
 	return "Connected to the runtime JSON API — data refreshes live without a page reload.";
 }
 
 /** Honest runtime connection + global live activity badge (backed by PulseMonitor). */
-function ApiModeBadge() {
+export function ApiModeBadge() {
 	const pulse = usePulseStatus();
 	const tip = describePulseTip(pulse);
 
@@ -162,6 +375,10 @@ function ApiModeBadge() {
 		);
 	}
 
+	const healthTone: Tone =
+		pulse.connection === "live"
+			? resolvePulseHealthTone(pulse.active)
+			: "neutral";
 	const activityLabel =
 		pulse.connection === "live"
 			? formatPulseActivitySummary(pulse.active)
@@ -172,16 +389,22 @@ function ApiModeBadge() {
 			: pulse.connection === "mocks"
 				? "mock data"
 				: "connecting…";
+	const isDegradedOrCritical =
+		pulse.connection === "live" &&
+		(healthTone === "error" || healthTone === "warning");
 
 	return (
 		<Tip content={tip}>
 			<span
 				aria-live="polite"
+				data-health-tone={pulse.connection === "live" ? healthTone : undefined}
 				className={cn(
 					"inline-flex cursor-help items-center gap-1.5 text-[11px] whitespace-nowrap",
-					activityLabel != null
-						? "font-medium text-foreground"
-						: "text-secondary-foreground",
+					isDegradedOrCritical
+						? cn("font-semibold", TONE_TEXT[healthTone])
+						: activityLabel != null
+							? "font-medium text-foreground"
+							: "text-secondary-foreground",
 				)}
 			>
 				<span
@@ -189,7 +412,11 @@ function ApiModeBadge() {
 					className={cn(
 						"size-1.5 rounded-full",
 						pulse.connection === "live"
-							? cn("bg-success", activityLabel != null && "animate-pulse")
+							? cn(
+									DOT_TONE_BG[healthTone],
+									(activityLabel != null || isDegradedOrCritical) &&
+										"animate-pulse",
+								)
 							: pulse.connection === "mocks"
 								? "bg-muted-foreground"
 								: "animate-pulse bg-info",

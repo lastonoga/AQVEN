@@ -10,6 +10,11 @@ import type {
 	BatchStageMode,
 	CheckStatus,
 	ContentKind,
+	ControllerAlertCode,
+	ControllerAlertSeverity,
+	ControllerAlertStatus,
+	ControllerAlertTargetType,
+	ControllerHealthState,
 	ControllerLogComponent,
 	ControllerLogLevel,
 	ControllerTransport,
@@ -40,6 +45,7 @@ import type {
 	StageCheckPolicy,
 	StepStatus,
 	Verdict,
+	WorkerHeartbeatDirective,
 } from "@aqven/db/enums";
 import type { ContentDescriptor } from "./media";
 
@@ -50,6 +56,11 @@ export type {
 	BatchStageMode,
 	CheckStatus,
 	ContentKind,
+	ControllerAlertCode,
+	ControllerAlertSeverity,
+	ControllerAlertStatus,
+	ControllerAlertTargetType,
+	ControllerHealthState,
 	ControllerLogComponent,
 	ControllerLogLevel,
 	ControllerTransport,
@@ -80,6 +91,7 @@ export type {
 	StageCheckPolicy,
 	StepStatus,
 	Verdict,
+	WorkerHeartbeatDirective,
 };
 
 /* ---------- Common value objects ---------- */
@@ -1347,6 +1359,8 @@ export type PipelineRunDetail = PipelineRunListItem & {
 	stages: PipelineStageRollup[];
 	hitlGroups: PipelineHitlGroup[];
 	batches?: BatchJobSummary[];
+	orchestratorJob?: OrchestratorJobSummary | null;
+	alerts?: ControllerAlertItem[];
 	items: PipelineItemRow[];
 };
 
@@ -1604,6 +1618,7 @@ export type ApiPulseSnapshot = {
 		reports: string;
 		definitions: string;
 		controller?: string;
+		incidents?: string;
 	};
 	/** Active in-flight counts for header live badge & adaptive poll cadence. */
 	active: {
@@ -1612,11 +1627,70 @@ export type ApiPulseSnapshot = {
 		waitingBatchPipelines: number;
 		activeBatches: number;
 		suspendedHitl: number;
+		criticalAlerts?: number;
+		warningAlerts?: number;
+		controllerHealth?: ControllerHealthState;
 	};
 	serverTime: string;
 };
 
-/* ---------- Unified Control Plane (v0.3.0 aqven controller) ---------- */
+/* ---------- Unified Control Plane (v0.3.0+ aqven controller) ---------- */
+
+export type ControllerAlertActionKind =
+	| "sync_batches"
+	| "retry_failed_batches"
+	| "fallback_batches_to_sync"
+	| "recover_stuck_batches"
+	| "retry_pipeline"
+	| "unpause_job"
+	| "restart_job_now"
+	| "cancel_job"
+	| "start_controller";
+
+export type ControllerAlertAction = {
+	kind: ControllerAlertActionKind;
+	label: string;
+	endpoint: string;
+	method: "POST";
+	body?: Record<string, unknown>;
+};
+
+export type ControllerAlertItem = {
+	incidentKey: string;
+	code: ControllerAlertCode | (string & {});
+	severity: ControllerAlertSeverity;
+	status?: ControllerAlertStatus;
+	targetType: ControllerAlertTargetType;
+	targetId: string;
+	pipelineRunId?: string | null;
+	runId?: string | null;
+	jobId?: string | null;
+	batchJobId?: string | null;
+	summary: string;
+	autoHealingAction?: string | null;
+	suggestedAction?: string | null;
+	primaryAction?: ControllerAlertAction | null;
+	occurrences: number;
+	detectedAt: string;
+	lastTransitionAt?: string;
+	updatedAt: string;
+	resolvedAt?: string | null;
+};
+
+export type PipelineBatchRecoverRequest = {
+	mode?: "retry_batch" | "fallback_sync";
+	providerPin?: string | null;
+	includeStuckSubmitting?: boolean;
+};
+
+export type PipelineBatchRecoverResult = {
+	pipelineRunId: string;
+	mode: "retry_batch" | "fallback_sync";
+	recoveredSubmittingCount: number;
+	retriedBatchCount: number;
+	resubmittedBatchJobIds: string[];
+	jobId?: string | null;
+};
 
 export type LlmRouteLiveStats = {
 	key: string;
@@ -1632,6 +1706,7 @@ export type LlmRouteLiveStats = {
 
 export type ControllerHealthSummary = {
 	ok: true;
+	healthState?: ControllerHealthState;
 	controllerId: string;
 	epoch: number;
 	pid: number;
@@ -1645,6 +1720,7 @@ export type ControllerHealthSummary = {
 	startedAt: string;
 	uptimeMs: number;
 	llmRoutes?: LlmRouteLiveStats[];
+	alerts?: ControllerAlertItem[];
 };
 
 export type ControllerStatusView =
@@ -1652,9 +1728,11 @@ export type ControllerStatusView =
 	| {
 			ok: false;
 			running: boolean;
+			healthState?: ControllerHealthState;
 			staleInfoFile?: boolean;
 			lastKnownEpoch?: number | null;
 			lastKnownControllerId?: string | null;
+			alerts?: ControllerAlertItem[];
 	  };
 
 export type ControllerLogEntry = {
@@ -1665,6 +1743,9 @@ export type ControllerLogEntry = {
 	component: ControllerLogComponent;
 	action: string;
 	message: string;
+	fingerprint?: string | null;
+	repeatCount?: number;
+	lastSeenAt?: string | null;
 	jobId: string | null;
 	runId: string | null;
 	pipelineRunId: string | null;
@@ -1699,6 +1780,7 @@ export type ControllerLogsResponse = {
 
 export type ControllerReconcileCheckResult = {
 	ok: boolean;
+	healthState?: ControllerHealthState;
 	checkedAt: string;
 	controllerId: string;
 	epoch: number;
@@ -1711,6 +1793,7 @@ export type ControllerReconcileCheckResult = {
 	orphanedRunsCount: number;
 	llmRoutesCount: number;
 	eventId: number | null;
+	alerts?: ControllerAlertItem[];
 };
 
 export type OrchestratorJobSummary = {
@@ -1720,6 +1803,10 @@ export type OrchestratorJobSummary = {
 	desiredState: OrchestratorDesiredState;
 	targetId: string;
 	expectedHash: string | null;
+	lockKey?: string | null;
+	attemptSeq?: number;
+	specGeneration?: number;
+	observedGeneration?: number;
 	phase: OrchestratorJobPhase;
 	runId: string | null;
 	matrixId: string | null;
@@ -1728,6 +1815,9 @@ export type OrchestratorJobSummary = {
 	stageId: string | null;
 	workerPid: number | null;
 	workerGeneration: number;
+	heartbeatAt?: string | null;
+	lastProgressAt?: string | null;
+	spawnedAt?: string | null;
 	crashCount: number;
 	maxCrashes: number;
 	nextRetryAt: string | null;

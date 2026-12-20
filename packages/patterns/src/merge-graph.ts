@@ -1,5 +1,6 @@
 import { stableStringify } from "@aqven/core";
 import type { MergeResult } from "@aqven/matching";
+import { PatternConfigError, PatternContractError } from "./errors";
 import { exactCover } from "./exact-cover";
 import type { ValidateIssue } from "./inference";
 
@@ -221,7 +222,7 @@ export function resolveMergeGraph<TDecision>(
 				return `${pathStr}: ${issue.message}`;
 			})
 			.join("; ");
-		throw new Error(`Invalid merge graph: ${summary}`);
+		throw new PatternContractError(`Invalid merge graph: ${summary}`);
 	}
 
 	const byId = new Map<string, TDecision>();
@@ -251,7 +252,9 @@ export function resolveMergeGraph<TDecision>(
 		const rootId =
 			action === "keep" ? id : resolveChainRoot(id, byId, spec).rootId;
 		if (!rootId) {
-			throw new Error(`Failed to resolve merge root for "${id}"`);
+			throw new PatternContractError(
+				`Failed to resolve merge root for "${id}"`,
+			);
 		}
 		if (action === "keep") {
 			keptIds.push(id);
@@ -334,7 +337,7 @@ export function packMergeShards<TItem>(
 ): MergeShard<TItem>[] {
 	const { maxShardSize, idOf } = options;
 	if (!Number.isInteger(maxShardSize) || maxShardSize < 1) {
-		throw new Error(
+		throw new PatternConfigError(
 			`packMergeShards maxShardSize must be a positive integer; received ${maxShardSize}`,
 		);
 	}
@@ -346,7 +349,9 @@ export function packMergeShards<TItem>(
 	for (const [index, item] of items.entries()) {
 		const id = idOf(item);
 		if (indexById.has(id)) {
-			throw new Error(`packMergeShards items contain duplicate id "${id}"`);
+			throw new PatternContractError(
+				`packMergeShards items contain duplicate id "${id}"`,
+			);
 		}
 		indexById.set(id, index);
 		universe.push(id);
@@ -486,7 +491,7 @@ export function pickMostFrequent(
 		const raw = typeof entry === "string" ? entry : entry.value;
 		const weight = typeof entry === "string" ? 1 : (entry.weight ?? 1);
 		if (!Number.isFinite(weight) || weight < 0) {
-			throw new Error(
+			throw new PatternContractError(
 				`pickMostFrequent candidate weight must be non-negative finite; received ${weight}`,
 			);
 		}
@@ -505,7 +510,7 @@ export function pickMostFrequent(
 			left.firstIndex - right.firstIndex,
 	)[0];
 	if (!winner) {
-		throw new Error(
+		throw new PatternContractError(
 			"pickMostFrequent requires at least one non-blank candidate",
 		);
 	}
@@ -528,7 +533,7 @@ export function parseHhMmToMinute(value: string): number | null {
 /** Format an integer minute in `[0, 1439]` to zero-padded 24-hour `"HH:mm"`. */
 export function formatMinuteToHhMm(minute: number): string {
 	if (!Number.isInteger(minute) || minute < 0 || minute > 1439) {
-		throw new Error(
+		throw new PatternContractError(
 			`formatMinuteToHhMm expects an integer minute in [0, 1439]; received ${minute}`,
 		);
 	}

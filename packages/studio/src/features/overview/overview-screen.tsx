@@ -16,7 +16,7 @@ import { ScreenError } from "@/features/shared/screen";
 import { useOverview } from "@/lib/api";
 import { datasetCardOf, fmtDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import type { DatasetSummary } from "@aqven/shared";
+import { type DatasetSummary, StudioApiError } from "@aqven/shared";
 import { ArrowRight, RefreshCw } from "lucide-react";
 /**
  * Overview (/) — attention summary, probes table (quality first, cost
@@ -33,14 +33,21 @@ import { Link } from "react-router-dom";
 export default function OverviewScreen() {
 	const [page, setPage] = useState(1);
 	const [pageSize, setPageSize] = useState<PageSizeOption>(6);
-	const overview = useOverview({ page, perPage: resolveQueryPerPage(pageSize) });
+	const overview = useOverview({
+		page,
+		perPage: resolveQueryPerPage(pageSize),
+	});
 
 	if (overview.loading) return <ScreenSkeleton />;
 	if (overview.error)
 		return <ScreenError error={overview.error} reload={overview.reload} />;
 	const data = overview.data;
 	if (!data)
-		return <ScreenError error={new Error("Overview data unavailable")} />;
+		return (
+			<ScreenError
+				error={new StudioApiError(503, "Overview data unavailable")}
+			/>
+		);
 
 	const datasetColumns: Column<DatasetSummary>[] = [
 		{

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AqvenError } from "@aqven/core";
 import { createPlatformReadDb } from "@aqven/db";
 import {
 	ATTEMPT_STATUSES,
@@ -20,12 +21,14 @@ import {
 	listBatchJobsOf,
 	syncBatchesViaApi,
 } from "../api/batches";
+import { type ApiContext, closeApiContext } from "../api/context";
 import {
 	pipelineDetailOf,
 	pipelineRunDetailOf,
 	pipelineSummariesOf,
 } from "../api/pipelines";
 import { loadAqvenConfig } from "../config";
+import { McpProtocolError } from "../errors";
 import { executeJournalCommand } from "../journal-read";
 import type { JournalCommand, JournalCommandArgs } from "../journal-read";
 import type { FinalizeDto, JsonEnvelope } from "../journal-read/dto";
@@ -82,13 +85,8 @@ const DETAIL_LIMIT = 100;
 const CHUNK_LIMIT = 32 * 1024;
 const MAX_SUMMARY_RESPONSE_BYTES = 128 * 1024;
 
-class McpToolError extends Error {
-	constructor(
-		readonly code: "response_too_large" | "approval_declined",
-		message: string,
-	) {
-		super(message);
-	}
+class McpToolError extends AqvenError {
+	declare readonly code: "response_too_large" | "approval_declined";
 }
 
 const listLimit = z.number().int().min(1).max(LIST_LIMIT).default(25);
@@ -943,6 +941,7 @@ export function createPlatformMcpServer(
 							config: undefined,
 							probeDir: probesDir ?? "probes",
 							dbUrl: options.dbUrl ?? "file:./.aqven/platform.db",
+							cwd: options.cwd,
 						},
 						pipelineRunId,
 					);
@@ -1089,30 +1088,32 @@ export function createPlatformMcpServer(
 							? discoverProbes(probesDir)
 							: Promise.resolve({ probes: new Map(), errors: [] }),
 					]);
+				const effectiveDbUrl = options.dbUrl ?? "file:./.aqven/platform.db";
 				const client = await createPlatformReadDb(options.dbUrl);
+				const apiCtx: ApiContext = {
+					client,
+					probes: discoveredProbes.probes,
+					probeErrors: discoveredProbes.errors,
+					pipelines: discoveredPipelines.pipelines,
+					pipelineErrors: discoveredPipelines.errors,
+					pipelineDir: pipelinesDir,
+					config,
+					probeDir: probesDir ?? "probes",
+					dbUrl: effectiveDbUrl,
+					cwd: options.cwd,
+					controllerEnabled:
+						!effectiveDbUrl.includes("mode=ro") &&
+						!effectiveDbUrl.includes(":memory:"),
+				};
 				try {
-					const synced = await syncBatchesViaApi(
-						{
-							client,
-							probes: discoveredProbes.probes,
-							probeErrors: discoveredProbes.errors,
-							pipelines: discoveredPipelines.pipelines,
-							pipelineErrors: discoveredPipelines.errors,
-							pipelineDir: pipelinesDir,
-							config,
-							probeDir: probesDir ?? "probes",
-							dbUrl: options.dbUrl ?? "file:./.aqven/platform.db",
-							cwd: options.cwd,
-						},
-						{
-							pipelineRunId,
-							batchJobId,
-							resumeWaitingPipelines: resumeWaitingPipelines ?? true,
-						},
-					);
+					const synced = await syncBatchesViaApi(apiCtx, {
+						pipelineRunId,
+						batchJobId,
+						resumeWaitingPipelines: resumeWaitingPipelines ?? true,
+					});
 					return envelope(synced);
 				} finally {
-					client.close();
+					closeApiContext(apiCtx);
 				}
 			}),
 	);
@@ -1163,7 +1164,9 @@ export function createPlatformMcpServer(
 						approvalState.planHash === planHash;
 					if (!approvalMatchesPlan || approvalResponse.kind === "missing") {
 						if (!approvalStateCodec) {
-							throw new Error("Finalize approval codec is unavailable");
+							throw new McpProtocolError(
+								"Finalize approval codec is unavailable",
+							);
 						}
 						const reasonPreview =
 							reason.length > 500 ? `${reason.slice(0, 500)}…` : reason;
@@ -1250,7 +1253,7 @@ async function readJournal<T = unknown>(
 		},
 	);
 	if (code !== 0 || output.length !== 1 || errors.length > 0) {
-		throw new Error(
+		throw new McpProtocolError(
 			`Journal command ${command} failed: ${errors.join("; ") || `exit ${code}`}`,
 		);
 	}

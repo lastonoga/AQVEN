@@ -73,6 +73,8 @@ export interface BatchChatRequestBody {
 export interface BatchRequestItem {
 	readonly customId: string;
 	readonly body: BatchChatRequestBody | Record<string, unknown>;
+	/** Optional single-pass pre-serialized JSON string of `body` avoiding duplicate `JSON.stringify` spikes. */
+	readonly requestJson?: string;
 	readonly mediaCount?: number;
 	readonly estimatedBytes?: number;
 }
@@ -86,6 +88,7 @@ export interface BatchSubmitInput {
 	readonly providerPin?: string;
 	readonly completionWindow?: "24h";
 	readonly callbackUrl?: string;
+	readonly idempotencyKey?: string;
 	readonly requests: readonly BatchRequestItem[];
 	readonly signal?: AbortSignal;
 }
@@ -216,6 +219,12 @@ export interface AqvenBatchConfig {
 	readonly maxBytesPerBatch?: number;
 	/** Override transport cap on max media items per single batch submission (default: 300). */
 	readonly maxMediaItemsPerBatch?: number;
+	/** Max transient submit attempts before marking a batch job failed (default: 8). */
+	readonly maxSubmitAttempts?: number;
+	/** Hard fallback lifetime in ms before an unsettled remote batch is expired (default: 26h). */
+	readonly maxBatchLifetimeMs?: number;
+	/** Per-blob timeout in ms for `stageMedia` uploads (default: 60_000). */
+	readonly stageMediaTimeoutMs?: number;
 	/**
 	 * Behavior when a stage uses media unsupported by the batch transport (and no `stageMedia` can adapt it):
 	 * - `"fallback_sync"` (default at runtime): automatically route unsupported calls through sync `LlmQueue`
@@ -246,6 +255,7 @@ export interface PendingBatchWaveRequest {
 	readonly endpoint: BatchEndpointKind;
 	readonly requestHash: string;
 	readonly body: BatchChatRequestBody;
+	readonly requestJson?: string;
 	readonly mediaCount: number;
 	readonly payloadBytes: number;
 }

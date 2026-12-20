@@ -11,6 +11,9 @@ import {
 } from "@libsql/client";
 import {
 	DEFINITION_KINDS,
+	ORCHESTRATOR_DESIRED_STATES,
+	ORCHESTRATOR_JOB_KINDS,
+	ORCHESTRATOR_JOB_PHASES,
 	PIPELINE_EXECUTION_MODES,
 	PIPELINE_NODE_KINDS,
 	PIPELINE_RUN_STATUSES,
@@ -392,7 +395,9 @@ export async function createPlatformDb(
 	await client.executeMultiple(PIPELINE_DDL);
 	await migratePipelineWaitingBatchCheckConstraints(client);
 	await client.executeMultiple(BATCH_DDL);
+	await migrateBatchOutboxColumns(client);
 	await client.executeMultiple(ORCHESTRATOR_DDL);
+	await migrateOrchestratorV2Schema(client);
 	return client;
 }
 
@@ -826,5 +831,168 @@ async function migrateVerdictsCandidateColumn(client: Client): Promise<void> {
 	const hasColumn = info.rows.some((row) => row.name === "candidate_json");
 	if (!hasColumn) {
 		await client.execute("ALTER TABLE verdicts ADD COLUMN candidate_json TEXT");
+	}
+}
+
+/** Idempotent additive migration for transactional outbox columns on `batch_jobs`. */
+async function migrateBatchOutboxColumns(client: Client): Promise<void> {
+	const info = await client.execute("PRAGMA table_info(batch_jobs)");
+	if (info.rows.length === 0) return;
+	const cols = new Set(info.rows.map((r) => String(r.name)));
+	const additions: Array<[string, string]> = [
+		["idempotency_key", "TEXT"],
+		["submit_lease_epoch", "INTEGER"],
+		["submit_claimed_at", "TEXT"],
+		["submit_attempts", "INTEGER NOT NULL DEFAULT 0"],
+		["next_submit_at", "TEXT"],
+		["superseded_at", "TEXT"],
+	];
+	for (const [col, def] of additions) {
+		if (!cols.has(col)) {
+			await client.execute(`ALTER TABLE batch_jobs ADD COLUMN ${col} ${def}`);
+		}
+	}
+	await client.execute(
+		"CREATE INDEX IF NOT EXISTS idx_batch_jobs_outbox ON batch_jobs(status, next_submit_at, created_at)",
+	);
+}
+
+/**
+ * Idempotent migration for Controller v2 columns (`lock_key`, `attempt_seq`,
+ * `spec_generation`, `observed_generation`, `spawned_at` on `orchestrator_jobs`,
+ * deduplication columns on `controller_events`, and rebuild of `orchestrator_jobs`
+ * CHECK constraints when `'network_wait'` or `'batch_sync'` are missing).
+ */
+async function migrateOrchestratorV2Schema(client: Client): Promise<void> {
+	const jobsInfo = await client.execute("PRAGMA table_info(orchestrator_jobs)");
+	if (jobsInfo.rows.length > 0) {
+		const jobCols = new Set(jobsInfo.rows.map((r) => String(r.name)));
+		const jobAdditions: Array<[string, string]> = [
+			["lock_key", "TEXT"],
+			["attempt_seq", "INTEGER NOT NULL DEFAULT 0"],
+			["spec_generation", "INTEGER NOT NULL DEFAULT 1"],
+			["observed_generation", "INTEGER NOT NULL DEFAULT 0"],
+			["spawned_at", "TEXT"],
+		];
+		for (const [col, def] of jobAdditions) {
+			if (!jobCols.has(col)) {
+				await client.execute(
+					`ALTER TABLE orchestrator_jobs ADD COLUMN ${col} ${def}`,
+				);
+			}
+		}
+
+		const sqlRes = await client.execute(
+			"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'orchestrator_jobs'",
+		);
+		const ddl = String(sqlRes.rows[0]?.sql ?? "");
+		if (
+			ddl &&
+			(!ddl.includes("'network_wait'") || !ddl.includes("'batch_sync'"))
+		) {
+			const ts = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+			const checkIn = (col: string, vals: readonly string[]) =>
+				`CHECK (${col} IN (${vals.map((v) => `'${v}'`).join(",")}))`;
+			await client.execute("PRAGMA foreign_keys = OFF");
+			try {
+				await client.executeMultiple(`
+					DROP TABLE IF EXISTS orchestrator_jobs_rebuild_new;
+					CREATE TABLE orchestrator_jobs_rebuild_new (
+						job_id               TEXT PRIMARY KEY,
+						parent_job_id        TEXT REFERENCES orchestrator_jobs(job_id),
+						kind                 TEXT NOT NULL ${checkIn("kind", ORCHESTRATOR_JOB_KINDS)},
+						desired_state        TEXT NOT NULL DEFAULT 'running' ${checkIn("desired_state", ORCHESTRATOR_DESIRED_STATES)},
+						target_id            TEXT NOT NULL,
+						expected_hash        TEXT,
+						priority             INTEGER NOT NULL DEFAULT 0,
+						max_crashes          INTEGER NOT NULL DEFAULT 5,
+						spec_json            TEXT NOT NULL CHECK (json_valid(spec_json)),
+						phase                TEXT NOT NULL DEFAULT 'pending' ${checkIn("phase", ORCHESTRATOR_JOB_PHASES)},
+						status_json          TEXT CHECK (status_json IS NULL OR json_valid(status_json)),
+						run_id               TEXT REFERENCES runs(run_id),
+						matrix_id            TEXT,
+						pipeline_run_id      TEXT REFERENCES pipeline_runs(pipeline_run_id),
+						item_key             TEXT,
+						stage_id             TEXT,
+						lock_key             TEXT,
+						attempt_seq          INTEGER NOT NULL DEFAULT 0,
+						spec_generation      INTEGER NOT NULL DEFAULT 1,
+						observed_generation  INTEGER NOT NULL DEFAULT 0,
+						spawned_at           TEXT,
+						lease_epoch          INTEGER,
+						worker_id            TEXT,
+						worker_pid           INTEGER,
+						worker_generation    INTEGER NOT NULL DEFAULT 0,
+						heartbeat_at         TEXT,
+						last_progress_at     TEXT,
+						crash_count          INTEGER NOT NULL DEFAULT 0,
+						next_retry_at        TEXT,
+						last_exit_code       INTEGER,
+						last_exit_signal     TEXT,
+						error                TEXT,
+						created_at           TEXT NOT NULL DEFAULT (${ts}),
+						updated_at           TEXT NOT NULL DEFAULT (${ts}),
+						started_at           TEXT,
+						finished_at          TEXT
+					);
+					INSERT INTO orchestrator_jobs_rebuild_new (
+						job_id, parent_job_id, kind, desired_state, target_id, expected_hash,
+						priority, max_crashes, spec_json, phase, status_json, run_id, matrix_id,
+						pipeline_run_id, item_key, stage_id, lock_key, attempt_seq,
+						spec_generation, observed_generation, spawned_at, lease_epoch,
+						worker_id, worker_pid, worker_generation, heartbeat_at, last_progress_at,
+						crash_count, next_retry_at, last_exit_code, last_exit_signal, error,
+						created_at, updated_at, started_at, finished_at
+					)
+					SELECT
+						job_id, parent_job_id, kind, desired_state, target_id, expected_hash,
+						priority, max_crashes, spec_json, phase, status_json, run_id, matrix_id,
+						pipeline_run_id, item_key, stage_id, lock_key,
+						COALESCE(attempt_seq, 0), COALESCE(spec_generation, 1),
+						COALESCE(observed_generation, 0), spawned_at, lease_epoch,
+						worker_id, worker_pid, worker_generation, heartbeat_at, last_progress_at,
+						crash_count, next_retry_at, last_exit_code, last_exit_signal, error,
+						created_at, updated_at, started_at, finished_at
+					FROM orchestrator_jobs;
+					DROP TABLE orchestrator_jobs;
+					ALTER TABLE orchestrator_jobs_rebuild_new RENAME TO orchestrator_jobs;
+					CREATE INDEX IF NOT EXISTS idx_orch_jobs_reconcile
+						ON orchestrator_jobs(phase, desired_state, next_retry_at, priority DESC, created_at ASC);
+					CREATE INDEX IF NOT EXISTS idx_orch_jobs_parent
+						ON orchestrator_jobs(parent_job_id, phase);
+					CREATE INDEX IF NOT EXISTS idx_orch_jobs_run
+						ON orchestrator_jobs(run_id) WHERE run_id IS NOT NULL;
+					CREATE INDEX IF NOT EXISTS idx_orch_jobs_matrix
+						ON orchestrator_jobs(matrix_id) WHERE matrix_id IS NOT NULL;
+					CREATE INDEX IF NOT EXISTS idx_orch_jobs_pipeline
+						ON orchestrator_jobs(pipeline_run_id, stage_id) WHERE pipeline_run_id IS NOT NULL;
+				`);
+			} finally {
+				await client.execute("PRAGMA foreign_keys = ON");
+			}
+		}
+		await client.execute(
+			"CREATE INDEX IF NOT EXISTS idx_orch_jobs_lock_key ON orchestrator_jobs(lock_key, phase) WHERE lock_key IS NOT NULL",
+		);
+	}
+
+	const evInfo = await client.execute("PRAGMA table_info(controller_events)");
+	if (evInfo.rows.length > 0) {
+		const evCols = new Set(evInfo.rows.map((r) => String(r.name)));
+		const evAdditions: Array<[string, string]> = [
+			["fingerprint", "TEXT"],
+			["repeat_count", "INTEGER NOT NULL DEFAULT 1"],
+			["last_seen_at", "TEXT"],
+		];
+		for (const [col, def] of evAdditions) {
+			if (!evCols.has(col)) {
+				await client.execute(
+					`ALTER TABLE controller_events ADD COLUMN ${col} ${def}`,
+				);
+			}
+		}
+		await client.execute(
+			"CREATE INDEX IF NOT EXISTS idx_controller_events_fp ON controller_events(epoch, fingerprint, event_id DESC) WHERE fingerprint IS NOT NULL",
+		);
 	}
 }

@@ -1,3 +1,4 @@
+import { SimulationError } from "../errors";
 import { sampleFromJsonSchema } from "./json-schema-sample";
 
 interface GenerateCall {
@@ -54,7 +55,7 @@ export function createMockModel(options: {
 			state.calls += 1;
 			callsLog.push(call);
 			if (options.failFirstCalls && state.calls <= options.failFirstCalls) {
-				throw new Error("chaos: provider failure (selftest)");
+				throw new SimulationError("chaos: provider failure (selftest)");
 			}
 			const schema =
 				call.responseFormat?.type === "json"
@@ -76,7 +77,7 @@ export function createMockModel(options: {
 			};
 		},
 		async doStream(): Promise<never> {
-			throw new Error("mock model does not stream");
+			throw new SimulationError("mock model does not stream");
 		},
 	};
 	return model;

@@ -1,6 +1,7 @@
 import { createPlatformDb } from "@aqven/db";
 import { Journal } from "@aqven/journal";
 import { loadAqvenConfig, projectEmbedderOf } from "../../config";
+import { RuntimeConfigError } from "../../errors";
 import { createLifecycleRegistry } from "../../lifecycle";
 import { discoverProbes } from "../../registry";
 import {
@@ -34,13 +35,19 @@ export async function goldenCommand(parsed: ParsedArgs): Promise<number> {
 		switch (subcommand) {
 			case "queue": {
 				const runIdArg = parsed.flags.get("--run");
-				if (!runIdArg) throw new Error("golden queue requires --run <run-id>");
+				if (!runIdArg) {
+					throw new RuntimeConfigError("golden queue requires --run <run-id>");
+				}
 				const runId = await resolveRunId(client, runIdArg);
-				if (!runId) throw new Error(`no unique run matches "${runIdArg}"`);
+				if (!runId) {
+					throw new RuntimeConfigError(`no unique run matches "${runIdArg}"`);
+				}
 				const artifactName = parsed.flags.get("--artifact") ?? "result";
 				const artifact = await journal.getArtifact(runId, artifactName);
 				if (artifact === undefined) {
-					throw new Error(`Run ${runId} has no artifact "${artifactName}"`);
+					throw new RuntimeConfigError(
+						`Run ${runId} has no artifact "${artifactName}"`,
+					);
 				}
 				for (const item of artifactItems(artifact)) {
 					console.log(
@@ -57,7 +64,9 @@ export async function goldenCommand(parsed: ParsedArgs): Promise<number> {
 			}
 			case "ingest": {
 				const file = parsed.flags.get("--file");
-				if (!file) throw new Error("golden ingest requires --file <path>");
+				if (!file) {
+					throw new RuntimeConfigError("golden ingest requires --file <path>");
+				}
 				const { readFile } = await import("node:fs/promises");
 				const lines = (await readFile(file, "utf8"))
 					.split("\n")
@@ -98,7 +107,9 @@ export async function goldenCommand(parsed: ParsedArgs): Promise<number> {
 			}
 			case "build": {
 				const name = parsed.flags.get("--name");
-				if (!name) throw new Error("golden build requires --name <name>");
+				if (!name) {
+					throw new RuntimeConfigError("golden build requires --name <name>");
+				}
 				const kind = parsed.flags.get("--kind") ?? "item";
 				const verdicts = await journal.golden.listVerdicts({
 					targetKind: kind,
@@ -127,7 +138,7 @@ export async function goldenCommand(parsed: ParsedArgs): Promise<number> {
 					];
 				});
 				if (items.length === 0) {
-					throw new Error(`No usable verdicts of kind "${kind}"`);
+					throw new RuntimeConfigError(`No usable verdicts of kind "${kind}"`);
 				}
 				const created = await journal.golden.createGoldenSet(name);
 				await journal.golden.addGoldenItems(created.goldenId, items);
@@ -139,14 +150,18 @@ export async function goldenCommand(parsed: ParsedArgs): Promise<number> {
 			}
 			case "approve": {
 				const goldenId = parsed.flags.get("--set");
-				if (!goldenId) throw new Error("golden approve requires --set <id>");
+				if (!goldenId) {
+					throw new RuntimeConfigError("golden approve requires --set <id>");
+				}
 				await journal.golden.approveGoldenSet(goldenId);
 				console.log(`approved ${goldenId}`);
 				return 0;
 			}
 			case "fork": {
 				const goldenId = parsed.flags.get("--set");
-				if (!goldenId) throw new Error("golden fork requires --set <id>");
+				if (!goldenId) {
+					throw new RuntimeConfigError("golden fork requires --set <id>");
+				}
 				const fork = await journal.golden.forkGoldenSet(goldenId);
 				console.log(`forked to draft ${fork.goldenId} version=${fork.version}`);
 				return 0;
@@ -180,10 +195,14 @@ export async function compareCommand(parsed: ParsedArgs): Promise<number> {
 	const journal = new Journal(client);
 	try {
 		const runId = await resolveRunId(client, runIdArg);
-		if (!runId) throw new Error(`no unique run matches "${runIdArg}"`);
+		if (!runId) {
+			throw new RuntimeConfigError(`no unique run matches "${runIdArg}"`);
+		}
 		const artifact = await journal.getArtifact(runId, artifactName);
 		if (artifact === undefined) {
-			throw new Error(`Run ${runId} has no artifact "${artifactName}"`);
+			throw new RuntimeConfigError(
+				`Run ${runId} has no artifact "${artifactName}"`,
+			);
 		}
 
 		const runRow = (

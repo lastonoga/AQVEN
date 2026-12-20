@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createWorkflowChain } from "@aqven/patterns";
 import { z } from "zod";
+import { SimulationError } from "../errors";
 import { type ProbeDefinition, createProbeRuntime } from "../runtime";
 
 export interface CrashFixtureOptions {
@@ -78,7 +79,7 @@ async function main(): Promise<void> {
 		sourceRunId,
 	] = process.argv.slice(2);
 	if (!dbUrl || !callsPath || !bStartedPath || !recoverPath) {
-		throw new Error(
+		throw new SimulationError(
 			"crash fixture requires db, calls, marker and recovery paths",
 		);
 	}
@@ -103,7 +104,7 @@ async function main(): Promise<void> {
 				});
 	await runtime.close();
 	if (summary.status !== "done") {
-		throw new Error(summary.error ?? `unexpected ${summary.status}`);
+		throw new SimulationError(summary.error ?? `unexpected ${summary.status}`);
 	}
 }
 

@@ -41,6 +41,7 @@ import {
 	tokensExtractor,
 } from "@aqven/matching";
 import { type EmbedderInput, resolveEmbedder } from "./embedding-cache";
+import { RuntimeValidationError } from "./errors";
 import { computePartitionReport } from "./partition";
 import type { PartitionReport, StabilityPartitionSpec } from "./partition";
 
@@ -148,7 +149,9 @@ export function resolveFeatureExtractor(extract: FeatureExtractor): {
 		case "identifierStem":
 			return { name: "identifierStem", apply: identifierStemExtractor() };
 	}
-	throw new Error(`unknown feature extractor ${JSON.stringify(extract)}`);
+	throw new RuntimeValidationError(
+		`unknown feature extractor ${JSON.stringify(extract)}`,
+	);
 }
 
 /**
@@ -912,7 +915,7 @@ function resolveDescriptorSummary(
 				!Number.isFinite(descriptor.options.threshold) ||
 				typeof descriptor.thresholdExplicit !== "boolean"
 			) {
-				throw new Error(
+				throw new RuntimeValidationError(
 					"factory field matcher descriptor has an invalid threshold",
 				);
 			}
@@ -1090,7 +1093,7 @@ function resolveDescriptorSummary(
 			};
 		}
 		default:
-			throw new Error(
+			throw new RuntimeValidationError(
 				`unknown field matcher factory ${JSON.stringify(descriptor.factory)}`,
 			);
 	}
@@ -1113,7 +1116,9 @@ function resolveFactoryParts(
 		"extract" in declaration ||
 		"features" in declaration
 	) {
-		throw new Error("factory field rules must not mix legacy and branded keys");
+		throw new RuntimeValidationError(
+			"factory field rules must not mix legacy and branded keys",
+		);
 	}
 	if (
 		Object.keys(declaration).some(
@@ -1124,7 +1129,9 @@ function resolveFactoryParts(
 				key !== "threshold",
 		)
 	) {
-		throw new Error("factory field rule contains unknown declaration keys");
+		throw new RuntimeValidationError(
+			"factory field rule contains unknown declaration keys",
+		);
 	}
 	const matcher = declaration.matcher as AnyFieldMatcher | undefined;
 	if (
@@ -1133,10 +1140,14 @@ function resolveFactoryParts(
 		matcher[fieldMatcherBrand] !== true ||
 		typeof matcher.compare !== "function"
 	) {
-		throw new Error("factory field matcher must be a branded FieldMatcher");
+		throw new RuntimeValidationError(
+			"factory field matcher must be a branded FieldMatcher",
+		);
 	}
 	if (matcher.prepare !== undefined && typeof matcher.prepare !== "function") {
-		throw new Error("factory field matcher prepare must be a function");
+		throw new RuntimeValidationError(
+			"factory field matcher prepare must be a function",
+		);
 	}
 	const descriptor = (
 		matcher as AnyFieldMatcher & {
@@ -1144,24 +1155,28 @@ function resolveFactoryParts(
 		}
 	)[factoryDescriptorBrand];
 	if (!descriptor) {
-		throw new Error("unknown field matcher factory undefined");
+		throw new RuntimeValidationError("unknown field matcher factory undefined");
 	}
 	const summary = resolveDescriptorSummary(descriptor, options);
 	const select = declaration.select as
 		| ((value: unknown) => unknown)
 		| undefined;
 	if (select !== undefined && typeof select !== "function") {
-		throw new Error("factory field select must be a function");
+		throw new RuntimeValidationError("factory field select must be a function");
 	}
 	const extractor = declaration.extractor as AnyFieldExtractor | undefined;
 	if (extractor !== undefined && typeof extractor !== "function") {
-		throw new Error("factory field extractor must be a function");
+		throw new RuntimeValidationError(
+			"factory field extractor must be a function",
+		);
 	}
 	if (
 		extractor?.prepare !== undefined &&
 		typeof extractor.prepare !== "function"
 	) {
-		throw new Error("factory field extractor prepare must be a function");
+		throw new RuntimeValidationError(
+			"factory field extractor prepare must be a function",
+		);
 	}
 	const runtimeExtractor = (extractor ?? identityValue) as RuntimeExtractor;
 	const declaredThreshold = declaration.threshold;
@@ -1170,7 +1185,7 @@ function resolveFactoryParts(
 		(typeof declaredThreshold !== "number" ||
 			!Number.isFinite(declaredThreshold))
 	) {
-		throw new Error("factory field threshold must be finite");
+		throw new RuntimeValidationError("factory field threshold must be finite");
 	}
 	const threshold = declaredThreshold ?? summary.threshold;
 	return {
@@ -1264,7 +1279,7 @@ function evaluateRuntimeRule(
 			const score = normalizedEquals(xv, yv) ? 1 : 0;
 			return { score, threshold, passed: score >= threshold };
 		}
-		throw new Error(
+		throw new RuntimeValidationError(
 			"composite matcher contains an unbound deferred embeddingMatcher(); prepareCompareMatcher(...) must bind resources before scoring",
 		);
 	}
@@ -1272,7 +1287,9 @@ function evaluateRuntimeRule(
 		? runtime.matcher.compareDetailed(xv, yv, runtime.context)
 		: runtime.matcher.compare(xv, yv, runtime.context);
 	if (!result || !Number.isFinite(result.score)) {
-		throw new Error("factory field matcher must return a finite score");
+		throw new RuntimeValidationError(
+			"factory field matcher must return a finite score",
+		);
 	}
 	return result;
 }
@@ -1302,7 +1319,9 @@ function assertFieldType(
 	) {
 		return;
 	}
-	throw new Error(`unknown field comparison type ${JSON.stringify(type)}`);
+	throw new RuntimeValidationError(
+		`unknown field comparison type ${JSON.stringify(type)}`,
+	);
 }
 
 function resolveFieldFeature(
@@ -1425,7 +1444,7 @@ export function resolveCompareRules(
 	for (const [field, override] of Object.entries(spec.compare ?? {})) {
 		const declaration = spec.fields?.[field];
 		if (declaration === undefined) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`compare field "${field}" is not declared in stability.fields`,
 			);
 		}
@@ -1435,7 +1454,7 @@ export function resolveCompareRules(
 			typeof override !== "object" ||
 			Array.isArray(override)
 		) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`compare override for field "${field}" may only override threshold`,
 			);
 		}
@@ -1444,7 +1463,7 @@ export function resolveCompareRules(
 			keys.some((key) => key !== "threshold" && key !== "type") ||
 			("type" in override && override.type !== "reference")
 		) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`compare override for field "${field}" may only override threshold`,
 			);
 		}
@@ -1453,7 +1472,7 @@ export function resolveCompareRules(
 			// Composite mode declares per-feature thresholds individually; a single
 			// field-level threshold override does not apply across heterogeneous gates.
 			if (override.threshold !== undefined) {
-				throw new Error(
+				throw new RuntimeValidationError(
 					`compare override for field "${field}": composite "features" rules declare thresholds per feature`,
 				);
 			}
@@ -1500,19 +1519,27 @@ function projectDescriptorEntry(
 	seen: Set<object>,
 ): Record<string, unknown> {
 	if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-		throw new Error(`${consumer} descriptor entry is malformed`);
+		throw new RuntimeValidationError(
+			`${consumer} descriptor entry is malformed`,
+		);
 	}
 	if (entry.key !== undefined && typeof entry.key !== "string") {
-		throw new Error(`${consumer} descriptor entry key must be a string`);
+		throw new RuntimeValidationError(
+			`${consumer} descriptor entry key must be a string`,
+		);
 	}
 	if (
 		entry.weight !== undefined &&
 		(typeof entry.weight !== "number" || !Number.isFinite(entry.weight))
 	) {
-		throw new Error(`${consumer} descriptor entry weight must be finite`);
+		throw new RuntimeValidationError(
+			`${consumer} descriptor entry weight must be finite`,
+		);
 	}
 	if (entry.source !== undefined && typeof entry.source !== "string") {
-		throw new Error(`${consumer} descriptor entry source must be a string`);
+		throw new RuntimeValidationError(
+			`${consumer} descriptor entry source must be a string`,
+		);
 	}
 	return {
 		...(entry.key === undefined ? {} : { key: entry.key }),
@@ -1550,10 +1577,12 @@ function projectDescriptor(
 		(descriptor.thresholdExplicit !== undefined &&
 			typeof descriptor.thresholdExplicit !== "boolean")
 	) {
-		throw new Error(`${consumer} descriptor is malformed`);
+		throw new RuntimeValidationError(`${consumer} descriptor is malformed`);
 	}
 	if (seen.has(descriptor)) {
-		throw new Error(`${consumer} descriptor must not contain cycles`);
+		throw new RuntimeValidationError(
+			`${consumer} descriptor must not contain cycles`,
+		);
 	}
 	seen.add(descriptor);
 	try {
@@ -1565,7 +1594,7 @@ function projectDescriptor(
 					typeof value !== "boolean" &&
 					(typeof value !== "number" || !Number.isFinite(value))
 				) {
-					throw new Error(
+					throw new RuntimeValidationError(
 						`${consumer} descriptor option "${key}" must be a finite number, string, or boolean`,
 					);
 				}
@@ -1589,13 +1618,17 @@ function projectDescriptor(
 					]),
 				);
 			} else {
-				throw new Error(`${consumer} descriptor children are malformed`);
+				throw new RuntimeValidationError(
+					`${consumer} descriptor children are malformed`,
+				);
 			}
 		}
 		let entries: unknown;
 		if (descriptor.entries !== undefined) {
 			if (!Array.isArray(descriptor.entries)) {
-				throw new Error(`${consumer} descriptor entries must be an array`);
+				throw new RuntimeValidationError(
+					`${consumer} descriptor entries must be an array`,
+				);
 			}
 			entries = descriptor.entries.map((entry) =>
 				projectDescriptorEntry(entry, consumer, seen),
@@ -1619,7 +1652,9 @@ const VALID_NULLISH_POLICIES = new Set(["mismatch", "skip", "bothNullMatch"]);
 
 function validateNullishOption(value: unknown): void {
 	if (value !== undefined && !VALID_NULLISH_POLICIES.has(String(value))) {
-		throw new Error("factory field matcher descriptor has invalid nullish");
+		throw new RuntimeValidationError(
+			"factory field matcher descriptor has invalid nullish",
+		);
 	}
 }
 
@@ -1655,13 +1690,13 @@ function validateExtractorDescriptorOptions(
 ): void {
 	const allowed = ALLOWED_EXTRACTOR_OPTIONS_BY_FACTORY[descriptor.factory];
 	if (!allowed) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`unknown field extractor factory ${JSON.stringify(descriptor.factory)}`,
 		);
 	}
 	const keys = Object.keys(descriptor.options);
 	if (!keys.every((key) => allowed.has(key))) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			"factory field extractor descriptor contains unknown options",
 		);
 	}
@@ -1670,20 +1705,22 @@ function validateExtractorDescriptorOptions(
 		(typeof descriptor.options.name !== "string" ||
 			descriptor.options.name.trim().length === 0)
 	) {
-		throw new Error("factory custom extractor descriptor requires a name");
+		throw new RuntimeValidationError(
+			"factory custom extractor descriptor requires a name",
+		);
 	}
 }
 
 function validateMatcherDescriptorOptions(descriptor: FactoryDescriptor): void {
 	const allowed = ALLOWED_OPTIONS_BY_FACTORY[descriptor.factory];
 	if (!allowed) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			`unknown field matcher factory ${JSON.stringify(descriptor.factory)}`,
 		);
 	}
 	const keys = Object.keys(descriptor.options);
 	if (!keys.every((key) => allowed.has(key))) {
-		throw new Error(
+		throw new RuntimeValidationError(
 			"factory field matcher descriptor contains unknown options",
 		);
 	}
@@ -1694,13 +1731,17 @@ function validateMatcherDescriptorOptions(descriptor: FactoryDescriptor): void {
 			descriptor.options.mode !== "jaccard" &&
 			descriptor.options.mode !== "overlap"
 		) {
-			throw new Error("factory set matcher descriptor has invalid mode");
+			throw new RuntimeValidationError(
+				"factory set matcher descriptor has invalid mode",
+			);
 		}
 		if (
 			descriptor.options.normalize !== undefined &&
 			typeof descriptor.options.normalize !== "boolean"
 		) {
-			throw new Error("factory set matcher descriptor has invalid normalize");
+			throw new RuntimeValidationError(
+				"factory set matcher descriptor has invalid normalize",
+			);
 		}
 	}
 	if (descriptor.factory === "array") {
@@ -1711,7 +1752,9 @@ function validateMatcherDescriptorOptions(descriptor: FactoryDescriptor): void {
 			mode !== "all" &&
 			mode !== "ordered"
 		) {
-			throw new Error("factory array matcher descriptor has invalid mode");
+			throw new RuntimeValidationError(
+				"factory array matcher descriptor has invalid mode",
+			);
 		}
 	}
 	if (descriptor.factory === "custom") {
@@ -1719,7 +1762,9 @@ function validateMatcherDescriptorOptions(descriptor: FactoryDescriptor): void {
 			typeof descriptor.options.name !== "string" ||
 			descriptor.options.name.trim().length === 0
 		) {
-			throw new Error("factory custom matcher descriptor requires a name");
+			throw new RuntimeValidationError(
+				"factory custom matcher descriptor requires a name",
+			);
 		}
 	}
 	if (Array.isArray(descriptor.children)) {
@@ -1793,7 +1838,9 @@ function projectFactoryRule(declaration: Record<string, unknown>): unknown {
 	}
 	const resolved = resolveFactoryParts(declaration);
 	if (matcherDescriptor === undefined) {
-		throw new Error("factory field matcher requires a factory descriptor");
+		throw new RuntimeValidationError(
+			"factory field matcher requires a factory descriptor",
+		);
 	}
 	validateMatcherDescriptorOptions(matcherDescriptor);
 	const matcherProvenance = factoryProvenance(matcher);
@@ -2759,7 +2806,11 @@ function computeFieldPresence(
 	}
 	return derived.fields.map(({ field }) => {
 		const total = totals.get(field);
-		if (!total) throw new Error(`missing field presence state for ${field}`);
+		if (!total) {
+			throw new RuntimeValidationError(
+				`missing field presence state for ${field}`,
+			);
+		}
 		return {
 			field,
 			type: total.type,
@@ -3520,7 +3571,9 @@ async function prepareCosineValues(
 		...(cache === undefined ? {} : { cache }),
 	});
 	if (!matcher.prepare) {
-		throw new Error("shared embedding matcher has no preparation hook");
+		throw new RuntimeValidationError(
+			"shared embedding matcher has no preparation hook",
+		);
 	}
 	const prepared = await matcher.prepare(values);
 	return (left, right) =>
@@ -3540,7 +3593,7 @@ export async function prepareKernel(
 	if (kind === "exact") return exactKernel;
 	if (kind === "embedding") {
 		if (!embedder) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				"embedding kernel requires aqven.config resources.embedder (the project supplies the embedding model)",
 			);
 		}
@@ -3573,7 +3626,7 @@ export async function prepareCompareMatcher(
 	const resolvedEmbedder = embedder ? resolveEmbedder(embedder) : undefined;
 	const requireEmbedder = (what: string): Embedder => {
 		if (!resolvedEmbedder) {
-			throw new Error(
+			throw new RuntimeValidationError(
 				`${what} requires aqven.config resources.embedder (the project supplies the embedding model)`,
 			);
 		}
@@ -3599,7 +3652,7 @@ export async function prepareCompareMatcher(
 		}
 		if (usesEmbedding && !hasDeferred) {
 			if (runtime.factory) {
-				throw new Error(
+				throw new RuntimeValidationError(
 					`embedding field "${fieldLabel}" must use deferred embeddingMatcher(); field-prebound resources are not supported`,
 				);
 			}

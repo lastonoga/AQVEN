@@ -9,6 +9,7 @@ import { z } from "zod";
 import {
 	type Embedder,
 	type EmbeddingVectorCache,
+	ExhaustiveMatchError,
 	type MergeDiagnostics,
 	type MergeLogic,
 	type MergeOutput,
@@ -39,7 +40,7 @@ type Equal<Left, Right> = (<T>() => T extends Left ? 1 : 2) extends <
 type Assert<T extends true> = T;
 
 function assertNever(value: never): never {
-	throw new Error(`unexpected writer: ${JSON.stringify(value)}`);
+	throw new ExhaustiveMatchError(`unexpected writer: ${JSON.stringify(value)}`);
 }
 
 const sharedSchema = z.object({ text: z.string(), count: z.number() });
