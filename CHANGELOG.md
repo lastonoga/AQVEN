@@ -4,6 +4,17 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-21
+
+### Fixed
+
+- **Multi-Gigabyte SQLite Post-Sleep Main-Thread Responsiveness & Zero-Overflow Covering Indexes (`@aqven/db`, `@aqven/runtime`):**
+  - Added additive zero-overflow-page covering indexes (`idx_runs_status_pipeline`, `idx_steps_run_status`, `idx_attempts_run_status`, `idx_attempts_step_row`, `idx_psr_status_run`, `idx_batch_job_items_job_cover`, `idx_batch_job_items_failed_cover`, `idx_batch_job_items_supersede_cover`), `ensurePlatformReadIndexes` pre-flight index check on `startApiServer`, `64 MB` SQLite page cache (`PRAGMA cache_size = -65536`), `PRAGMA temp_store = MEMORY`, and periodic `PRAGMA wal_checkpoint` maintenance in `Reconciler`.
+  - Replaced `MAX(s.started_at)` full-run `steps` overflow scans across `Reconciler`, `run-leases.ts`, `run-repository.ts`, and `control.ts` with `latestStepActivitySql` (`0` `steps` reads on leased runs and `ORDER BY s.rowid DESC LIMIT 1` reverse index seeks on unleased runs), and made `anyCliRunAlive` lazy on `/api/control/runs`.
+  - Added single-flight deduplication and cached schema discovery to `readApiPulse` (`/api/pulse`), covering-index signature memoization plus `pipeline_stage_results` cost aggregation for active pipeline runs in `loadRunIndex` (`journal.ts`), and non-blocking SQLite lease fallback in `readPassiveControllerStatusView` (`/api/controller/health`) when the controller IPC socket is busy.
+- **Studio Post-Sleep Reconnection & Stale `inFlight` Request Recovery (`@aqven/studio`, `scripts/api-dev.sh`):**
+  - Added `AbortController` timeouts to Studio GET/pulse requests, automatic supersession and abort of pre-sleep stalled `inFlight` requests in `PulseMonitor` and `LivePoller` across wall-clock sleep jumps (`focus`, `visibilitychange`, `online`, `pageshow`), transient retry hardening on `resolveApi()` `/api/health`, and HTTP `/api/health` verification in `scripts/api-dev.sh status`.
+
 ## [0.4.2] - 2026-12-21
 
 ### Added

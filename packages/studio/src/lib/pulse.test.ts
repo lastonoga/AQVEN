@@ -7,11 +7,13 @@ import {
 	LiveQueryRegistry,
 	type LiveSnapshot,
 	SILENCE_LIMIT_MS,
+	STALE_INFLIGHT_REFRESH_MS,
 } from "./live";
 import {
 	PULSE_ACTIVE_MS,
 	PULSE_DOMAIN_KEYS,
 	PULSE_IDLE_MS,
+	PULSE_STALE_INFLIGHT_MS,
 	type PulseBroadcastMessage,
 	type PulseChannelLike,
 	PulseMonitor,
@@ -709,4 +711,78 @@ test("httpApi.getPulse caches ETag and returns previous snapshot on HTTP 304", a
 		globalThis.fetch = originalFetch;
 		resetPulseCacheForTests();
 	}
+});
+
+test("PulseMonitor and LivePoller abort/supersede stalled pre-sleep inFlight requests on post-wake checkNow/refresh", async () => {
+	const clock = new FakeScheduler();
+	const signals: (AbortSignal | undefined)[] = [];
+	let callCount = 0;
+
+	const monitor = new PulseMonitor({
+		getMode: () => "live",
+		subscribeMode: () => () => {},
+		ensureResolved: async () => {},
+		fetchPulse: (signal) => {
+			callCount += 1;
+			signals.push(signal);
+			if (callCount === 1) {
+				// Simulate a socket hung indefinitely across OS sleep
+				return new Promise<ApiPulseSnapshot>(() => {});
+			}
+			return Promise.resolve(
+				makePulse({ dataVersion: 9, active: { runningPipelines: 1 } }),
+			);
+		},
+		now: clock.now,
+		setTimer: clock.setTimer,
+		clearTimer: clock.clearTimer,
+		hidden: () => false,
+		bindBrowserVisibility: false,
+	});
+
+	monitor.start();
+	await flushMicrotasks();
+	assert.equal(callCount, 1);
+	assert.equal(monitor.status.connection, "connecting");
+	assert.equal(signals[0]?.aborted, false);
+
+	// Simulate laptop waking after 60s sleep (`clock.nowMs` jumps past PULSE_STALE_INFLIGHT_MS)
+	clock.nowMs += PULSE_STALE_INFLIGHT_MS + 60_000;
+	monitor.checkNow();
+	await flushMicrotasks();
+
+	assert.equal(signals[0]?.aborted, true);
+	assert.equal(callCount, 2);
+	assert.equal(monitor.status.connection, "live");
+	assert.equal(monitor.status.active?.runningPipelines, 1);
+	monitor.dispose();
+
+	// Same post-sleep wake behavior on LivePoller explicit refresh
+	let pollerCalls = 0;
+	const poller = new LivePoller({
+		load: () => {
+			pollerCalls += 1;
+			if (pollerCalls === 1) {
+				return new Promise<{ ok: boolean }>(() => {});
+			}
+			return Promise.resolve({ ok: true });
+		},
+		isLive: () => false,
+		onChange: () => {},
+		now: clock.now,
+		setTimer: clock.setTimer,
+		clearTimer: clock.clearTimer,
+	});
+	poller.start();
+	await flushMicrotasks();
+	assert.equal(pollerCalls, 1);
+	assert.equal(poller.snapshot.loading, true);
+
+	clock.nowMs += STALE_INFLIGHT_REFRESH_MS + 30_000;
+	poller.refresh(true);
+	await flushMicrotasks();
+	assert.equal(pollerCalls, 2);
+	assert.deepEqual(poller.snapshot.data, { ok: true });
+	assert.equal(poller.snapshot.loading, false);
+	poller.dispose();
 });

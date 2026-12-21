@@ -140,6 +140,7 @@ export type LiveSnapshot<T> = {
 export const POLL_FAST_MS = 3_000;
 export const POLL_SLOW_MS = 5_000;
 export const SILENCE_LIMIT_MS = 5 * 60_000;
+export const STALE_INFLIGHT_REFRESH_MS = 10_000;
 
 export type LivePollerOptions<T> = {
 	load: () => Promise<T>;
@@ -198,6 +199,7 @@ export class LivePoller<T> {
 	> &
 		LivePollerOptions<T>;
 	private inFlight = false;
+	private inFlightStartedAt = 0;
 	private disposed = false;
 	private seq = 0;
 	private timer: unknown = null;
@@ -269,8 +271,19 @@ export class LivePoller<T> {
 	}
 
 	private fetch(explicit: boolean): void {
-		if (this.disposed || this.inFlight) return;
+		if (this.disposed) return;
+		if (this.inFlight) {
+			if (
+				!explicit ||
+				this.opts.now() - this.inFlightStartedAt < STALE_INFLIGHT_REFRESH_MS
+			) {
+				return;
+			}
+			// Supersede a pre-sleep stalled request on explicit wake/focus refresh
+			this.inFlight = false;
+		}
 		this.inFlight = true;
+		this.inFlightStartedAt = this.opts.now();
 		const seq = ++this.seq;
 		const hadData = this.snap.data != null;
 		this.emit({ loading: !hadData, refreshing: hadData });

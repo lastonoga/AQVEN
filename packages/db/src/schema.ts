@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS pipeline_stage_results (
   PRIMARY KEY (run_id, stage_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_stage_results_campaign ON pipeline_stage_results(pipeline_run_id, stage_id);
+CREATE INDEX IF NOT EXISTS idx_psr_status_run ON pipeline_stage_results(status, pipeline_run_id, run_id);
 
 CREATE TABLE IF NOT EXISTS pipeline_acceptance (
   acceptance_id          TEXT PRIMARY KEY,
@@ -217,6 +218,9 @@ CREATE TABLE IF NOT EXISTS batch_job_items (
 );
 CREATE INDEX IF NOT EXISTS idx_batch_job_items_lookup ON batch_job_items(run_id, stage_id, request_hash);
 CREATE INDEX IF NOT EXISTS idx_batch_job_items_campaign ON batch_job_items(pipeline_run_id, stage_id, status);
+CREATE INDEX IF NOT EXISTS idx_batch_job_items_job_cover ON batch_job_items(batch_job_id, status, run_id, stage_id, request_hash);
+CREATE INDEX IF NOT EXISTS idx_batch_job_items_failed_cover ON batch_job_items(batch_job_id, status, error_code, run_id, stage_id, request_hash) WHERE status IN ('failed', 'cancelled');
+CREATE INDEX IF NOT EXISTS idx_batch_job_items_supersede_cover ON batch_job_items(run_id, stage_id, status, request_hash, batch_job_id);
 
 CREATE TABLE IF NOT EXISTS batch_sync_calls (
   run_id          TEXT NOT NULL REFERENCES runs(run_id),
@@ -282,6 +286,7 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_runs_probe ON runs(probe_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_matrix ON runs(matrix_id);
 CREATE INDEX IF NOT EXISTS idx_runs_gate ON runs(probe_hash, kind, status);
+CREATE INDEX IF NOT EXISTS idx_runs_status_pipeline ON runs(status, pipeline_run_id, run_id);
 
 CREATE TABLE IF NOT EXISTS run_inputs (
   run_id     TEXT PRIMARY KEY REFERENCES runs(run_id),
@@ -306,6 +311,7 @@ CREATE TABLE IF NOT EXISTS steps (
   finished_at           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
+CREATE INDEX IF NOT EXISTS idx_steps_run_status ON steps(run_id, status);
 
 CREATE TABLE IF NOT EXISTS attempts (
   attempt_id            TEXT PRIMARY KEY,
@@ -335,6 +341,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   duration_ms           INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON attempts(run_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_run_status ON attempts(run_id, status, attempt_seq);
+CREATE INDEX IF NOT EXISTS idx_attempts_step_row ON attempts(step_row_id) WHERE step_row_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_attempts_item ON attempts(run_id, stage, item_key);
 
 CREATE TABLE IF NOT EXISTS metrics (

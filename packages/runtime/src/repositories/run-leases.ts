@@ -34,6 +34,29 @@ export interface RunLeaseRow {
 }
 
 /**
+ * Returns an O(log N) SQL scalar expression for `last_activity_at` on `runs`
+ * (`runAlias`, default `"r"`).
+ *
+ * Avoids `(SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id)`,
+ * which scans every `steps` row's trailing `started_at` column after multi-MB
+ * `input_json`/`output_json` overflow page chains on multi-gigabyte databases:
+ * - Leased runs (`restart_claim_token != ''`) use `r.restart_claimed_at` (`0`
+ *   `steps` reads), falling back to a single reverse-rowid seek if null.
+ * - Unleased runs seek only the latest inserted step (`ORDER BY s.rowid DESC LIMIT 1`
+ *   via `idx_steps_run`, reading at most 1 row).
+ */
+export function latestStepActivitySql(
+	runAlias = "r",
+	options?: { hasLeaseColumn?: boolean },
+): string {
+	const latestStepExpr = `(SELECT s.started_at FROM steps s WHERE s.run_id = ${runAlias}.run_id ORDER BY s.rowid DESC LIMIT 1)`;
+	if (options?.hasLeaseColumn === false) {
+		return latestStepExpr;
+	}
+	return `CASE WHEN COALESCE(${runAlias}.restart_claim_token, '') = '' THEN ${latestStepExpr} ELSE COALESCE(${runAlias}.restart_claimed_at, ${latestStepExpr}) END`;
+}
+
+/**
  * Checks whether a `runs` row with `status IN ('running', 'evaluating')` is actively
  * owned by a live OS process. Rows holding an execution lease (`restart_claim_token`)
  * are checked immediately via `kill(pid, 0)` + heartbeat TTL; legacy or just-inserted
@@ -106,7 +129,7 @@ export async function inspectPipelineRunningLeases(
 	const res = await client.execute({
 		sql: `SELECT r.run_id, r.status, r.restart_claim_pid, r.restart_claimed_at,
 		             r.restart_claim_token, r.started_at,
-		             (SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at
+		             ${latestStepActivitySql("r")} AS last_activity_at
 		      FROM runs r
 		      WHERE ${clauses.join(" AND ")}`,
 		args,

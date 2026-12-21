@@ -37,6 +37,7 @@ export const PULSE_ACTIVE_MS = 1_500;
 export const PULSE_IDLE_MS = 3_000;
 export const PULSE_JITTER_MAX_MS = 250;
 export const PULSE_LATE_BASELINE_MS = 2_000;
+export const PULSE_STALE_INFLIGHT_MS = 6_000;
 export const PULSE_CHANNEL_NAME = "aqven-studio-pulse";
 
 export type PulseDomain = keyof ApiPulseSnapshot["stamps"];
@@ -316,7 +317,7 @@ export type PulseMonitorOptions = {
 	getMode?: () => ApiMode;
 	subscribeMode?: (listener: () => void) => () => void;
 	ensureResolved?: () => Promise<unknown>;
-	fetchPulse?: () => Promise<ApiPulseSnapshot>;
+	fetchPulse?: (signal?: AbortSignal) => Promise<ApiPulseSnapshot>;
 	onInvalidate?: (keys: readonly string[]) => void;
 	onRefreshAll?: () => void;
 	now?: () => number;
@@ -346,6 +347,8 @@ export class PulseMonitor {
 	private modeUnsubscribe: (() => void) | null = null;
 	private timer: unknown = null;
 	private inFlight = false;
+	private inFlightStartedAt = 0;
+	private inFlightAbort: AbortController | null = null;
 	private hadError = false;
 	private started = false;
 	private liveActive = false;
@@ -368,7 +371,9 @@ export class PulseMonitor {
 			getMode: options.getMode ?? getApiMode,
 			subscribeMode: options.subscribeMode ?? subscribeApiMode,
 			ensureResolved: options.ensureResolved ?? resolveApi,
-			fetchPulse: options.fetchPulse ?? (() => httpApi.getPulse()),
+			fetchPulse:
+				options.fetchPulse ??
+				((signal?: AbortSignal) => httpApi.getPulse(signal)),
 			onInvalidate: options.onInvalidate ?? invalidateQueries,
 			onRefreshAll: options.onRefreshAll ?? refreshAll,
 			now: options.now ?? Date.now,
@@ -479,6 +484,8 @@ export class PulseMonitor {
 		if (typeof window === "undefined" || typeof document === "undefined")
 			return;
 		window.addEventListener("focus", this.onBrowserVisibility);
+		window.addEventListener("online", this.onBrowserVisibility);
+		window.addEventListener("pageshow", this.onBrowserVisibility);
 		document.addEventListener("visibilitychange", this.onBrowserVisibility);
 		this.browserBound = true;
 	}
@@ -487,6 +494,8 @@ export class PulseMonitor {
 		if (!this.browserBound) return;
 		if (typeof window !== "undefined") {
 			window.removeEventListener("focus", this.onBrowserVisibility);
+			window.removeEventListener("online", this.onBrowserVisibility);
+			window.removeEventListener("pageshow", this.onBrowserVisibility);
 		}
 		if (typeof document !== "undefined") {
 			document.removeEventListener(
@@ -507,6 +516,9 @@ export class PulseMonitor {
 	private teardownLive(): void {
 		this.liveActive = false;
 		this.inFlight = false;
+		this.inFlightStartedAt = 0;
+		this.inFlightAbort?.abort();
+		this.inFlightAbort = null;
 		this.seq++;
 		this.clearPendingTimer();
 		this.unbindBrowserListeners();
@@ -580,7 +592,7 @@ export class PulseMonitor {
 		this.scheduleNext();
 	}
 
-	/** Triggers an immediate pulse check (e.g. on manual retry or tab focus). */
+	/** Triggers an immediate pulse check (e.g. on manual retry, tab focus, or OS wake). */
 	checkNow(): void {
 		if (this.disposed) return;
 		if (this.opts.getMode() === "pending") {
@@ -588,19 +600,41 @@ export class PulseMonitor {
 			return;
 		}
 		if (!this.liveActive) return;
+		if (
+			this.inFlight &&
+			this.opts.now() - this.inFlightStartedAt >= PULSE_STALE_INFLIGHT_MS
+		) {
+			this.inFlightAbort?.abort();
+			this.inFlightAbort = null;
+			this.inFlight = false;
+			this.seq++;
+		}
 		this.clearPendingTimer();
 		void this.poll();
 	}
 
 	/** Exposed for deterministic unit testing alongside checkNow(). */
 	async poll(): Promise<void> {
-		if (this.disposed || !this.liveActive || this.inFlight) return;
+		if (this.disposed || !this.liveActive) return;
+		if (this.inFlight) {
+			if (this.opts.now() - this.inFlightStartedAt < PULSE_STALE_INFLIGHT_MS) {
+				return;
+			}
+			this.inFlightAbort?.abort();
+			this.inFlightAbort = null;
+			this.inFlight = false;
+		}
 		this.inFlight = true;
+		this.inFlightStartedAt = this.opts.now();
+		const abortController =
+			typeof AbortController !== "undefined" ? new AbortController() : null;
+		this.inFlightAbort = abortController;
 		const seq = ++this.seq;
 		try {
-			const snapshot = await this.opts.fetchPulse();
+			const snapshot = await this.opts.fetchPulse(abortController?.signal);
 			if (this.disposed || !this.liveActive || seq !== this.seq) return;
 			this.inFlight = false;
+			this.inFlightAbort = null;
 			const at = this.opts.now();
 			this.applySnapshot(snapshot, at);
 			try {
@@ -612,6 +646,7 @@ export class PulseMonitor {
 		} catch (err) {
 			if (this.disposed || !this.liveActive || seq !== this.seq) return;
 			this.inFlight = false;
+			this.inFlightAbort = null;
 			this.hadError = true;
 			const message = err instanceof Error ? err.message : String(err);
 			this.setStatus({

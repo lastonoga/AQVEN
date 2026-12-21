@@ -754,3 +754,54 @@ test("readApiPulse: 30s active watchdog bucket fires time-elapsed stall alerts w
 		writer.close();
 	}
 });
+
+test("covering read indexes satisfy pulse & active journal queries without overflow table scans and loadRunIndex aggregates active pipeline runs from pipeline_stage_results", async () => {
+	const fx = makeTempFixture();
+	const writer = await createPlatformDb(fx.dbUrl);
+	const reader = await createPlatformReadDb(fx.dbUrl);
+	try {
+		for (const sql of [
+			"EXPLAIN QUERY PLAN SELECT COUNT(*), SUM(status = 'success') FROM steps WHERE run_id IN (SELECT run_id FROM runs WHERE status IN ('running', 'suspended'))",
+			"EXPLAIN QUERY PLAN SELECT COUNT(*), SUM(status = 'ok') FROM attempts WHERE run_id IN (SELECT run_id FROM runs WHERE status IN ('running', 'suspended'))",
+		]) {
+			const plan = await reader.execute(sql);
+			const details = plan.rows.map((r) => String(r.detail)).join(" | ");
+			assert.match(details, /USING COVERING INDEX/);
+		}
+
+		await writer.execute(
+			"INSERT INTO definitions (hash, kind, id, version, content_json) VALUES ('hp-fast', 'pipeline', 'pipe.fast', '1', '{}')",
+		);
+		await writer.execute(
+			`INSERT INTO pipeline_runs (pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref, mode, on_check_fail, concurrency, items_total, started_at)
+			 VALUES ('pr-fast-1', 'hp-fast', 'pipe.fast', 'full', 'waiting_batch', 'ds.json', 'settle', 'block', 4, 2, '2026-12-21T00:00:00.000Z')`,
+		);
+		await writer.execute(
+			`INSERT INTO runs (run_id, probe_hash, probe_id, kind, status, dataset_ref, input_hash, pipeline_run_id, pipeline_id, item_key, suspend_json, resolved_policy_json, started_at)
+			 VALUES ('run-fast-1', 'hp-fast', 'pipe.fast', 'full', 'suspended', 'ds.json', 'ih-1', 'pr-fast-1', 'pipe.fast', 'item-1', '{"reasonCode":"waiting_batch"}', '{}', '2026-12-21T00:00:01.000Z')`,
+		);
+		await writer.execute(
+			`INSERT INTO pipeline_stage_results (pipeline_run_id, run_id, item_key, stage_id, node_kind, status, input_tokens, output_tokens, cost_usd, started_at, finished_at)
+			 VALUES ('pr-fast-1', 'run-fast-1', 'item-1', 's1', 'probe', 'done', 1200, 300, 0.0125, '2026-12-21T00:00:01.000Z', '2026-12-21T00:00:02.000Z')`,
+		);
+		await writer.execute(
+			`INSERT INTO attempts (attempt_id, run_id, stage_id, attempt_seq, status, usage_json, started_at)
+			 VALUES ('att-s1', 'run-fast-1', 's1', 1, 'ok', '{"inputTokens":1200,"outputTokens":300,"raw":{"cost":0.0125}}', '2026-12-21T00:00:01.000Z')`,
+		);
+		await writer.execute(
+			`INSERT INTO attempts (attempt_id, run_id, stage_id, attempt_seq, status, usage_json, started_at)
+			 VALUES ('att-s2', 'run-fast-1', 's2', 2, 'ok', '{"inputTokens":400,"outputTokens":100,"raw":{"cost":0.005}}', '2026-12-21T00:00:03.000Z')`,
+		);
+
+		const index = await loadRunIndex(reader);
+		const rec = index.find((r) => r.id === "run-fast-1");
+		assert.ok(rec);
+		assert.deepEqual(rec.attempts, { ok: 2, total: 2 });
+		assert.equal(Math.round(rec.costUsd * 10000) / 10000, 0.0175);
+		assert.equal(rec.tokensIn, 1600);
+		assert.equal(rec.tokensOut, 400);
+	} finally {
+		reader.close();
+		writer.close();
+	}
+});

@@ -2,12 +2,14 @@ export {
 	createPlatformDb,
 	DEFAULT_DB_URL,
 	isSqliteBusyError,
+	migrateCoveringReadIndexes,
 	wrapSqliteResilientClient,
 } from "./client";
 export { DatabaseConfigError } from "./errors";
 export {
 	createPlatformJournalWriteDb,
 	createPlatformReadDb,
+	ensurePlatformReadIndexes,
 } from "./journal-client";
 export * from "./enums";
 export {

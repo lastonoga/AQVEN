@@ -9,6 +9,7 @@ PORT="${PORT:-4174}"
 
 is_pid_alive() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
 is_port_up() { nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; }
+is_http_healthy() { curl -fsS -m 3 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; }
 
 stop_proc() {
 	if is_pid_alive; then
@@ -154,8 +155,11 @@ if child and child.poll() is None:
 		stop_proc
 		;;
 	status)
-		if is_pid_alive && is_port_up; then
+		if is_pid_alive && is_http_healthy; then
 			echo "running and healthy with tsx watch (pid $(cat "$PIDFILE"), port $PORT)"
+		elif is_pid_alive && is_port_up; then
+			echo "degraded (supervisor pid $(cat "$PIDFILE") alive, port $PORT open, /api/health unresponsive within 3s)"
+			exit 1
 		elif is_pid_alive; then
 			echo "crashed worker (supervisor pid $(cat "$PIDFILE") alive, port $PORT down)"
 			exit 1

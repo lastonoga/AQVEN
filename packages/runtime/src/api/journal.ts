@@ -902,12 +902,27 @@ const str = (v: unknown): string => String(v ?? "");
 const nullableStr = (v: unknown): string | null =>
 	v === null || v === undefined ? null : String(v);
 
+interface LiveAttemptAggCacheEntry {
+	sig: string;
+	maxSettledRowid: number;
+	ok: number;
+	total: number;
+	cost: number;
+	tin: number;
+	tout: number;
+}
+
 const terminalAttemptAggMemo = new WeakMap<
 	Client,
 	Map<
 		string,
 		{ ok: number; total: number; cost: number; tin: number; tout: number }
 	>
+>();
+
+const liveAttemptAggMemo = new WeakMap<
+	Client,
+	Map<string, LiveAttemptAggCacheEntry>
 >();
 
 /** Bulk journal read: every run (or a single `filter.runId`) + its aggregates.
@@ -1031,12 +1046,18 @@ async function computeRunIndex(
 		termCache = new Map();
 		terminalAttemptAggMemo.set(client, termCache);
 	}
+	let liveCache = liveAttemptAggMemo.get(client);
+	if (!liveCache) {
+		liveCache = new Map();
+		liveAttemptAggMemo.set(client, liveCache);
+	}
 	const aggBy = new Map<
 		string,
 		{ ok: number; total: number; cost: number; tin: number; tout: number }
 	>();
 	const missingStatsIds: string[] = [];
 	const terminalMissingSet = new Set<string>();
+	const pipelineMissingSet = new Set<string>();
 	for (const row of runRows) {
 		const id = str(row.run_id);
 		const runStatus = str(row.status);
@@ -1058,45 +1079,293 @@ async function computeRunIndex(
 				tin: Number(stats.usage.inputTokens ?? 0),
 				tout: Number(stats.usage.outputTokens ?? 0),
 			});
+			if (isTerminal) liveCache.delete(id);
 		} else if (isTerminal && termCache.has(id)) {
 			const cachedAgg = termCache.get(id);
 			if (cachedAgg) aggBy.set(id, cachedAgg);
+			liveCache.delete(id);
 		} else {
 			missingStatsIds.push(id);
 			if (isTerminal) terminalMissingSet.add(id);
+			if (nullableStr(row.pipeline_run_id)) pipelineMissingSet.add(id);
 		}
 	}
 	if (missingStatsIds.length > 0) {
+		const schemaCheck =
+			pipelineMissingSet.size > 0
+				? await Promise.all([
+						client.execute(
+							"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'pipeline_stage_results' LIMIT 1",
+						),
+						client.execute("PRAGMA table_info(attempts)"),
+					])
+				: null;
+		const canUsePipelineStageFastPath = Boolean(
+			schemaCheck &&
+				schemaCheck[0].rows.length > 0 &&
+				schemaCheck[1].rows.some((r) => String(r.name) === "stage_id") &&
+				schemaCheck[1].rows.some(
+					(r) => String(r.name) === "superseded_by_pass_id",
+				),
+		);
+
 		for (let i = 0; i < missingStatsIds.length; i += 400) {
 			const chunk = missingStatsIds.slice(i, i + 400);
 			const placeholders = chunk.map(() => "?").join(",");
-			const agg = await client.execute({
-				sql: `SELECT run_id, count(*) AS total, sum(status = 'ok') AS ok,
-				             coalesce(sum(json_extract(usage_json, '$.raw.cost')), 0) AS cost,
-				             coalesce(sum(json_extract(usage_json, '$.inputTokens')), 0) AS tin,
-				             coalesce(sum(json_extract(usage_json, '$.outputTokens')), 0) AS tout
+			// 1. Covering-index status & rowid scan (`idx_attempts_run_status`, 0 overflow page reads)
+			const countsRes = await client.execute({
+				sql: `SELECT run_id,
+				             COUNT(*) AS total,
+				             COALESCE(SUM(status = 'ok'), 0) AS ok,
+				             COALESCE(SUM(status = 'running'), 0) AS running_cnt,
+				             COALESCE(MAX(rowid), 0) AS max_rowid
 				      FROM attempts WHERE run_id IN (${placeholders}) GROUP BY run_id`,
 				args: chunk,
 			});
-			const seenInChunk = new Set<string>();
-			for (const row of agg.rows as unknown as Row[]) {
+			const countMetaByRun = new Map<
+				string,
+				{
+					total: number;
+					ok: number;
+					runningCnt: number;
+					maxRowid: number;
+					sig: string;
+				}
+			>();
+			for (const row of countsRes.rows as unknown as Row[]) {
 				const rid = str(row.run_id);
-				seenInChunk.add(rid);
-				const computed = {
-					ok: Number(row.ok ?? 0),
-					total: Number(row.total ?? 0),
-					cost: Number(row.cost ?? 0),
-					tin: Number(row.tin ?? 0),
-					tout: Number(row.tout ?? 0),
-				};
-				aggBy.set(rid, computed);
-				if (terminalMissingSet.has(rid)) {
-					termCache.set(rid, computed);
+				const total = Number(row.total ?? 0);
+				const ok = Number(row.ok ?? 0);
+				const runningCnt = Number(row.running_cnt ?? 0);
+				const maxRowid = Number(row.max_rowid ?? 0);
+				countMetaByRun.set(rid, {
+					total,
+					ok,
+					runningCnt,
+					maxRowid,
+					sig: `${total}:${ok}:${runningCnt}:${maxRowid}`,
+				});
+			}
+
+			const dirtyPipelineIds: string[] = [];
+			const dirtyFullScanIds: string[] = [];
+
+			for (const rid of chunk) {
+				const meta = countMetaByRun.get(rid);
+				if (!meta || meta.total === 0) {
+					const zero = { ok: 0, total: 0, cost: 0, tin: 0, tout: 0 };
+					aggBy.set(rid, zero);
+					if (terminalMissingSet.has(rid)) {
+						termCache.set(rid, zero);
+						liveCache.delete(rid);
+					} else {
+						liveCache.set(rid, {
+							sig: "0:0:0:0",
+							maxSettledRowid: 0,
+							...zero,
+						});
+					}
+					continue;
+				}
+
+				const prev = liveCache.get(rid);
+				if (prev && prev.sig === meta.sig) {
+					const hit = {
+						ok: prev.ok,
+						total: prev.total,
+						cost: prev.cost,
+						tin: prev.tin,
+						tout: prev.tout,
+					};
+					aggBy.set(rid, hit);
+					if (terminalMissingSet.has(rid)) {
+						termCache.set(rid, hit);
+						liveCache.delete(rid);
+					}
+					continue;
+				}
+
+				// Incremental delta fast path when settled attempts were strictly appended
+				if (
+					prev &&
+					prev.maxSettledRowid > 0 &&
+					meta.runningCnt === 0 &&
+					meta.maxRowid > prev.maxSettledRowid &&
+					meta.total > prev.total &&
+					meta.ok >= prev.ok
+				) {
+					const prefixCheck = await client.execute({
+						sql: "SELECT COUNT(*) AS cnt FROM attempts WHERE run_id = ? AND rowid <= ?",
+						args: [rid, prev.maxSettledRowid],
+					});
+					if (Number(prefixCheck.rows[0]?.cnt ?? -1) === prev.total) {
+						const deltaRes = await client.execute({
+							sql: `SELECT COALESCE(SUM(json_extract(usage_json, '$.raw.cost')), 0) AS cost,
+							             COALESCE(SUM(json_extract(usage_json, '$.inputTokens')), 0) AS tin,
+							             COALESCE(SUM(json_extract(usage_json, '$.outputTokens')), 0) AS tout
+							      FROM attempts WHERE run_id = ? AND rowid > ?`,
+							args: [rid, prev.maxSettledRowid],
+						});
+						const dRow = (deltaRes.rows[0] ?? {}) as unknown as Row;
+						const updated = {
+							ok: meta.ok,
+							total: meta.total,
+							cost: prev.cost + Number(dRow.cost ?? 0),
+							tin: prev.tin + Number(dRow.tin ?? 0),
+							tout: prev.tout + Number(dRow.tout ?? 0),
+						};
+						aggBy.set(rid, updated);
+						if (terminalMissingSet.has(rid)) {
+							termCache.set(rid, updated);
+							liveCache.delete(rid);
+						} else {
+							liveCache.set(rid, {
+								sig: meta.sig,
+								maxSettledRowid: meta.maxRowid,
+								...updated,
+							});
+						}
+						continue;
+					}
+				}
+
+				if (
+					canUsePipelineStageFastPath &&
+					pipelineMissingSet.has(rid) &&
+					!terminalMissingSet.has(rid)
+				) {
+					dirtyPipelineIds.push(rid);
+				} else {
+					dirtyFullScanIds.push(rid);
 				}
 			}
-			for (const rid of chunk) {
-				if (!seenInChunk.has(rid) && terminalMissingSet.has(rid)) {
-					termCache.set(rid, { ok: 0, total: 0, cost: 0, tin: 0, tout: 0 });
+
+			// 2. Cold-start fast path for active/waiting_batch pipeline item runs:
+			//    completed stages already persist exact cost/tokens in `pipeline_stage_results`
+			//    (0 overflow pages); only unsettled stages' active attempts read `usage_json`
+			//    via `idx_attempts_run_active(run_id, stage_id)`.
+			if (dirtyPipelineIds.length > 0) {
+				const pPlaceholders = dirtyPipelineIds.map(() => "?").join(",");
+				const [psrAggRes, inFlightAggRes] = await Promise.all([
+					client.execute({
+						sql: `SELECT run_id,
+						             COALESCE(SUM(cost_usd), 0) AS cost,
+						             COALESCE(SUM(input_tokens), 0) AS tin,
+						             COALESCE(SUM(output_tokens), 0) AS tout
+						      FROM pipeline_stage_results
+						      WHERE run_id IN (${pPlaceholders})
+						        AND status IN ('done', 'blocked', 'error', 'skipped')
+						      GROUP BY run_id`,
+						args: dirtyPipelineIds,
+					}),
+					client.execute({
+						sql: `SELECT a.run_id AS run_id,
+						             COALESCE(SUM(json_extract(a.usage_json, '$.raw.cost')), 0) AS cost,
+						             COALESCE(SUM(json_extract(a.usage_json, '$.inputTokens')), 0) AS tin,
+						             COALESCE(SUM(json_extract(a.usage_json, '$.outputTokens')), 0) AS tout
+						      FROM attempts a
+						      WHERE a.run_id IN (${pPlaceholders})
+						        AND a.superseded_by_pass_id IS NULL
+						        AND (
+						          a.stage_id IS NULL
+						          OR NOT EXISTS (
+						            SELECT 1 FROM pipeline_stage_results psr
+						            WHERE psr.run_id = a.run_id
+						              AND psr.stage_id = a.stage_id
+						              AND psr.status IN ('done', 'blocked', 'error', 'skipped')
+						          )
+						        )
+						      GROUP BY a.run_id`,
+						args: dirtyPipelineIds,
+					}),
+				]);
+				const psrByRun = new Map<
+					string,
+					{ cost: number; tin: number; tout: number }
+				>();
+				for (const r of psrAggRes.rows as unknown as Row[]) {
+					psrByRun.set(str(r.run_id), {
+						cost: Number(r.cost ?? 0),
+						tin: Number(r.tin ?? 0),
+						tout: Number(r.tout ?? 0),
+					});
+				}
+				const flightByRun = new Map<
+					string,
+					{ cost: number; tin: number; tout: number }
+				>();
+				for (const r of inFlightAggRes.rows as unknown as Row[]) {
+					flightByRun.set(str(r.run_id), {
+						cost: Number(r.cost ?? 0),
+						tin: Number(r.tin ?? 0),
+						tout: Number(r.tout ?? 0),
+					});
+				}
+				for (const rid of dirtyPipelineIds) {
+					const meta = countMetaByRun.get(rid);
+					if (!meta) continue;
+					const psr = psrByRun.get(rid);
+					const fl = flightByRun.get(rid);
+					const computed = {
+						ok: meta.ok,
+						total: meta.total,
+						cost: (psr?.cost ?? 0) + (fl?.cost ?? 0),
+						tin: (psr?.tin ?? 0) + (fl?.tin ?? 0),
+						tout: (psr?.tout ?? 0) + (fl?.tout ?? 0),
+					};
+					aggBy.set(rid, computed);
+					liveCache.set(rid, {
+						sig: meta.sig,
+						// Only seal maxSettledRowid for pure-attempt runs; pipeline runs keep using sig + psr fast path
+						maxSettledRowid: 0,
+						...computed,
+					});
+				}
+			}
+
+			// 3. Direct attempts usage_json aggregation for standalone active runs or legacy terminal runs without stats_json
+			if (dirtyFullScanIds.length > 0) {
+				const fPlaceholders = dirtyFullScanIds.map(() => "?").join(",");
+				const agg = await client.execute({
+					sql: `SELECT run_id,
+					             COALESCE(SUM(json_extract(usage_json, '$.raw.cost')), 0) AS cost,
+					             COALESCE(SUM(json_extract(usage_json, '$.inputTokens')), 0) AS tin,
+					             COALESCE(SUM(json_extract(usage_json, '$.outputTokens')), 0) AS tout
+					      FROM attempts WHERE run_id IN (${fPlaceholders}) GROUP BY run_id`,
+					args: dirtyFullScanIds,
+				});
+				const usageByRun = new Map<
+					string,
+					{ cost: number; tin: number; tout: number }
+				>();
+				for (const row of agg.rows as unknown as Row[]) {
+					usageByRun.set(str(row.run_id), {
+						cost: Number(row.cost ?? 0),
+						tin: Number(row.tin ?? 0),
+						tout: Number(row.tout ?? 0),
+					});
+				}
+				for (const rid of dirtyFullScanIds) {
+					const meta = countMetaByRun.get(rid);
+					const u = usageByRun.get(rid);
+					const computed = {
+						ok: meta?.ok ?? 0,
+						total: meta?.total ?? 0,
+						cost: u?.cost ?? 0,
+						tin: u?.tin ?? 0,
+						tout: u?.tout ?? 0,
+					};
+					aggBy.set(rid, computed);
+					if (terminalMissingSet.has(rid)) {
+						termCache.set(rid, computed);
+						liveCache.delete(rid);
+					} else if (meta) {
+						liveCache.set(rid, {
+							sig: meta.sig,
+							maxSettledRowid: meta.runningCnt === 0 ? meta.maxRowid : 0,
+							...computed,
+						});
+					}
 				}
 			}
 		}

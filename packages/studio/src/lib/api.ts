@@ -179,7 +179,7 @@ export type OverviewQuery = { page?: number; perPage?: number };
 
 /** StudioApi — contract implemented by the runtime JSON endpoints and mock fallback. */
 export interface StudioApi {
-	getPulse(): Promise<ApiPulseSnapshot>;
+	getPulse(signal?: AbortSignal): Promise<ApiPulseSnapshot>;
 	getOverview(query?: OverviewQuery): Promise<OverviewData>;
 	getProbe(id: string, scenario?: ProbeScenario): Promise<ProbeDetail | null>;
 	listProbeRuns(
@@ -377,10 +377,46 @@ async function apiError(
 	);
 }
 
+const API_GET_TIMEOUT_MS = 15_000;
+const API_PULSE_TIMEOUT_MS = 8_000;
+const API_HEALTH_PROBE_TIMEOUT_MS = 5_000;
+
+async function fetchWithTimeout(
+	input: string,
+	init: RequestInit,
+	timeoutMs: number,
+	externalSignal?: AbortSignal,
+): Promise<Response> {
+	const controller = new AbortController();
+	let onExternalAbort: (() => void) | undefined;
+	if (externalSignal) {
+		if (externalSignal.aborted) {
+			controller.abort();
+		} else {
+			onExternalAbort = () => controller.abort();
+			externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+		}
+	}
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		return await fetch(input, {
+			...init,
+			signal: controller.signal,
+		});
+	} finally {
+		clearTimeout(timer);
+		if (externalSignal && onExternalAbort) {
+			externalSignal.removeEventListener("abort", onExternalAbort);
+		}
+	}
+}
+
 async function apiGet<T>(path: string, params?: QueryParams): Promise<T> {
-	const response = await fetch(apiUrl(path, params), {
-		headers: { Accept: "application/json" },
-	});
+	const response = await fetchWithTimeout(
+		apiUrl(path, params),
+		{ headers: { Accept: "application/json" } },
+		API_GET_TIMEOUT_MS,
+	);
 	if (!response.ok) throw await apiError(response, path);
 	return (await response.json()) as T;
 }
@@ -389,9 +425,11 @@ async function apiGetNullable<T>(
 	path: string,
 	params?: QueryParams,
 ): Promise<T | null> {
-	const response = await fetch(apiUrl(path, params), {
-		headers: { Accept: "application/json" },
-	});
+	const response = await fetchWithTimeout(
+		apiUrl(path, params),
+		{ headers: { Accept: "application/json" } },
+		API_GET_TIMEOUT_MS,
+	);
 	if (response.status === 404) return null;
 	if (!response.ok) throw await apiError(response, path);
 	return (await response.json()) as T;
@@ -415,15 +453,20 @@ export function resetPulseCacheForTests(): void {
 	cachedPulseSnapshot = null;
 }
 
-async function apiGetPulse(): Promise<ApiPulseSnapshot> {
+async function apiGetPulse(signal?: AbortSignal): Promise<ApiPulseSnapshot> {
 	const headers: Record<string, string> = { Accept: "application/json" };
 	if (cachedPulseEtag && cachedPulseSnapshot) {
 		headers["If-None-Match"] = cachedPulseEtag;
 	}
-	const response = await fetch(apiUrl("/api/pulse"), {
-		headers,
-		cache: "no-store",
-	});
+	const response = await fetchWithTimeout(
+		apiUrl("/api/pulse"),
+		{
+			headers,
+			cache: "no-store",
+		},
+		API_PULSE_TIMEOUT_MS,
+		signal,
+	);
 	if (response.status === 304 && cachedPulseSnapshot) {
 		return cachedPulseSnapshot;
 	}
@@ -470,7 +513,7 @@ function smokeGateOf(view: AcceptanceView): RunConfigOptions["smokeGate"] {
 }
 
 export const httpApi: StudioApi = {
-	getPulse: () => apiGetPulse(),
+	getPulse: (signal) => apiGetPulse(signal),
 	getOverview: (query) =>
 		apiGet<OverviewData>("/api/overview", {
 			page: query?.page,
@@ -775,27 +818,29 @@ export function resolveApi(): Promise<StudioApi> {
 					setMode("live");
 					return httpApi;
 				}
-				try {
-					const controller = new AbortController();
-					const timeout = setTimeout(() => controller.abort(), 2_000);
-					const response = await fetch(apiUrl("/api/health"), {
-						headers: { Accept: "application/json" },
-						signal: controller.signal,
-					});
-					clearTimeout(timeout);
-					const health = response.ok
-						? ((await response.json()) as { ok?: boolean })
-						: null;
-					if (health?.ok === true) {
-						setMode("live");
-						return httpApi;
+				for (let attempt = 0; attempt < 2; attempt++) {
+					try {
+						const response = await fetchWithTimeout(
+							apiUrl("/api/health"),
+							{ headers: { Accept: "application/json" } },
+							API_HEALTH_PROBE_TIMEOUT_MS,
+						);
+						const health = response.ok
+							? ((await response.json()) as { ok?: boolean })
+							: null;
+						if (health?.ok === true) {
+							setMode("live");
+							return httpApi;
+						}
+					} catch {
+						// Retry once after a brief wake/reload pause before falling back to mocks
 					}
-					setMode("mocks");
-					return loadMockApi();
-				} catch {
-					setMode("mocks");
-					return loadMockApi();
+					if (attempt === 0) {
+						await new Promise((r) => setTimeout(r, 350));
+					}
 				}
+				setMode("mocks");
+				return loadMockApi();
 			}
 			setMode("live");
 			return httpApi;

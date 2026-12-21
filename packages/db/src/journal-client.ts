@@ -1,9 +1,14 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Client } from "@libsql/client";
 import { Sqlite3Client } from "@libsql/client/sqlite3";
 import Database from "libsql";
-import { DEFAULT_DB_URL, wrapSqliteResilientClient } from "./client";
+import {
+	DEFAULT_DB_URL,
+	migrateCoveringReadIndexes,
+	wrapSqliteResilientClient,
+} from "./client";
 import { DatabaseConfigError } from "./errors";
 
 /**
@@ -29,6 +34,8 @@ export async function createPlatformReadDb(
 		// I/O) must wait its turn, not fail the request with SQLITE_BUSY at
 		// timeout=0 (owner WRITE-perf, 25.11.2026).
 		await client.execute("PRAGMA busy_timeout = 60000");
+		await client.execute("PRAGMA cache_size = -65536").catch(() => undefined);
+		await client.execute("PRAGMA temp_store = MEMORY").catch(() => undefined);
 		return client;
 	} catch (error) {
 		client.close();
@@ -73,4 +80,70 @@ function openExistingLocalClient(url: string, mode: "ro" | "rw"): Client {
 	const uri = `${pathToFileURL(filePath).href}?mode=${mode}`;
 	const database = new Database(uri);
 	return new Sqlite3Client(uri, {}, database, "number");
+}
+
+const REQUIRED_COVERING_READ_INDEXES = [
+	"idx_runs_status_pipeline",
+	"idx_steps_run_status",
+	"idx_attempts_run_status",
+	"idx_attempts_step_row",
+	"idx_psr_status_run",
+	"idx_batch_job_items_job_cover",
+	"idx_batch_job_items_failed_cover",
+	"idx_batch_job_items_supersede_cover",
+] as const;
+
+/**
+ * Ensures additive covering read indexes exist on an already-created local
+ * SQLite file before a read-only API server opens its `mode=ro` handle.
+ * Checks `sqlite_master` read-only first (`< 1ms`, zero write locks when all
+ * indexes already exist) and never runs synchronous WAL checkpoints on the API
+ * thread.
+ */
+export async function ensurePlatformReadIndexes(
+	url: string = DEFAULT_DB_URL,
+): Promise<void> {
+	if (!url.startsWith("file:")) return;
+	const rawPath = url.slice("file:".length);
+	if (!rawPath || rawPath === ":memory:" || rawPath.includes("?")) return;
+	const filePath = path.resolve(rawPath);
+	if (!existsSync(filePath)) return;
+
+	const roClient = await createPlatformReadDb(url);
+	try {
+		const [tablesRes, idxRes] = await Promise.all([
+			roClient.execute("SELECT name FROM sqlite_master WHERE type = 'table'"),
+			roClient.execute("SELECT name FROM sqlite_master WHERE type = 'index'"),
+		]);
+		const tables = new Set(tablesRes.rows.map((r) => String(r.name)));
+		const indexes = new Set(idxRes.rows.map((r) => String(r.name)));
+		const expected: string[] = [];
+		if (tables.has("runs")) expected.push("idx_runs_status_pipeline");
+		if (tables.has("steps")) expected.push("idx_steps_run_status");
+		if (tables.has("attempts")) {
+			expected.push("idx_attempts_run_status", "idx_attempts_step_row");
+		}
+		if (tables.has("pipeline_stage_results")) {
+			expected.push("idx_psr_status_run");
+		}
+		if (tables.has("batch_job_items")) {
+			expected.push(
+				"idx_batch_job_items_job_cover",
+				"idx_batch_job_items_failed_cover",
+				"idx_batch_job_items_supersede_cover",
+			);
+		}
+		if (expected.every((idx) => indexes.has(idx))) {
+			return;
+		}
+	} finally {
+		roClient.close();
+	}
+
+	const client = await createPlatformJournalWriteDb(url);
+	try {
+		await migrateCoveringReadIndexes(client);
+	} finally {
+		client.close();
+	}
 }

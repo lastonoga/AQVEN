@@ -46,6 +46,7 @@ import {
 	inspectPipelineRunningLeases,
 	isProcessAlive,
 	isRunExecutionLeaseAlive,
+	latestStepActivitySql,
 } from "../repositories/run-repository";
 import { ClockDriftMonitor } from "./clock-guard";
 import {
@@ -220,6 +221,7 @@ export class Reconciler {
 	private lastOrphanSweepMono = Number.NEGATIVE_INFINITY;
 	private lastWatchdogMono = Number.NEGATIVE_INFINITY;
 	private lastPeriodicLogMono = Number.NEGATIVE_INFINITY;
+	private lastWalCheckpointMono = Number.NEGATIVE_INFINITY;
 	private batchSyncInFlight = false;
 	private hasWaitingBatchWork = false;
 	private readonly stoppingJobs = new Set<string>();
@@ -1732,6 +1734,18 @@ export class Reconciler {
 			await this.evaluateWatchdog(nowMs).catch(() => {});
 		}
 
+		// 6. Periodic passive WAL checkpoint (`60s` cadence) so `platform.db-wal` never balloons to ~1 GB
+		if (nowMono - this.lastWalCheckpointMono >= 60_000) {
+			this.lastWalCheckpointMono = nowMono;
+			const walMode =
+				this.opts.workerHost.activeCount() === 0 && !this.batchSyncInFlight
+					? "RESTART"
+					: "PASSIVE";
+			await this.opts.client
+				.execute(`PRAGMA wal_checkpoint(${walMode})`)
+				.catch(() => {});
+		}
+
 		const remainingActive = await this.opts.jobStore.listJobRecords({
 			activeOnly: true,
 		});
@@ -1803,7 +1817,7 @@ export class Reconciler {
 			const runsRes = await this.opts.client.execute(
 				`SELECT r.run_id, r.pipeline_run_id, r.restart_claim_pid,
 				        r.restart_claimed_at, r.restart_claim_token, r.started_at,
-				        (SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at
+				        ${latestStepActivitySql("r")} AS last_activity_at
 				 FROM runs r
 				 WHERE r.status IN ('running', 'evaluating')`,
 			);
@@ -1896,7 +1910,7 @@ export class Reconciler {
 			const res = await this.opts.client.execute(
 				`SELECT r.run_id, r.pipeline_run_id, r.probe_id, r.status,
 				        r.restart_claim_pid, r.restart_claimed_at, r.restart_claim_token, r.started_at,
-				        (SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at
+				        ${latestStepActivitySql("r")} AS last_activity_at
 				 FROM runs r
 				 WHERE r.status IN ('running', 'evaluating')`,
 			);

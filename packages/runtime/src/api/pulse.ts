@@ -389,7 +389,31 @@ interface PulseMemoState {
 	etag: string;
 }
 
+interface PulseSchemaCache {
+	tables: Set<string>;
+	hasPipelineRunIdCol: boolean;
+	hasSuspendJsonCol: boolean;
+}
+
+const FULL_PLATFORM_PULSE_TABLES = [
+	"runs",
+	"steps",
+	"attempts",
+	"pipeline_runs",
+	"pipeline_stage_results",
+	"batch_jobs",
+	"controller_lease",
+	"orchestrator_jobs",
+	"controller_events",
+	"controller_incidents",
+] as const;
+
+const pulseSchemaMemo = new WeakMap<ApiContext["client"], PulseSchemaCache>();
 const pulseMemo = new WeakMap<ApiContext, PulseMemoState>();
+const pulseInFlight = new WeakMap<
+	ApiContext,
+	Promise<{ snapshot: ApiPulseSnapshot; etag: string }>
+>();
 
 function hasLiveControllerProcess(ctx: ApiContext): boolean {
 	if (ctx.controller) return true;
@@ -409,6 +433,59 @@ function hasLiveControllerProcess(ctx: ApiContext): boolean {
 }
 
 export async function readApiPulse(
+	ctx: ApiContext,
+	options?: { nowMs?: number; forceFsCheck?: boolean },
+): Promise<{ snapshot: ApiPulseSnapshot; etag: string }> {
+	if (!options?.nowMs && !options?.forceFsCheck) {
+		const existing = pulseInFlight.get(ctx);
+		if (existing) return existing;
+		const task = readApiPulseInternal(ctx, options).finally(() => {
+			if (pulseInFlight.get(ctx) === task) {
+				pulseInFlight.delete(ctx);
+			}
+		});
+		pulseInFlight.set(ctx, task);
+		return task;
+	}
+	return readApiPulseInternal(ctx, options);
+}
+
+async function resolvePulseSchema(
+	client: ApiContext["client"],
+): Promise<PulseSchemaCache> {
+	const cachedSchema = pulseSchemaMemo.get(client);
+	if (cachedSchema) return cachedSchema;
+
+	const tablesRes = await client.execute(
+		"SELECT name FROM sqlite_master WHERE type = 'table'",
+	);
+	const tables = new Set(tablesRes.rows.map((r) => String(r.name)));
+
+	let hasPipelineRunIdCol = false;
+	let hasSuspendJsonCol = false;
+	if (tables.has("runs")) {
+		const runsInfo = await client.execute("PRAGMA table_info(runs)");
+		const runCols = new Set(runsInfo.rows.map((r) => String(r.name)));
+		hasPipelineRunIdCol = runCols.has("pipeline_run_id");
+		hasSuspendJsonCol = runCols.has("suspend_json");
+	}
+
+	const resolved: PulseSchemaCache = {
+		tables,
+		hasPipelineRunIdCol,
+		hasSuspendJsonCol,
+	};
+	if (
+		hasPipelineRunIdCol &&
+		hasSuspendJsonCol &&
+		FULL_PLATFORM_PULSE_TABLES.every((t) => tables.has(t))
+	) {
+		pulseSchemaMemo.set(client, resolved);
+	}
+	return resolved;
+}
+
+async function readApiPulseInternal(
 	ctx: ApiContext,
 	options?: { nowMs?: number; forceFsCheck?: boolean },
 ): Promise<{ snapshot: ApiPulseSnapshot; etag: string }> {
@@ -455,19 +532,8 @@ export async function readApiPulse(
 	}
 
 	// Recompute path: inspect existing schema tables so older/minimal DBs degrade cleanly.
-	const tablesRes = await ctx.client.execute(
-		"SELECT name FROM sqlite_master WHERE type = 'table'",
-	);
-	const tables = new Set(tablesRes.rows.map((r) => String(r.name)));
-
-	let hasPipelineRunIdCol = false;
-	let hasSuspendJsonCol = false;
-	if (tables.has("runs")) {
-		const runsInfo = await ctx.client.execute("PRAGMA table_info(runs)");
-		const runCols = new Set(runsInfo.rows.map((r) => String(r.name)));
-		hasPipelineRunIdCol = runCols.has("pipeline_run_id");
-		hasSuspendJsonCol = runCols.has("suspend_json");
-	}
+	const { tables, hasPipelineRunIdCol, hasSuspendJsonCol } =
+		await resolvePulseSchema(ctx.client);
 
 	const terminalBatchList = [...TERMINAL_BATCH_JOB_STATUSES];
 	const terminalBatchPlaceholders = terminalBatchList.map(() => "?").join(", ");

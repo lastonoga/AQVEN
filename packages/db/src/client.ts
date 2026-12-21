@@ -185,6 +185,12 @@ export function wrapSqliteResilientClient(
 				await withSqliteBusyRetry(() =>
 					origExecute("PRAGMA busy_timeout = 60000"),
 				);
+				await withSqliteBusyRetry(() =>
+					origExecute("PRAGMA cache_size = -65536"),
+				).catch(() => undefined);
+				await withSqliteBusyRetry(() =>
+					origExecute("PRAGMA temp_store = MEMORY"),
+				).catch(() => undefined);
 				if (readOnly) {
 					await withSqliteBusyRetry(() =>
 						origExecute("PRAGMA query_only = ON"),
@@ -398,7 +404,62 @@ export async function createPlatformDb(
 	await migrateBatchOutboxColumns(client);
 	await client.executeMultiple(ORCHESTRATOR_DDL);
 	await migrateOrchestratorV2Schema(client);
+	await migrateCoveringReadIndexes(client);
 	return client;
+}
+
+/**
+ * Additive zero-overflow-page covering indexes for hot pulse, journal, batch-retry,
+ * and step-supersession queries on multi-gigabyte databases where large JSON columns
+ * sit after scalar metadata columns in SQLite's record format.
+ */
+export async function migrateCoveringReadIndexes(
+	client: Client,
+): Promise<void> {
+	const tablesRes = await client.execute(
+		"SELECT name FROM sqlite_master WHERE type = 'table'",
+	);
+	const tables = new Set(tablesRes.rows.map((r) => String(r.name)));
+	const statements: string[] = [];
+
+	if (tables.has("runs")) {
+		const runCols = new Set(
+			(await client.execute("PRAGMA table_info(runs)")).rows.map((r) =>
+				String(r.name),
+			),
+		);
+		if (runCols.has("pipeline_run_id")) {
+			statements.push(
+				"CREATE INDEX IF NOT EXISTS idx_runs_status_pipeline ON runs(status, pipeline_run_id, run_id)",
+			);
+		}
+	}
+	if (tables.has("steps")) {
+		statements.push(
+			"CREATE INDEX IF NOT EXISTS idx_steps_run_status ON steps(run_id, status)",
+		);
+	}
+	if (tables.has("attempts")) {
+		statements.push(
+			"CREATE INDEX IF NOT EXISTS idx_attempts_run_status ON attempts(run_id, status, attempt_seq)",
+			"CREATE INDEX IF NOT EXISTS idx_attempts_step_row ON attempts(step_row_id) WHERE step_row_id IS NOT NULL",
+		);
+	}
+	if (tables.has("pipeline_stage_results")) {
+		statements.push(
+			"CREATE INDEX IF NOT EXISTS idx_psr_status_run ON pipeline_stage_results(status, pipeline_run_id, run_id)",
+		);
+	}
+	if (tables.has("batch_job_items")) {
+		statements.push(
+			"CREATE INDEX IF NOT EXISTS idx_batch_job_items_job_cover ON batch_job_items(batch_job_id, status, run_id, stage_id, request_hash)",
+			"CREATE INDEX IF NOT EXISTS idx_batch_job_items_failed_cover ON batch_job_items(batch_job_id, status, error_code, run_id, stage_id, request_hash) WHERE status IN ('failed', 'cancelled')",
+			"CREATE INDEX IF NOT EXISTS idx_batch_job_items_supersede_cover ON batch_job_items(run_id, stage_id, status, request_hash, batch_job_id)",
+		);
+	}
+	for (const sql of statements) {
+		await client.execute(sql);
+	}
 }
 
 /**

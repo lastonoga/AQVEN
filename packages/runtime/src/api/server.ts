@@ -9,6 +9,7 @@
  */
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
+import { ensurePlatformReadIndexes } from "@aqven/db";
 import { ensureControllerRunning } from "../controller/ensure-controller";
 import { RuntimeConfigError } from "../errors";
 import { createWorkerRecomputeExecutor } from "../recompute-executor";
@@ -39,6 +40,9 @@ export async function startApiServer(options?: {
 		options?.dbUrl ??
 		process.env.PLATFORM_DB_URL ??
 		"file:./.aqven/platform.db";
+	if (!resolvedDbUrl.includes("mode=ro")) {
+		await ensurePlatformReadIndexes(resolvedDbUrl).catch(() => undefined);
+	}
 	let initialController:
 		| Awaited<ReturnType<typeof ensureControllerRunning>>
 		| undefined;

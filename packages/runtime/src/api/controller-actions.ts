@@ -15,6 +15,7 @@ import type {
 import { ControllerRpcError } from "../controller/client";
 import {
 	ensureControllerRunning,
+	isSameLiveControllerProcess,
 	readControllerStatus,
 	stopControllerIfRunning,
 } from "../controller/ensure-controller";
@@ -56,25 +57,31 @@ async function enrichRunningControllerHealth(
 	}
 }
 
+const PASSIVE_CONTROLLER_HEALTH_TIMEOUT_MS = 1_200;
+
 export async function readPassiveControllerStatusView(
 	ctx: ApiContext,
 ): Promise<ControllerStatusView> {
-	try {
-		const health = await withPassiveApiController(ctx, (ctl) => ctl.health());
-		if (health) {
+	if (ctx.controller) {
+		try {
+			const health = await ctx.controller.health(
+				PASSIVE_CONTROLLER_HEALTH_TIMEOUT_MS,
+			);
 			const enriched = await enrichRunningControllerHealth(ctx, health);
 			return {
 				...enriched,
 				running: true,
 			};
+		} catch {
+			// Fall through to passive single-probe file/socket/SQLite inspection
 		}
-	} catch {
-		// Fall through to passive file/socket inspection
 	}
 
 	const status = await readControllerStatus({
 		workspaceRoot: ctx.cwd ?? process.cwd(),
 		dbUrl: ctx.dbUrl,
+		healthTimeoutMs: PASSIVE_CONTROLLER_HEALTH_TIMEOUT_MS,
+		healthRetries: 0,
 	});
 	if (status.health) {
 		const enriched = await enrichRunningControllerHealth(ctx, status.health);
@@ -87,6 +94,67 @@ export async function readPassiveControllerStatusView(
 						endpoint: status.info.endpoint,
 					}
 				: {}),
+		};
+	}
+
+	// If the controller OS PID is provably alive (matching startSignature), synthesize
+	// live status directly from SQLite in <5ms rather than stalling or falsely reporting "stopped".
+	if (status.info && isSameLiveControllerProcess(status.info)) {
+		const info = status.info;
+		let activeJobs = 0;
+		let activeWorkers = 0;
+		let codeGeneration = 1;
+		let uptimeMs = Math.max(0, Date.now() - Date.parse(info.startedAt));
+		try {
+			const [leaseRes, jobsRes] = await Promise.all([
+				ctx.client.execute(
+					"SELECT code_generation, acquired_at FROM controller_lease WHERE lease_key = 'singleton' LIMIT 1",
+				),
+				ctx.client.execute(
+					`SELECT phase, worker_pid FROM orchestrator_jobs
+					 WHERE phase NOT IN ('succeeded', 'failed', 'cancelled')`,
+				),
+			]);
+			if (leaseRes.rows[0]?.code_generation != null) {
+				codeGeneration = Number(leaseRes.rows[0].code_generation);
+			}
+			if (leaseRes.rows[0]?.acquired_at) {
+				const acqMs = Date.parse(String(leaseRes.rows[0].acquired_at));
+				if (Number.isFinite(acqMs)) {
+					uptimeMs = Math.max(0, Date.now() - acqMs);
+				}
+			}
+			activeJobs = jobsRes.rows.length;
+			for (const row of jobsRes.rows) {
+				const wPid = row.worker_pid != null ? Number(row.worker_pid) : 0;
+				if (wPid > 0 && isProcessAlive(wPid)) {
+					activeWorkers += 1;
+				}
+			}
+		} catch {
+			// Optional tables on minimal DBs
+		}
+
+		const synthesized: ControllerHealthSummary = {
+			ok: true,
+			controllerId: info.controllerId,
+			epoch: info.epoch,
+			pid: info.pid,
+			workspaceRoot: info.workspaceRoot,
+			dbUrl: info.dbUrl,
+			startedAt: info.startedAt,
+			codeGeneration,
+			uptimeMs: Number.isFinite(uptimeMs) ? uptimeMs : 0,
+			activeJobs,
+			activeWorkers,
+			llmRoutes: [],
+		};
+		const enriched = await enrichRunningControllerHealth(ctx, synthesized);
+		return {
+			...enriched,
+			running: true,
+			transport: info.transport,
+			endpoint: info.endpoint,
 		};
 	}
 

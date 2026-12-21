@@ -17,7 +17,11 @@ import {
 	reconcilePipelineRunHeaderFromSiblings,
 } from "./campaign-rollup";
 import { EntityNotFoundError, resolveEntityId } from "./id-resolver";
-import { type RunLeaseRow, isRunExecutionLeaseAlive } from "./run-leases";
+import {
+	type RunLeaseRow,
+	isRunExecutionLeaseAlive,
+	latestStepActivitySql,
+} from "./run-leases";
 
 export * from "./run-leases";
 export {
@@ -101,7 +105,7 @@ export async function finalizeOrphanedRun(
 			hasLeaseCols ? "r.restart_claim_pid" : "NULL AS restart_claim_pid",
 			hasLeaseCols ? "r.restart_claimed_at" : "NULL AS restart_claimed_at",
 			hasLeaseCols ? "r.restart_claim_token" : "NULL AS restart_claim_token",
-			"(SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at",
+			`${latestStepActivitySql("r", { hasLeaseColumn: hasLeaseCols })} AS last_activity_at`,
 		];
 
 		const runRes = await tx.execute({
@@ -273,7 +277,7 @@ export async function finalizeOrphanedPipelineItemRuns(
 		const checkRes = await writeClient.execute({
 			sql: `SELECT r.status, r.restart_claim_pid, r.restart_claimed_at,
 			             r.restart_claim_token, r.started_at,
-			             (SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at
+			             ${latestStepActivitySql("r")} AS last_activity_at
 			      FROM runs r
 			      WHERE r.run_id = ? AND r.pipeline_run_id = ?`,
 			args: [runId, pipelineRunId],

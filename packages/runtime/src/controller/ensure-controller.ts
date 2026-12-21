@@ -66,7 +66,9 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isSameLiveControllerProcess(info: ControllerConnectionInfo): boolean {
+export function isSameLiveControllerProcess(
+	info: ControllerConnectionInfo,
+): boolean {
 	if (!isProcessAlive(info.pid)) return false;
 	if (!info.startSignature) return true;
 	return doesHolderSignatureMatch(info.pid, info.startSignature);
@@ -340,7 +342,10 @@ export async function ensureControllerRunning(
 }
 
 export async function readControllerStatus(
-	options: EnsureControllerOptions = {},
+	options: EnsureControllerOptions & {
+		healthTimeoutMs?: number;
+		healthRetries?: number;
+	} = {},
 ): Promise<ControllerStatusReport> {
 	const paths = resolveControllerPaths({
 		workspaceRoot: options.workspaceRoot,
@@ -361,8 +366,8 @@ export async function readControllerStatus(
 
 	const connected = await tryConnectHealthy(
 		paths.infoFile,
-		LEASE_HEALTH_CHECK_TIMEOUT_MS,
-		{ retries: 1, retryDelayMs: 150 },
+		options.healthTimeoutMs ?? LEASE_HEALTH_CHECK_TIMEOUT_MS,
+		{ retries: options.healthRetries ?? 1, retryDelayMs: 150 },
 	);
 	if (connected) {
 		connected.client.close();

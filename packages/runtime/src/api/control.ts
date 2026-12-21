@@ -32,6 +32,7 @@ import {
 	type RunLeaseRow,
 	isProcessAlive,
 	isRunExecutionLeaseAlive,
+	latestStepActivitySql,
 } from "../repositories/run-leases";
 import type { ApiContext } from "./context";
 
@@ -335,7 +336,7 @@ async function selectActiveRunsWithLeaseColumns(
 		hasLease ? "r.restart_claimed_at" : "NULL AS restart_claimed_at",
 		hasLease ? "r.restart_claim_token" : "NULL AS restart_claim_token",
 		hasSteps
-			? "(SELECT MAX(s.started_at) FROM steps s WHERE s.run_id = r.run_id) AS last_activity_at"
+			? `${latestStepActivitySql("r", { hasLeaseColumn: hasLease })} AS last_activity_at`
 			: "NULL AS last_activity_at",
 	];
 	const res = await client.execute(
@@ -365,7 +366,13 @@ export async function settleOrphanedRuns(input: {
 		dbUrl: input.dbUrl,
 	});
 	const entries = readRegistry(input.cwd ?? process.cwd());
-	const cliAlive = anyCliRunAlive();
+	let cachedCliAlive: boolean | undefined;
+	const getCliAlive = (): boolean => {
+		if (cachedCliAlive === undefined) {
+			cachedCliAlive = anyCliRunAlive();
+		}
+		return cachedCliAlive;
+	};
 	const settled: string[] = [];
 	for (const row of rows) {
 		const runId = String(row.run_id);
@@ -413,7 +420,7 @@ export async function settleOrphanedRuns(input: {
 			? deadOwnerEvidence(entry) === "dead"
 			: hasLeaseToken
 				? true
-				: !cliAlive;
+				: !getCliAlive();
 		if (!dead) continue;
 		const reason = entry
 			? `process died: UI-owned pid ${entry.pid} is no longer alive (registry liveness evidence)`
@@ -455,7 +462,13 @@ export async function runControlStatuses(
 		dbUrl: ctx.dbUrl,
 	});
 	const entries = readRegistry(cwd);
-	const cliAlive = anyCliRunAlive();
+	let cachedCliAlive: boolean | undefined;
+	const getCliAlive = (): boolean => {
+		if (cachedCliAlive === undefined) {
+			cachedCliAlive = anyCliRunAlive();
+		}
+		return cachedCliAlive;
+	};
 	return rows.map((row) => {
 		const runId = String(row.run_id);
 		const matrixId = row.matrix_id == null ? null : String(row.matrix_id);
@@ -520,6 +533,7 @@ export async function runControlStatuses(
 				orphan: !alive,
 			};
 		}
+		const cliAlive = getCliAlive();
 		return {
 			...base,
 			ownership: "external" as const,
