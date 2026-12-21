@@ -286,7 +286,6 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_runs_probe ON runs(probe_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_matrix ON runs(matrix_id);
 CREATE INDEX IF NOT EXISTS idx_runs_gate ON runs(probe_hash, kind, status);
-CREATE INDEX IF NOT EXISTS idx_runs_status_pipeline ON runs(status, pipeline_run_id, run_id);
 
 CREATE TABLE IF NOT EXISTS run_inputs (
   run_id     TEXT PRIMARY KEY REFERENCES runs(run_id),
