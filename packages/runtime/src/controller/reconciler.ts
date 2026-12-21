@@ -1957,14 +1957,18 @@ export class Reconciler {
 				probesDir?: string;
 				pipelinesDir?: string;
 				failedRetryCount: number;
+				countingConsecutiveFailures: boolean;
 			}
 		>();
 		try {
 			// Read `desiredState` strictly from the NEWEST `orchestrator_jobs` row
 			// (`ORDER BY created_at DESC, rowid DESC`) — never overwrite with an older parent row!
+			// Count only CONSECUTIVE trailing `failed` `checkpoint_retry` rows since the last
+			// healthy/active run so multi-day campaigns never exhaust their recovery budget on
+			// week-old historical failures.
 			const jobRows = (
 				await this.opts.client.execute(
-					`SELECT pipeline_run_id, kind, desired_state, phase, spec_json
+					`SELECT pipeline_run_id, kind, desired_state, phase, error, spec_json
 					 FROM orchestrator_jobs
 					 WHERE pipeline_run_id IS NOT NULL
 					 ORDER BY created_at DESC, rowid DESC`,
@@ -1978,13 +1982,19 @@ export class Reconciler {
 					entry = {
 						desiredState: String(jr.desired_state ?? "running"),
 						failedRetryCount: 0,
+						countingConsecutiveFailures: true,
 					};
 					managedCampaignInfo.set(pipeId, entry);
 				}
 				const kind = String(jr.kind ?? "");
 				const phase = String(jr.phase ?? "");
-				if (kind === "checkpoint_retry" && phase === "failed") {
-					entry.failedRetryCount += 1;
+				const errText = jr.error != null ? String(jr.error) : "";
+				if (entry.countingConsecutiveFailures && kind === "checkpoint_retry") {
+					if (phase === "failed" && errText !== "aborted") {
+						entry.failedRetryCount += 1;
+					} else if (phase === "succeeded" || phase === "waiting_batch") {
+						entry.countingConsecutiveFailures = false;
+					}
 				}
 				if (!entry.probesDir && jr.spec_json) {
 					try {

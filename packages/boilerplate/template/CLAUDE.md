@@ -1,4 +1,4 @@
-<!-- aqven:begin 0.4.3 -->
+<!-- aqven:begin 0.4.4 -->
 @AGENTS.md
 
 For Claude Code:

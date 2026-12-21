@@ -132,16 +132,18 @@ export function createBatchStageStepTracker(): BatchStageStepTracker {
 			// same tick enter `startStep` / model wrapper before we check leaf counts.
 			await new Promise<void>((resolve) => setImmediate(resolve));
 			const leaves = leafCount();
-			if (leaves > 0 && collectedSteps.size < leaves) {
-				await new Promise<void>((resolve) => {
-					const timer = setTimeout(resolve, 200);
-					timer.unref?.();
-					waitingResolvers.push(() => {
-						clearTimeout(timer);
-						resolve();
-					});
-				});
+			if (leaves === 0 || collectedSteps.size >= leaves) {
+				checkUnblock();
+				return;
 			}
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, 15_000);
+				timer.unref?.();
+				waitingResolvers.push(() => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
 		},
 		async waitForInFlight(): Promise<void> {
 			if (activeCalls === 0 && activeSteps.size === 0) return;

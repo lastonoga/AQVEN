@@ -57,7 +57,41 @@ async function enrichRunningControllerHealth(
 	}
 }
 
-const PASSIVE_CONTROLLER_HEALTH_TIMEOUT_MS = 1_200;
+const PASSIVE_CONTROLLER_HEALTH_TIMEOUT_MS = 2_000;
+const CACHED_LLM_ROUTES_TTL_MS = 60_000;
+
+const lastObservedLlmRoutesByController = new Map<
+	string,
+	{
+		observedAtMs: number;
+		routes: ControllerHealthSummary["llmRoutes"];
+	}
+>();
+
+function rememberControllerLlmRoutes(health: ControllerHealthSummary): void {
+	const key = `${health.controllerId}:${health.pid}`;
+	lastObservedLlmRoutesByController.set(key, {
+		observedAtMs: Date.now(),
+		routes: health.llmRoutes,
+	});
+	if (lastObservedLlmRoutesByController.size > 16) {
+		const oldestKey = lastObservedLlmRoutesByController.keys().next().value;
+		if (oldestKey) lastObservedLlmRoutesByController.delete(oldestKey);
+	}
+}
+
+function recallControllerLlmRoutes(
+	controllerId: string,
+	pid: number,
+): ControllerHealthSummary["llmRoutes"] {
+	const entry = lastObservedLlmRoutesByController.get(`${controllerId}:${pid}`);
+	if (!entry) return [];
+	if (Date.now() - entry.observedAtMs > CACHED_LLM_ROUTES_TTL_MS) {
+		lastObservedLlmRoutesByController.delete(`${controllerId}:${pid}`);
+		return [];
+	}
+	return entry.routes;
+}
 
 export async function readPassiveControllerStatusView(
 	ctx: ApiContext,
@@ -67,6 +101,7 @@ export async function readPassiveControllerStatusView(
 			const health = await ctx.controller.health(
 				PASSIVE_CONTROLLER_HEALTH_TIMEOUT_MS,
 			);
+			rememberControllerLlmRoutes(health);
 			const enriched = await enrichRunningControllerHealth(ctx, health);
 			return {
 				...enriched,
@@ -84,6 +119,7 @@ export async function readPassiveControllerStatusView(
 		healthRetries: 0,
 	});
 	if (status.health) {
+		rememberControllerLlmRoutes(status.health);
 		const enriched = await enrichRunningControllerHealth(ctx, status.health);
 		return {
 			...enriched,
@@ -147,7 +183,7 @@ export async function readPassiveControllerStatusView(
 			uptimeMs: Number.isFinite(uptimeMs) ? uptimeMs : 0,
 			activeJobs,
 			activeWorkers,
-			llmRoutes: [],
+			llmRoutes: recallControllerLlmRoutes(info.controllerId, info.pid),
 		};
 		const enriched = await enrichRunningControllerHealth(ctx, synthesized);
 		return {

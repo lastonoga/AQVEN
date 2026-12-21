@@ -4,6 +4,16 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-21
+
+### Fixed
+
+- **Isolated `ControllerClient` Socket Pools & High-Fan-Out `RemoteLlmQueue` Deadlock Prevention (`@aqven/runtime`):**
+  - Split `ControllerClient` into 3 independent `http.Agent` connection pools (`controlAgent` for non-blocking `/internal/llm/release`, `rate-limit`, `backpressure`, worker heartbeats, and health RPCs; `acquireAgent` for long-polling `/internal/llm/acquire`; `streamAgent` for SSE `/internal/jobs/:id/stream` watchers) and added an `AbortSignal`-aware priority semaphore (`LocalAcquireRpcGate`, `96` max concurrent in-flight `acquire` RPCs per Worker Pod) plus idempotent `POST /internal/llm/release` retries so hundreds of concurrent `andForEach` calls never starve slot-release sockets or exhaust OS file descriptors.
+  - Preserved last-known live `llmRoutes` snapshots across brief passive SQLite health fallbacks in `readPassiveControllerStatusView` (`controller-actions.ts`), and scoped `Reconciler` auto-recovery `failedRetryCount` strictly to consecutive trailing failures rather than cumulative multi-day history.
+- **Full-Cohort Multi-Shard `andForEach` Batch Wave Coalescing (`@aqven/runtime`):**
+  - Cleared `Scope.waitForBackpressure` during batch wave collection passes (`stage-executor.ts`) and added immediate `checkUnblock()` wakeups plus a `15s` sibling-leaf settle bound in `createBatchStageStepTracker().onCollectorHit` (`batch/context.ts`), preventing live-queue backpressure IPC serialization in `andForEach.map` from truncating multi-shard batch waves to 1 shard per item per wave.
+
 ## [0.4.3] - 2026-12-21
 
 ### Fixed

@@ -17,6 +17,7 @@ import type { JobEventFrame } from "../ports/controller-port";
 import { isProcessAlive } from "../restart-lease";
 import {
 	ControllerClient,
+	RemoteLlmQueue,
 	ensureControllerRunning,
 	readControllerStatus,
 	resolveControllerPaths,
@@ -612,6 +613,68 @@ test("idle TTL shuts down idle controller daemon and cleans .aqven/controller.js
 		assert.equal(existsSync(paths.infoFile), true);
 		await daemon.stopped;
 		assert.equal(existsSync(paths.infoFile), false);
+	} finally {
+		await ws.cleanup();
+	}
+});
+
+test("RemoteLlmQueue never deadlocks control/release sockets under 250+ concurrent acquireSlot fan-out", async () => {
+	const ws = createIsolatedWorkspace("aqven-ctl-llm-fanout-");
+	try {
+		const daemon = await startControllerDaemon({
+			workspaceRoot: ws.workspaceRoot,
+			dbUrl: ws.dbUrl,
+			probesDir: ws.probesDir,
+			config: {
+				defaultLimit: {
+					strategy: "fixed",
+					capacity: 4,
+				},
+			},
+		});
+		const client = ControllerClient.fromConnectionInfo(daemon.info);
+		const remoteQueue = new RemoteLlmQueue(client, "wrk-fanout-test", "job-1");
+		try {
+			let currentInFlight = 0;
+			let maxObservedInFlight = 0;
+			let completed = 0;
+
+			// 300 concurrent callers (far exceeding broker capacity=4, local acquire gate=96,
+			// and the old 64-socket HttpAgent limit that previously starved `/internal/llm/release`).
+			await Promise.all(
+				Array.from({ length: 300 }, (_, idx) =>
+					remoteQueue.runWithSlot(
+						"vlm|test-vision-model",
+						{ priority: idx % 3 },
+						async () => {
+							currentInFlight += 1;
+							if (currentInFlight > maxObservedInFlight) {
+								maxObservedInFlight = currentInFlight;
+							}
+							await sleep(2);
+							currentInFlight -= 1;
+							completed += 1;
+						},
+					),
+				),
+			);
+
+			assert.equal(completed, 300);
+			assert.ok(
+				maxObservedInFlight <= 4,
+				`Expected max concurrency <= 4, observed ${maxObservedInFlight}`,
+			);
+			const health = await client.health();
+			const route = health.llmRoutes?.find(
+				(r) => r.key === "vlm|test-vision-model",
+			);
+			assert.ok(route);
+			assert.equal(route.inFlight, 0);
+			assert.equal(route.queued, 0);
+		} finally {
+			remoteQueue.close();
+			await daemon.stop();
+		}
 	} finally {
 		await ws.cleanup();
 	}

@@ -658,3 +658,179 @@ test("4. In-place resumePipelineRunId after inserting andBarrier preserves compl
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("6. Multi-shard andForEach batch stage bypasses live waitForBackpressure IPC so all shards across all items coalesce into Wave 1", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "aqven-foreach-wave-coalesce-"));
+	try {
+		const shardInputSchema = z
+			.object({
+				id: z.string(),
+				shards: z.array(z.string()),
+			})
+			.strict();
+		const shardStageOutSchema = z
+			.object({
+				summaries: z.array(z.string()),
+			})
+			.strict();
+
+		const agent = defineAgent({
+			name: "shard-batch-agent",
+			model: createMockModel({ modelId: "mock/shard-batch" }) as never,
+			instructions: "Summarize shard.",
+		});
+		const shardInf = defineInference({
+			agent,
+			input: z.object({ text: z.string() }).strict(),
+			prompt: definePrompt({
+				template: "Shard: {{text}}",
+				vars: { text: (x: { text: string }) => x.text },
+			}),
+			output: llmOutSchema,
+		});
+
+		const shardedExtractProbe = defineProbe({
+			id: "test.sharded-extract",
+			version: 1,
+			workflow: defineWorkflow({
+				id: "test.sharded-extract",
+				input: shardInputSchema,
+				result: shardStageOutSchema,
+				inferences: { shardInf },
+				build: (deps, { chain }) =>
+					chain
+						.andForEach({
+							id: "extract-shards",
+							items: ({ data }) => data.shards,
+							itemKey: (shard, idx) => `shard-${idx}-${shard}`,
+							containment: "collect",
+							step: {
+								id: "extract-shard-item",
+								execute: async ({ data: shard }) => {
+									const out = await deps.shardInf.run({ text: shard });
+									return out.summary;
+								},
+							},
+						})
+						.andThen({
+							id: "reduce-shards",
+							execute: ({ data }) => ({
+								summaries: (data as Array<{ status: string; output?: string }>)
+									.filter((r) => r.status === "ok" && r.output !== undefined)
+									.map((r) => r.output as string),
+							}),
+						}),
+			}),
+		});
+
+		const pipeline = definePipeline({
+			id: "test.sharded-batch-coalesce",
+			version: 1,
+			input: shardInputSchema,
+			result: shardStageOutSchema,
+			prepareItems: async () =>
+				Array.from({ length: 10 }, (_, itemIdx) => ({
+					key: `item-${itemIdx + 1}`,
+					input: {
+						id: `item-${itemIdx + 1}`,
+						shards: Array.from(
+							{ length: 8 },
+							(__, sIdx) => `i${itemIdx + 1}-s${sIdx + 1}`,
+						),
+					},
+				})),
+			build: ({ chain }) =>
+				chain.andProbe(shardedExtractProbe, { id: "extract" }),
+		});
+
+		let backpressureCallsDuringBatch = 0;
+		const slowIpcQueue = {
+			acquireSlot: async () => ({
+				leaseId: "l-1",
+				queueWaitMs: 0,
+				maxQuotaWaitMs: 60_000,
+				release: () => {},
+			}),
+			runWithSlot: async <T>(
+				_key: string,
+				_opts: unknown,
+				fn: (lease: {
+					leaseId: string;
+					queueWaitMs: number;
+					maxQuotaWaitMs: number;
+					release: () => void;
+				}) => Promise<T>,
+			) =>
+				fn({
+					leaseId: "l-1",
+					queueWaitMs: 0,
+					maxQuotaWaitMs: 60_000,
+					release: () => {},
+				}),
+			reportRateLimit: () => 0,
+			waitForBackpressure: async () => {
+				backpressureCallsDuringBatch += 1;
+				await new Promise((r) => setTimeout(r, 12));
+			},
+			maxQuotaWaitMsOf: () => 60_000,
+			detailedStats: () => [],
+		};
+
+		const transport = createMockBatchTransport({ pollsBeforeComplete: 0 });
+		const runtime = await createProbeRuntime({
+			dbUrl: `file:${path.join(dir, "platform.db")}`,
+			blobsDir: path.join(dir, "blobs"),
+			llmQueue: slowIpcQueue,
+			modelFactory: (modelId) => createMockModel({ modelId }) as never,
+			config: {
+				batch: {
+					transports: { [transport.id]: transport },
+					defaultTransport: transport.id,
+					minBatchSize: 2,
+					pollIntervalMs: 10,
+				},
+			},
+		});
+
+		try {
+			const detached = await runPipeline(runtime, pipeline, {
+				datasetRef: "mem:10x8",
+				kind: "full",
+				force: true,
+				batch: "detach",
+				batchTransportOverride: transport,
+			});
+			assert.equal(detached.status, "waiting_batch");
+			assert.equal(
+				backpressureCallsDuringBatch,
+				0,
+				"Batch wave collection must bypass live LlmQueue backpressure IPC",
+			);
+
+			const jobs = (
+				await runtime.client.execute({
+					sql: "SELECT wave_index, total_requests FROM batch_jobs WHERE pipeline_run_id = ?",
+					args: [detached.pipelineRunId],
+				})
+			).rows;
+			assert.equal(
+				jobs.length,
+				1,
+				"All 10 items x 8 shards (80 requests) must coalesce into 1 single Wave 1 batch job",
+			);
+			assert.equal(Number(jobs[0]?.wave_index), 1);
+			assert.equal(Number(jobs[0]?.total_requests), 80);
+
+			const settled = await syncPipelineBatches(runtime, [pipeline], {
+				pipelineRunId: detached.pipelineRunId,
+				batchTransportOverride: transport,
+			});
+			assert.equal(settled.resumedPipelines[0]?.status, "done");
+			assert.equal(settled.resumedPipelines[0]?.counts.done, 10);
+		} finally {
+			await runtime.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

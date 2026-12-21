@@ -121,7 +121,9 @@ function abortSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export class ControllerClient implements ControllerClientPort {
 	private readonly target: ParsedEndpointTarget;
-	private readonly agent: HttpAgent;
+	private readonly controlAgent: HttpAgent;
+	private readonly acquireAgent: HttpAgent;
+	private readonly streamAgent: HttpAgent;
 
 	constructor(
 		readonly wireEndpoint: string,
@@ -129,10 +131,22 @@ export class ControllerClient implements ControllerClientPort {
 		transportHint?: ControllerTransport,
 	) {
 		this.target = parseWireEndpoint(wireEndpoint, transportHint);
-		this.agent = new HttpAgent({
+		// Dedicated control-plane pool for non-blocking RPCs (`/internal/llm/release`,
+		// `rate-limit`, `backpressure`, heartbeats, health) so slot releases can never
+		// deadlock behind long-polling `/internal/llm/acquire` sockets or SSE streams.
+		this.controlAgent = new HttpAgent({
 			keepAlive: true,
 			keepAliveMsecs: 10_000,
-			maxSockets: 64,
+			maxSockets: 128,
+		});
+		this.acquireAgent = new HttpAgent({
+			keepAlive: true,
+			keepAliveMsecs: 10_000,
+			maxSockets: 256,
+		});
+		this.streamAgent = new HttpAgent({
+			keepAlive: false,
+			maxSockets: Number.POSITIVE_INFINITY,
 		});
 	}
 
@@ -154,7 +168,9 @@ export class ControllerClient implements ControllerClientPort {
 	}
 
 	close(): void {
-		this.agent.destroy();
+		this.controlAgent.destroy();
+		this.acquireAgent.destroy();
+		this.streamAgent.destroy();
 	}
 
 	async requestJson<T>(
@@ -232,6 +248,10 @@ export class ControllerClient implements ControllerClientPort {
 				fn();
 			};
 
+			const agent =
+				pathWithQuery === "/internal/llm/acquire"
+					? this.acquireAgent
+					: this.controlAgent;
 			const req = httpRequest(
 				{
 					...(this.target.socketPath
@@ -239,7 +259,7 @@ export class ControllerClient implements ControllerClientPort {
 						: { hostname: this.target.hostname, port: this.target.port }),
 					method,
 					path: pathWithQuery,
-					agent: this.agent,
+					agent,
 					headers: {
 						Authorization: `Bearer ${this.authToken}`,
 						Accept: "application/json",
@@ -480,7 +500,7 @@ export class ControllerClient implements ControllerClientPort {
 						: { hostname: this.target.hostname, port: this.target.port }),
 					method: "GET",
 					path: `/internal/jobs/${encodeURIComponent(jobId)}/stream`,
-					agent: this.agent,
+					agent: this.streamAgent,
 					headers: {
 						Authorization: `Bearer ${this.authToken}`,
 						Accept: "text/event-stream",
@@ -810,39 +830,137 @@ export class ControllerClient implements ControllerClientPort {
 
 const REMOTE_SLOT_STORAGE = new AsyncLocalStorage<boolean>();
 const DEFAULT_MAX_QUOTA_WAIT_MS = 30 * 60_000;
+export const DEFAULT_MAX_INFLIGHT_ACQUIRE_RPCS = 96;
+
+interface AcquireRpcGateWaiter {
+	priority: number;
+	seq: number;
+	grant: () => void;
+}
+
+class LocalAcquireRpcGate {
+	private inflight = 0;
+	private nextSeq = 0;
+	private readonly waiters: AcquireRpcGateWaiter[] = [];
+
+	constructor(private readonly maxInflight: number) {}
+
+	async run<T>(
+		fn: () => Promise<T>,
+		options?: { priority?: number; signal?: AbortSignal },
+	): Promise<T> {
+		await this.enter(options?.priority ?? 0, options?.signal);
+		try {
+			return await fn();
+		} finally {
+			this.leave();
+		}
+	}
+
+	private enter(priority: number, signal?: AbortSignal): Promise<void> {
+		if (signal?.aborted) {
+			return Promise.reject(
+				signal.reason ??
+					new DOMException("Acquire aborted before RPC", "AbortError"),
+			);
+		}
+		if (this.inflight < this.maxInflight) {
+			this.inflight += 1;
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			let cleanupAbort: (() => void) | undefined;
+			const waiter: AcquireRpcGateWaiter = {
+				priority,
+				seq: this.nextSeq++,
+				grant: () => {
+					cleanupAbort?.();
+					resolve();
+				},
+			};
+			// Insert keeping higher priority first, FIFO within equal priority
+			let insertIdx = this.waiters.length;
+			while (
+				insertIdx > 0 &&
+				(this.waiters[insertIdx - 1]?.priority ?? 0) < priority
+			) {
+				insertIdx -= 1;
+			}
+			this.waiters.splice(insertIdx, 0, waiter);
+
+			if (signal) {
+				const onAbort = () => {
+					const idx = this.waiters.indexOf(waiter);
+					if (idx >= 0) {
+						this.waiters.splice(idx, 1);
+					}
+					reject(
+						signal.reason ??
+							new DOMException("Acquire aborted in local queue", "AbortError"),
+					);
+				};
+				signal.addEventListener("abort", onAbort, { once: true });
+				cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+			}
+		});
+	}
+
+	private leave(): void {
+		const next = this.waiters.shift();
+		if (next) {
+			next.grant();
+			return;
+		}
+		this.inflight = Math.max(0, this.inflight - 1);
+	}
+}
 
 export class RemoteLlmQueue implements LlmQueuePort {
 	private readonly quotaWaitByRoute = new Map<string, number>();
+	private readonly acquireRpcGate: LocalAcquireRpcGate;
 
 	constructor(
 		private readonly client: ControllerClient,
 		private readonly workerId: string,
 		private readonly defaultJobId?: string,
-	) {}
+		options?: { maxInflightAcquireRpcs?: number },
+	) {
+		const maxRpcs = Math.max(
+			1,
+			Math.floor(
+				options?.maxInflightAcquireRpcs ?? DEFAULT_MAX_INFLIGHT_ACQUIRE_RPCS,
+			),
+		);
+		this.acquireRpcGate = new LocalAcquireRpcGate(maxRpcs);
+	}
 
 	async acquireSlot(
 		key: string,
 		options?: AcquireOptions,
 	): Promise<LlmSlotLease> {
-		const res = await this.client.requestJson<{
-			leaseId: string;
-			queueWaitMs: number;
-			maxQuotaWaitMs: number;
-		}>(
-			"POST",
-			"/internal/llm/acquire",
-			{
-				workerId: this.workerId,
-				...((options?.jobId ?? this.defaultJobId)
-					? { jobId: options?.jobId ?? this.defaultJobId }
-					: {}),
-				...(options?.runId ? { runId: options.runId } : {}),
-				routeKey: key,
-				...(options?.priority !== undefined
-					? { priority: options.priority }
-					: {}),
-			},
-			{ signal: options?.signal },
+		const res = await this.acquireRpcGate.run(
+			() =>
+				this.client.requestJson<{
+					leaseId: string;
+					queueWaitMs: number;
+					maxQuotaWaitMs: number;
+				}>(
+					"POST",
+					"/internal/llm/acquire",
+					{
+						workerId: this.workerId,
+						...((options?.jobId ?? this.defaultJobId)
+							? { jobId: options?.jobId ?? this.defaultJobId }
+							: {}),
+						...(options?.runId ? { runId: options.runId } : {}),
+						routeKey: key,
+						...(options?.priority !== undefined
+							? { priority: options.priority }
+							: {}),
+					},
+					{ signal: options?.signal },
+				),
+			{ priority: options?.priority, signal: options?.signal },
 		);
 
 		this.quotaWaitByRoute.set(key, res.maxQuotaWaitMs);
@@ -855,26 +973,41 @@ export class RemoteLlmQueue implements LlmQueuePort {
 			release: async (outcome) => {
 				if (released) return;
 				released = true;
-				await this.client
-					.requestJson(
-						"POST",
-						"/internal/llm/release",
-						{
-							workerId: this.workerId,
-							leaseId: res.leaseId,
-							routeKey: key,
-							...(outcome?.failureClass
-								? { failureClass: outcome.failureClass }
-								: {}),
-							...(outcome?.responseHeaders
-								? { responseHeaders: outcome.responseHeaders }
-								: {}),
-						},
-						{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
-					)
-					.catch(() => {
-						// Best-effort if controller is shutting down; pod exit also reclaims leases
-					});
+				const body = {
+					workerId: this.workerId,
+					leaseId: res.leaseId,
+					routeKey: key,
+					...(outcome?.failureClass
+						? { failureClass: outcome.failureClass }
+						: {}),
+					...(outcome?.responseHeaders
+						? { responseHeaders: outcome.responseHeaders }
+						: {}),
+				};
+				for (let attempt = 1; attempt <= 3; attempt += 1) {
+					try {
+						await this.client.requestJson(
+							"POST",
+							"/internal/llm/release",
+							body,
+							{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+						);
+						return;
+					} catch (err) {
+						if (
+							err instanceof ControllerRpcError &&
+							err.status >= 400 &&
+							err.status < 500
+						) {
+							return;
+						}
+						if (attempt >= 3) {
+							// Best-effort if controller is shutting down; pod exit also reclaims leases
+							return;
+						}
+						await abortSleep(40 * attempt).catch(() => {});
+					}
+				}
 			},
 		};
 	}
