@@ -42,7 +42,12 @@ export function createBatchPassJournalProxy(
 		get(target, prop, receiver) {
 			if (prop === "startStep") {
 				return async (step: Parameters<Journal["startStep"]>[0]) => {
-					if (isPassAbortedForBatch()) {
+					// Only suppress step creation AFTER the pass has sealed (`finally`);
+					// while the pass is still active, sibling `syncBypassRequestKeys` shards
+					// may run live LLM calls and need real `steps` rows so their attempts
+					// never become `(unassigned attempts)` (0-attempt cancelled steps are
+					// cleaned up by `finishStep` + `cleanupTransientBatchPassSteps`).
+					if (passControl?.sealed) {
 						return `${SEALED_TRANSIENT_STEP_PREFIX}${randomUUID()}`;
 					}
 					const stepRowId = await target.startStep(step);

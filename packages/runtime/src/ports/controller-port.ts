@@ -305,7 +305,13 @@ export interface ControllerClientPort {
 	): Promise<BatchRetryResult>;
 	cancelBatch(
 		batchJobId: string,
-	): Promise<{ batchJobId: string; status: string }>;
+		request?: import("@aqven/shared").BatchCancelRequest,
+	): Promise<{
+		batchJobId: string;
+		status: string;
+		fallbackToSync?: boolean;
+		jobId?: string | null;
+	}>;
 	retryPipeline(
 		pipelineRunId: string,
 		request?: PipelineRetryRequest,

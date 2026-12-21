@@ -40,7 +40,7 @@ import { ArrowRight, LoaderCircle, ShieldAlert, Wrench } from "lucide-react";
  * Phase D: a subtle adapter-mode badge (live API vs fixtures) sits right.
  */
 import { Suspense } from "react";
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { HitlNotificationsDropdown } from "./hitl-notifications-dropdown";
 import { ProbeValidationDropdown } from "./probe-validation-dropdown";
 
@@ -82,7 +82,7 @@ export function AppShell() {
 	return (
 		<div className="min-h-screen bg-background text-foreground">
 			<header className="sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur">
-				<div className="mx-auto flex w-full max-w-[1160px] flex-wrap items-center gap-x-6 gap-y-1 px-4 py-3">
+				<div className="mx-auto flex w-full max-w-[1360px] flex-wrap items-center gap-x-6 gap-y-1 px-4 py-3">
 					<NavLink to="/" className="text-[15px] font-bold tracking-tight">
 						aqven
 					</NavLink>
@@ -124,7 +124,7 @@ export function AppShell() {
 			{showCriticalStrip && (
 				<GlobalCriticalIncidentStrip criticalCount={criticalCount} />
 			)}
-			<main className="mx-auto w-full max-w-[1160px] px-4 py-6 text-[13px]">
+			<main className="mx-auto w-full max-w-[1360px] px-4 py-6 text-[13px]">
 				<Suspense fallback={<ScreenSkeleton />}>
 					<Outlet />
 				</Suspense>
@@ -157,7 +157,7 @@ export function CriticalIncidentBannerView({
 
 	return (
 		<div role="alert" className={cn("border-b px-4 py-2", TONE_SURFACE.error)}>
-			<div className="mx-auto flex w-full max-w-[1160px] flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs">
+			<div className="mx-auto flex w-full max-w-[1360px] flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs">
 				<div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
 					<ShieldAlert
 						aria-hidden
@@ -244,31 +244,69 @@ export function CriticalIncidentBannerView({
 	);
 }
 
+export function filterGlobalBannerAlertsForPath(
+	alerts: readonly ControllerAlertItem[],
+	pathname: string,
+): ControllerAlertItem[] {
+	// `/system` already renders the full `SystemActiveIncidentsPanel` inline at the top.
+	if (pathname === "/system" || pathname.startsWith("/system/")) {
+		return [];
+	}
+	const runMatch = /^\/pipeline-runs\/([^/?#]+)/.exec(pathname);
+	const currentPipelineRunId = runMatch
+		? decodeURIComponent(runMatch[1] ?? "")
+		: null;
+	if (!currentPipelineRunId) {
+		return [...alerts];
+	}
+	// When viewing `/pipeline-runs/:id`, suppress global alerts that belong to this
+	// exact campaign so the user never sees duplicate banners pointing to the current page.
+	return alerts.filter((a) => a.pipelineRunId !== currentPipelineRunId);
+}
+
 function GlobalCriticalIncidentStrip({
 	criticalCount,
 }: {
 	criticalCount: number;
 }) {
+	const location = useLocation();
 	const controllerStatus = useControllerStatus({
 		silenceMs: Number.POSITIVE_INFINITY,
 	});
 	const alertExecutor = useExecuteControllerAlertAction();
 	const mode = useApiMode();
 
-	const criticalAlerts = activeAlertsOf(controllerStatus.data?.alerts).filter(
-		(a) => controllerAlertSeverityTone(a.severity) === "error",
+	const allCriticalAlerts = activeAlertsOf(
+		controllerStatus.data?.alerts,
+	).filter((a) => controllerAlertSeverityTone(a.severity) === "error");
+	const visibleCriticalAlerts = filterGlobalBannerAlertsForPath(
+		allCriticalAlerts,
+		location.pathname,
 	);
-	const topAlert = criticalAlerts[0] ?? null;
-	const effectiveCount = Math.max(criticalCount, criticalAlerts.length);
+	const topAlert = visibleCriticalAlerts[0] ?? null;
 
+	// Suppress on `/system` immediately even while `controllerStatus` is loading.
 	if (
-		controllerStatus.data &&
-		!controllerStatus.loading &&
-		criticalAlerts.length === 0 &&
-		criticalCount === 0
+		location.pathname === "/system" ||
+		location.pathname.startsWith("/system/")
 	) {
 		return null;
 	}
+
+	if (controllerStatus.data && !controllerStatus.loading) {
+		if (visibleCriticalAlerts.length === 0) {
+			return null;
+		}
+	} else if (
+		criticalCount === 0 ||
+		location.pathname.startsWith("/pipeline-runs/")
+	) {
+		return null;
+	}
+
+	const effectiveCount = controllerStatus.data
+		? visibleCriticalAlerts.length
+		: criticalCount;
 
 	return (
 		<CriticalIncidentBannerView

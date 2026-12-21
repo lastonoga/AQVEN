@@ -1082,7 +1082,15 @@ export type DatasetDetail = DatasetSummary & {
 		json?: unknown;
 		structure?: { items: number; fields: string[]; source: string };
 	};
-	runsUsing: { runId: string; probeId: string; status: RunStatus }[];
+	runsUsing: {
+		runId: string;
+		probeId: string;
+		status: RunStatus;
+		pipelineRunId?: string | null;
+		pipelineId?: string | null;
+		itemKey?: string | null;
+		suspension?: RunSuspensionView | null;
+	}[];
 };
 export type OverviewData = {
 	attention: { regressions: number; staleReports: number; errorProbes: number };
@@ -1155,6 +1163,7 @@ export type RunControlStatus = {
 	status: string;
 	startedAt: string;
 	matrixId: string | null;
+	pipelineRunId?: string | null;
 	ownership: "ui" | "external";
 	alive: boolean;
 	pid: number | null;
@@ -1371,6 +1380,8 @@ export type PipelineRetryRequest = {
 	modelOverride?: string;
 	probesDir?: string;
 	pipelinesDir?: string;
+	/** Enqueue the checkpoint_retry Worker Pod and return immediately without blocking on execution. */
+	async?: boolean;
 };
 
 export type PipelineAcceptanceRecordView = {
@@ -1452,6 +1463,7 @@ export type PipelineRetryResult = {
 	matchedCount: number;
 	status: PipelineRunStatus;
 	retriedRunIds: string[];
+	jobId?: string | null;
 };
 
 export type HitlResumeRequest = {
@@ -1529,6 +1541,15 @@ export type BatchJobSummary = {
 	expiresAt: string | null;
 };
 
+export type BatchCancelRequest = {
+	/**
+	 * Switch unfinished items of the cancelled batch onto the live sync LlmQueue
+	 * and schedule a background batch_sync Worker Pod immediately.
+	 * Defaults to `true` automatically when the batch's route is disabled (`enabled: false`) in `aqven.config.ts`.
+	 */
+	fallbackToSync?: boolean;
+};
+
 export type BatchRetryRequest = {
 	/** Explicit upstream provider pin override (pass null or "" for unpinned auto-routing). */
 	providerPin?: string | null;
@@ -1545,6 +1566,7 @@ export type BatchRetryResult = {
 	mode: "resubmitted_batch" | "fallback_sync";
 	newBatchJob: BatchJobSummary | null;
 	resumedPipelineRunIds: string[];
+	jobId?: string | null;
 };
 
 export type BatchNotificationsSummary = {

@@ -7,6 +7,7 @@ import {
 	isOneOf,
 } from "@aqven/db";
 import type {
+	BatchCancelRequest,
 	BatchJobSummary,
 	BatchNotificationsSummary,
 	BatchRetryRequest,
@@ -20,6 +21,7 @@ import type {
 import type { Client, InStatement } from "@libsql/client";
 import {
 	candidateProvidersForModel,
+	isBatchRouteDisabled,
 	loadBatchRequestBodiesInSlices,
 	resolveTransportById,
 	retryFailedBatchJob,
@@ -374,10 +376,13 @@ export async function cancelBatchJobById(options: {
 	dbUrl?: string;
 	config?: AqvenConfig;
 	batchJobIdOrPrefix: string;
+	fallbackToSync?: boolean;
 }): Promise<{
 	batchJobId: string;
 	status: BatchJobStatus;
 	batch: BatchJobSummary | null;
+	pipelineRunId: string | null;
+	fallbackToSync: boolean;
 }> {
 	const batchJobId = await resolveBatchJobId(
 		options.client,
@@ -398,6 +403,25 @@ export async function cancelBatchJobById(options: {
 			`Batch job "${batchJobId}" is already in terminal status "${currentStatus}"`,
 		);
 	}
+	const pipelineRunId =
+		row.pipeline_run_id != null && String(row.pipeline_run_id).length > 0
+			? String(row.pipeline_run_id)
+			: null;
+	const modelRequested = String(row.model_requested ?? "");
+	const providerPin =
+		row.provider_pin != null && String(row.provider_pin).length > 0
+			? String(row.provider_pin)
+			: undefined;
+	const shouldFallbackToSync =
+		options.fallbackToSync === true ||
+		(options.fallbackToSync === undefined &&
+			modelRequested.length > 0 &&
+			isBatchRouteDisabled({
+				batchConfig: options.config?.batch,
+				model: modelRequested,
+				providerPin,
+			}));
+
 	const transportId = String(row.transport_id ?? "");
 	const externalBatchId =
 		row.external_batch_id != null && String(row.external_batch_id).length > 0
@@ -408,31 +432,54 @@ export async function cancelBatchJobById(options: {
 		(options.config?.batch?.defaultTransport
 			? options.config.batch.transports?.[options.config.batch.defaultTransport]
 			: undefined);
+	let remoteCancelWarning: string | null = null;
 	if (externalBatchId && transport?.cancelBatch) {
-		await transport.cancelBatch(externalBatchId);
+		try {
+			await transport.cancelBatch(externalBatchId);
+		} catch (err) {
+			const rawMsg = err instanceof Error ? err.message : String(err);
+			remoteCancelWarning = `Cancelled locally — provider did not cancel remote job (${rawMsg})`;
+		}
 	}
 	const cancelledAt = new Date().toISOString();
 	const writeClient = await createPlatformJournalWriteDb(options.dbUrl);
 	try {
-		await writeClient.batch(
-			[
-				{
-					sql: `UPDATE batch_jobs
-					      SET status = 'cancelled',
-					          completed_at = COALESCE(completed_at, ?)
-					      WHERE batch_job_id = ?`,
-					args: [cancelledAt, batchJobId],
-				},
-				{
-					sql: `UPDATE batch_job_items
-					      SET status = 'cancelled',
-					          completed_at = COALESCE(completed_at, ?)
-					      WHERE batch_job_id = ? AND status IN ('pending', 'submitted')`,
-					args: [cancelledAt, batchJobId],
-				},
-			],
-			"write",
-		);
+		const statements: InStatement[] = [
+			{
+				sql: `UPDATE batch_jobs
+				      SET status = 'cancelled',
+				          completed_at = COALESCE(completed_at, ?),
+				          error = COALESCE(?, error)
+				      WHERE batch_job_id = ?`,
+				args: [cancelledAt, remoteCancelWarning, batchJobId],
+			},
+			shouldFallbackToSync
+				? {
+						sql: `UPDATE batch_job_items
+						      SET status = 'quarantined',
+						          error_code = 'manual_sync_fallback',
+						          error_message = 'Operator cancelled batch — switched to real-time sync queue',
+						          completed_at = COALESCE(completed_at, ?)
+						      WHERE batch_job_id = ? AND status != 'completed'`,
+						args: [cancelledAt, batchJobId],
+					}
+				: {
+						sql: `UPDATE batch_job_items
+						      SET status = 'cancelled',
+						          completed_at = COALESCE(completed_at, ?)
+						      WHERE batch_job_id = ? AND status IN ('pending', 'submitted')`,
+						args: [cancelledAt, batchJobId],
+					},
+		];
+		if (shouldFallbackToSync && pipelineRunId) {
+			statements.push({
+				sql: `UPDATE pipeline_runs
+				      SET status = 'waiting_batch'
+				      WHERE pipeline_run_id = ? AND status IN ('waiting_batch', 'error', 'aborted')`,
+				args: [pipelineRunId],
+			});
+		}
+		await writeClient.batch(statements, "write");
 	} finally {
 		writeClient.close();
 	}
@@ -453,16 +500,21 @@ export async function cancelBatchJobById(options: {
 		batchJobId,
 		status: batch?.status ?? "cancelled",
 		batch,
+		pipelineRunId,
+		fallbackToSync: shouldFallbackToSync,
 	};
 }
 
 export async function cancelBatchViaApi(
 	ctx: ApiContext,
 	batchJobIdOrPrefix: string,
+	body: BatchCancelRequest = {},
 ): Promise<{
 	batchJobId: string;
 	status: BatchJobStatus;
 	batch: BatchJobSummary | null;
+	fallbackToSync?: boolean;
+	jobId?: string | null;
 }> {
 	if (
 		(ctx.controllerEnabled || ctx.controller) &&
@@ -472,7 +524,7 @@ export async function cancelBatchViaApi(
 		try {
 			const cancelledViaCtl = await withApiController(ctx, async (ctl) => {
 				if (typeof ctl.cancelBatch !== "function") return undefined;
-				return ctl.cancelBatch(batchJobId);
+				return ctl.cancelBatch(batchJobId, body);
 			});
 			if (cancelledViaCtl) {
 				const rowRes = await ctx.client.execute({
@@ -490,6 +542,12 @@ export async function cancelBatchViaApi(
 					batchJobId: cancelledViaCtl.batchJobId,
 					status: (batch?.status ?? cancelledViaCtl.status) as BatchJobStatus,
 					batch,
+					...(cancelledViaCtl.fallbackToSync !== undefined
+						? { fallbackToSync: cancelledViaCtl.fallbackToSync }
+						: {}),
+					...(cancelledViaCtl.jobId !== undefined
+						? { jobId: cancelledViaCtl.jobId }
+						: {}),
 				};
 			}
 		} catch (err) {
@@ -502,12 +560,36 @@ export async function cancelBatchViaApi(
 			throw err;
 		}
 	}
-	return cancelBatchJobById({
+	const cancelled = await cancelBatchJobById({
 		client: ctx.client,
 		dbUrl: ctx.dbUrl,
 		config: ctx.config,
 		batchJobIdOrPrefix,
+		fallbackToSync: body.fallbackToSync,
 	});
+	if (
+		cancelled.fallbackToSync &&
+		cancelled.pipelineRunId &&
+		ctx.pipelines &&
+		!ctx.dbUrl.includes("mode=ro")
+	) {
+		try {
+			await syncBatchesViaApi(ctx, {
+				pipelineRunId: cancelled.pipelineRunId,
+				resumeWaitingPipelines: true,
+			});
+		} catch {
+			// Best-effort inline sync when standalone controller is disabled;
+			// cancellation and sync-quarantine are already durably committed in SQLite.
+		}
+	}
+	return {
+		batchJobId: cancelled.batchJobId,
+		status: cancelled.status,
+		batch: cancelled.batch,
+		fallbackToSync: cancelled.fallbackToSync,
+		jobId: null,
+	};
 }
 
 export async function retryBatchJobById(options: {
@@ -814,11 +896,35 @@ export async function recoverPipelineBatchesViaApi(
 			}
 		}
 
+		let scheduledJobId: string | null = null;
 		if (recoveredSubmittingCount > 0 || retriedBatchCount > 0) {
-			await syncBatchesViaApi(ctx, {
-				pipelineRunId,
-				resumeWaitingPipelines: true,
-			});
+			if (
+				(ctx.controllerEnabled || ctx.controller) &&
+				!ctx.dbUrl.includes("mode=ro")
+			) {
+				const submitted = await withApiController(ctx, async (ctl) => {
+					if (typeof ctl.submitJob !== "function") return undefined;
+					return ctl.submitJob({
+						kind: "batch_sync",
+						pipelineRunId,
+						resumeWaitingPipelines: true,
+						...(ctx.probeDir ? { probesDir: ctx.probeDir } : {}),
+					});
+				});
+				if (submitted) {
+					scheduledJobId = submitted.jobId;
+				} else {
+					await syncBatchesViaApi(ctx, {
+						pipelineRunId,
+						resumeWaitingPipelines: true,
+					});
+				}
+			} else {
+				await syncBatchesViaApi(ctx, {
+					pipelineRunId,
+					resumeWaitingPipelines: true,
+				});
+			}
 		}
 
 		return {
@@ -827,10 +933,9 @@ export async function recoverPipelineBatchesViaApi(
 			recoveredSubmittingCount,
 			retriedBatchCount,
 			resubmittedBatchJobIds: [],
-			jobId: await readActivePipelineOrchestratorJobId(
-				ctx.client,
-				pipelineRunId,
-			),
+			jobId:
+				scheduledJobId ??
+				(await readActivePipelineOrchestratorJobId(ctx.client, pipelineRunId)),
 		};
 	}
 

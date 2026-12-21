@@ -183,33 +183,44 @@ export function EntityHeader({
 				<div
 					className={
 						compactMeta
-							? "grid grid-cols-[repeat(auto-fit,minmax(96px,1fr))] gap-2"
+							? "flex flex-wrap items-center gap-2"
 							: "grid grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-3"
 					}
 				>
-					{meta?.map((m) =>
-						compactMeta ? (
+					{meta?.map((m) => {
+						const isPrimitiveVal =
+							typeof m.value === "string" || typeof m.value === "number";
+						return compactMeta ? (
 							<Tip
 								key={m.label}
 								content={
-									m.tip ??
-									(typeof m.value === "string" || typeof m.value === "number"
-										? `${m.label}: ${m.value}`
-										: m.label)
+									m.tip ?? (isPrimitiveVal ? `${m.label}: ${m.value}` : m.label)
 								}
 							>
-								<div className="flex min-w-0 cursor-help items-baseline gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5">
+								<div className="inline-flex min-w-0 max-w-full cursor-help items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5">
 									<span className="shrink-0 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
 										{m.label}
 									</span>
-									<span
-										className={cn(
-											"min-w-0 truncate text-xs font-semibold text-foreground tabular-nums",
-											m.mono && "font-mono text-[11px] font-normal",
-										)}
-									>
-										{m.value}
-									</span>
+									{isPrimitiveVal ? (
+										<span
+											title={String(m.value)}
+											className={cn(
+												"min-w-0 max-w-[280px] truncate text-xs font-semibold text-foreground tabular-nums",
+												m.mono && "font-mono text-[11px] font-normal",
+											)}
+										>
+											{m.value}
+										</span>
+									) : (
+										<span
+											className={cn(
+												"inline-flex min-w-0 items-center text-xs font-semibold text-foreground",
+												m.mono && "font-mono text-[11px] font-normal",
+											)}
+										>
+											{m.value}
+										</span>
+									)}
 								</div>
 							</Tip>
 						) : (
@@ -222,26 +233,30 @@ export function EntityHeader({
 								</div>
 								<div className="mt-0.5 text-xs text-foreground">{m.value}</div>
 							</div>
-						),
-					)}
+						);
+					})}
 					{dataset &&
 						(compactMeta ? (
 							<Tip
 								content={`${dataset.name}${dataset.source ? ` — ${dataset.source}` : ""}`}
 							>
-								<div className="flex min-w-0 cursor-help items-baseline gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5">
+								<div className="inline-flex min-w-0 max-w-full cursor-help items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5">
 									<span className="shrink-0 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
 										Dataset
 									</span>
 									{dataset.ref ? (
 										<Link
 											to={`/datasets/${encodeURIComponent(dataset.ref)}`}
-											className="min-w-0 truncate text-xs font-medium text-accent underline-offset-3 hover:underline"
+											title={dataset.name}
+											className="min-w-0 max-w-[320px] truncate text-xs font-medium text-accent underline-offset-3 hover:underline"
 										>
 											{dataset.name}
 										</Link>
 									) : (
-										<span className="min-w-0 truncate text-xs font-medium">
+										<span
+											title={dataset.name}
+											className="min-w-0 max-w-[320px] truncate text-xs font-medium"
+										>
 											{dataset.name}
 										</span>
 									)}

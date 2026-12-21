@@ -987,3 +987,71 @@ test("ControllerEventLogger deduplication & partitioned retention + off-thread h
 		await ws.cleanup();
 	}
 });
+
+test("Controller v2: JobStore.createJob never coalesces new checkpoint_retry into dormant waiting_batch shells", async () => {
+	const ws = createTempDbWorkspace("aqven-ctl-v2-retry-coalesce-");
+	const db = await createPlatformDb(ws.dbUrl);
+	try {
+		const store = new JobStore(db);
+		const first = await store.createJob({
+			spec: {
+				kind: "checkpoint_retry",
+				targetType: "pipeline_retry",
+				targetId: "pr-wait-1",
+				forceDanger: false,
+				probesDir: "/tmp/probes",
+			},
+		});
+		assert.equal(first.phase, "pending");
+		assert.equal(first.lockKey, "pipeline_run:pr-wait-1");
+
+		// Identical spec while still `pending` MUST coalesce
+		const duplicatePending = await store.createJob({
+			spec: {
+				kind: "checkpoint_retry",
+				targetType: "pipeline_retry",
+				targetId: "pr-wait-1",
+				forceDanger: false,
+				probesDir: "/tmp/probes",
+			},
+		});
+		assert.equal(duplicatePending.jobId, first.jobId);
+
+		// Different spec (`itemKeys`) MUST NOT be swallowed into the broader pending retry
+		const targetedPending = await store.createJob({
+			spec: {
+				kind: "checkpoint_retry",
+				targetType: "pipeline_retry",
+				targetId: "pr-wait-1",
+				itemKeys: ["item-a"],
+				forceDanger: false,
+				probesDir: "/tmp/probes",
+			},
+		});
+		assert.notEqual(targetedPending.jobId, first.jobId);
+		await store.setPhase(targetedPending.jobId, "cancelled");
+
+		// Transition `first` into `waiting_batch` (worker exited after batch wave submission)
+		await store.setPhase(first.jobId, "waiting_batch");
+
+		// Now submitting a fresh `checkpoint_retry` MUST create a brand-new `pending` job
+		// AND supersede the dormant `waiting_batch` shell to `succeeded`!
+		const freshAfterWaitingBatch = await store.createJob({
+			spec: {
+				kind: "checkpoint_retry",
+				targetType: "pipeline_retry",
+				targetId: "pr-wait-1",
+				forceDanger: false,
+				probesDir: "/tmp/probes",
+			},
+		});
+		assert.notEqual(freshAfterWaitingBatch.jobId, first.jobId);
+		assert.equal(freshAfterWaitingBatch.phase, "pending");
+
+		const supersededFirst = await store.getJob(first.jobId);
+		assert.equal(supersededFirst?.phase, "succeeded");
+	} finally {
+		db.close();
+		await ws.cleanup();
+	}
+});

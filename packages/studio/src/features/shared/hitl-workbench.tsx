@@ -16,7 +16,8 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { fmtDateTime } from "@/lib/format";
+import { fmtCountNoun, fmtDateTime } from "@/lib/format";
+import { statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import type {
 	HitlResumeRequest,
@@ -844,11 +845,64 @@ export function HitlReviewWorkbench({
 	const hasFallbackGroupsOnly =
 		items.length === 0 && hitlGroups.some((g) => g.count > 0);
 	if (suspendedItems.length === 0 && !hasFallbackGroupsOnly) {
+		let waitingBatchCount = 0;
+		let waitingBarrierCount = 0;
+		let liveCount = 0;
+		let failedCount = 0;
+		let doneCount = 0;
+		let otherCount = 0;
+		for (const item of items) {
+			if (isRunWaitingOnBatch(item)) {
+				waitingBatchCount += 1;
+			} else if (isRunWaitingOnBarrier(item)) {
+				waitingBarrierCount += 1;
+			} else {
+				const badge = resolveRunBadgeTarget(item);
+				const meta = statusMeta(badge.domain, badge.value);
+				if (meta.live) {
+					liveCount += 1;
+				} else if (meta.tone === "error") {
+					failedCount += 1;
+				} else if (meta.tone === "success") {
+					doneCount += 1;
+				} else {
+					otherCount += 1;
+				}
+			}
+		}
+		const summaryParts = [
+			waitingBatchCount > 0
+				? `${fmtCountNoun(waitingBatchCount, "item")} waiting on background batch`
+				: null,
+			waitingBarrierCount > 0
+				? `${fmtCountNoun(waitingBarrierCount, "item")} waiting at stage barrier`
+				: null,
+			liveCount > 0
+				? `${fmtCountNoun(liveCount, "item")} currently running`
+				: null,
+			failedCount > 0
+				? `${fmtCountNoun(failedCount, "item")} stopped by quality check or error`
+				: null,
+			doneCount > 0 ? `${fmtCountNoun(doneCount, "item")} completed` : null,
+			otherCount > 0
+				? `${fmtCountNoun(otherCount, "item")} skipped or inactive`
+				: null,
+		].filter((part): part is string => part !== null);
+
+		const emptyHint =
+			items.length === 0
+				? "No pending human-in-the-loop checkpoints in this pipeline run."
+				: doneCount === items.length
+					? `No pending human-in-the-loop checkpoints — all ${fmtCountNoun(doneCount, "item")} completed without requiring review.`
+					: summaryParts.length > 0
+						? `No pending human-in-the-loop checkpoints — ${summaryParts.join(", ")}.`
+						: "No pending human-in-the-loop checkpoints — items are processing in background or finished without triggering a review checkpoint.";
+
 		return (
 			<StateBlock
 				kind="empty"
-				title="No pending human-in-the-loop decisions"
-				hint="All items in this pipeline run have either completed or have no active suspension checkpoints."
+				title="No items waiting for human review"
+				hint={emptyHint}
 			/>
 		);
 	}

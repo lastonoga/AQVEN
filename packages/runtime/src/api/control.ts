@@ -41,6 +41,7 @@ export interface RunControlStatus {
 	status: string;
 	startedAt: string;
 	matrixId: string | null;
+	pipelineRunId?: string | null;
 	ownership: "ui" | "external";
 	alive: boolean;
 	pid: number | null;
@@ -470,6 +471,7 @@ export async function runControlStatuses(
 			status: String(row.status),
 			startedAt: String(row.started_at),
 			matrixId,
+			pipelineRunId,
 		};
 		if (ctlJob) {
 			const workerAlive =

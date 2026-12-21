@@ -75,7 +75,7 @@ function deriveHealthState(
 
 function primaryActionForPipelineBatchRecovery(
 	pipelineRunId: string,
-	label = "Recover failed & stuck batches",
+	label = "Retry as batch",
 	mode: "retry_batch" | "fallback_sync" = "retry_batch",
 ): ControllerAlertAction {
 	return {
@@ -229,10 +229,10 @@ export async function evaluateControllerWatchdog(
 					autoHealingAction: nextSubmitIso
 						? `Batch outbox scheduled next submit retry at ${nextSubmitIso}`
 						: "Batch outbox drains queued 'collecting' waves automatically on next tick",
-					suggestedAction: "Trigger Poll & Sync Now if controller is paused",
+					suggestedAction: "Check status now if background runner is paused",
 					primaryAction: {
 						kind: "sync_batches",
-						label: "Poll & Sync Now",
+						label: "Check status now",
 						endpoint: "/api/batches/sync",
 						method: "POST",
 						body: pipeId ? { pipelineRunId: pipeId } : {},
@@ -258,10 +258,11 @@ export async function evaluateControllerWatchdog(
 						summary: `Remote batch ${bjobId.slice(0, 12)} (${wavePart}${stageId}${pinPart}) passed expires_at without settling${rowErr ? ` — ${rowErr}` : ""}`,
 						autoHealingAction:
 							"Poller expires overdue remote batches and triggers provider failover if configured",
-						suggestedAction: "Poll & Sync Now or retry batch on fallback pin",
+						suggestedAction:
+							"Check status now or retry batch on fallback provider",
 						primaryAction: {
 							kind: "sync_batches",
-							label: "Poll & Sync Now",
+							label: "Check status now",
 							endpoint: "/api/batches/sync",
 							method: "POST",
 							body: { batchJobId: bjobId },
@@ -287,19 +288,19 @@ export async function evaluateControllerWatchdog(
 						batchJobId: bjobId,
 						summary: `Remote batch ${bjobId.slice(0, 12)} has not been polled for ${Math.round((nowMs - lastPollMs) / 60_000)}m`,
 						suggestedAction: controllerRunning
-							? "Trigger Poll & Sync Now"
-							: "Start controller daemon to resume background batch polling",
+							? "Check provider status now"
+							: "Start background runner to resume automatic batch status checks",
 						primaryAction: controllerRunning
 							? {
 									kind: "sync_batches",
-									label: "Poll & Sync Now",
+									label: "Check status now",
 									endpoint: "/api/batches/sync",
 									method: "POST",
 									body: { batchJobId: bjobId },
 								}
 							: {
 									kind: "start_controller",
-									label: "Start Controller",
+									label: "Start background runner",
 									endpoint: "/api/controller/start",
 									method: "POST",
 								},
@@ -357,10 +358,10 @@ export async function evaluateControllerWatchdog(
 						batchJobId: top.batchJobId,
 						summary,
 						suggestedAction:
-							"Recover failed batches (consolidate & resubmit wave) or fallback failed items to synchronous LLM execution",
+							"Retry as batch (~50% cheaper queue) or run failed items immediately via the live API",
 						primaryAction: primaryActionForPipelineBatchRecovery(
 							pipeRunId,
-							"Recover All Failed Batches",
+							"Retry as batch",
 							"retry_batch",
 						),
 					});
@@ -464,12 +465,12 @@ export async function evaluateControllerWatchdog(
 				severity: "critical",
 				targetType: "controller",
 				targetId: "singleton",
-				summary: `Controller daemon is stopped while ${activeJobRows.length} active job(s) remain unfinished in SQLite`,
+				summary: `Background runner is stopped while ${activeJobRows.length} active task(s) remain unfinished`,
 				suggestedAction:
-					"Start the Controller daemon so unfinished jobs and batch polls resume",
+					"Start the background runner so unfinished tasks and batch checks resume",
 				primaryAction: {
 					kind: "start_controller",
-					label: "Start Controller",
+					label: "Start background runner",
 					endpoint: "/api/controller/start",
 					method: "POST",
 				},

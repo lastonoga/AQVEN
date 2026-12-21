@@ -40,6 +40,11 @@ import {
 } from "@/components/layout/batch-notifications-dropdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+	Collapsible,
+	CollapsibleContent,
+	CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { ScreenError } from "@/features/shared/screen";
 import {
 	activeAlertsOf,
@@ -64,12 +69,14 @@ import {
 	useSyncBatches,
 } from "@/lib/api";
 import {
+	fmtCountNoun,
 	fmtDateTime,
 	fmtDuration,
 	fmtNumber,
 	fmtRelativeTime,
 	fmtUsd,
 } from "@/lib/format";
+import { humanizeTechnicalError } from "@/lib/humanize-error";
 import {
 	controllerAlertCodeMeta,
 	controllerAlertSeverityTone,
@@ -95,6 +102,7 @@ import type {
 	BatchJobSummary,
 	ControllerAlertItem,
 	ControllerLogEntry,
+	ControllerLogsResponse,
 	ControllerReconcileCheckResult,
 	LlmRouteLiveStats,
 	OrchestratorJobSummary,
@@ -105,9 +113,10 @@ import {
 	Activity,
 	ArrowRight,
 	Ban,
+	ChevronRight,
 	Download,
+	Eye,
 	EyeOff,
-	Layers,
 	LoaderCircle,
 	Pause,
 	Play,
@@ -118,12 +127,14 @@ import {
 	Square,
 	Wrench,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 const WORKER_PROGRESS_STALE_WARN_MS = 10 * 60_000;
 const BATCH_POLL_STALE_WARN_MS = 5 * 60_000;
 const BATCH_SUBMITTING_STUCK_MS = 3 * 60_000;
+const UUID_LIKE_RE =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function fmtLogClock(iso: string): string {
 	const t = Date.parse(iso);
@@ -138,12 +149,7 @@ function fmtLogClock(iso: string): string {
 
 function fmtUptime(ms: number | undefined): string {
 	if (ms == null || !Number.isFinite(ms)) return "—";
-	if (ms < 60_000) return fmtDuration(ms);
-	const mins = Math.floor(ms / 60_000);
-	const secs = Math.floor((ms % 60_000) / 1_000);
-	if (mins < 60) return `${mins}m ${secs}s`;
-	const hrs = Math.floor(mins / 60);
-	return `${hrs}h ${mins % 60}m`;
+	return fmtDuration(ms);
 }
 
 function downloadLogsJson(entries: ControllerLogEntry[]): void {
@@ -152,7 +158,7 @@ function downloadLogsJson(entries: ControllerLogEntry[]): void {
 	const url = URL.createObjectURL(blob);
 	const a = document.createElement("a");
 	a.href = url;
-	a.download = `aqven-controller-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`;
+	a.download = `aqven-activity-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`;
 	document.body.appendChild(a);
 	a.click();
 	a.remove();
@@ -160,9 +166,8 @@ function downloadLogsJson(entries: ControllerLogEntry[]): void {
 }
 
 /**
- * Identifies worker pod stdout/stderr stdio lines so operators can hide noisy
- * subprocess console lines while preserving control-plane `worker:completed`
- * and reconciler/batch/error lifecycle events.
+ * Identifies worker subprocess stdout/stderr console lines so operators can
+ * hide noisy stdio output while preserving lifecycle, batch, and error events.
  */
 export function isWorkerStdioLogEntry(
 	entry: Pick<ControllerLogEntry, "component" | "action" | "details">,
@@ -181,12 +186,41 @@ export function isWorkerStdioLogEntry(
 	return stream === "stdout" || stream === "stderr";
 }
 
+function isLowLevelInternalLogEntry(entry: ControllerLogEntry): boolean {
+	if (isWorkerStdioLogEntry(entry)) return true;
+	if (entry.level === "error" || entry.level === "warn") return false;
+	if (entry.component === "lease" || entry.component === "rpc") return true;
+	const actionLower = entry.action.toLowerCase();
+	if (
+		actionLower.includes("batch_sync") ||
+		entry.message.includes("workspace_batches") ||
+		entry.details?.targetId === "workspace_batches" ||
+		entry.details?.kind === "batch_sync"
+	) {
+		return true;
+	}
+	return false;
+}
+
 export function filterControllerLogEntries(
 	entries: readonly ControllerLogEntry[],
-	options: { hideWorkerStdio: boolean },
+	options: {
+		hideWorkerStdio?: boolean;
+		hideLowLevelInternal?: boolean;
+	},
 ): ControllerLogEntry[] {
-	if (!options.hideWorkerStdio) return [...entries];
-	return entries.filter((entry) => !isWorkerStdioLogEntry(entry));
+	if (!options.hideWorkerStdio && !options.hideLowLevelInternal) {
+		return [...entries];
+	}
+	return entries.filter((entry) => {
+		if (options.hideLowLevelInternal && isLowLevelInternalLogEntry(entry)) {
+			return false;
+		}
+		if (options.hideWorkerStdio && isWorkerStdioLogEntry(entry)) {
+			return false;
+		}
+		return true;
+	});
 }
 
 export function resolveDiagnosticCheckPresentation(
@@ -206,7 +240,7 @@ export function resolveDiagnosticCheckPresentation(
 	if (hasCritical) {
 		return {
 			tone: "error",
-			title: `Diagnostic check detected critical incident(s) (epoch #${lastCheck.epoch}, pid ${lastCheck.pid})`,
+			title: `Health check detected critical issue(s) (PID ${lastCheck.pid}, epoch #${lastCheck.epoch})`,
 		};
 	}
 	const hasWarning =
@@ -218,12 +252,12 @@ export function resolveDiagnosticCheckPresentation(
 	if (hasWarning) {
 		return {
 			tone: "warning",
-			title: `Diagnostic check reported warnings (epoch #${lastCheck.epoch}, pid ${lastCheck.pid})`,
+			title: `Health check reported warnings (PID ${lastCheck.pid}, epoch #${lastCheck.epoch})`,
 		};
 	}
 	return {
 		tone: "success",
-		title: `Diagnostic check healthy (epoch #${lastCheck.epoch}, pid ${lastCheck.pid})`,
+		title: `Health check passed — all background tasks healthy (PID ${lastCheck.pid})`,
 	};
 }
 
@@ -259,6 +293,96 @@ export function isBatchPollStale(
 	);
 	if (!Number.isFinite(anchor)) return false;
 	return nowMs - anchor >= BATCH_POLL_STALE_WARN_MS;
+}
+
+function humanizeAlertSummary(summary: string): {
+	headline: string;
+	context: string | null;
+	hint: string | null;
+	verbatim: string;
+	hasTechnicalDetails: boolean;
+} {
+	const bracketColonIdx = summary.indexOf("]: ");
+	const plainColonIdx = summary.indexOf(": ");
+	const splitIdx =
+		bracketColonIdx !== -1
+			? bracketColonIdx + 1
+			: plainColonIdx > 0
+				? plainColonIdx
+				: -1;
+
+	if (splitIdx > 0) {
+		const prefix = summary.slice(0, splitIdx).trim();
+		const tail = summary.slice(splitIdx + 2).trim();
+		if (tail) {
+			const tailHuman = humanizeTechnicalError(tail);
+			if (tailHuman.showTechnicalDetails || tailHuman.headline !== tail) {
+				return {
+					headline: tailHuman.headline,
+					context: /^error$/i.test(prefix) ? null : prefix,
+					hint: tailHuman.hint,
+					verbatim: summary,
+					hasTechnicalDetails: true,
+				};
+			}
+		}
+	}
+
+	const fullHuman = humanizeTechnicalError(summary);
+	if (fullHuman.showTechnicalDetails || fullHuman.headline !== summary.trim()) {
+		return {
+			headline: fullHuman.headline,
+			context: null,
+			hint: fullHuman.hint,
+			verbatim: summary,
+			hasTechnicalDetails: true,
+		};
+	}
+
+	return {
+		headline: summary,
+		context: null,
+		hint: null,
+		verbatim: summary,
+		hasTechnicalDetails: false,
+	};
+}
+
+function InlineHumanizedError({
+	rawError,
+	muted = false,
+}: {
+	rawError: string;
+	muted?: boolean;
+}) {
+	const humanized = humanizeTechnicalError(rawError);
+	return (
+		<div className="space-y-1">
+			<div
+				className={cn(
+					"text-[11px] leading-snug font-medium break-words",
+					muted ? "text-muted-foreground" : TONE_TEXT.error,
+				)}
+			>
+				{humanized.headline}
+			</div>
+			{humanized.hint && !muted && (
+				<div className="text-[11px] leading-snug break-words text-secondary-foreground">
+					{humanized.hint}
+				</div>
+			)}
+			{humanized.showTechnicalDetails && (
+				<details className="group">
+					<summary className="cursor-pointer select-none text-[10px] font-medium text-muted-foreground hover:text-foreground">
+						Technical details
+					</summary>
+					<pre className="mt-1 max-h-40 overflow-auto rounded border border-border bg-muted/50 px-2 py-1.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-secondary-foreground">
+						{rawError}
+					</pre>
+				</details>
+			)}
+		</div>
+	);
 }
 
 export function ControllerLogRepeatBadge({
@@ -357,13 +481,13 @@ export function SystemActiveIncidentsPanel({
 					)}
 				</div>
 				<span className="text-xs text-secondary-foreground">
-					Level-triggered controller invariants · self-resolves when healthy
+					Live health checks · clears automatically once resolved
 				</span>
 			</div>
 
 			{errorMessage && (
 				<ToneAlert tone="error" title="Incident recovery action failed">
-					{errorMessage}
+					<InlineHumanizedError rawError={errorMessage} />
 				</ToneAlert>
 			)}
 
@@ -374,6 +498,7 @@ export function SystemActiveIncidentsPanel({
 					const target = resolveAlertTargetHref(alert);
 					const actionDesc = resolveAlertActionDescriptor(alert);
 					const isActing = actingIncidentKey === alert.incidentKey;
+					const summaryInfo = humanizeAlertSummary(alert.summary);
 
 					return (
 						<div
@@ -413,8 +538,31 @@ export function SystemActiveIncidentsPanel({
 								</div>
 
 								<div className="font-medium break-words text-foreground">
-									{alert.summary}
+									{summaryInfo.headline}
 								</div>
+
+								{summaryInfo.context && (
+									<div className="text-[11px] break-words text-secondary-foreground">
+										{summaryInfo.context}
+									</div>
+								)}
+
+								{summaryInfo.hint && (
+									<div className="text-[11px] break-words text-secondary-foreground">
+										{summaryInfo.hint}
+									</div>
+								)}
+
+								{summaryInfo.hasTechnicalDetails && (
+									<details className="group pt-0.5">
+										<summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
+											Technical details
+										</summary>
+										<pre className="mt-1 max-h-40 overflow-auto rounded border border-border bg-muted/50 px-2.5 py-1.5 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-secondary-foreground">
+											{summaryInfo.verbatim}
+										</pre>
+									</details>
+								)}
 
 								{(alert.autoHealingAction || alert.suggestedAction) && (
 									<div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-secondary-foreground">
@@ -472,6 +620,44 @@ export function SystemActiveIncidentsPanel({
 	);
 }
 
+export type GroupedRunControlRow = RunControlStatus & {
+	rowKey: string;
+	activeItemCount: number;
+};
+
+export function groupRunControlRows(
+	runCtrlList: readonly RunControlStatus[],
+): GroupedRunControlRow[] {
+	const out: GroupedRunControlRow[] = [];
+	const byPipelineRun = new Map<string, GroupedRunControlRow>();
+	for (const r of runCtrlList) {
+		if (r.pipelineRunId) {
+			const existing = byPipelineRun.get(r.pipelineRunId);
+			if (existing) {
+				existing.activeItemCount += 1;
+				if (r.alive) existing.alive = true;
+				if (!r.orphan) existing.orphan = false;
+				if (existing.pid == null && r.pid != null) existing.pid = r.pid;
+				continue;
+			}
+			const grouped: GroupedRunControlRow = {
+				...r,
+				rowKey: `pipeline:${r.pipelineRunId}`,
+				activeItemCount: 1,
+			};
+			byPipelineRun.set(r.pipelineRunId, grouped);
+			out.push(grouped);
+		} else {
+			out.push({
+				...r,
+				rowKey: `run:${r.runId}`,
+				activeItemCount: 1,
+			});
+		}
+	}
+	return out;
+}
+
 const VALID_TABS = ["logs", "batches", "jobs", "broker", "raw"] as const;
 type SystemTab = (typeof VALID_TABS)[number];
 
@@ -482,12 +668,16 @@ export default function SystemScreen() {
 		? (rawTab as SystemTab)
 		: "logs";
 
+	const [techDiagOpen, setTechDiagOpen] = useState(false);
+
 	const [selectedLevels, setSelectedLevels] = useState<string[]>([]);
 	const [selectedComponents, setSelectedComponents] = useState<string[]>([]);
 	const [selectedEpoch, setSelectedEpoch] = useState<string>("all");
 	const [logSearch, setLogSearch] = useState("");
 	const [jobFilterId, setJobFilterId] = useState<string>("");
-	const [hideWorkerStdio, setHideWorkerStdio] = useState<boolean>(false);
+	const [showLowLevelEvents, setShowLowLevelEvents] = useState<boolean>(false);
+	const [pausedLogsSnapshot, setPausedLogsSnapshot] =
+		useState<ControllerLogsResponse | null>(null);
 	const [logPage, setLogPage] = useState(1);
 	const [logPageSize, setLogPageSize] = useState<PageSizeOption>(100);
 	const logPerPage = resolveQueryPerPage(logPageSize);
@@ -560,9 +750,45 @@ export default function SystemScreen() {
 
 	const statusData = controllerStatus.data;
 	const jobsList = controllerJobs.data ?? [];
-	const logsData = controllerLogs.data;
+	const liveLogsData = controllerLogs.data;
 	const runCtrlList = runControl.data ?? [];
 	const allBatchesList = workspaceBatches.data ?? [];
+
+	// Preserve last known log total & payload across tab switches (`includeFileTail` reload) so badge counts never flicker `1800 -> 0 -> 1800`
+	const lastKnownTotalRef = useRef<number>(0);
+	const lastKnownLogsDataRef = useRef<ControllerLogsResponse | undefined>(
+		undefined,
+	);
+	if (liveLogsData != null) {
+		lastKnownTotalRef.current = liveLogsData.total;
+		lastKnownLogsDataRef.current = liveLogsData;
+	}
+	const logsData =
+		pausedLogsSnapshot ?? liveLogsData ?? lastKnownLogsDataRef.current;
+	const isLogsPaused = pausedLogsSnapshot !== null;
+	const pendingLiveLogDelta =
+		isLogsPaused && liveLogsData != null
+			? Math.max(0, liveLogsData.total - pausedLogsSnapshot.total)
+			: 0;
+
+	// Raw process output auto-scroll to bottom on load while respecting manual upward scrolling
+	const rawPreRef = useRef<HTMLPreElement | null>(null);
+	const rawStickToBottomRef = useRef<boolean>(true);
+	const rawTailText = useMemo(
+		() => (liveLogsData?.logFileTail ?? logsData?.logFileTail ?? []).join("\n"),
+		[liveLogsData?.logFileTail, logsData?.logFileTail],
+	);
+	useEffect(() => {
+		if (tab !== "raw") {
+			rawStickToBottomRef.current = true;
+			return;
+		}
+		const el = rawPreRef.current;
+		if (el && rawStickToBottomRef.current && rawTailText.length > 0) {
+			el.scrollTop = el.scrollHeight;
+		}
+	}, [tab, rawTailText]);
+
 	const activeBatchesList = useMemo(
 		() => allBatchesList.filter((b) => isActiveBatchStatus(b.status)),
 		[allBatchesList],
@@ -576,6 +802,54 @@ export default function SystemScreen() {
 	const llmRoutes: LlmRouteLiveStats[] = statusData?.ok
 		? (statusData.llmRoutes ?? [])
 		: [];
+
+	const groupedRunCtrlList = useMemo(
+		() => groupRunControlRows(runCtrlList),
+		[runCtrlList],
+	);
+
+	const pipelineIdByRunId = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const b of allBatchesList) {
+			if (b.pipelineRunId && b.pipelineId && !map.has(b.pipelineRunId)) {
+				map.set(b.pipelineRunId, b.pipelineId);
+			}
+		}
+		for (const j of jobsList) {
+			if (
+				j.pipelineRunId &&
+				j.targetId &&
+				j.targetId !== "workspace_batches" &&
+				j.targetId !== j.pipelineRunId &&
+				!UUID_LIKE_RE.test(j.targetId) &&
+				!map.has(j.pipelineRunId)
+			) {
+				map.set(j.pipelineRunId, j.targetId);
+			}
+		}
+		return map;
+	}, [allBatchesList, jobsList]);
+
+	const probeIdByRunId = useMemo(() => {
+		const map = new Map<string, string>();
+		for (const r of runCtrlList) {
+			if (r.runId && r.probeId) {
+				map.set(r.runId, r.probeId);
+			}
+		}
+		for (const j of jobsList) {
+			if (
+				j.runId &&
+				j.targetId &&
+				j.targetId !== j.runId &&
+				!UUID_LIKE_RE.test(j.targetId) &&
+				!map.has(j.runId)
+			) {
+				map.set(j.runId, j.targetId);
+			}
+		}
+		return map;
+	}, [runCtrlList, jobsList]);
 
 	const kpis = useMemo<RichKpiDescriptor[]>(() => {
 		const isOnline = Boolean(statusData?.ok);
@@ -606,56 +880,67 @@ export default function SystemScreen() {
 		}
 
 		const orphanCount = runCtrlList.filter((r) => r.orphan).length;
-		const uiOwnedCount = runCtrlList.filter((r) => r.ownership === "ui").length;
 		const failedBatchesCount = allBatchesList.filter(
 			(b) => b.canRetry === true,
 		).length;
 
-		const controlPlaneHeadline = isOnline
-			? `${healthMeta ? healthMeta.label : "Online"} · epoch #${statusData?.ok ? statusData.epoch : 1}`
-			: healthMeta && healthMeta.tone !== "neutral"
-				? `${healthMeta.label} · daemon stopped`
-				: "Idle (on-demand)";
+		const activeCampaignIds = new Set<string>();
+		for (const j of jobsList) {
+			if (isNonTerminalOrchestratorJobPhase(j.phase) && j.pipelineRunId) {
+				activeCampaignIds.add(j.pipelineRunId);
+			}
+		}
+		for (const b of activeBatchesList) {
+			if (b.pipelineRunId) {
+				activeCampaignIds.add(b.pipelineRunId);
+			}
+		}
+		const activeCampaignsCount = activeCampaignIds.size;
 
 		return [
 			{
-				label: "Control plane",
-				value: controlPlaneHeadline,
+				label: "Background runner",
+				value: isOnline
+					? healthMeta
+						? healthMeta.label
+						: "Healthy"
+					: "Stopped (auto-starts)",
 				text: true,
 				secondary: statusData?.ok
-					? `pid ${statusData.pid} · code gen v${statusData.codeGeneration} · up ${fmtUptime(statusData.uptimeMs)}`
-					: statusData && !statusData.ok && statusData.lastKnownEpoch != null
-						? `last epoch #${statusData.lastKnownEpoch} · wakes automatically on job/check`
-						: "spawns automatically on first run, check, or batch sync",
+					? `Running for ${fmtUptime(statusData.uptimeMs)}`
+					: "Starts automatically when you launch a run or batch",
 			},
 			{
-				label: "Worker pods & jobs",
-				value: statusData?.ok
-					? `${statusData.activeWorkers} pods / ${liveJobsCount} active`
-					: `0 pods / ${liveJobsCount} active`,
+				label: "Background tasks",
+				value:
+					liveJobsCount > 0
+						? fmtCountNoun(liveJobsCount, "active task")
+						: "No active tasks",
 				text: true,
-				secondary: `${fmtNumber(jobsList.length)} total jobs · ${waitingBatchJobs} waiting batch · ${crashBackoffJobs} hold/backoff`,
+				secondary: `${waitingBatchJobs > 0 ? `${waitingBatchJobs} waiting on batch · ` : ""}${crashBackoffJobs > 0 ? `${crashBackoffJobs} retrying · ` : ""}${statusData?.ok ? fmtCountNoun(statusData.activeWorkers, "worker") : "0 workers"} running`,
 			},
 			{
-				label: "Central LLM broker",
+				label: "Model rate limits",
 				value:
 					llmRoutes.length > 0
-						? `${totalInFlight}/${totalCapacity} slots`
-						: "0 active routes",
+						? `${totalInFlight} / ${totalCapacity} active requests`
+						: "Idle",
 				text: true,
 				secondary:
 					llmRoutes.length > 0
-						? `${llmRoutes.length} route(s) · ${totalQueued} queued · ${throttledRoutes} throttled`
-						: "routes register dynamically on first LLM request",
+						? `${fmtCountNoun(llmRoutes.length, "model route")} · ${totalQueued} queued${throttledRoutes > 0 ? ` · ${throttledRoutes} cooling down` : ""}`
+						: "Concurrency limits activate automatically during runs",
 			},
 			{
 				label: "Active runs & batches",
-				value: `${runCtrlList.length} runs · ${activeBatchesList.length} batches`,
+				value: `${activeCampaignsCount > 0 ? `${fmtCountNoun(activeCampaignsCount, "campaign")} · ` : `${fmtCountNoun(groupedRunCtrlList.length, "run")} · `}${fmtCountNoun(activeBatchesList.length, "batch", "batches")}`,
 				text: true,
 				secondary:
 					failedBatchesCount > 0
-						? `${failedBatchesCount} unrecovered failed batch(es) · ${orphanCount} unowned`
-						: `${uiOwnedCount} controller-owned · ${orphanCount} unowned`,
+						? `${fmtCountNoun(failedBatchesCount, "failed batch", "failed batches")} ${failedBatchesCount === 1 ? "needs" : "need"} attention`
+						: orphanCount > 0
+							? fmtCountNoun(orphanCount, "unmanaged run")
+							: "All tasks managed automatically",
 			},
 		];
 	}, [
@@ -663,6 +948,7 @@ export default function SystemScreen() {
 		jobsList,
 		llmRoutes,
 		runCtrlList,
+		groupedRunCtrlList,
 		activeBatchesList,
 		allBatchesList,
 	]);
@@ -747,18 +1033,37 @@ export default function SystemScreen() {
 		}
 		if (jobSearch.trim()) {
 			const q = jobSearch.trim().toLowerCase();
-			out = out.filter(
-				(j) =>
+			out = out.filter((j) => {
+				const resolvedPipeline = j.pipelineRunId
+					? pipelineIdByRunId.get(j.pipelineRunId)
+					: undefined;
+				const resolvedProbe = j.runId ? probeIdByRunId.get(j.runId) : undefined;
+				const friendlyTarget =
+					j.targetId === "workspace_batches"
+						? "automatic batch status check"
+						: "";
+				return (
 					j.jobId.toLowerCase().includes(q) ||
 					j.targetId.toLowerCase().includes(q) ||
+					friendlyTarget.includes(q) ||
+					(resolvedPipeline?.toLowerCase().includes(q) ?? false) ||
+					(resolvedProbe?.toLowerCase().includes(q) ?? false) ||
 					(j.runId?.toLowerCase().includes(q) ?? false) ||
 					(j.pipelineRunId?.toLowerCase().includes(q) ?? false) ||
 					(j.itemKey?.toLowerCase().includes(q) ?? false) ||
-					(j.error?.toLowerCase().includes(q) ?? false),
-			);
+					(j.error?.toLowerCase().includes(q) ?? false)
+				);
+			});
 		}
 		return out;
-	}, [jobsList, jobScope, selectedJobPhases, jobSearch]);
+	}, [
+		jobsList,
+		jobScope,
+		selectedJobPhases,
+		jobSearch,
+		pipelineIdByRunId,
+		probeIdByRunId,
+	]);
 
 	const pagedJobs = useMemo(
 		() => slicePage(filteredJobs, jobPage, jobPageSize),
@@ -836,13 +1141,21 @@ export default function SystemScreen() {
 	);
 
 	const rawLogItems = logsData?.items ?? [];
-	const logItems = useMemo(
-		() => filterControllerLogEntries(rawLogItems, { hideWorkerStdio }),
-		[rawLogItems, hideWorkerStdio],
+	const lowLevelEventsOnPageCount = useMemo(
+		() =>
+			rawLogItems.filter((entry) => isLowLevelInternalLogEntry(entry)).length,
+		[rawLogItems],
 	);
-	const hiddenWorkerStdioCount = rawLogItems.length - logItems.length;
+	const logItems = useMemo(
+		() =>
+			filterControllerLogEntries(rawLogItems, {
+				hideLowLevelInternal: !showLowLevelEvents,
+			}),
+		[rawLogItems, showLowLevelEvents],
+	);
+	const hiddenLowLevelCount = rawLogItems.length - logItems.length;
 
-	if (controllerStatus.loading && controllerLogs.loading) {
+	if (controllerStatus.loading && controllerLogs.loading && !logsData) {
 		return <ScreenSkeleton />;
 	}
 	if (controllerStatus.error && !statusData) {
@@ -863,11 +1176,11 @@ export default function SystemScreen() {
 					<Tip
 						content={
 							e.lastSeenAt && (e.repeatCount ?? 1) > 1
-								? `First: ${fmtDateTime(e.createdAt)} · Last seen: ${fmtDateTime(e.lastSeenAt)}`
-								: `${fmtDateTime(e.createdAt)} (${e.createdAt})`
+								? `First: ${fmtDateTime(e.createdAt)} · Last seen: ${fmtDateTime(e.lastSeenAt)} · Epoch #${e.epoch} (${e.controllerId})`
+								: `${fmtDateTime(e.createdAt)} (${e.createdAt}) · Epoch #${e.epoch} (${e.controllerId})`
 						}
 					>
-						<span className="font-mono text-xs tabular-nums">
+						<span className="cursor-help font-mono text-xs tabular-nums">
 							{fmtLogClock(e.lastSeenAt ?? e.createdAt)}
 						</span>
 					</Tip>
@@ -875,23 +1188,6 @@ export default function SystemScreen() {
 						#{e.eventId} · {fmtRelativeTime(e.lastSeenAt ?? e.createdAt)}
 					</div>
 				</div>
-			),
-		},
-		{
-			key: "epoch",
-			label: "Epoch",
-			render: (e) => (
-				<Tip content={`Controller ${e.controllerId}`}>
-					<Badge
-						variant="outline"
-						className={cn(
-							"h-5 px-1.5 font-mono text-[10px] tabular-nums",
-							TONE_BADGE_SOFT.neutral,
-						)}
-					>
-						#{e.epoch}
-					</Badge>
-				</Tip>
 			),
 		},
 		{
@@ -919,7 +1215,7 @@ export default function SystemScreen() {
 		},
 		{
 			key: "message",
-			label: "What controller did / checked",
+			label: "Event & linked tasks",
 			render: (e) => (
 				<div className="min-w-64 max-w-2xl space-y-1">
 					<div className="flex flex-wrap items-start gap-1.5">
@@ -938,7 +1234,7 @@ export default function SystemScreen() {
 									to={`/pipeline-runs/${encodeURIComponent(e.pipelineRunId)}`}
 									className="inline-flex items-center rounded border border-border bg-muted px-1.5 py-px font-mono text-[10px] text-accent hover:underline"
 								>
-									pipeline:{e.pipelineRunId.slice(0, 8)}
+									campaign:{e.pipelineRunId.slice(0, 8)}
 								</Link>
 							)}
 							{e.runId && (
@@ -953,6 +1249,7 @@ export default function SystemScreen() {
 								<button
 									type="button"
 									onClick={() => {
+										setPausedLogsSnapshot(null);
 										setJobFilterId((cur) =>
 											cur === e.jobId ? "" : (e.jobId ?? ""),
 										);
@@ -965,12 +1262,12 @@ export default function SystemScreen() {
 											: "border-border bg-muted text-secondary-foreground hover:text-foreground",
 									)}
 								>
-									job:{e.jobId.slice(0, 8)}
+									task:{e.jobId.slice(0, 8)}
 								</button>
 							)}
 							{e.workerPid != null && (
 								<span className="inline-flex items-center rounded border border-border bg-card px-1.5 py-px font-mono text-[10px] text-secondary-foreground tabular-nums">
-									pid:{e.workerPid}
+									PID {e.workerPid}
 								</span>
 							)}
 						</div>
@@ -980,26 +1277,23 @@ export default function SystemScreen() {
 		},
 		{
 			key: "details",
-			label: "Payload",
-			render: (e) =>
-				e.details ? (
-					<Button
-						size="xs"
-						variant="outline"
-						onClick={() => setInspectedEvent(e)}
-					>
-						Inspect
-					</Button>
-				) : (
-					<span className="text-xs text-muted-foreground">—</span>
-				),
+			label: "Details",
+			render: (e) => (
+				<Button
+					size="xs"
+					variant={e.details ? "outline" : "ghost"}
+					onClick={() => setInspectedEvent(e)}
+				>
+					Inspect
+				</Button>
+			),
 		},
 	];
 
 	const batchColumns: Column<BatchJobSummary>[] = [
 		{
 			key: "batch",
-			label: "Batch & Wave",
+			label: "Batch",
 			render: (b) => {
 				const compactExt = compactExternalBatchId(b.externalBatchId);
 				return (
@@ -1016,7 +1310,7 @@ export default function SystemScreen() {
 									TONE_BADGE_SOFT.info,
 								)}
 							>
-								w#{b.waveIndex}
+								Batch #{b.waveIndex}
 							</Badge>
 						</div>
 						{compactExt && b.externalBatchId ? (
@@ -1026,8 +1320,8 @@ export default function SystemScreen() {
 								</div>
 							</Tip>
 						) : (
-							<div className="font-mono text-[10px] text-muted-foreground">
-								local outbox
+							<div className="text-[11px] text-muted-foreground">
+								Queued locally
 							</div>
 						)}
 					</div>
@@ -1065,23 +1359,23 @@ export default function SystemScreen() {
 					<div className="space-y-0.5 whitespace-nowrap">
 						<StatusBadge domain="batchJob" value={b.status} size="xs" />
 						{stuckSubmitting && (
-							<div className={cn("font-mono text-[10px]", TONE_TEXT.error)}>
-								stuck submitting
+							<div className={cn("text-[10px] font-medium", TONE_TEXT.error)}>
+								Stuck submitting
 							</div>
 						)}
 						{!stuckSubmitting && pollStale && (
-							<div className={cn("font-mono text-[10px]", TONE_TEXT.warning)}>
-								poll stale
+							<div className={cn("text-[10px] font-medium", TONE_TEXT.warning)}>
+								Status check overdue
 							</div>
 						)}
 						{b.canRetry === true && (
-							<div className={cn("font-mono text-[10px]", TONE_TEXT.error)}>
-								action required
+							<div className={cn("text-[10px] font-medium", TONE_TEXT.error)}>
+								Needs attention
 							</div>
 						)}
 						{isSuperseded && (
-							<div className="font-mono text-[10px] text-muted-foreground">
-								superseded
+							<div className="text-[10px] text-muted-foreground">
+								Replaced by retry
 							</div>
 						)}
 					</div>
@@ -1091,26 +1385,18 @@ export default function SystemScreen() {
 		{
 			key: "model",
 			label: "Model & Transport",
-			render: (b) => (
-				<div className="min-w-36 max-w-56 space-y-0.5">
-					<Tip
-						content={`Requested: ${b.modelRequested} · Batch: ${b.batchModelId} (${b.endpoint})`}
-					>
-						<div className="truncate font-mono text-xs">
-							{b.batchModelId || b.modelRequested}
-						</div>
-					</Tip>
-					<div className="flex flex-wrap items-center gap-1">
-						<Badge
-							variant="outline"
-							className={cn(
-								"h-4 px-1.5 font-mono text-[10px]",
-								TONE_BADGE_SOFT.neutral,
-							)}
+			render: (b) => {
+				const displayModel = b.batchModelId || b.modelRequested;
+				return (
+					<div className="min-w-44 max-w-sm space-y-0.5">
+						<Tip
+							content={`Requested: ${b.modelRequested} · Batch: ${b.batchModelId} (${b.endpoint})`}
 						>
-							{b.transportId}
-						</Badge>
-						{b.providerPin && (
+							<div title={displayModel} className="truncate font-mono text-xs">
+								{displayModel}
+							</div>
+						</Tip>
+						<div className="flex flex-wrap items-center gap-1">
 							<Badge
 								variant="outline"
 								className={cn(
@@ -1118,17 +1404,28 @@ export default function SystemScreen() {
 									TONE_BADGE_SOFT.neutral,
 								)}
 							>
-								pin:{b.providerPin}
+								{b.transportId}
 							</Badge>
-						)}
-						{b.payloadBytes > 0 && (
-							<span className="font-mono text-[10px] text-muted-foreground">
-								{formatBytesCompact(b.payloadBytes)}
-							</span>
-						)}
+							{b.providerPin && (
+								<Badge
+									variant="outline"
+									className={cn(
+										"h-4 px-1.5 font-mono text-[10px]",
+										TONE_BADGE_SOFT.neutral,
+									)}
+								>
+									pin:{b.providerPin}
+								</Badge>
+							)}
+							{b.payloadBytes > 0 && (
+								<span className="font-mono text-[10px] text-muted-foreground">
+									{formatBytesCompact(b.payloadBytes)}
+								</span>
+							)}
+						</div>
 					</div>
-				</div>
-			),
+				);
+			},
 		},
 		{
 			key: "progress",
@@ -1167,14 +1464,14 @@ export default function SystemScreen() {
 		},
 		{
 			key: "staleness",
-			label: "Staleness / Error",
+			label: "Last Checked / Issue",
 			render: (b) => {
 				const elapsed = formatBatchElapsed(
 					b.submittedAt ?? b.createdAt,
 					b.completedAt,
 				);
 				return (
-					<div className="min-w-44 max-w-md space-y-0.5 text-[11px]">
+					<div className="min-w-48 max-w-md space-y-1 text-[11px]">
 						<Tip
 							content={[
 								`Created: ${fmtDateTime(b.createdAt)}`,
@@ -1182,7 +1479,7 @@ export default function SystemScreen() {
 									? `Submitted: ${fmtDateTime(b.submittedAt)}`
 									: null,
 								b.lastPolledAt
-									? `Last polled: ${fmtDateTime(b.lastPolledAt)}`
+									? `Last checked: ${fmtDateTime(b.lastPolledAt)}`
 									: null,
 								b.expiresAt ? `Expires: ${fmtDateTime(b.expiresAt)}` : null,
 							]
@@ -1191,24 +1488,16 @@ export default function SystemScreen() {
 						>
 							<div className="text-secondary-foreground tabular-nums">
 								{b.lastPolledAt
-									? `polled ${fmtRelativeTime(b.lastPolledAt)}`
+									? `checked ${fmtRelativeTime(b.lastPolledAt)}`
 									: `created ${fmtRelativeTime(b.createdAt)}`}
 								{elapsed ? ` · ${elapsed}` : ""}
 							</div>
 						</Tip>
 						{b.error && (
-							<Tip content={b.error}>
-								<div
-									className={cn(
-										"font-mono text-[11px] leading-snug break-words",
-										b.canRetry === false
-											? "line-clamp-2 text-muted-foreground"
-											: TONE_TEXT.error,
-									)}
-								>
-									{b.error}
-								</div>
-							</Tip>
+							<InlineHumanizedError
+								rawError={b.error}
+								muted={b.canRetry === false}
+							/>
 						)}
 					</div>
 				);
@@ -1268,14 +1557,14 @@ export default function SystemScreen() {
 								) : (
 									<Wrench aria-hidden className="size-3" />
 								)}
-								Recover Campaign
+								Retry as batch
 							</Button>
 						)}
 						{active && (
 							<ConfirmActionPopover
-								title={`Cancel Wave #${b.waveIndex} batch?`}
-								description={`Cancels provider batch ${b.shortBatchJobId} on ${b.pipelineId} (${b.stageId}).`}
-								confirmLabel="Cancel batch"
+								title={`Cancel Batch #${b.waveIndex}?`}
+								description={`Stops waiting on provider batch ${b.shortBatchJobId} on ${b.pipelineId} (${b.stageId}) and moves pending requests to the live API queue.`}
+								confirmLabel="Cancel & run live"
 								pending={cancelBatch.cancellingId === b.batchJobId}
 								disabled={cancelBatch.pending || mode === "mocks"}
 								disabledReason={
@@ -1284,7 +1573,11 @@ export default function SystemScreen() {
 										: undefined
 								}
 								error={cancelBatch.error?.message ?? null}
-								onConfirm={() => cancelBatch.cancelBatch(b.batchJobId)}
+								onConfirm={() =>
+									cancelBatch.cancelBatch(b.batchJobId, {
+										fallbackToSync: true,
+									})
+								}
 							>
 								<Button size="xs" variant="outline">
 									<Ban aria-hidden className="size-3" /> Cancel
@@ -1300,13 +1593,14 @@ export default function SystemScreen() {
 	const jobColumns: Column<OrchestratorJobSummary>[] = [
 		{
 			key: "jobId",
-			label: "Job",
+			label: "Task",
 			render: (j) => (
 				<div>
 					<div className="flex items-center gap-1.5">
 						<button
 							type="button"
 							onClick={() => {
+								setPausedLogsSnapshot(null);
 								setJobFilterId(j.jobId);
 								setLogPage(1);
 								setParams({ tab: "logs" }, { replace: true });
@@ -1333,48 +1627,132 @@ export default function SystemScreen() {
 		{
 			key: "target",
 			label: "Target & binding",
-			render: (j) => (
-				<div className="space-y-0.5">
-					<div className="font-mono text-xs font-medium">{j.targetId}</div>
-					<div className="flex flex-wrap items-center gap-1.5">
-						{j.pipelineRunId && (
-							<Link
-								to={`/pipeline-runs/${encodeURIComponent(j.pipelineRunId)}`}
-								className="font-mono text-[11px] text-accent hover:underline"
-							>
-								campaign {j.pipelineRunId.slice(0, 8)}
-							</Link>
+			render: (j) => {
+				const isWorkspaceBatchSync = j.targetId === "workspace_batches";
+				const targetIsUuid =
+					UUID_LIKE_RE.test(j.targetId) ||
+					j.targetId === j.pipelineRunId ||
+					j.targetId === j.runId;
+				const resolvedPipelineId = j.pipelineRunId
+					? pipelineIdByRunId.get(j.pipelineRunId)
+					: undefined;
+				const resolvedProbeId = j.runId
+					? probeIdByRunId.get(j.runId)
+					: undefined;
+
+				const primaryLabel = isWorkspaceBatchSync
+					? "Automatic batch status check"
+					: targetIsUuid
+						? (resolvedPipelineId ?? resolvedProbeId ?? null)
+						: j.targetId;
+
+				return (
+					<div className="min-w-44 space-y-0.5">
+						{primaryLabel ? (
+							<div className="flex flex-wrap items-center gap-1.5">
+								<span
+									className={cn(
+										"text-xs font-medium",
+										!isWorkspaceBatchSync && "font-mono",
+									)}
+								>
+									{primaryLabel}
+								</span>
+								{targetIsUuid && (
+									<CopyButton value={j.targetId} label="target ID" />
+								)}
+							</div>
+						) : j.targetId === j.pipelineRunId && j.pipelineRunId ? (
+							<div className="flex flex-wrap items-center gap-1.5">
+								<Tip content={j.pipelineRunId}>
+									<Link
+										to={`/pipeline-runs/${encodeURIComponent(j.pipelineRunId)}`}
+										className="font-mono text-xs font-semibold text-accent hover:underline"
+									>
+										campaign {j.pipelineRunId.slice(0, 8)}
+									</Link>
+								</Tip>
+								<CopyButton value={j.pipelineRunId} label="ID" />
+							</div>
+						) : j.targetId === j.runId && j.runId ? (
+							<div className="flex flex-wrap items-center gap-1.5">
+								<Tip content={j.runId}>
+									<Link
+										to={`/runs/${encodeURIComponent(j.runId)}`}
+										className="font-mono text-xs font-semibold text-accent hover:underline"
+									>
+										run {j.runId.slice(0, 8)}
+									</Link>
+								</Tip>
+								<CopyButton value={j.runId} label="ID" />
+							</div>
+						) : (
+							<div className="flex flex-wrap items-center gap-1.5">
+								<Tip content={j.targetId}>
+									<span className="font-mono text-xs font-medium">
+										{j.targetId.slice(0, 8)}
+									</span>
+								</Tip>
+								<CopyButton value={j.targetId} label="ID" />
+							</div>
 						)}
-						{j.runId && (
-							<Link
-								to={`/runs/${encodeURIComponent(j.runId)}`}
-								className="font-mono text-[11px] text-accent hover:underline"
-							>
-								run {j.runId.slice(0, 8)}
-							</Link>
-						)}
-						{j.matrixId && (
-							<Link
-								to={`/matrix/${encodeURIComponent(j.matrixId)}`}
-								className="font-mono text-[11px] text-accent hover:underline"
-							>
-								{j.matrixId}
-							</Link>
-						)}
-						{j.stageId && (
-							<span className="font-mono text-[10px] text-secondary-foreground">
-								stage:{j.stageId}
-							</span>
-						)}
+
+						<div className="flex flex-wrap items-center gap-1.5">
+							{j.pipelineRunId &&
+								(primaryLabel != null || j.targetId !== j.pipelineRunId) && (
+									<span className="inline-flex items-center gap-1">
+										<Tip content={j.pipelineRunId}>
+											<Link
+												to={`/pipeline-runs/${encodeURIComponent(j.pipelineRunId)}`}
+												className="font-mono text-[11px] text-accent hover:underline"
+											>
+												campaign {j.pipelineRunId.slice(0, 8)}
+											</Link>
+										</Tip>
+										<CopyButton value={j.pipelineRunId} label="ID" />
+									</span>
+								)}
+							{j.runId && (primaryLabel != null || j.targetId !== j.runId) && (
+								<span className="inline-flex items-center gap-1">
+									<Tip content={j.runId}>
+										<Link
+											to={`/runs/${encodeURIComponent(j.runId)}`}
+											className="font-mono text-[11px] text-accent hover:underline"
+										>
+											run {j.runId.slice(0, 8)}
+										</Link>
+									</Tip>
+									<CopyButton value={j.runId} label="ID" />
+								</span>
+							)}
+							{j.matrixId && (
+								<Link
+									to={`/matrix/${encodeURIComponent(j.matrixId)}`}
+									className="font-mono text-[11px] text-accent hover:underline"
+								>
+									{j.matrixId}
+								</Link>
+							)}
+							{j.stageId && (
+								<span className="font-mono text-[10px] text-secondary-foreground">
+									stage:{j.stageId}
+								</span>
+							)}
+							{j.itemKey && (
+								<span className="font-mono text-[10px] text-muted-foreground">
+									item:{j.itemKey}
+								</span>
+							)}
+						</div>
 					</div>
-				</div>
-			),
+				);
+			},
 		},
 		{
 			key: "phase",
 			label: "Phase / Desired",
 			render: (j) => (
-				<div className="space-y-1">
+				<div className="max-w-md space-y-1">
 					<div className="flex flex-wrap items-center gap-1">
 						<StatusBadge
 							domain="orchestratorJobPhase"
@@ -1389,28 +1767,25 @@ export default function SystemScreen() {
 							/>
 						)}
 					</div>
-					{j.error && (
-						<Tip content={j.error}>
-							<div className="max-w-md font-mono text-[11px] leading-snug break-words text-error">
-								{j.error}
-							</div>
-						</Tip>
-					)}
+					{j.error && <InlineHumanizedError rawError={j.error} />}
 				</div>
 			),
 		},
 		{
 			key: "worker",
-			label: "Worker Pod",
+			label: "Process",
 			render: (j) =>
 				j.workerPid != null ? (
-					<div className="font-mono text-xs tabular-nums">
-						<div>pid {j.workerPid}</div>
-						<div className="text-[10px] text-secondary-foreground">
-							gen v{j.workerGeneration}
-							{j.attemptSeq != null ? ` · att #${j.attemptSeq}` : ""}
+					<Tip content={`Code generation v${j.workerGeneration}`}>
+						<div className="cursor-help font-mono text-xs tabular-nums">
+							<div>PID {j.workerPid}</div>
+							{j.attemptSeq != null && (
+								<div className="text-[10px] text-secondary-foreground">
+									attempt #{j.attemptSeq}
+								</div>
+							)}
 						</div>
-					</div>
+					</Tip>
 				) : (
 					<span className="text-xs text-muted-foreground">—</span>
 				),
@@ -1419,23 +1794,36 @@ export default function SystemScreen() {
 			key: "crashes",
 			label: "Restarts",
 			num: true,
-			render: (j) => (
-				<div className="tabular-nums">
-					<span
-						className={cn(
-							"font-mono text-xs",
-							j.crashCount > 0 ? "font-semibold text-warning" : "",
+			render: (j) => {
+				const overLimit = j.crashCount > j.maxCrashes;
+				return (
+					<div className="tabular-nums">
+						{overLimit ? (
+							<Tip
+								content={`${fmtCountNoun(j.crashCount, "total crash", "total crashes")} (automatic restart limit: ${j.maxCrashes})`}
+							>
+								<span className="cursor-help font-mono text-xs font-semibold whitespace-nowrap text-error">
+									{j.maxCrashes}/{j.maxCrashes} (limit reached)
+								</span>
+							</Tip>
+						) : (
+							<span
+								className={cn(
+									"font-mono text-xs",
+									j.crashCount > 0 ? "font-semibold text-warning" : "",
+								)}
+							>
+								{j.crashCount}/{j.maxCrashes}
+							</span>
 						)}
-					>
-						{j.crashCount}/{j.maxCrashes}
-					</span>
-					{j.nextRetryAt && (
-						<div className="text-[10px] text-warning">
-							retry {fmtRelativeTime(j.nextRetryAt)}
-						</div>
-					)}
-				</div>
-			),
+						{j.nextRetryAt && (
+							<div className="text-[10px] text-warning">
+								retry {fmtRelativeTime(j.nextRetryAt)}
+							</div>
+						)}
+					</div>
+				);
+			},
 		},
 		{
 			key: "progress",
@@ -1547,14 +1935,14 @@ export default function SystemScreen() {
 									{isPaused ? "Resume" : "Pause"}
 								</Button>
 								<ConfirmActionPopover
-									title={`Cancel job ${j.jobId.slice(0, 8)}?`}
-									description={`Sets desiredState to "${DESIRED_CANCELLED}" for ${j.targetId} (cascades across child worker jobs).`}
-									confirmLabel="Cancel job"
+									title={`Cancel task ${j.jobId.slice(0, 8)}?`}
+									description={`Stops background task ${j.jobId.slice(0, 8)} and any child worker processes.`}
+									confirmLabel="Cancel task"
 									pending={isActingOnThis}
 									disabled={disabled}
 									disabledReason={
 										mode === "mocks"
-											? "Mock mode — controller job controls require the live API."
+											? "Mock mode — background task controls require the live API."
 											: undefined
 									}
 									error={jobControl.error?.message ?? null}
@@ -1577,10 +1965,34 @@ export default function SystemScreen() {
 	const routeColumns: Column<LlmRouteLiveStats>[] = [
 		{
 			key: "key",
-			label: "Route key",
-			render: (r) => (
-				<span className="font-mono text-xs font-medium">{r.key}</span>
-			),
+			label: "Model & Provider",
+			render: (r) => {
+				const pipeIdx = r.key.indexOf("|");
+				const provider = pipeIdx > 0 ? r.key.slice(0, pipeIdx).trim() : null;
+				const model =
+					pipeIdx > 0 ? r.key.slice(pipeIdx + 1).trim() || r.key : r.key;
+				return (
+					<div className="flex flex-wrap items-center gap-1.5">
+						<Tip content={`Full route key: ${r.key}`}>
+							<span className="cursor-help font-mono text-xs font-medium text-foreground">
+								{model}
+							</span>
+						</Tip>
+						{provider && (
+							<Badge
+								variant="outline"
+								className={cn(
+									"h-4 px-1.5 font-mono text-[10px]",
+									TONE_BADGE_SOFT.neutral,
+								)}
+							>
+								{provider}
+							</Badge>
+						)}
+						<CopyButton value={r.key} label="route" />
+					</div>
+				);
+			},
 		},
 		{
 			key: "state",
@@ -1591,7 +2003,7 @@ export default function SystemScreen() {
 		},
 		{
 			key: "strategy",
-			label: "AIMD strategy",
+			label: "Scaling mode",
 			render: (r) => (
 				<Badge
 					variant="outline"
@@ -1600,18 +2012,31 @@ export default function SystemScreen() {
 						TONE_BADGE_SOFT.neutral,
 					)}
 				>
-					{r.strategy}
+					{r.strategy === "auto"
+						? "Adaptive (auto)"
+						: r.strategy === "fixed"
+							? "Fixed limit"
+							: r.strategy === "max"
+								? "Max capacity"
+								: r.strategy}
 				</Badge>
 			),
 		},
 		{
 			key: "slots",
-			label: "In-flight / Capacity",
+			label: "Active / Current limit",
 			num: true,
 			render: (r) => (
-				<span className="font-mono text-xs tabular-nums">
-					{r.inFlight} / {r.capacity}{" "}
-					<span className="text-muted-foreground">(max {r.maxCapacity})</span>
+				<span className="font-mono text-xs whitespace-nowrap tabular-nums">
+					<span
+						className={cn(r.inFlight > 0 && "font-semibold text-foreground")}
+					>
+						{r.inFlight} active
+					</span>{" "}
+					/ {r.capacity} limit{" "}
+					<span className="ml-1.5 text-[11px] text-muted-foreground">
+						ceiling {r.maxCapacity}
+					</span>
 				</span>
 			),
 		},
@@ -1639,32 +2064,59 @@ export default function SystemScreen() {
 					{r.cooldownRemainingMs > 0
 						? `${fmtDuration(r.cooldownRemainingMs)} cooldown`
 						: r.windowRemaining != null
-							? `${fmtNumber(r.windowRemaining)} rem`
+							? `${fmtNumber(r.windowRemaining)} remaining`
 							: "—"}
 				</span>
 			),
 		},
 	];
 
-	const runCtrlColumns: Column<RunControlStatus>[] = [
+	const runCtrlColumns: Column<GroupedRunControlRow>[] = [
 		{
 			key: "runId",
-			label: "Run",
-			render: (r) => (
-				<Link
-					to={`/runs/${encodeURIComponent(r.runId)}`}
-					className="font-mono text-xs font-semibold text-accent underline-offset-3 hover:underline"
-				>
-					{r.runId.slice(0, 8)}
-				</Link>
-			),
+			label: "Run / Campaign",
+			render: (r) =>
+				r.pipelineRunId ? (
+					<div className="flex flex-wrap items-center gap-1.5">
+						<Link
+							to={`/pipeline-runs/${encodeURIComponent(r.pipelineRunId)}`}
+							className="font-mono text-xs font-semibold text-accent underline-offset-3 hover:underline"
+						>
+							{r.pipelineRunId.slice(0, 8)}
+						</Link>
+						<Badge
+							variant="outline"
+							className={cn(
+								"h-4 px-1.5 font-mono text-[10px]",
+								TONE_BADGE_SOFT.info,
+							)}
+						>
+							{fmtCountNoun(r.activeItemCount, "active item")}
+						</Badge>
+						<CopyButton value={r.pipelineRunId} label="ID" />
+					</div>
+				) : (
+					<div className="flex items-center gap-1.5">
+						<Link
+							to={`/runs/${encodeURIComponent(r.runId)}`}
+							className="font-mono text-xs font-semibold text-accent underline-offset-3 hover:underline"
+						>
+							{r.runId.slice(0, 8)}
+						</Link>
+						<CopyButton value={r.runId} label="ID" />
+					</div>
+				),
 		},
 		{
 			key: "probeId",
-			label: "Probe",
+			label: "Probe / Pipeline",
 			render: (r) => (
 				<Link
-					to={`/probes/${encodeURIComponent(r.probeId)}`}
+					to={
+						r.pipelineRunId
+							? `/pipelines/${encodeURIComponent(r.probeId)}`
+							: `/probes/${encodeURIComponent(r.probeId)}`
+					}
 					className="font-mono text-xs text-accent underline-offset-3 hover:underline"
 				>
 					{r.probeId}
@@ -1678,7 +2130,7 @@ export default function SystemScreen() {
 		},
 		{
 			key: "ownership",
-			label: "Owner",
+			label: "Managed by",
 			render: (r) => (
 				<Badge
 					variant="outline"
@@ -1689,25 +2141,25 @@ export default function SystemScreen() {
 							: TONE_BADGE_SOFT.neutral,
 					)}
 				>
-					{r.ownership === "ui" ? "controller (ui)" : "external"}
+					{r.ownership === "ui" ? "Background runner" : "External CLI"}
 				</Badge>
 			),
 		},
 		{
 			key: "pid",
-			label: "Process lease",
+			label: "Process",
 			render: (r) => (
 				<span className="font-mono text-xs tabular-nums">
-					{r.pid != null ? `pid ${r.pid}` : "—"} ·{" "}
+					{r.pid != null ? `PID ${r.pid}` : "—"} ·{" "}
 					<span className={r.alive ? "text-success" : "text-error"}>
-						{r.alive ? "alive" : "dead"}
+						{r.alive ? "running" : "stopped"}
 					</span>
 				</span>
 			),
 		},
 		{
 			key: "phase",
-			label: "Orchestrator phase",
+			label: "Task phase",
 			render: (r) =>
 				r.phase ? (
 					<StatusBadge
@@ -1730,7 +2182,7 @@ export default function SystemScreen() {
 						r.orphan ? TONE_BADGE_SOFT.error : TONE_BADGE_SOFT.success,
 					)}
 				>
-					{r.orphan ? "orphaned" : "healthy"}
+					{r.orphan ? "unmanaged" : "healthy"}
 				</Badge>
 			),
 		},
@@ -1739,21 +2191,32 @@ export default function SystemScreen() {
 			label: "Action",
 			num: true,
 			render: (r) => {
+				if (r.pipelineRunId) {
+					return (
+						<Button size="xs" variant="outline" asChild>
+							<Link
+								to={`/pipeline-runs/${encodeURIComponent(r.pipelineRunId)}`}
+							>
+								Open campaign
+							</Link>
+						</Button>
+					);
+				}
 				const canStop = r.ownership === "ui" && r.alive && !r.orphan;
 				const disabledReason =
 					mode === "mocks"
 						? "Mock mode — live run control requires the live API."
 						: r.orphan
-							? "Orphaned run — owner process is already dead."
+							? "Unmanaged run — owner process is already stopped."
 							: r.ownership !== "ui"
-								? "External run — started outside Studio/Controller."
+								? "External run — started outside Studio."
 								: !r.alive
-									? "Owner process is not alive."
+									? "Owner process is no longer running."
 									: undefined;
 				return (
 					<ConfirmActionPopover
 						title={`Stop live run ${r.runId.slice(0, 8)}?`}
-						description={`Signals worker/process ${r.pid != null ? `pid ${r.pid}` : ""} on probe "${r.probeId}" to abort immediately.`}
+						description={`Signals worker process ${r.pid != null ? `PID ${r.pid}` : ""} on probe "${r.probeId}" to abort immediately.`}
 						confirmLabel="Stop run"
 						pending={runAction.pending}
 						disabled={!canStop || runAction.pending || mode === "mocks"}
@@ -1776,32 +2239,65 @@ export default function SystemScreen() {
 
 	const epochs = logsData?.epochs ?? [];
 	const logFilteredTotal = logsData?.filteredTotal ?? 0;
-	const logTotal = logsData?.total ?? 0;
+	const logTotal = logsData?.total ?? lastKnownTotalRef.current;
 	const diagnosticPresentation = reconciler.lastCheck
 		? resolveDiagnosticCheckPresentation(reconciler.lastCheck, activeAlerts)
 		: null;
+	const logFileTailLines =
+		liveLogsData?.logFileTail ?? logsData?.logFileTail ?? [];
 
 	return (
 		<div className="space-y-[var(--sp-5)]">
 			<LiveIndicator state={controllerStatus} variant="notice" />
 			<PanelHeading
-				title="System & Controller"
-				subtitle="unified control plane lease, watchdog incidents, provider batches, worker pods, central LLM broker, and durable event log"
+				title={
+					<span className="inline-flex flex-wrap items-center gap-2.5">
+						<span>System & Background Runner</span>
+						<LiveIndicator
+							state={controllerStatus}
+							className="font-normal tracking-normal"
+						/>
+					</span>
+				}
+				subtitle="Background execution service, active tasks, provider batches, model rate limits, and activity logs."
 				actions={
 					<div className="flex flex-wrap items-center gap-2">
-						<LiveIndicator state={controllerStatus} />
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={reconciler.pending || mode === "mocks"}
+							onClick={() => void reconciler.reconcileNow()}
+						>
+							<Activity
+								aria-hidden
+								className={cn(reconciler.pending && "animate-spin")}
+							/>
+							{reconciler.pending ? "Checking…" : "Run health check"}
+						</Button>
+						{!controllerStatus.live && (
+							<Button
+								size="sm"
+								variant="outline"
+								onClick={() => refreshAll()}
+								aria-label="Refresh system status and logs"
+							>
+								<RefreshCw aria-hidden />
+								Refresh
+							</Button>
+						)}
+						<span aria-hidden className="mx-0.5 h-4 w-px bg-border" />
 						{statusData?.ok ? (
 							<>
 								<ConfirmActionPopover
-									title="Restart controller daemon?"
-									description={`Gracefully stops pid ${statusData.pid} (${statusData.activeWorkers} active worker pod(s), ${statusData.activeJobs} active job(s)) and boots a fresh epoch.`}
-									confirmLabel="Restart controller"
+									title="Restart background runner?"
+									description={`Gracefully stops process PID ${statusData.pid} (${fmtCountNoun(statusData.activeWorkers, "active worker")}, ${fmtCountNoun(statusData.activeJobs, "active task")}) and starts a fresh runner instance.`}
+									confirmLabel="Restart runner"
 									tone="warning"
 									pending={controllerLifecycle.activeAction === "restart"}
 									disabled={controllerLifecycle.pending || mode === "mocks"}
 									disabledReason={
 										mode === "mocks"
-											? "Mock mode — controller lifecycle controls require the live API."
+											? "Mock mode — runner lifecycle controls require the live API."
 											: undefined
 									}
 									error={controllerLifecycle.error?.message ?? null}
@@ -1819,18 +2315,18 @@ export default function SystemScreen() {
 													"animate-spin",
 											)}
 										/>
-										Restart
+										Restart runner
 									</Button>
 								</ConfirmActionPopover>
 								<ConfirmActionPopover
-									title="Stop controller daemon?"
-									description={`Shuts down aqven controller pid ${statusData.pid} (${statusData.activeWorkers} active worker pod(s), ${statusData.activeJobs} active job(s)). Passive Studio polling will not auto-respawn it.`}
-									confirmLabel="Stop controller"
+									title="Stop background runner?"
+									description={`Shuts down background runner PID ${statusData.pid} (${fmtCountNoun(statusData.activeWorkers, "active worker")}, ${fmtCountNoun(statusData.activeJobs, "active task")}). Passive Studio polling will not restart it until you launch a new run or health check.`}
+									confirmLabel="Stop runner"
 									pending={controllerLifecycle.activeAction === "stop"}
 									disabled={controllerLifecycle.pending || mode === "mocks"}
 									disabledReason={
 										mode === "mocks"
-											? "Mock mode — controller lifecycle controls require the live API."
+											? "Mock mode — runner lifecycle controls require the live API."
 											: undefined
 									}
 									error={controllerLifecycle.error?.message ?? null}
@@ -1839,9 +2335,13 @@ export default function SystemScreen() {
 										return Boolean(res);
 									}}
 								>
-									<Button size="sm" variant="outline">
+									<Button
+										size="sm"
+										variant="outline"
+										className="border-error/40 text-error hover:bg-error/10 hover:text-error"
+									>
 										<Power aria-hidden />
-										Stop
+										Stop runner
 									</Button>
 								</ConfirmActionPopover>
 							</>
@@ -1858,51 +2358,9 @@ export default function SystemScreen() {
 								)}
 								{controllerLifecycle.activeAction === "start"
 									? "Starting…"
-									: "Start controller"}
+									: "Start runner"}
 							</Button>
 						)}
-						<Button
-							size="sm"
-							variant="outline"
-							disabled={reconciler.pending || mode === "mocks"}
-							onClick={() => void reconciler.reconcileNow()}
-						>
-							<Activity
-								aria-hidden
-								className={cn(reconciler.pending && "animate-spin")}
-							/>
-							{reconciler.pending ? "Checking…" : "Run check"}
-						</Button>
-						<Button
-							size="sm"
-							variant="outline"
-							disabled={batchSync.pending || mode === "mocks"}
-							onClick={() => void batchSync.syncBatches({})}
-						>
-							<Layers
-								aria-hidden
-								className={cn(batchSync.pending && "animate-spin")}
-							/>
-							{batchSync.pending ? "Syncing…" : "Sync batches"}
-						</Button>
-						<Button
-							size="sm"
-							variant="outline"
-							disabled={
-								controllerStatus.refreshing || controllerLogs.refreshing
-							}
-							onClick={() => refreshAll()}
-							aria-label="Refresh system status and logs"
-						>
-							<RefreshCw
-								aria-hidden
-								className={cn(
-									(controllerStatus.refreshing || controllerLogs.refreshing) &&
-										"animate-spin",
-								)}
-							/>
-							Refresh
-						</Button>
 					</div>
 				}
 			/>
@@ -1918,23 +2376,25 @@ export default function SystemScreen() {
 			/>
 
 			{controllerLifecycle.error && (
-				<ToneAlert tone="error" title="Controller lifecycle action failed">
-					{controllerLifecycle.error.message}
+				<ToneAlert tone="error" title="Background runner action failed">
+					<InlineHumanizedError rawError={controllerLifecycle.error.message} />
 				</ToneAlert>
 			)}
 			{(jobControl.error || jobRetry.error) && (
-				<ToneAlert tone="error" title="Job control failed">
-					{(jobControl.error ?? jobRetry.error)?.message}
+				<ToneAlert tone="error" title="Task control failed">
+					<InlineHumanizedError
+						rawError={(jobControl.error ?? jobRetry.error)?.message ?? ""}
+					/>
 				</ToneAlert>
 			)}
 			{runAction.error && (
 				<ToneAlert tone="error" title="Run control failed">
-					{runAction.error.message}
+					<InlineHumanizedError rawError={runAction.error.message} />
 				</ToneAlert>
 			)}
 			{reconciler.error && (
-				<ToneAlert tone="error" title="Controller check failed">
-					{reconciler.error.message}
+				<ToneAlert tone="error" title="Health check failed">
+					<InlineHumanizedError rawError={reconciler.error.message} />
 				</ToneAlert>
 			)}
 			{(batchSync.error ||
@@ -1942,14 +2402,16 @@ export default function SystemScreen() {
 				retryBatch.error ||
 				recoverBatches.error) && (
 				<ToneAlert tone="error" title="Batch operation failed">
-					{
-						(
-							batchSync.error ??
-							cancelBatch.error ??
-							retryBatch.error ??
-							recoverBatches.error
-						)?.message
-					}
+					<InlineHumanizedError
+						rawError={
+							(
+								batchSync.error ??
+								cancelBatch.error ??
+								retryBatch.error ??
+								recoverBatches.error
+							)?.message ?? ""
+						}
+					/>
 				</ToneAlert>
 			)}
 			{reconciler.lastCheck && diagnosticPresentation && (
@@ -1957,14 +2419,21 @@ export default function SystemScreen() {
 					tone={diagnosticPresentation.tone}
 					title={diagnosticPresentation.title}
 				>
-					Checked {reconciler.lastCheck.activeJobsChecked} active job(s),{" "}
-					{reconciler.lastCheck.activeWorkersAlive} live worker pod(s),{" "}
-					{reconciler.lastCheck.activeRunsCount} running run(s) (
-					{reconciler.lastCheck.orphanedRunsCount} unowned), pendingBatchWork=
-					{String(reconciler.lastCheck.pendingBatchWork)},{" "}
-					{reconciler.lastCheck.llmRoutesCount} LLM route(s)
+					Checked{" "}
+					{fmtCountNoun(reconciler.lastCheck.activeJobsChecked, "active task")},{" "}
+					{fmtCountNoun(
+						reconciler.lastCheck.activeWorkersAlive,
+						"running worker",
+					)}
+					, {fmtCountNoun(reconciler.lastCheck.activeRunsCount, "active run")} (
+					{fmtCountNoun(reconciler.lastCheck.orphanedRunsCount, "unmanaged")}),{" "}
+					{reconciler.lastCheck.pendingBatchWork
+						? "provider batches pending"
+						: "no pending batch work"}
+					, and{" "}
+					{fmtCountNoun(reconciler.lastCheck.llmRoutesCount, "model route")}
 					{(reconciler.lastCheck.alerts?.length ?? 0) > 0
-						? `, ${reconciler.lastCheck.alerts?.length} active alert(s)`
+						? `, ${fmtCountNoun(reconciler.lastCheck.alerts?.length ?? 0, "active alert")}`
 						: ""}
 					.
 				</ToneAlert>
@@ -1972,47 +2441,155 @@ export default function SystemScreen() {
 
 			<KpiStrip kpis={kpis} />
 
-			{statusData?.ok && (
-				<Card className="py-2.5">
-					<div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-secondary-foreground">
-						{statusData.healthState && (
-							<span className="inline-flex items-center gap-1.5">
-								Health:{" "}
-								<StatusBadge
-									domain="controllerHealth"
-									value={statusData.healthState}
-									size="xs"
-								/>
-							</span>
-						)}
-						<span>
-							Controller ID:{" "}
-							<code className="font-mono text-foreground">
-								{statusData.controllerId}
-							</code>
-						</span>
-						{statusData.transport && statusData.endpoint && (
-							<span>
-								Endpoint:{" "}
-								<code className="font-mono text-foreground">
-									{statusData.transport}:{statusData.endpoint}
-								</code>
-							</span>
-						)}
-						<span>
-							DB:{" "}
-							<code className="font-mono text-foreground">
-								{statusData.dbUrl}
-							</code>
-						</span>
-						<span>
-							Started:{" "}
-							<span className="text-foreground">
-								{fmtDateTime(statusData.startedAt)}
-							</span>
-						</span>
-					</div>
-				</Card>
+			{statusData && (
+				<Collapsible open={techDiagOpen} onOpenChange={setTechDiagOpen}>
+					<Card className="gap-0 px-3.5 py-2">
+						<CollapsibleTrigger asChild>
+							<button
+								type="button"
+								className="flex w-full cursor-pointer items-center justify-between gap-2 text-left text-xs text-secondary-foreground hover:text-foreground"
+							>
+								<span className="inline-flex items-center gap-1.5 font-medium">
+									<ChevronRight
+										aria-hidden
+										className={cn(
+											"size-3.5 shrink-0 transition-transform",
+											techDiagOpen && "rotate-90",
+										)}
+									/>
+									Technical diagnostics (PID, socket, database path)
+								</span>
+								<span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+									{statusData.ok
+										? `PID ${statusData.pid} · epoch #${statusData.epoch}`
+										: statusData.lastKnownEpoch != null
+											? `last epoch #${statusData.lastKnownEpoch}`
+											: "stopped"}
+								</span>
+							</button>
+						</CollapsibleTrigger>
+						<CollapsibleContent>
+							<div className="mt-2.5 border-t border-border pt-2.5 text-xs text-secondary-foreground">
+								{statusData.ok ? (
+									<div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+										{statusData.healthState && (
+											<span className="inline-flex items-center gap-1.5">
+												Health:{" "}
+												<StatusBadge
+													domain="controllerHealth"
+													value={statusData.healthState}
+													size="xs"
+												/>
+											</span>
+										)}
+										<span className="inline-flex items-center gap-1.5">
+											PID:{" "}
+											<code className="font-mono text-foreground">
+												{statusData.pid}
+											</code>
+											<CopyButton value={String(statusData.pid)} label="PID" />
+										</span>
+										<span>
+											Epoch:{" "}
+											<code className="font-mono text-foreground">
+												#{statusData.epoch}
+											</code>{" "}
+											· Code gen{" "}
+											<code className="font-mono text-foreground">
+												v{statusData.codeGeneration}
+											</code>
+										</span>
+										<span className="inline-flex items-center gap-1.5">
+											Runner ID:{" "}
+											<code className="font-mono text-foreground">
+												{statusData.controllerId}
+											</code>
+											<CopyButton
+												value={statusData.controllerId}
+												label="runner ID"
+											/>
+										</span>
+										{statusData.transport && statusData.endpoint && (
+											<span className="inline-flex items-center gap-1.5">
+												Socket:{" "}
+												<code className="font-mono break-all text-foreground">
+													{statusData.transport}:{statusData.endpoint}
+												</code>
+												<CopyButton
+													value={`${statusData.transport}:${statusData.endpoint}`}
+													label="socket"
+												/>
+											</span>
+										)}
+										<span className="inline-flex items-center gap-1.5">
+											Database:{" "}
+											<code className="font-mono break-all text-foreground">
+												{statusData.dbUrl}
+											</code>
+											<CopyButton value={statusData.dbUrl} label="DB path" />
+										</span>
+										{statusData.workspaceRoot && (
+											<span className="inline-flex items-center gap-1.5">
+												Workspace:{" "}
+												<code className="font-mono break-all text-foreground">
+													{statusData.workspaceRoot}
+												</code>
+												<CopyButton
+													value={statusData.workspaceRoot}
+													label="workspace"
+												/>
+											</span>
+										)}
+										<span>
+											Started:{" "}
+											<span className="text-foreground">
+												{fmtDateTime(statusData.startedAt)}
+											</span>
+										</span>
+									</div>
+								) : (
+									<div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+										{statusData.healthState && (
+											<span className="inline-flex items-center gap-1.5">
+												Health:{" "}
+												<StatusBadge
+													domain="controllerHealth"
+													value={statusData.healthState}
+													size="xs"
+												/>
+											</span>
+										)}
+										{statusData.lastKnownEpoch != null && (
+											<span>
+												Last known epoch:{" "}
+												<code className="font-mono text-foreground">
+													#{statusData.lastKnownEpoch}
+												</code>
+											</span>
+										)}
+										{statusData.lastKnownControllerId && (
+											<span className="inline-flex items-center gap-1.5">
+												Last runner ID:{" "}
+												<code className="font-mono text-foreground">
+													{statusData.lastKnownControllerId}
+												</code>
+												<CopyButton
+													value={statusData.lastKnownControllerId}
+													label="runner ID"
+												/>
+											</span>
+										)}
+										{statusData.staleInfoFile && (
+											<span>
+												Stale runtime lockfile detected (clears on next start)
+											</span>
+										)}
+									</div>
+								)}
+							</div>
+						</CollapsibleContent>
+					</Card>
+				</Collapsible>
 			)}
 
 			<Tabs
@@ -2023,7 +2600,7 @@ export default function SystemScreen() {
 				items={[
 					{
 						id: "logs",
-						label: "Controller Logs",
+						label: "Activity Log",
 						count: logTotal,
 						content: (
 							<div className="space-y-[var(--sp-4)]">
@@ -2035,6 +2612,7 @@ export default function SystemScreen() {
 											component: selectedComponents,
 										}}
 										onChange={(next) => {
+											setPausedLogsSnapshot(null);
 											setSelectedLevels(next.level ?? []);
 											setSelectedComponents(next.component ?? []);
 											setLogPage(1);
@@ -2045,11 +2623,12 @@ export default function SystemScreen() {
 									<SearchInput
 										value={logSearch}
 										onChange={(v) => {
+											setPausedLogsSnapshot(null);
 											setLogSearch(v);
 											setLogPage(1);
 										}}
-										placeholder="Search message, action, run, job, details…"
-										ariaLabel="Search controller logs"
+										placeholder="Search message, action, run, task, details…"
+										ariaLabel="Search activity logs"
 									/>
 									{jobFilterId && (
 										<Badge
@@ -2059,15 +2638,16 @@ export default function SystemScreen() {
 												TONE_BADGE_SOFT.info,
 											)}
 										>
-											job:{jobFilterId.slice(0, 8)}
+											task:{jobFilterId.slice(0, 8)}
 											<button
 												type="button"
 												onClick={() => {
+													setPausedLogsSnapshot(null);
 													setJobFilterId("");
 													setLogPage(1);
 												}}
 												className="cursor-pointer font-sans font-bold hover:text-foreground"
-												aria-label="Clear job filter"
+												aria-label="Clear task filter"
 											>
 												×
 											</button>
@@ -2078,17 +2658,18 @@ export default function SystemScreen() {
 										selectedEpoch !== "all" ||
 										logSearch ||
 										jobFilterId ||
-										hideWorkerStdio) && (
+										showLowLevelEvents) && (
 										<Button
 											size="xs"
 											variant="ghost"
 											onClick={() => {
+												setPausedLogsSnapshot(null);
 												setSelectedLevels([]);
 												setSelectedComponents([]);
 												setSelectedEpoch("all");
 												setLogSearch("");
 												setJobFilterId("");
-												setHideWorkerStdio(false);
+												setShowLowLevelEvents(false);
 												setLogPage(1);
 											}}
 										>
@@ -2098,33 +2679,83 @@ export default function SystemScreen() {
 									<ToolbarSpacer />
 									<Button
 										size="xs"
-										variant={hideWorkerStdio ? "default" : "outline"}
-										aria-pressed={hideWorkerStdio}
-										onClick={() => setHideWorkerStdio((cur) => !cur)}
+										variant={isLogsPaused ? "default" : "outline"}
+										aria-pressed={isLogsPaused}
+										onClick={() => {
+											setPausedLogsSnapshot((cur) =>
+												cur ? null : (logsData ?? null),
+											);
+										}}
 									>
-										<EyeOff aria-hidden className="size-3" />
-										Hide worker stdio
-										{hideWorkerStdio && hiddenWorkerStdioCount > 0
-											? ` (${hiddenWorkerStdioCount})`
-											: ""}
+										{isLogsPaused ? (
+											<Play aria-hidden className="size-3" />
+										) : (
+											<Pause aria-hidden className="size-3" />
+										)}
+										{isLogsPaused
+											? pendingLiveLogDelta > 0
+												? `Resume live updates (+${fmtNumber(pendingLiveLogDelta)})`
+												: "Resume live updates"
+											: "Pause live updates"}
 									</Button>
-									{epochs.length > 1 && (
-										<Segmented
-											ariaLabel="Filter by controller epoch"
-											value={selectedEpoch}
-											onChange={(v) => {
-												setSelectedEpoch(v);
-												setLogPage(1);
-											}}
-											items={[
-												{ id: "all", label: "All epochs" },
-												...epochs.slice(0, 5).map((ep) => ({
-													id: String(ep),
-													label: `#${ep}`,
-												})),
-											]}
-										/>
-									)}
+									<Button
+										size="xs"
+										variant={showLowLevelEvents ? "default" : "outline"}
+										aria-pressed={showLowLevelEvents}
+										onClick={() => setShowLowLevelEvents((cur) => !cur)}
+									>
+										{showLowLevelEvents ? (
+											<EyeOff aria-hidden className="size-3" />
+										) : (
+											<Eye aria-hidden className="size-3" />
+										)}
+										{showLowLevelEvents
+											? lowLevelEventsOnPageCount > 0
+												? `Hide low-level events (${fmtNumber(lowLevelEventsOnPageCount)})`
+												: "Hide low-level internal events"
+											: hiddenLowLevelCount > 0
+												? `Show low-level events (${fmtNumber(hiddenLowLevelCount)})`
+												: "Show low-level internal events"}
+									</Button>
+									{epochs.length > 1 &&
+										(epochs.length <= 6 ? (
+											<Segmented
+												ariaLabel="Filter by runner epoch"
+												value={selectedEpoch}
+												onChange={(v) => {
+													setPausedLogsSnapshot(null);
+													setSelectedEpoch(v);
+													setLogPage(1);
+												}}
+												items={[
+													{ id: "all", label: "All epochs" },
+													...epochs.map((ep) => ({
+														id: String(ep),
+														label: `#${ep}`,
+													})),
+												]}
+											/>
+										) : (
+											<select
+												aria-label="Filter by runner epoch"
+												value={selectedEpoch}
+												onChange={(ev) => {
+													setPausedLogsSnapshot(null);
+													setSelectedEpoch(ev.target.value);
+													setLogPage(1);
+												}}
+												className="h-7 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground"
+											>
+												<option value="all">
+													All epochs ({epochs.length})
+												</option>
+												{epochs.map((ep) => (
+													<option key={ep} value={String(ep)}>
+														Epoch #{ep}
+													</option>
+												))}
+											</select>
+										))}
 									{logItems.length > 0 && (
 										<Button
 											size="xs"
@@ -2142,15 +2773,29 @@ export default function SystemScreen() {
 										kind={logTotal === 0 ? "empty" : "no-results"}
 										title={
 											logTotal === 0
-												? "No controller events recorded yet"
-												: "No log entries match the active filters"
+												? "No activity events recorded yet"
+												: !showLowLevelEvents && hiddenLowLevelCount > 0
+													? "Only low-level internal events on this page"
+													: "No log entries match the active filters"
 										}
 										hint={
 											logTotal === 0
-												? "Click “Run check” above to wake the controller and record an immediate diagnostic inspection."
-												: hideWorkerStdio && hiddenWorkerStdioCount > 0
-													? `All ${hiddenWorkerStdioCount} entry(ies) on this page were worker stdout/stderr lines. Toggle “Hide worker stdio” off to inspect them.`
+												? "Click “Run health check” above to verify the background runner and record an inspection."
+												: !showLowLevelEvents && hiddenLowLevelCount > 0
+													? `${fmtCountNoun(hiddenLowLevelCount, "routine internal event")} (heartbeats, RPC pings, subprocess stdio, or routine batch checks) hidden on this page.`
 													: "Adjust or reset the level, component, epoch, or search filters."
+										}
+										actions={
+											!showLowLevelEvents && hiddenLowLevelCount > 0 ? (
+												<Button
+													size="xs"
+													variant="outline"
+													onClick={() => setShowLowLevelEvents(true)}
+												>
+													Show low-level events (
+													{fmtNumber(hiddenLowLevelCount)})
+												</Button>
+											) : undefined
 										}
 									/>
 								) : (
@@ -2170,9 +2815,15 @@ export default function SystemScreen() {
 											}
 											pageSize={logPageSize}
 											pageSizeOptions={[20, 50, 100, 250, "all"]}
-											onPageSizeChange={setLogPageSize}
+											onPageSizeChange={(next) => {
+												setPausedLogsSnapshot(null);
+												setLogPageSize(next);
+											}}
 											total={logFilteredTotal}
-											onPage={setLogPage}
+											onPage={(next) => {
+												setPausedLogsSnapshot(null);
+												setLogPage(next);
+											}}
 										/>
 									</div>
 								)}
@@ -2253,7 +2904,7 @@ export default function SystemScreen() {
 										) : (
 											<RefreshCw aria-hidden className="size-3" />
 										)}
-										Poll & Sync Now
+										Check status now
 									</Button>
 								</Toolbar>
 
@@ -2265,7 +2916,7 @@ export default function SystemScreen() {
 												? "No provider batch jobs recorded"
 												: "No provider batches match the active filters"
 										}
-										hint="Asynchronous provider batch waves across all pipeline campaigns appear here with live request progress, staleness tracking, and recovery actions."
+										hint="Asynchronous provider batches across all pipeline campaigns appear here with live request progress, status checks, and recovery actions."
 									/>
 								) : (
 									<div className="space-y-[var(--sp-3)]">
@@ -2296,7 +2947,7 @@ export default function SystemScreen() {
 					},
 					{
 						id: "jobs",
-						label: "Jobs & Worker Pods",
+						label: "Background Tasks",
 						count: jobsList.length,
 						content: (
 							<div className="space-y-[var(--sp-4)]">
@@ -2319,19 +2970,35 @@ export default function SystemScreen() {
 											setJobSearch(v);
 											setJobPage(1);
 										}}
-										placeholder="Search job ID, target, run, campaign…"
-										ariaLabel="Search orchestrator jobs"
+										placeholder="Search task ID, pipeline, probe, run, campaign…"
+										ariaLabel="Search background tasks"
 									/>
+									{(selectedJobPhases.length > 0 ||
+										jobScope !== "all" ||
+										jobSearch) && (
+										<Button
+											size="xs"
+											variant="ghost"
+											onClick={() => {
+												setSelectedJobPhases([]);
+												setJobScope("all");
+												setJobSearch("");
+												setJobPage(1);
+											}}
+										>
+											Reset filters
+										</Button>
+									)}
 									<ToolbarSpacer />
 									<Segmented
-										ariaLabel="Job scope"
+										ariaLabel="Task scope"
 										value={jobScope}
 										onChange={(v) => {
 											setJobScope(v as "all" | "active");
 											setJobPage(1);
 										}}
 										items={[
-											{ id: "all", label: "All jobs" },
+											{ id: "all", label: "All tasks" },
 											{ id: "active", label: "Active only" },
 										]}
 									/>
@@ -2341,10 +3008,10 @@ export default function SystemScreen() {
 										kind={jobsList.length === 0 ? "empty" : "no-results"}
 										title={
 											jobsList.length === 0
-												? "No orchestrator jobs recorded"
-												: "No jobs match the active filters"
+												? "No background tasks recorded"
+												: "No tasks match the active filters"
 										}
-										hint="Every probe run, stability matrix, pipeline campaign, HITL resume, batch sync, and checkpoint retry submitted through the controller appears here."
+										hint="Every probe run, stability matrix, pipeline campaign, HITL resume, automatic batch check, and checkpoint retry managed by the background runner appears here."
 									/>
 								) : (
 									<div className="space-y-[var(--sp-3)]">
@@ -2375,19 +3042,19 @@ export default function SystemScreen() {
 					},
 					{
 						id: "broker",
-						label: "LLM Broker & Processes",
-						count: llmRoutes.length + runCtrlList.length,
+						label: "Model Concurrency",
+						count: llmRoutes.length,
 						content: (
 							<div className="space-y-[var(--sp-5)]">
 								<Section
-									title="Central LLM Broker Routes"
-									subtitle="AIMD concurrency slots, active leases, queue depth, and rate-limit cooldown state across all worker pods"
+									title="Model Rate Limits & Active Requests"
+									subtitle="Adaptive concurrency limits — automatically scales parallel requests up when healthy and slows down on provider rate limits (HTTP 429)."
 								>
 									{llmRoutes.length === 0 ? (
 										<StateBlock
 											kind="empty"
-											title="No active LLM routes registered in current epoch"
-											hint="Routes appear automatically as soon as any worker pod acquires an LLM slot through the central broker."
+											title="No active model routes right now"
+											hint="Model concurrency routes register automatically as soon as a running task sends requests to an LLM provider."
 										/>
 									) : (
 										<DataTable
@@ -2400,21 +3067,21 @@ export default function SystemScreen() {
 								</Section>
 
 								<Section
-									title="Active Run Leases & Process Ownership"
-									subtitle="live verification of every running/evaluating run against controller jobs and OS PID execution leases"
+									title="Active Runs & Process Ownership"
+									subtitle="Live worker process verification for currently executing campaigns and standalone probe runs."
 								>
-									{runCtrlList.length === 0 ? (
+									{groupedRunCtrlList.length === 0 ? (
 										<StateBlock
 											kind="empty"
-											title="No runs currently executing"
-											hint="Active runs and their owning controller or worker PID leases appear here while running."
+											title="No runs currently executing in a live worker process"
+											hint="Active campaigns and standalone probe runs appear here while a worker process is executing live steps (runs waiting on remote provider batches consume 0 local worker processes)."
 										/>
 									) : (
 										<DataTable
 											columns={runCtrlColumns}
-											rows={runCtrlList}
-											rowKey={(r) => r.runId}
-											total={runCtrlList.length}
+											rows={groupedRunCtrlList}
+											rowKey={(r) => r.rowKey}
+											total={groupedRunCtrlList.length}
 										/>
 									)}
 								</Section>
@@ -2423,7 +3090,7 @@ export default function SystemScreen() {
 					},
 					{
 						id: "raw",
-						label: "Daemon Raw File",
+						label: "Raw Process Output",
 						content: (
 							<div className="space-y-[var(--sp-3)]">
 								<div className="flex items-center justify-between gap-2">
@@ -2433,22 +3100,27 @@ export default function SystemScreen() {
 											.aqven/controller.log
 										</code>
 									</span>
-									{(logsData?.logFileTail?.length ?? 0) > 0 && (
-										<CopyButton
-											value={(logsData?.logFileTail ?? []).join("\n")}
-											label="Copy tail"
-										/>
+									{logFileTailLines.length > 0 && (
+										<CopyButton value={rawTailText} label="tail" />
 									)}
 								</div>
-								{(logsData?.logFileTail?.length ?? 0) === 0 ? (
+								{logFileTailLines.length === 0 ? (
 									<StateBlock
 										kind="empty"
-										title="Daemon log file is empty"
-										hint="Detached daemon console output streams to .aqven/controller.log alongside the structured SQLite event log."
+										title="Process output log is empty"
+										hint="Background runner console output streams to .aqven/controller.log alongside the structured SQLite activity log."
 									/>
 								) : (
-									<pre className="max-h-[540px] overflow-auto rounded-lg border border-border bg-muted/40 p-3.5 font-mono text-[11px] leading-relaxed">
-										{(logsData?.logFileTail ?? []).join("\n")}
+									<pre
+										ref={rawPreRef}
+										onScroll={(ev) => {
+											const el = ev.currentTarget;
+											rawStickToBottomRef.current =
+												el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+										}}
+										className="max-h-[540px] overflow-auto rounded-lg border border-border bg-muted/40 p-3.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"
+									>
+										{rawTailText}
 									</pre>
 								)}
 							</div>
@@ -2465,9 +3137,9 @@ export default function SystemScreen() {
 				title={
 					inspectedEvent
 						? `Event #${inspectedEvent.eventId} · ${inspectedEvent.component}:${inspectedEvent.action}`
-						: "Controller event"
+						: "Activity event"
 				}
-				description="Structured diagnostic metadata emitted by aqven controller"
+				description="Structured diagnostic metadata recorded by the background runner"
 			>
 				{inspectedEvent && (
 					<div className="space-y-[var(--sp-4)]">
@@ -2499,7 +3171,7 @@ export default function SystemScreen() {
 						<p className="text-xs leading-relaxed">{inspectedEvent.message}</p>
 						<div className="space-y-1 text-xs text-secondary-foreground">
 							<div>
-								Controller: <UuidCopy uuid={inspectedEvent.controllerId} />
+								Runner ID: <UuidCopy uuid={inspectedEvent.controllerId} />
 							</div>
 							{inspectedEvent.lastSeenAt && (
 								<div>
@@ -2511,12 +3183,13 @@ export default function SystemScreen() {
 							)}
 							{inspectedEvent.jobId && (
 								<div>
-									Job: <UuidCopy uuid={inspectedEvent.jobId} />
+									Task: <UuidCopy uuid={inspectedEvent.jobId} />
 								</div>
 							)}
 							{inspectedEvent.pipelineRunId && (
 								<div>
-									Pipeline run: <UuidCopy uuid={inspectedEvent.pipelineRunId} />
+									Pipeline campaign:{" "}
+									<UuidCopy uuid={inspectedEvent.pipelineRunId} />
 								</div>
 							)}
 							{inspectedEvent.runId && (

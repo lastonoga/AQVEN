@@ -546,7 +546,48 @@ export async function executeProbeStage(params: {
 	}
 
 	if (execRes.status !== "completed" || execRes.result === undefined) {
-		const errMsg = `Stage "${stageId}" failed (${String(execRes.status)})`;
+		const rawExecErr = (execRes as { error?: unknown }).error;
+		const rawCancelReason = (execRes as { cancellation?: { reason?: unknown } })
+			.cancellation?.reason;
+		let underlyingDetail =
+			rawExecErr instanceof Error
+				? rawExecErr.message.trim()
+				: typeof rawExecErr === "string"
+					? rawExecErr.trim()
+					: rawExecErr &&
+							typeof rawExecErr === "object" &&
+							typeof (rawExecErr as { message?: unknown }).message === "string"
+						? String((rawExecErr as { message: string }).message).trim()
+						: typeof rawCancelReason === "string"
+							? rawCancelReason.trim()
+							: "";
+		if (!underlyingDetail) {
+			try {
+				const childStepErrRes = await runnerCtx.runtime.client.execute({
+					sql: `SELECT step_id, error
+					      FROM steps
+					      WHERE run_id = ?
+					        AND stage_id = ?
+					        AND step_id != ?
+					        AND superseded_by_pass_id IS NULL
+					        AND status = 'error'
+					        AND error IS NOT NULL
+					        AND TRIM(error) != ''
+					      ORDER BY rowid DESC
+					      LIMIT 1`,
+					args: [runId, stageId, stageId],
+				});
+				const childRow = childStepErrRes.rows[0];
+				if (childRow?.error) {
+					underlyingDetail = `${String(childRow.step_id)}: ${String(childRow.error).trim()}`;
+				}
+			} catch {
+				// Best-effort child step diagnostic lookup
+			}
+		}
+		const errMsg = underlyingDetail
+			? `Stage "${stageId}" failed: ${underlyingDetail}`
+			: `Stage "${stageId}" failed (${String(execRes.status)})`;
 		await runnerCtx.runtime.journal.finishPipelineStage({
 			pipelineRunId: runnerCtx.pipelineRunId,
 			runId,

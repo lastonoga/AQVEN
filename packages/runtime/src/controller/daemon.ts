@@ -30,7 +30,7 @@ import {
 	isRuntimeJobErrorCode,
 } from "../errors";
 import { parseArgs } from "../parse-args";
-import { discoverPipelines, resolvePipelinesDir } from "../pipeline";
+import { resolvePipelinesDir } from "../pipeline";
 import { AmbiguousEntityIdError, EntityNotFoundError } from "../repositories";
 import { ControllerEventLogger, queryControllerLogs } from "./event-log";
 import type { OrchestratorJobRecord } from "./job-store";
@@ -481,32 +481,80 @@ export async function startControllerDaemon(
 			retryBatch: async (batchJobId, req) => {
 				const effectiveProbesDir =
 					probesDir ?? path.join(paths.workspaceRoot, "probes");
-				const pipelines = existsSync(effectiveProbesDir)
-					? (
-							await discoverPipelines(
-								resolvePipelinesDir(effectiveProbesDir),
-								effectiveProbesDir,
-							)
-						).pipelines
-					: new Map();
-				return retryBatchJobById({
+				const retried = await retryBatchJobById({
 					client,
 					dbUrl: paths.dbUrl,
 					probeDir: effectiveProbesDir,
 					config,
-					pipelines,
 					batchJobIdOrPrefix: batchJobId,
-					body: req,
+					body: {
+						...req,
+						// Never create an in-process ProbeRuntime inside the Controller Daemon;
+						// enqueue an isolated `batch_sync` Worker Pod below instead.
+						resumeWaitingPipelines: false,
+					},
 				});
+				if (
+					retried.mode === "fallback_sync" &&
+					req?.resumeWaitingPipelines !== false
+				) {
+					const rowRes = await client.execute({
+						sql: "SELECT pipeline_run_id FROM batch_jobs WHERE batch_job_id = ? LIMIT 1",
+						args: [retried.originalBatchJobId],
+					});
+					const pipeId =
+						rowRes.rows[0]?.pipeline_run_id != null &&
+						String(rowRes.rows[0].pipeline_run_id).length > 0
+							? String(rowRes.rows[0].pipeline_run_id)
+							: null;
+					const syncJob = await jobStore.createJob({
+						spec: {
+							kind: "batch_sync",
+							...(pipeId ? { pipelineRunId: pipeId } : {}),
+							resumeWaitingPipelines: true,
+							probesDir: effectiveProbesDir,
+						},
+						...(pipeId ? { pipelineRunId: pipeId } : {}),
+					});
+					reconciler.wake();
+					return {
+						...retried,
+						resumedPipelineRunIds: pipeId ? [pipeId] : [],
+						jobId: syncJob.jobId,
+					};
+				}
+				return retried;
 			},
-			cancelBatch: async (batchJobId) => {
+			cancelBatch: async (batchJobId, req) => {
 				const cancelled = await cancelBatchJobById({
 					client,
 					dbUrl: paths.dbUrl,
 					config,
 					batchJobIdOrPrefix: batchJobId,
+					fallbackToSync: req?.fallbackToSync,
 				});
-				return { batchJobId: cancelled.batchJobId, status: cancelled.status };
+				let syncJobId: string | null = null;
+				if (cancelled.fallbackToSync && cancelled.pipelineRunId) {
+					const effectiveProbesDir =
+						probesDir ?? path.join(paths.workspaceRoot, "probes");
+					const syncJob = await jobStore.createJob({
+						spec: {
+							kind: "batch_sync",
+							pipelineRunId: cancelled.pipelineRunId,
+							resumeWaitingPipelines: true,
+							probesDir: effectiveProbesDir,
+						},
+						pipelineRunId: cancelled.pipelineRunId,
+					});
+					syncJobId = syncJob.jobId;
+					reconciler.wake();
+				}
+				return {
+					batchJobId: cancelled.batchJobId,
+					status: cancelled.status,
+					fallbackToSync: cancelled.fallbackToSync,
+					jobId: syncJobId,
+				};
 			},
 			retryPipeline: async (pipelineRunId, req, signal) => {
 				const effectiveProbesDir = req.probesDir
@@ -536,20 +584,36 @@ export async function startControllerDaemon(
 				}
 				const fullId = String(rows.rows[0]?.pipeline_run_id);
 				const pipeId = String(rows.rows[0]?.pipeline_id);
-				const settled = await runManagedJobAndWait(
-					{
-						kind: "checkpoint_retry",
-						targetType: "pipeline_retry",
-						targetId: fullId,
-						...(req.stageId ? { stageId: req.stageId } : {}),
-						...(req.itemKeys ? { itemKeys: req.itemKeys } : {}),
-						forceDanger: req.forceDanger === true,
-						...(req.modelOverride ? { modelOverride: req.modelOverride } : {}),
-						probesDir: effectiveProbesDir,
-						pipelinesDir: effectivePipelinesDir,
-					},
-					{ pipelineRunId: fullId, signal },
-				);
+				const retrySpec = {
+					kind: "checkpoint_retry" as const,
+					targetType: "pipeline_retry" as const,
+					targetId: fullId,
+					...(req.stageId ? { stageId: req.stageId } : {}),
+					...(req.itemKeys ? { itemKeys: req.itemKeys } : {}),
+					forceDanger: req.forceDanger === true,
+					...(req.modelOverride ? { modelOverride: req.modelOverride } : {}),
+					probesDir: effectiveProbesDir,
+					pipelinesDir: effectivePipelinesDir,
+				};
+				if (req.async === true) {
+					const created = await jobStore.createJob({
+						spec: retrySpec,
+						pipelineRunId: fullId,
+					});
+					reconciler.wake();
+					return {
+						pipelineRunId: fullId,
+						pipelineId: pipeId,
+						matchedCount: 0,
+						status: "running",
+						retriedRunIds: [],
+						jobId: created.jobId,
+					};
+				}
+				const settled = await runManagedJobAndWait(retrySpec, {
+					pipelineRunId: fullId,
+					signal,
+				});
 				const summary = (settled.statusJson ?? {}) as {
 					pipelineRunId?: string;
 					pipelineId?: string;
@@ -563,6 +627,7 @@ export async function startControllerDaemon(
 					matchedCount: summary.matchedCount ?? 0,
 					status: summary.status ?? "done",
 					retriedRunIds: (summary.retriedItems ?? []).map((i) => i.runId),
+					jobId: settled.jobId,
 				};
 			},
 			resumeHitl: async (targetType, targetId, req, signal) => {

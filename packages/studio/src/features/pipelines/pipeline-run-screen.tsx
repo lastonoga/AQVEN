@@ -33,6 +33,11 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+	Popover,
+	PopoverContent,
+	PopoverTrigger,
+} from "@/components/ui/popover";
 import { CfgCheck, CfgInput, CfgRow, CfgSelect } from "@/features/config/cfg";
 import {
 	HitlReviewWorkbench,
@@ -67,12 +72,14 @@ import {
 } from "@/lib/api";
 import {
 	datasetCardOf,
+	fmtCountNoun,
 	fmtDateTime,
 	fmtDuration,
 	fmtNumber,
 	fmtRelativeTime,
 	fmtUsd,
 } from "@/lib/format";
+import { humanizeTechnicalError } from "@/lib/humanize-error";
 import {
 	controllerAlertCodeMeta,
 	controllerAlertSeverityTone,
@@ -86,6 +93,7 @@ import {
 	ORCHESTRATOR_DESIRED_STATES,
 	PIPELINE_STAGE_STATUSES,
 	RUN_STATUSES,
+	isOneOf,
 } from "@aqven/db/enums";
 import type {
 	BatchJobSummary,
@@ -101,6 +109,7 @@ import {
 	Ban,
 	FileCode2,
 	LoaderCircle,
+	MoreHorizontal,
 	Pause,
 	Play,
 	RefreshCw,
@@ -237,13 +246,16 @@ export function CampaignOrchestratorHoldBanner({
 
 	const phaseMeta = statusMeta("orchestratorJobPhase", hold.effectivePhase);
 	const attemptNumber = job.attemptSeq ?? job.crashCount + 1;
+	const humanizedJobError = job.error
+		? humanizeTechnicalError(job.error)
+		: null;
 
 	return (
 		<ToneAlert
 			tone={phaseMeta.tone}
 			title={
 				<span className="inline-flex flex-wrap items-center gap-2">
-					<span>Orchestrator job state:</span>
+					<span>Background runner:</span>
 					<StatusBadge
 						domain="orchestratorJobPhase"
 						value={hold.effectivePhase}
@@ -317,11 +329,29 @@ export function CampaignOrchestratorHoldBanner({
 						({fmtDateTime(job.nextRetryAt)})
 					</div>
 				)}
-				{job.error && (
-					<div
-						className={cn("font-mono text-[11px] break-words", TONE_TEXT.error)}
-					>
-						Last error: {job.error}
+				{humanizedJobError && (
+					<div className="space-y-0.5 pt-0.5">
+						<div
+							className={cn("text-xs font-medium break-words", TONE_TEXT.error)}
+						>
+							{humanizedJobError.headline}
+						</div>
+						{humanizedJobError.hint && (
+							<div className="text-xs text-secondary-foreground">
+								{humanizedJobError.hint}
+							</div>
+						)}
+						{humanizedJobError.showTechnicalDetails &&
+							humanizedJobError.raw && (
+								<details className="mt-1 group">
+									<summary className="cursor-pointer select-none text-[11px] font-medium text-secondary-foreground hover:text-foreground">
+										Technical details
+									</summary>
+									<div className="mt-1 rounded border border-border/70 bg-background/80 px-2 py-1 font-mono text-[11px] leading-relaxed break-words text-secondary-foreground">
+										{humanizedJobError.raw}
+									</div>
+								</details>
+							)}
 					</div>
 				)}
 			</div>
@@ -515,55 +545,119 @@ export function BatchRecoveryAlertView({
 	const combined = [...failedBatches, ...stuckBatches];
 	const failedOrStuckBatchStages = [...new Set(combined.map((b) => b.stageId))];
 	const errorGroups = summarizeRecoverableBatchErrors(combined);
+	const allCancelledByOperator =
+		failedBatches.length > 0 &&
+		stuckBatches.length === 0 &&
+		failedBatches.every((b) => b.status === "cancelled");
+	const alertTone = allCancelledByOperator ? "warning" : "error";
+	const headlineTitle = allCancelledByOperator
+		? "Batch cancelled — choose how to continue"
+		: failedBatches.length > 0
+			? "Batch processing paused — provider returned an error"
+			: stuckBatches.length > 0
+				? "Batch submission is taking longer than expected"
+				: "Batch queue needs attention";
+	const countBadges = [
+		failedBatches.length > 0
+			? allCancelledByOperator
+				? fmtCountNoun(
+						failedBatches.length,
+						"cancelled batch",
+						"cancelled batches",
+					)
+				: fmtCountNoun(failedBatches.length, "failed batch", "failed batches")
+			: null,
+		stuckBatches.length > 0
+			? fmtCountNoun(stuckBatches.length, "stalled batch", "stalled batches")
+			: null,
+	].filter((s): s is string => s !== null);
 
 	return (
 		<ToneAlert
-			tone="error"
+			tone={alertTone}
 			icon={TriangleAlert}
 			title={
-				failedBatches.length > 0
-					? `Provider batch recovery required — ${failedBatches.length} failed${stuckBatches.length > 0 ? `, ${stuckBatches.length} stuck` : ""}`
-					: stuckBatches.length > 0
-						? `Provider batch wave stuck — ${stuckBatches.length} wave(s) stalled in submitting/collecting`
-						: "Waiting-batch campaign deadlock detected"
+				<span className="inline-flex flex-wrap items-center gap-2">
+					<span>{headlineTitle}</span>
+					{countBadges.map((badgeLabel) => (
+						<Badge
+							key={badgeLabel}
+							variant="outline"
+							className={cn(
+								"h-4 px-1.5 font-mono text-[10px] tabular-nums",
+								TONE_BADGE_SOFT[alertTone],
+							)}
+						>
+							{badgeLabel}
+						</Badge>
+					))}
+				</span>
 			}
 			actions={actions}
 		>
 			<div className="space-y-2">
 				<div>
 					{failedOrStuckBatchStages.length > 0
-						? `Stage ${failedOrStuckBatchStages.join(", ")} parked in batch mode. Recover failed & stuck waves as new batch requests, fall back to live sync, or poll upstream status.`
-						: "Campaign is parked waiting on unsettled batch waves. Recover failed & stuck waves or fall back to live sync."}
+						? `Stage ${failedOrStuckBatchStages.join(", ")} is paused in batch mode. Completed items remain saved — retry as batch (~50% lower cost) or run remaining items immediately via the live API.`
+						: "Campaign is paused waiting on unsettled batches. Completed items remain saved — retry as batch (~50% lower cost) or run remaining items immediately via the live API."}
 				</div>
 				{errorGroups.length > 0 && (
 					<ul className="m-0 list-none space-y-1.5 p-0">
-						{errorGroups.map((group) => (
-							<li
-								key={group.key}
-								className="rounded-md border border-error/25 bg-background/80 px-2.5 py-1.5 text-[11px]"
-							>
-								<div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-secondary-foreground">
-									{group.waves.map((w) => (
-										<span
-											key={w.batchJobId}
-											className="rounded border border-border bg-muted/70 px-1.5 py-px text-foreground"
-										>
-											w#{w.waveIndex} · {w.stageId}
-											{w.providerPin ? ` · pin:${w.providerPin}` : ""} ·{" "}
-											{w.shortBatchJobId}
-										</span>
-									))}
-								</div>
-								<div
-									className={cn(
-										"mt-1 font-mono leading-relaxed break-words",
-										TONE_TEXT.error,
-									)}
+						{errorGroups.map((group) => {
+							const humanized = humanizeTechnicalError(group.reason);
+							return (
+								<li
+									key={group.key}
+									className="rounded-md border border-error/25 bg-background/80 px-3 py-2 text-xs"
 								>
-									{group.reason}
-								</div>
-							</li>
-						))}
+									<div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+										{group.waves.map((w) => (
+											<span
+												key={w.batchJobId}
+												className="rounded border border-border bg-muted/70 px-1.5 py-px font-mono text-[10px] text-foreground"
+											>
+												Batch #{w.waveIndex} · {w.stageId}
+											</span>
+										))}
+									</div>
+									<div className="mt-1.5 font-medium leading-snug break-words text-foreground">
+										{humanized.headline}
+									</div>
+									{humanized.hint && (
+										<div className="mt-0.5 text-xs leading-relaxed text-secondary-foreground">
+											{humanized.hint}
+										</div>
+									)}
+									<details className="mt-1.5 group">
+										<summary className="cursor-pointer select-none text-[11px] font-medium text-secondary-foreground hover:text-foreground">
+											Technical details
+										</summary>
+										<div className="mt-1.5 space-y-1 rounded border border-border/70 bg-muted/40 px-2.5 py-1.5">
+											<div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-secondary-foreground">
+												{group.waves.map((w) => (
+													<span
+														key={w.batchJobId}
+														className="rounded border border-border bg-background/80 px-1.5 py-px text-foreground"
+													>
+														w#{w.waveIndex} · {w.stageId}
+														{w.providerPin ? ` · pin:${w.providerPin}` : ""} ·{" "}
+														{w.shortBatchJobId}
+													</span>
+												))}
+											</div>
+											<div
+												className={cn(
+													"font-mono text-[11px] leading-relaxed break-words",
+													TONE_TEXT.error,
+												)}
+											>
+												{group.reason}
+											</div>
+										</div>
+									</details>
+								</li>
+							);
+						})}
 					</ul>
 				)}
 				{recoveryErrorMessage && (
@@ -697,17 +791,40 @@ function dominantStageStatus(st: PipelineStageRollup): string {
 	return "pending";
 }
 
+function formatBatchModelTransition(
+	modelRequested: string | null | undefined,
+	batchModelId: string | null | undefined,
+): string {
+	const primaryModel = batchModelId || modelRequested || "—";
+	if (!modelRequested || !batchModelId || modelRequested === batchModelId) {
+		return primaryModel;
+	}
+	if (batchModelId === `${modelRequested}:batch`) {
+		return primaryModel;
+	}
+	const slashIdx = modelRequested.indexOf("/");
+	if (slashIdx > 0) {
+		const providerPrefix = modelRequested.slice(0, slashIdx + 1);
+		if (batchModelId.startsWith(providerPrefix)) {
+			return `${modelRequested} → ${batchModelId.slice(providerPrefix.length)}`;
+		}
+	}
+	return `${modelRequested} → ${batchModelId}`;
+}
+
 function OutlierLink({
 	item,
 }: {
 	item?: { itemKey: string; runId: string };
 }) {
 	if (!item) return null;
+	const fullTitle = `${item.itemKey} (run ${item.runId})`;
 	return (
-		<Tip content={`${item.itemKey} (run ${item.runId})`}>
+		<Tip content={fullTitle}>
 			<Link
 				to={`/runs/${encodeURIComponent(item.runId)}`}
-				className="mt-0.5 block max-w-36 truncate font-mono text-[10px] text-accent underline-offset-2 hover:underline"
+				title={fullTitle}
+				className="mt-0.5 block max-w-56 truncate font-mono text-[10px] text-accent underline-offset-2 hover:underline"
 			>
 				{item.itemKey}
 			</Link>
@@ -784,7 +901,10 @@ function StageRollupCard({
 							)}
 						</div>
 						{cm?.desc && (
-							<div className="line-clamp-1 text-[11px] text-muted-foreground">
+							<div
+								title={cm.desc}
+								className="line-clamp-2 text-[11px] text-muted-foreground"
+							>
 								{cm.desc}
 							</div>
 						)}
@@ -1023,12 +1143,15 @@ export default function PipelineRunScreen() {
 	const alertExecutor = useExecuteControllerAlertAction();
 	const evalRecompute = useRecomputeEvaluation();
 	const [cancelBatchesOnStop, setCancelBatchesOnStop] = useState(true);
+	const [fallbackOnCancelBatch, setFallbackOnCancelBatch] = useState(true);
 	const [batchRetryTarget, setBatchRetryTarget] =
 		useState<BatchJobSummary | null>(null);
 	const [batchRetryProviderPin, setBatchRetryProviderPin] =
 		useState<string>("");
 	const [batchesPage, setBatchesPage] = useState(1);
 	const [batchesPageSize, setBatchesPageSize] = useState<PageSizeOption>(20);
+	const [showReplacedBatches, setShowReplacedBatches] = useState(false);
+	const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
 	const data = run.data;
 	const defaultTab =
@@ -1201,9 +1324,22 @@ export default function PipelineRunScreen() {
 	const observedBatchStatuses = BATCH_JOB_STATUSES.filter((st) =>
 		batches.some((b) => b.status === st),
 	);
+	const isReplacedBatch = (b: BatchJobSummary): boolean =>
+		!isActiveBatchStatus(b.status) &&
+		statusMeta("batchJob", b.status).tone !== "success" &&
+		b.canRetry === false;
+	const replacedBatchesCount = batches.filter(isReplacedBatch).length;
+	const canToggleReplacedBatches =
+		!batchStatusFilter &&
+		replacedBatchesCount > 0 &&
+		replacedBatchesCount < batches.length;
+	const hidingReplacedBatches =
+		canToggleReplacedBatches && !showReplacedBatches;
 	const filteredBatches = batchStatusFilter
 		? batches.filter((b) => b.status === batchStatusFilter)
-		: batches;
+		: hidingReplacedBatches
+			? batches.filter((b) => !isReplacedBatch(b))
+			: batches;
 	const pagedBatches = slicePage(filteredBatches, batchesPage, batchesPageSize);
 	const requiresForceDanger = Boolean(
 		(data.livePipelineHash && data.livePipelineHash !== data.pipelineHash) ||
@@ -1223,6 +1359,7 @@ export default function PipelineRunScreen() {
 	const submitRetry = async () => {
 		if (requiresForceDanger && !forceDangerAck) return;
 		const res = await retry.retryCampaign(data.id, {
+			async: true,
 			...(retryStageId !== "__failed__" ? { stageId: retryStageId } : {}),
 			...(retryTargetKeys && retryTargetKeys.length > 0
 				? { itemKeys: retryTargetKeys }
@@ -1244,7 +1381,7 @@ export default function PipelineRunScreen() {
 			batchRollup.activeBatches
 				.map((b) =>
 					b.error && b.error.trim().length > 0
-						? `w#${b.waveIndex} (${b.stageId}): ${b.error.trim()}`
+						? `Batch #${b.waveIndex} (${b.stageId}): ${humanizeTechnicalError(b.error).headline}`
 						: null,
 				)
 				.filter((msg): msg is string => msg !== null),
@@ -1253,76 +1390,60 @@ export default function PipelineRunScreen() {
 
 	const batchRecoveryActionButtons = (
 		<>
-			<Button
-				size="xs"
-				disabled={recoverBatches.pending || mode === "mocks"}
-				onClick={() => {
-					void recoverBatches
-						.recoverBatches(data.id, {
-							mode: "retry_batch",
-							includeStuckSubmitting: true,
-						})
-						.then((res) => {
-							if (res) run.reload();
-						});
-				}}
-			>
-				{recoverBatches.activeMode === "retry_batch" ? (
-					<LoaderCircle aria-hidden className="size-3 animate-spin" />
-				) : (
-					<Wrench aria-hidden className="size-3" />
-				)}
-				{recoverBatches.activeMode === "retry_batch"
-					? "Recovering batches…"
-					: "Recover failed & stuck batches"}
-			</Button>
-			<Button
-				size="xs"
-				variant="outline"
-				disabled={recoverBatches.pending || mode === "mocks"}
-				onClick={() => {
-					void recoverBatches
-						.recoverBatches(data.id, {
-							mode: "fallback_sync",
-							includeStuckSubmitting: true,
-						})
-						.then((res) => {
-							if (res) run.reload();
-						});
-				}}
-			>
-				{recoverBatches.activeMode === "fallback_sync" ? (
-					<LoaderCircle aria-hidden className="size-3 animate-spin" />
-				) : (
-					<RotateCw aria-hidden className="size-3" />
-				)}
-				{recoverBatches.activeMode === "fallback_sync"
-					? "Falling back to sync…"
-					: "Fallback failed to sync"}
-			</Button>
-			<Button
-				size="xs"
-				variant="outline"
-				disabled={sync.pending || mode === "mocks"}
-				onClick={() => {
-					void sync
-						.syncBatches({
-							pipelineRunId: data.id,
-							resumeWaitingPipelines: true,
-						})
-						.then(() => run.reload());
-				}}
-			>
-				{sync.pending ? (
-					<LoaderCircle aria-hidden className="size-3 animate-spin" />
-				) : (
-					<RefreshCw aria-hidden className="size-3" />
-				)}
-				{sync.pending ? "Polling & syncing…" : "Poll & Sync Now"}
-			</Button>
+			<Tip content="Resubmits failed requests to the async batch queue (~50% lower token cost)">
+				<Button
+					size="xs"
+					disabled={recoverBatches.pending || mode === "mocks"}
+					onClick={() => {
+						void recoverBatches
+							.recoverBatches(data.id, {
+								mode: "retry_batch",
+								includeStuckSubmitting: true,
+							})
+							.then((res) => {
+								if (res) run.reload();
+							});
+					}}
+				>
+					{recoverBatches.activeMode === "retry_batch" ? (
+						<LoaderCircle aria-hidden className="size-3 animate-spin" />
+					) : (
+						<Wrench aria-hidden className="size-3" />
+					)}
+					{recoverBatches.activeMode === "retry_batch"
+						? "Retrying as batch…"
+						: "Retry as batch"}
+				</Button>
+			</Tip>
+			<Tip content="Executes failed requests right now via real-time API at standard token pricing">
+				<Button
+					size="xs"
+					variant="outline"
+					disabled={recoverBatches.pending || mode === "mocks"}
+					onClick={() => {
+						void recoverBatches
+							.recoverBatches(data.id, {
+								mode: "fallback_sync",
+								includeStuckSubmitting: true,
+							})
+							.then((res) => {
+								if (res) run.reload();
+							});
+					}}
+				>
+					{recoverBatches.activeMode === "fallback_sync" ? (
+						<LoaderCircle aria-hidden className="size-3 animate-spin" />
+					) : (
+						<RotateCw aria-hidden className="size-3" />
+					)}
+					{recoverBatches.activeMode === "fallback_sync"
+						? "Running via live API…"
+						: "Run immediately (live API)"}
+				</Button>
+			</Tip>
 			{tab !== "batches" && (
 				<Button size="xs" variant="outline" onClick={() => setTab("batches")}>
-					Review in Batches ({batches.length})
+					Review batches ({batches.length})
 				</Button>
 			)}
 		</>
@@ -1365,21 +1486,21 @@ export default function PipelineRunScreen() {
 	) : data.status === "waiting_batch" ? (
 		<StateBlock
 			kind="running"
-			title="Waiting on Provider Batch"
+			title="Waiting on background batch"
 			pct={batchRollup.totalRequests > 0 ? batchRollup.settledPct : null}
 			partial={[
+				batchRollup.activeStages.length > 0
+					? `Stage ${batchRollup.activeStages.join(", ")} · ${batchRollup.completedRequests}/${batchRollup.totalRequests} requests completed across stage (${batchRollup.pct}%)`
+					: `${batchRollup.completedRequests}/${batchRollup.totalRequests} requests completed (${batchRollup.pct}%)`,
 				batchRollup.inFlightWaves.length > 0
-					? `Wave #${batchRollup.inFlightWaves.join(", #")} in progress`
-					: batchRollup.activeWaves.length > 0
-						? `Wave #${batchRollup.activeWaves.join(", #")}`
+					? `Batch #${batchRollup.inFlightWaves.join(", #")} running on provider`
+					: batchRollup.activeWaves.length > 0 &&
+							batchRollup.queuedWaves.length === 0
+						? `Batch #${batchRollup.activeWaves.join(", #")} active`
 						: null,
 				batchRollup.queuedWaves.length > 0
-					? `${batchRollup.queuedWaves.length} queued (#${batchRollup.queuedWaves.join(", #")})`
+					? `${batchRollup.queuedWaves.length} queued next (#${batchRollup.queuedWaves.join(", #")})`
 					: null,
-				batchRollup.activeStages.length > 0
-					? `Stage ${batchRollup.activeStages.join(", ")}`
-					: null,
-				`${batchRollup.completedRequests}/${batchRollup.totalRequests} requests completed (${batchRollup.pct}%)`,
 				batchRollup.failedRequests > 0
 					? `${batchRollup.failedRequests} failed`
 					: null,
@@ -1393,27 +1514,8 @@ export default function PipelineRunScreen() {
 					: undefined)
 			}
 			actions={
-				<>
-					<Button
-						size="xs"
-						disabled={sync.pending || mode === "mocks"}
-						onClick={() => {
-							void sync
-								.syncBatches({
-									pipelineRunId: data.id,
-									resumeWaitingPipelines: true,
-								})
-								.then(() => run.reload());
-						}}
-					>
-						{sync.pending ? (
-							<LoaderCircle aria-hidden className="size-3 animate-spin" />
-						) : (
-							<RefreshCw aria-hidden className="size-3" />
-						)}
-						{sync.pending ? "Polling & syncing…" : "Poll & Sync Now"}
-					</Button>
-					{tab !== "batches" && (
+				tab !== "batches" ? (
+					<>
 						<Button
 							size="xs"
 							variant="outline"
@@ -1421,15 +1523,55 @@ export default function PipelineRunScreen() {
 						>
 							Open Batches ({batches.length})
 						</Button>
-					)}
-				</>
+						<Tip content="Background runner checks provider batch status automatically every 15s">
+							<Button
+								size="xs"
+								variant="ghost"
+								disabled={sync.pending || mode === "mocks"}
+								onClick={() => {
+									void sync
+										.syncBatches({
+											pipelineRunId: data.id,
+											resumeWaitingPipelines: true,
+										})
+										.then(() => run.reload());
+								}}
+							>
+								{sync.pending ? (
+									<LoaderCircle aria-hidden className="size-3 animate-spin" />
+								) : (
+									<RefreshCw aria-hidden className="size-3" />
+								)}
+								{sync.pending ? "Checking status…" : "Check status now"}
+							</Button>
+						</Tip>
+					</>
+				) : undefined
 			}
 		/>
 	) : null;
 
+	const nonRedundantAlerts = activeAlerts.filter((alert) => {
+		if (
+			batchRecoveryDiag.needsBatchRecovery &&
+			(BATCH_DEADLOCK_OR_FAILURE_ALERT_CODES.has(alert.code) ||
+				alert.code === "batch_poll_stale")
+		) {
+			return false;
+		}
+		if (
+			orchestratorHold &&
+			(alert.code === "job_crash_loop_backoff" ||
+				alert.code === "network_outage_hold")
+		) {
+			return false;
+		}
+		return true;
+	});
+
 	const stateBlock =
 		orchestratorHold ||
-		activeAlerts.length > 0 ||
+		nonRedundantAlerts.length > 0 ||
 		primaryStatusBlock ||
 		pauseResume.error ? (
 			<div className="space-y-2.5">
@@ -1456,7 +1598,7 @@ export default function PipelineRunScreen() {
 					}}
 				/>
 				<CampaignIncidentsBanner
-					alerts={activeAlerts}
+					alerts={nonRedundantAlerts}
 					actingIncidentKey={alertExecutor.actingIncidentKey}
 					disabled={alertExecutor.pending || mode === "mocks"}
 					errorMessage={alertExecutor.error?.message ?? null}
@@ -1473,50 +1615,61 @@ export default function PipelineRunScreen() {
 	const batchColumns: Column<BatchJobSummary>[] = [
 		{
 			key: "waveStage",
-			label: "Wave & Stage",
-			render: (b) => (
-				<div className="min-w-36 max-w-xs space-y-0.5">
-					<div className="flex flex-wrap items-center gap-1.5">
-						<Badge
-							variant="outline"
-							className={cn(
-								"h-4 px-1.5 font-mono text-[10px] tabular-nums",
-								TONE_BADGE_SOFT.info,
-							)}
-						>
-							Wave #{b.waveIndex}
-						</Badge>
-						<span className="font-mono text-xs font-semibold">{b.stageId}</span>
+			label: "Batch & Stage",
+			render: (b) => {
+				const humanizedError = b.error ? humanizeTechnicalError(b.error) : null;
+				return (
+					<div className="min-w-36 max-w-xs space-y-0.5">
+						<div className="flex flex-wrap items-center gap-1.5">
+							<Badge
+								variant="outline"
+								className={cn(
+									"h-4 px-1.5 font-mono text-[10px] tabular-nums",
+									TONE_BADGE_SOFT.info,
+								)}
+							>
+								Batch #{b.waveIndex}
+							</Badge>
+							<span className="font-mono text-xs font-semibold">
+								{b.stageId}
+							</span>
+						</div>
+						<Tip content={`Batch ID: ${b.batchJobId}`}>
+							<div className="truncate font-mono text-[10px] text-muted-foreground">
+								{b.shortBatchJobId}
+							</div>
+						</Tip>
+						{humanizedError && (
+							<div
+								className={cn(
+									"whitespace-normal break-words text-[11px] leading-snug",
+									b.canRetry === false
+										? "text-muted-foreground"
+										: TONE_TEXT.error,
+								)}
+							>
+								<div className="font-medium">{humanizedError.headline}</div>
+								{humanizedError.showTechnicalDetails && humanizedError.raw && (
+									<details className="mt-1">
+										<summary className="cursor-pointer select-none text-[10px] font-medium text-secondary-foreground hover:text-foreground">
+											Technical details
+										</summary>
+										<div className="mt-0.5 rounded border border-border/70 bg-background/80 px-1.5 py-1 font-mono text-[10px] leading-relaxed text-secondary-foreground">
+											{humanizedError.raw}
+										</div>
+									</details>
+								)}
+							</div>
+						)}
 					</div>
-					<Tip content={`Batch ID: ${b.batchJobId}`}>
-						<div className="truncate font-mono text-[10px] text-muted-foreground">
-							{b.shortBatchJobId}
-						</div>
-					</Tip>
-					{b.error && (
-						<div
-							className={cn(
-								"whitespace-normal break-words text-[11px] leading-snug",
-								b.canRetry === false
-									? "text-muted-foreground"
-									: TONE_TEXT.error,
-							)}
-						>
-							{b.error}
-						</div>
-					)}
-				</div>
-			),
+				);
+			},
 		},
 		{
 			key: "status",
 			label: "Status",
 			render: (b) => {
-				const isSupersededFailure =
-					(b.status === "failed" ||
-						b.status === "expired" ||
-						b.status === "cancelled") &&
-					b.canRetry === false;
+				const isSupersededFailure = isReplacedBatch(b);
 				return (
 					<div className="space-y-0.5 whitespace-nowrap">
 						<StatusBadge domain="batchJob" value={b.status} size="xs" />
@@ -1526,9 +1679,9 @@ export default function PipelineRunScreen() {
 							</div>
 						)}
 						{isSupersededFailure && (
-							<Tip content="Stage already advanced via replacement batch job or sync fallback — no action needed.">
-								<div className="font-mono text-[10px] text-muted-foreground">
-									superseded
+							<Tip content="Stage already advanced via replacement batch job or live API fallback — no action needed.">
+								<div className="text-[10px] text-muted-foreground">
+									Replaced by retry
 								</div>
 							</Tip>
 						)}
@@ -1540,24 +1693,19 @@ export default function PipelineRunScreen() {
 			key: "model",
 			label: "Model & Transport",
 			render: (b) => {
-				const primaryModel = b.batchModelId || b.modelRequested || "—";
-				const isSuffixOnlyAlias =
-					Boolean(b.modelRequested) &&
-					b.batchModelId === `${b.modelRequested}:batch`;
-				const modelLabel =
-					b.modelRequested &&
-					b.batchModelId &&
-					b.modelRequested !== b.batchModelId &&
-					!isSuffixOnlyAlias
-						? `${b.modelRequested} → ${b.batchModelId}`
-						: primaryModel;
+				const modelLabel = formatBatchModelTransition(
+					b.modelRequested,
+					b.batchModelId,
+				);
 				const compactExt = compactExternalBatchId(b.externalBatchId);
 				return (
-					<div className="min-w-40 max-w-[272px] space-y-0.5">
+					<div className="min-w-40 max-w-md space-y-0.5">
 						<Tip
 							content={`Requested: ${b.modelRequested || "—"} · Batch: ${b.batchModelId || "—"} (${b.endpoint || "/v1/batches"})`}
 						>
-							<div className="truncate font-mono text-xs">{modelLabel}</div>
+							<div title={modelLabel} className="truncate font-mono text-xs">
+								{modelLabel}
+							</div>
 						</Tip>
 						<div className="flex flex-wrap items-center gap-1">
 							<Badge
@@ -1717,9 +1865,11 @@ export default function PipelineRunScreen() {
 			render: (b) =>
 				isActiveBatchStatus(b.status) ? (
 					<ConfirmActionPopover
-						title={`Cancel Wave #${b.waveIndex} batch?`}
-						description={`Cancels remote provider batch ${b.shortBatchJobId} on stage "${b.stageId}" (${Math.max(0, b.totalRequests - b.completedRequests)} pending requests).`}
-						confirmLabel="Cancel batch"
+						title={`Cancel Batch #${b.waveIndex}?`}
+						description={`Stops waiting on remote provider batch ${b.shortBatchJobId} on stage "${b.stageId}" (${Math.max(0, b.totalRequests - b.completedRequests)} pending requests).`}
+						confirmLabel={
+							fallbackOnCancelBatch ? "Cancel & run live" : "Cancel & pause"
+						}
 						pending={cancel.cancellingId === b.batchJobId}
 						disabled={cancel.pending || mode === "mocks"}
 						disabledReason={
@@ -1728,8 +1878,18 @@ export default function PipelineRunScreen() {
 								: undefined
 						}
 						error={cancel.error?.message ?? null}
+						extraContent={
+							<CfgCheck
+								id={`cancel-batch-fallback-${b.batchJobId}`}
+								checked={fallbackOnCancelBatch}
+								onChange={setFallbackOnCancelBatch}
+								label="Run remaining requests immediately via live API"
+							/>
+						}
 						onConfirm={async () => {
-							const ok = await cancel.cancelBatch(b.batchJobId);
+							const ok = await cancel.cancelBatch(b.batchJobId, {
+								fallbackToSync: fallbackOnCancelBatch,
+							});
 							if (ok) run.reload();
 							return ok;
 						}}
@@ -1768,13 +1928,21 @@ export default function PipelineRunScreen() {
 			key: "item",
 			label: "Item",
 			render: (item) => (
-				<div className="min-w-44 max-w-xs">
+				<div className="min-w-44 max-w-md">
 					<Tip content={item.itemLabel}>
-						<div className="truncate text-xs font-medium">{item.itemLabel}</div>
+						<div
+							title={item.itemLabel}
+							className="truncate text-xs font-medium"
+						>
+							{item.itemLabel}
+						</div>
 					</Tip>
 					{item.itemKey !== item.itemLabel && (
 						<Tip content={item.itemKey}>
-							<div className="truncate font-mono text-[10px] text-muted-foreground">
+							<div
+								title={item.itemKey}
+								className="truncate font-mono text-[10px] text-muted-foreground"
+							>
 								{item.itemKey}
 							</div>
 						</Tip>
@@ -1833,11 +2001,11 @@ export default function PipelineRunScreen() {
 						<Tip content={item.error}>
 							<div
 								className={cn(
-									"mt-0.5 line-clamp-2 font-mono text-[11px] leading-snug break-words",
+									"mt-0.5 line-clamp-2 text-[11px] leading-snug break-words",
 									TONE_TEXT.error,
 								)}
 							>
-								{item.error}
+								{humanizeTechnicalError(item.error).headline}
 							</div>
 						</Tip>
 					)}
@@ -1984,22 +2152,19 @@ export default function PipelineRunScreen() {
 				compactMeta
 				meta={[
 					{
-						label: "Pipeline",
-						value: (
-							<Link
-								to={`/pipelines/${encodeURIComponent(data.pipelineId)}`}
-								className="font-mono text-accent underline-offset-3 hover:underline"
-							>
-								{data.pipelineId}
-							</Link>
-						),
+						label: "Quality gate",
+						value:
+							data.onCheckFail === "suspend"
+								? "Pause for review"
+								: data.onCheckFail === "block"
+									? "Stop item on failure"
+									: "Continue on warning",
+						tip: `mode=${data.mode} · onCheckFail=${data.onCheckFail}`,
 					},
-					{ label: "Mode", value: data.mode, mono: true },
-					{ label: "Check fail", value: data.onCheckFail, mono: true },
 					...(orchestratorJob
 						? [
 								{
-									label: "Orchestrator",
+									label: "Runner",
 									value: (
 										<StatusBadge
 											domain="orchestratorJobPhase"
@@ -2038,17 +2203,17 @@ export default function PipelineRunScreen() {
 											: "completed items",
 					},
 					{
-						label: "Suspended (HITL)",
+						label: "Needs review",
 						value: data.counts.suspended,
 						secondary:
 							data.hitlGroups.length > 0
-								? `${data.hitlGroups.length} review group(s) awaiting decision`
-								: "no items awaiting human review",
+								? `${fmtCountNoun(data.hitlGroups.length, "group")} awaiting decision`
+								: "no items awaiting review",
 					},
 					{
 						label: "Blocked / Error",
 						value: `${data.counts.blocked} / ${data.counts.error}`,
-						secondary: "halted by check gate or runtime error",
+						secondary: "stopped by quality check or error",
 					},
 					{
 						label: "Total cost",
@@ -2086,7 +2251,7 @@ export default function PipelineRunScreen() {
 									)}
 									{pauseResume.activeAction === "resume"
 										? "Resuming…"
-										: "Resume campaign"}
+										: "Resume"}
 								</Button>
 							) : (
 								<Button
@@ -2104,15 +2269,13 @@ export default function PipelineRunScreen() {
 									) : (
 										<Pause aria-hidden />
 									)}
-									{pauseResume.activeAction === "pause"
-										? "Pausing…"
-										: "Pause campaign"}
+									{pauseResume.activeAction === "pause" ? "Pausing…" : "Pause"}
 								</Button>
 							))}
 						{isCampaignControllable && (
 							<ConfirmActionPopover
 								title={`Stop campaign ${data.shortId}?`}
-								description={`Stops orchestrator jobs and aborts ${data.counts.running + (cancelBatchesOnStop ? (data.counts.waitingBatch ?? 0) : 0)} in-flight item(s). Completed stage checkpoints are preserved for later retry.`}
+								description={`Stops background runner jobs and aborts ${data.counts.running + (cancelBatchesOnStop ? (data.counts.waitingBatch ?? 0) : 0)} in-flight item(s). Completed stage checkpoints are preserved for later retry.`}
 								confirmLabel="Stop campaign"
 								pending={stopPipeline.pending}
 								disabled={stopPipeline.pending || mode === "mocks"}
@@ -2143,14 +2306,19 @@ export default function PipelineRunScreen() {
 									return Boolean(res);
 								}}
 							>
-								<Button size="sm" variant="destructive">
-									<Square aria-hidden /> Stop campaign
+								<Button
+									size="sm"
+									variant="outline"
+									className="border-error/40 text-error hover:bg-error/10 hover:text-error"
+								>
+									<Square aria-hidden /> Stop
 								</Button>
 							</ConfirmActionPopover>
 						)}
 						{canRetryCampaign && (
 							<Button
 								size="sm"
+								className="tabular-nums"
 								disabled={retry.pending || mode === "mocks"}
 								onClick={() => openRetryDrawer(null)}
 							>
@@ -2164,47 +2332,110 @@ export default function PipelineRunScreen() {
 									: `Retry failed (${retryableItems.length || data.counts.error + data.counts.aborted + unstartedItemsCount || data.counts.blocked})`}
 							</Button>
 						)}
-						{statusMeta("pipelineRun", data.status).live !== true &&
-							data.status !== "waiting_batch" &&
-							data.status !== "suspended" &&
-							data.items.length > 0 && (
-								<Tip content="Re-evaluate stage and item checks & metrics from persisted outputs ($0, zero LLM calls).">
-									<Button
-										size="sm"
-										variant="outline"
-										disabled={evalRecompute.pending || mode === "mocks"}
-										onClick={() => {
-											void evalRecompute
-												.recomputeEvaluation("pipeline_run", data.id)
-												.then((res) => {
-													if (res) run.reload();
-												});
-										}}
+						<Popover open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+							<PopoverTrigger asChild>
+								<Button size="sm" variant="outline" aria-label="More actions">
+									<MoreHorizontal aria-hidden /> More
+								</Button>
+							</PopoverTrigger>
+							<PopoverContent align="end" className="w-56 p-1.5">
+								<div className="flex flex-col gap-0.5">
+									<Link
+										to={`/pipelines/${encodeURIComponent(data.pipelineId)}?tab=definition`}
+										onClick={() => setMoreMenuOpen(false)}
+										className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-secondary"
 									>
-										{evalRecompute.pending ? (
-											<LoaderCircle aria-hidden className="animate-spin" />
-										) : (
-											<RefreshCw aria-hidden />
+										<FileCode2
+											aria-hidden
+											className="size-3.5 shrink-0 text-secondary-foreground"
+										/>
+										<span>View definition</span>
+									</Link>
+									{data.items.length === 1 && data.items[0] && (
+										<Link
+											to={`/runs/${encodeURIComponent(data.items[0].runId)}`}
+											onClick={() => setMoreMenuOpen(false)}
+											className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+										>
+											<span>Open run ({data.items[0].shortRunId})</span>
+											<ArrowRight
+												aria-hidden
+												className="size-3.5 shrink-0 text-secondary-foreground"
+											/>
+										</Link>
+									)}
+									{batches.length > 0 && (
+										<button
+											type="button"
+											disabled={sync.pending || mode === "mocks"}
+											onClick={() => {
+												setMoreMenuOpen(false);
+												void sync
+													.syncBatches({
+														pipelineRunId: data.id,
+														resumeWaitingPipelines: true,
+													})
+													.then(() => run.reload());
+											}}
+											className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-secondary disabled:pointer-events-none disabled:opacity-50"
+										>
+											{sync.pending ? (
+												<LoaderCircle
+													aria-hidden
+													className="size-3.5 shrink-0 animate-spin text-secondary-foreground"
+												/>
+											) : (
+												<RefreshCw
+													aria-hidden
+													className="size-3.5 shrink-0 text-secondary-foreground"
+												/>
+											)}
+											<span>
+												{sync.pending
+													? "Checking batch status…"
+													: "Check batch status"}
+											</span>
+										</button>
+									)}
+									{statusMeta("pipelineRun", data.status).live !== true &&
+										data.status !== "waiting_batch" &&
+										data.status !== "suspended" &&
+										data.items.length > 0 && (
+											<button
+												type="button"
+												disabled={evalRecompute.pending || mode === "mocks"}
+												title="Re-evaluate stage and item checks & metrics from persisted outputs ($0, zero LLM calls)"
+												onClick={() => {
+													setMoreMenuOpen(false);
+													void evalRecompute
+														.recomputeEvaluation("pipeline_run", data.id)
+														.then((res) => {
+															if (res) run.reload();
+														});
+												}}
+												className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-secondary disabled:pointer-events-none disabled:opacity-50"
+											>
+												{evalRecompute.pending ? (
+													<LoaderCircle
+														aria-hidden
+														className="size-3.5 shrink-0 animate-spin text-secondary-foreground"
+													/>
+												) : (
+													<RefreshCw
+														aria-hidden
+														className="size-3.5 shrink-0 text-secondary-foreground"
+													/>
+												)}
+												<span>
+													{evalRecompute.pending
+														? "Recomputing metrics…"
+														: "Recompute metrics"}
+												</span>
+											</button>
 										)}
-										{evalRecompute.pending ? "Recomputing…" : "Recompute"}
-									</Button>
-								</Tip>
-							)}
-						{data.items.length === 1 && data.items[0] && (
-							<Button size="sm" variant="outline" asChild>
-								<Link to={`/runs/${encodeURIComponent(data.items[0].runId)}`}>
-									Open run ({data.items[0].shortRunId}){" "}
-									<ArrowRight aria-hidden />
-								</Link>
-							</Button>
-						)}
-						<Button size="sm" variant="outline" asChild>
-							<Link
-								to={`/pipelines/${encodeURIComponent(data.pipelineId)}?tab=definition`}
-							>
-								<FileCode2 aria-hidden /> View definition
-							</Link>
-						</Button>
+								</div>
+							</PopoverContent>
+						</Popover>
 					</>
 				}
 			/>
@@ -2315,87 +2546,110 @@ export default function PipelineRunScreen() {
 													/>
 												)}
 												<ToolbarSpacer />
+												{canToggleReplacedBatches && (
+													<Button
+														size="xs"
+														variant="ghost"
+														onClick={() => {
+															setShowReplacedBatches((v) => !v);
+															setBatchesPage(1);
+														}}
+													>
+														{showReplacedBatches
+															? `Hide replaced retries (${replacedBatchesCount})`
+															: `Show replaced retries (${replacedBatchesCount})`}
+													</Button>
+												)}
 												{batchRecoveryDiag.needsBatchRecovery && (
 													<>
-														<Button
-															size="xs"
-															variant="outline"
-															disabled={
-																recoverBatches.pending || mode === "mocks"
-															}
-															onClick={() => {
-																void recoverBatches
-																	.recoverBatches(data.id, {
-																		mode: "retry_batch",
-																		includeStuckSubmitting: true,
-																	})
-																	.then((res) => {
-																		if (res) run.reload();
-																	});
-															}}
-														>
-															{recoverBatches.activeMode === "retry_batch" ? (
-																<LoaderCircle
-																	aria-hidden
-																	className="size-3 animate-spin"
-																/>
-															) : (
-																<Wrench aria-hidden className="size-3" />
-															)}
-															Recover failed & stuck batches
-														</Button>
-														<Button
-															size="xs"
-															variant="outline"
-															disabled={
-																recoverBatches.pending || mode === "mocks"
-															}
-															onClick={() => {
-																void recoverBatches
-																	.recoverBatches(data.id, {
-																		mode: "fallback_sync",
-																		includeStuckSubmitting: true,
-																	})
-																	.then((res) => {
-																		if (res) run.reload();
-																	});
-															}}
-														>
-															{recoverBatches.activeMode === "fallback_sync" ? (
-																<LoaderCircle
-																	aria-hidden
-																	className="size-3 animate-spin"
-																/>
-															) : (
-																<RotateCw aria-hidden className="size-3" />
-															)}
-															Fallback failed to sync
-														</Button>
+														<Tip content="Resubmits failed requests to the async batch queue (~50% lower token cost)">
+															<Button
+																size="xs"
+																variant="outline"
+																disabled={
+																	recoverBatches.pending || mode === "mocks"
+																}
+																onClick={() => {
+																	void recoverBatches
+																		.recoverBatches(data.id, {
+																			mode: "retry_batch",
+																			includeStuckSubmitting: true,
+																		})
+																		.then((res) => {
+																			if (res) run.reload();
+																		});
+																}}
+															>
+																{recoverBatches.activeMode === "retry_batch" ? (
+																	<LoaderCircle
+																		aria-hidden
+																		className="size-3 animate-spin"
+																	/>
+																) : (
+																	<Wrench aria-hidden className="size-3" />
+																)}
+																Retry as batch
+															</Button>
+														</Tip>
+														<Tip content="Executes failed requests right now via real-time API at standard token pricing">
+															<Button
+																size="xs"
+																variant="outline"
+																disabled={
+																	recoverBatches.pending || mode === "mocks"
+																}
+																onClick={() => {
+																	void recoverBatches
+																		.recoverBatches(data.id, {
+																			mode: "fallback_sync",
+																			includeStuckSubmitting: true,
+																		})
+																		.then((res) => {
+																			if (res) run.reload();
+																		});
+																}}
+															>
+																{recoverBatches.activeMode ===
+																"fallback_sync" ? (
+																	<LoaderCircle
+																		aria-hidden
+																		className="size-3 animate-spin"
+																	/>
+																) : (
+																	<RotateCw aria-hidden className="size-3" />
+																)}
+																Run immediately (live API)
+															</Button>
+														</Tip>
 													</>
 												)}
-												<Button
-													size="xs"
-													variant="outline"
-													disabled={sync.pending || mode === "mocks"}
-													onClick={() => {
-														void sync
-															.syncBatches({
-																pipelineRunId: data.id,
-																resumeWaitingPipelines: true,
-															})
-															.then(() => run.reload());
-													}}
-												>
-													{sync.pending ? (
-														<LoaderCircle
-															aria-hidden
-															className="size-3 animate-spin"
-														/>
-													) : (
-														<RefreshCw aria-hidden className="size-3" />
-													)}
-													Poll & Sync Now
-												</Button>
+												<Tip content="Background runner checks provider batch status automatically every 15s">
+													<Button
+														size="xs"
+														variant="outline"
+														disabled={sync.pending || mode === "mocks"}
+														onClick={() => {
+															void sync
+																.syncBatches({
+																	pipelineRunId: data.id,
+																	resumeWaitingPipelines: true,
+																})
+																.then(() => run.reload());
+														}}
+													>
+														{sync.pending ? (
+															<LoaderCircle
+																aria-hidden
+																className="size-3 animate-spin"
+															/>
+														) : (
+															<RefreshCw aria-hidden className="size-3" />
+														)}
+														{sync.pending
+															? "Checking status…"
+															: "Check status now"}
+													</Button>
+												</Tip>
 											</Toolbar>
 
 											{(sync.error || cancel.error || recoverBatches.error) && (
@@ -2415,8 +2669,8 @@ export default function PipelineRunScreen() {
 												/>
 											) : (
 												<Section
-													title={`Provider batch jobs (${filteredBatches.length})`}
-													subtitle="wave submissions, transport routing, request progress, media payload telemetry, and remote cost"
+													title={`Provider batch jobs (${filteredBatches.length}${hidingReplacedBatches ? ` of ${batches.length}` : ""})`}
+													subtitle="batch submissions, transport routing, request progress, media payload telemetry, and remote cost"
 												>
 													<div className="space-y-[var(--sp-3)]">
 														<DataTable
@@ -2461,7 +2715,18 @@ export default function PipelineRunScreen() {
 												single: true,
 												items: observedItemStatuses.map((st) => ({
 													id: st,
-													label: st,
+													label:
+														statusMeta("pipelineStage", st).label !== st ||
+														isOneOf(PIPELINE_STAGE_STATUSES, st)
+															? statusMeta(
+																	isOneOf(RUN_STATUSES, st)
+																		? "run"
+																		: "pipelineStage",
+																	st,
+																).label
+															: isOneOf(RUN_STATUSES, st)
+																? statusMeta("run", st).label
+																: st,
 													count: data.items.filter(
 														(i) => resolveRunBadgeTarget(i).value === st,
 													).length,
@@ -2655,7 +2920,7 @@ export default function PipelineRunScreen() {
 							disabled={batchRetry.pending || mode === "mocks"}
 							onClick={() => void submitBatchRetry(true)}
 						>
-							Fallback wave to sync
+							Run immediately (live API)
 						</Button>
 						<div className="flex items-center gap-2">
 							<Button
@@ -2698,7 +2963,7 @@ export default function PipelineRunScreen() {
 											TONE_BADGE_SOFT.info,
 										)}
 									>
-										Wave #{batchRetryTarget.waveIndex}
+										Batch #{batchRetryTarget.waveIndex}
 									</Badge>
 									<span className="font-mono font-semibold">
 										{batchRetryTarget.stageId}
@@ -2714,16 +2979,39 @@ export default function PipelineRunScreen() {
 										? ` · failed pin:${batchRetryTarget.providerPin}`
 										: ""}
 								</div>
-								{batchRetryTarget.error && (
-									<div
-										className={cn(
-											"pt-0.5 text-xs break-words",
-											TONE_TEXT.error,
-										)}
-									>
-										{batchRetryTarget.error}
-									</div>
-								)}
+								{batchRetryTarget.error &&
+									(() => {
+										const humanized = humanizeTechnicalError(
+											batchRetryTarget.error,
+										);
+										return (
+											<div className="space-y-1 pt-0.5">
+												<div
+													className={cn(
+														"text-xs font-medium break-words",
+														TONE_TEXT.error,
+													)}
+												>
+													{humanized.headline}
+												</div>
+												{humanized.hint && (
+													<div className="text-[11px] text-secondary-foreground">
+														{humanized.hint}
+													</div>
+												)}
+												{humanized.showTechnicalDetails && humanized.raw && (
+													<details className="mt-1">
+														<summary className="cursor-pointer select-none text-[11px] font-medium text-secondary-foreground hover:text-foreground">
+															Technical details
+														</summary>
+														<div className="mt-1 rounded border border-border/70 bg-background/80 px-2 py-1 font-mono text-[11px] leading-relaxed break-words text-secondary-foreground">
+															{humanized.raw}
+														</div>
+													</details>
+												)}
+											</div>
+										);
+									})()}
 							</div>
 						</CfgRow>
 

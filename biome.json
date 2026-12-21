@@ -17,5 +17,21 @@
       "packages/studio/src/mocks/real-data.json",
       "packages/studio/src/mocks/real-blobs.json"
     ]
-  }
+  },
+  "overrides": [
+    {
+      "include": [
+        "packages/studio/src/**/*.ts",
+        "packages/studio/src/**/*.tsx",
+        "packages/site/src/**/*.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "useHookAtTopLevel": "error"
+          }
+        }
+      }
+    }
+  ]
 }

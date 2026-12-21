@@ -271,18 +271,21 @@ export function SearchInput({
 	className?: string;
 }) {
 	return (
-		<div className={cn("relative min-w-40", className)}>
+		<div
+			className={cn("relative w-full max-w-full sm:w-72 md:w-80", className)}
+		>
 			<Search
 				aria-hidden
-				className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground"
+				className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
 			/>
 			<Input
 				type="search"
 				value={value}
 				onChange={(e) => onChange(e.target.value)}
 				placeholder={placeholder}
+				title={placeholder}
 				aria-label={ariaLabel ?? placeholder}
-				className="h-8 bg-muted pr-7 pl-7 text-xs [&::-webkit-search-cancel-button]:hidden"
+				className="h-8 bg-muted pr-7 pl-8 text-xs [&::-webkit-search-cancel-button]:hidden"
 			/>
 			{value && (
 				<button

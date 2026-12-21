@@ -1752,6 +1752,227 @@ test("watchdog campaign_parked_batch_failure & CrashLoopBackOff alerts surface f
 			crashAlert.summary.includes("tr_99887766554433221100_end_marker"),
 			`expected un-truncated job error in alert summary, got: ${crashAlert.summary}`,
 		);
+
+		// Verify POST /api/batches/:id/cancel detaches locally with warning instead of 400 when upstream provider disables remote cancellation
+		const { BatchExecutionError } = await import("../errors");
+		f.ctx.controllerEnabled = false;
+		f.ctx.config = {
+			batch: {
+				defaultTransport: "no-cancel-org",
+				transports: {
+					"no-cancel-org": {
+						id: "no-cancel-org",
+						capabilities: {
+							inlineBase64Images: true,
+							imageUrls: true,
+							inlineBase64Files: true,
+							fileUrls: true,
+							videoUrls: false,
+							inlineVideo: false,
+							audioUrls: false,
+							inlineAudio: false,
+							structuredOutputs: true,
+							embeddings: false,
+							maxRequestsPerBatch: 500,
+							maxBytesPerBatch: 50 * 1024 * 1024,
+						},
+						submitBatch: async () => ({
+							externalBatchId: "ext-uncancellable",
+							status: "in_progress",
+						}),
+						getBatchStatus: async () => ({
+							externalBatchId: "ext-uncancellable",
+							status: "in_progress",
+						}),
+						getBatchResults: async () => [],
+						cancelBatch: async () => {
+							throw new BatchExecutionError(
+								"Batch cancellation is not enabled for this organization.",
+							);
+						},
+					},
+				},
+			},
+		} as unknown as ApiContext["config"];
+
+		await f.writer.execute({
+			sql: `INSERT INTO batch_jobs (
+			        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+			        transport_id, external_batch_id, endpoint, model_requested, batch_model_id,
+			        status, total_requests, created_at
+			      ) VALUES ('bjob_uncancel_1', 'pr-err-reason-1', ?, 's1', 19, 'no-cancel-org', 'ext-uncancellable', '/v1/batches', 'openai/gpt-6-luna', 'openai/gpt-6-luna', 'in_progress', 1, ?)`,
+			args: [f.pipeline.id, nowIso],
+		});
+		await f.writer.execute({
+			sql: `INSERT INTO batch_job_items (
+			        batch_job_id, custom_id, pipeline_run_id, run_id, item_key, stage_id,
+			        request_hash, model_requested, status, request_json, created_at
+			      ) VALUES ('bjob_uncancel_1', 'cust-u1', 'pr-err-reason-1', 'run-err-1', 'item-1', 's1', 'hash-u1', 'openai/gpt-6-luna', 'submitted', '{}', ?)`,
+			args: [nowIso],
+		});
+
+		const cancelNoOrgRes = await f.app.request(
+			"/api/batches/bjob_uncancel_1/cancel",
+			{ method: "POST" },
+		);
+		assert.equal(cancelNoOrgRes.status, 200);
+		const cancelNoOrgBody = (await cancelNoOrgRes.json()) as {
+			status: string;
+			batch: {
+				status: string;
+				canRetry?: boolean;
+				error: string | null;
+			} | null;
+		};
+		assert.equal(cancelNoOrgBody.status, "cancelled");
+		assert.equal(cancelNoOrgBody.batch?.canRetry, true);
+		assert.ok(
+			cancelNoOrgBody.batch?.error?.includes(
+				"Batch cancellation is not enabled for this organization.",
+			),
+		);
+
+		// When the batch route is disabled in config (`openai: { enabled: false }`), cancelling an active
+		// batch automatically quarantines pending/submitted items to `manual_sync_fallback` (`canRetry: false`)
+		// so items enter the live sync queue instead of remaining parked in `waiting_batch`.
+		f.ctx.config = {
+			...f.ctx.config,
+			batch: {
+				...f.ctx.config?.batch,
+				routes: {
+					openai: { enabled: false },
+				},
+			},
+		} as unknown as ApiContext["config"];
+
+		await f.writer.execute({
+			sql: `INSERT INTO batch_jobs (
+			        batch_job_id, pipeline_run_id, pipeline_id, stage_id, wave_index,
+			        transport_id, external_batch_id, endpoint, model_requested, batch_model_id,
+			        provider_pin, status, total_requests, created_at
+			      ) VALUES ('bjob_disabled_route_1', 'pr-err-reason-1', ?, 's1', 20, 'no-cancel-org', 'ext-disabled-1', '/v1/batches', 'openai/gpt-6-luna', 'openai/gpt-6-luna', 'openai', 'in_progress', 1, ?)`,
+			args: [f.pipeline.id, nowIso],
+		});
+		await f.writer.execute({
+			sql: `INSERT INTO batch_job_items (
+			        batch_job_id, custom_id, pipeline_run_id, run_id, item_key, stage_id,
+			        request_hash, model_requested, status, request_json, created_at
+			      ) VALUES ('bjob_disabled_route_1', 'cust-d1', 'pr-err-reason-1', 'run-err-1', 'item-1', 's1', 'hash-d1', 'openai/gpt-6-luna', 'submitted', '{}', ?)`,
+			args: [nowIso],
+		});
+
+		const cancelDisabledRes = await f.app.request(
+			"/api/batches/bjob_disabled_route_1/cancel",
+			{ method: "POST" },
+		);
+		assert.equal(cancelDisabledRes.status, 200);
+		const cancelDisabledBody = (await cancelDisabledRes.json()) as {
+			status: string;
+			fallbackToSync?: boolean;
+			batch: { canRetry?: boolean } | null;
+		};
+		assert.equal(cancelDisabledBody.status, "cancelled");
+		assert.equal(cancelDisabledBody.fallbackToSync, true);
+		assert.equal(cancelDisabledBody.batch?.canRetry, false);
+		const quarantinedRow = (
+			await f.writer.execute(
+				"SELECT status, error_code FROM batch_job_items WHERE batch_job_id = 'bjob_disabled_route_1'",
+			)
+		).rows[0];
+		assert.equal(String(quarantinedRow?.status), "quarantined");
+		assert.equal(String(quarantinedRow?.error_code), "manual_sync_fallback");
+
+		// Verify historical generic `Stage "s1" failed (error)` is enriched from child
+		// `voltagent_memory_workflow_states` on both `/api/pipeline-runs/:id` and `/api/runs/:id`.
+		await f.writer.execute(
+			`CREATE TABLE IF NOT EXISTS voltagent_memory_workflow_states (
+				id TEXT PRIMARY KEY,
+				workflow_id TEXT,
+				workflow_name TEXT,
+				status TEXT,
+				metadata TEXT,
+				cancellation TEXT,
+				events TEXT
+			)`,
+		);
+		await f.writer.execute({
+			sql: `INSERT OR REPLACE INTO runs (
+			        run_id, probe_hash, probe_id, kind, status, dataset_ref,
+			        input_hash, pipeline_run_id, pipeline_id, item_key, item_label,
+			        resolved_policy_json, error, started_at, finished_at
+			      ) VALUES (
+			        'run-generic-stage-err', ?, ?, 'full', 'error', ?,
+			        'ih-generic-1', 'pr-err-reason-1', ?, 'item-generic-err', 'Generic Err Item',
+			        '{}', 'Stage "s1" failed (error)', ?, ?
+			      )`,
+			args: [
+				f.pipelineHash,
+				f.pipeline.id,
+				f.datasetPath,
+				f.pipeline.id,
+				nowIso,
+				nowIso,
+			],
+		});
+		await f.writer.execute({
+			sql: `INSERT INTO steps (
+			        step_row_id, run_id, step_id, step_type, stage_id, status, started_at, finished_at, error
+			      ) VALUES ('step-generic-s1', 'run-generic-stage-err', 's1', 'stage', 's1', 'error', ?, ?, 'Stage "s1" failed (error)')`,
+			args: [nowIso, nowIso],
+		});
+		await f.writer.execute({
+			sql: `INSERT INTO pipeline_stage_results (
+			        pipeline_run_id, run_id, item_key, stage_id, node_kind, probe_id, status, error, started_at, finished_at
+			      ) VALUES ('pr-err-reason-1', 'run-generic-stage-err', 'item-generic-err', 's1', 'probe', ?, 'error', 'Stage "s1" failed (error)', ?, ?)`,
+			args: [f.probe.id, nowIso, nowIso],
+		});
+		await f.writer.execute({
+			sql: `INSERT OR REPLACE INTO voltagent_memory_workflow_states (
+			        id, workflow_id, workflow_name, status, metadata, events, created_at, updated_at
+			      ) VALUES (
+			        'run-generic-stage-err::stage::s1',
+			        's1',
+			        'Stage 1',
+			        'error',
+			        '{"errorMessage":"write EPIPE"}',
+			        '[{"type":"step-start","from":"extract"},{"type":"workflow-error","error":{"message":"write EPIPE","code":"EPIPE"}}]',
+			        ?,
+			        ?
+			      )`,
+			args: [nowIso, nowIso],
+		});
+
+		const pipeDetailRes = await f.app.request(
+			"/api/pipeline-runs/pr-err-reason-1",
+		);
+		assert.equal(pipeDetailRes.status, 200);
+		const pipeDetail = (await pipeDetailRes.json()) as {
+			items: Array<{ itemKey: string; error: string | null }>;
+		};
+		const genericItem = pipeDetail.items.find(
+			(it) => it.itemKey === "item-generic-err",
+		);
+		assert.equal(
+			genericItem?.error,
+			'Stage "s1" failed: write EPIPE [step "extract"]',
+		);
+
+		const runDetailRes = await f.app.request("/api/runs/run-generic-stage-err");
+		assert.equal(runDetailRes.status, 200);
+		const runDetail = (await runDetailRes.json()) as {
+			headlineVerdict?: { sentence: string };
+			steps: Array<{ id: string; error?: string }>;
+		};
+		assert.ok(
+			runDetail.headlineVerdict?.sentence.includes(
+				'Stage "s1" failed: write EPIPE [step "extract"]',
+			),
+		);
+		const s1Step = runDetail.steps.find((s) => s.id === "s1");
+		assert.equal(
+			s1Step?.error,
+			'Stage "s1" failed: write EPIPE [step "extract"]',
+		);
 	} finally {
 		await f.cleanup();
 	}

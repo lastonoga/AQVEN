@@ -239,12 +239,16 @@ export async function datasetDetailOf(
 		probeId: string;
 		probeHash: string;
 		status: string;
+		pipelineRunId?: string | null;
+		pipelineId?: string | null;
+		itemKey?: string | null;
+		suspension?: DatasetDetail["runsUsing"][number]["suspension"];
 	}> = index
 		? index.filter((run) => run.datasetRef === ref)
 		: (
 				(
 					await client.execute({
-						sql: `SELECT run_id, probe_id, probe_hash, status
+						sql: `SELECT run_id, probe_id, probe_hash, status, pipeline_run_id, pipeline_id, item_key
 						      FROM runs WHERE dataset_ref = ?
 						      ORDER BY started_at DESC, run_id DESC`,
 						args: [ref],
@@ -255,6 +259,10 @@ export async function datasetDetailOf(
 				probeId: String(row.probe_id),
 				probeHash: String(row.probe_hash),
 				status: String(row.status),
+				pipelineRunId:
+					row.pipeline_run_id == null ? null : String(row.pipeline_run_id),
+				pipelineId: row.pipeline_id == null ? null : String(row.pipeline_id),
+				itemKey: row.item_key == null ? null : String(row.item_key),
 			}));
 	const inputSchema = await resolveDatasetInputSchema(client, matchingRuns);
 	return {
@@ -265,6 +273,12 @@ export async function datasetDetailOf(
 			runId: run.id,
 			probeId: run.probeId,
 			status: run.status as DatasetDetail["runsUsing"][number]["status"],
+			...(run.pipelineRunId !== undefined
+				? { pipelineRunId: run.pipelineRunId }
+				: {}),
+			...(run.pipelineId !== undefined ? { pipelineId: run.pipelineId } : {}),
+			...(run.itemKey !== undefined ? { itemKey: run.itemKey } : {}),
+			...(run.suspension !== undefined ? { suspension: run.suspension } : {}),
 		})),
 	};
 }

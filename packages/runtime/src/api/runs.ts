@@ -85,6 +85,11 @@ import {
 } from "./journal";
 import { ApiError } from "./routes";
 import { rgToContract } from "./run-golden-view";
+import {
+	enrichGenericStageFailureText,
+	parseGenericStageFailureStageId,
+	resolveStageFailureDetails,
+} from "./stage-error-resolver";
 
 type Row = Record<string, unknown>;
 const FULL = 1_000_000;
@@ -1306,6 +1311,34 @@ export async function runDetailOf(
 	for (const a of attemptRows) {
 		if (a.stepRowId) stepRowIdsWithAttempts.add(a.stepRowId);
 	}
+	const genericFailureTargets: Array<{ runId: string; stageId: string }> = [];
+	const topRunFailureStageId = parseGenericStageFailureStageId(record.error);
+	if (topRunFailureStageId) {
+		genericFailureTargets.push({
+			runId: record.id,
+			stageId: topRunFailureStageId,
+		});
+	}
+	for (const step of rawBodies) {
+		const stepFailureStageId = parseGenericStageFailureStageId(step.error);
+		if (stepFailureStageId) {
+			genericFailureTargets.push({
+				runId: record.id,
+				stageId: stepFailureStageId,
+			});
+		}
+	}
+	const stageFailureDetailMap = await resolveStageFailureDetails(
+		ctx.client,
+		genericFailureTargets,
+	);
+	const resolvedRunError =
+		enrichGenericStageFailureText(
+			record.error,
+			record.id,
+			stageFailureDetailMap,
+		) ?? record.error;
+
 	const bodies = rawBodies.filter((step, idx) => {
 		if (
 			step.status === "error" &&
@@ -1454,7 +1487,16 @@ export async function runDetailOf(
 				? null
 				: lazyRef(href, step.outputBytes, "output"),
 			...hierarchy,
-			...(step.error ? { error: step.error } : {}),
+			...(step.error
+				? {
+						error:
+							enrichGenericStageFailureText(
+								step.error,
+								record.id,
+								stageFailureDetailMap,
+							) ?? step.error,
+					}
+				: {}),
 			...(step.superseded ? { superseded: true } : {}),
 			...(trace ? { retryTrace: trace } : {}),
 			...(stepToolCalls && stepToolCalls.length > 0
@@ -1574,7 +1616,7 @@ export async function runDetailOf(
 			: record.status === "error"
 				? {
 						tone: "error" as const,
-						sentence: `Run failed: ${record.error ?? "model call error"}. Partial data, no verdict.`,
+						sentence: `Run failed: ${resolvedRunError ?? "model call error"}. Partial data, no verdict.`,
 					}
 				: record.status === "running" || record.status === "evaluating"
 					? {
@@ -1590,7 +1632,9 @@ export async function runDetailOf(
 							}
 						: {
 								tone: "error" as const,
-								sentence: "Run aborted. Partial result saved.",
+								sentence: resolvedRunError
+									? `Run aborted: ${resolvedRunError}. Partial result saved.`
+									: "Run aborted. Partial result saved.",
 							};
 
 	return {

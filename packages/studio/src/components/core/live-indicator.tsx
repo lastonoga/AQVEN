@@ -70,40 +70,36 @@ export function LiveIndicator({
 			</Tip>
 		);
 	}
-	if (state.refreshing) {
+	if (state.live || state.refreshing) {
 		return (
 			<span
 				className={cn(
-					"inline-flex items-center gap-1.5 text-[11px] text-muted-foreground",
+					"inline-flex shrink-0 items-center gap-1.5 text-[11px] whitespace-nowrap text-secondary-foreground",
 					className,
 				)}
 				aria-live="polite"
-				aria-label="Updating data"
-			>
-				<LoaderCircle aria-hidden className="size-3 animate-spin" /> Updating…
-			</span>
-		);
-	}
-	if (state.live) {
-		return (
-			<span
-				className={cn(
-					"inline-flex items-center gap-1.5 text-[11px] text-secondary-foreground",
-					className,
-				)}
-				aria-live="polite"
-				aria-label="Live data, updating automatically"
+				aria-label={
+					state.refreshing
+						? "Updating data"
+						: "Live data, updating automatically"
+				}
 			>
 				<span
 					aria-hidden
-					className="size-1.5 animate-pulse rounded-full bg-info"
-				/>
-				Live
+					className="inline-flex size-3 shrink-0 items-center justify-center"
+				>
+					{state.refreshing ? (
+						<LoaderCircle className="size-3 animate-spin text-info" />
+					) : (
+						<span className="size-1.5 animate-pulse rounded-full bg-info" />
+					)}
+				</span>
+				<span>Live</span>
 				{state.lastUpdated != null && (
 					<Tip
 						content={`Last updated ${new Date(state.lastUpdated).toLocaleString("en-GB")}`}
 					>
-						<span className="cursor-help tabular-nums text-muted-foreground">
+						<span className="cursor-help font-mono text-[11px] text-muted-foreground tabular-nums">
 							{fmtClock(state.lastUpdated)}
 						</span>
 					</Tip>

@@ -24,7 +24,10 @@ import {
 	type BatchItemLookupOutcome,
 	findCompletedBatchItem,
 } from "./hydrator";
-import { resolveBatchRoute } from "./router";
+import {
+	resolveBatchRoute,
+	resolveFallbackTransportForCacheLookup,
+} from "./router";
 import {
 	type BatchSyncCacheToken,
 	computeSyncCallHash,
@@ -194,6 +197,12 @@ export function createAmbientBatchCallInterceptor(
 				return proceedSync();
 			}
 
+			const modelSettings =
+				(input as { modelSettings?: unknown }).modelSettings ??
+				(rawCall as Record<symbol, unknown>)[
+					Symbol.for("aqven.execution.modelSettings")
+				];
+
 			const route = await resolveBatchRoute({
 				batchConfig: batchCtx.batchConfig,
 				transportOverride: batchCtx.transportOverride,
@@ -202,16 +211,56 @@ export function createAmbientBatchCallInterceptor(
 				providerPin: subProviderPin,
 			});
 			if (!route) {
+				// If a route was switched to `enabled: false` mid-campaign, still reuse any
+				// already-completed `batch_job_items` responses from earlier waves at $0!
+				const cacheTransport = resolveFallbackTransportForCacheLookup(
+					batchCtx.batchConfig,
+					batchCtx.transportOverride,
+				);
+				if (resolvedClient && cacheTransport) {
+					try {
+						const convertedForCache = await convertCallOptionsToBatchRequest({
+							callOptions: rawCall,
+							transport: cacheTransport,
+							batchConfig: batchCtx.batchConfig,
+							modelRequested: input.modelId,
+							batchModelId: input.modelId,
+							providerPin: subProviderPin,
+							modelSettings,
+							mediaUrlCache: batchCtx.mediaUrlCache,
+						});
+						if (convertedForCache.eligible) {
+							const priorLookup = await findCompletedBatchItem(resolvedClient, {
+								runId,
+								stageId: batchCtx.stageId,
+								requestHash: convertedForCache.requestHash,
+								batchModelId: input.modelId,
+								consumedBatchItemsInPass: batchCtx.consumedBatchItemsInPass,
+								onBatchFail: batchCtx.batchConfig.onBatchFail,
+							});
+							if (priorLookup.kind === "completed") {
+								if (scope?.stepRowId) {
+									if (isDedupHydratedResult(priorLookup.generateResult)) {
+										batchCtx.dedupHydratedStepRowIds.add(scope.stepRowId);
+									} else {
+										batchCtx.dedupHydratedStepRowIds.delete(scope.stepRowId);
+									}
+								}
+								return {
+									kind: "hydrated",
+									result: priorLookup.generateResult,
+								};
+							}
+						}
+					} catch {
+						// Fall through cleanly to real-time sync execution.
+					}
+				}
 				return proceedSync();
 			}
 
 			const leaveCall = batchCtx.tracker.onCallEnter(scope?.stepRowId);
 			try {
-				const modelSettings =
-					(input as { modelSettings?: unknown }).modelSettings ??
-					(rawCall as Record<symbol, unknown>)[
-						Symbol.for("aqven.execution.modelSettings")
-					];
 				const converted = await convertCallOptionsToBatchRequest({
 					callOptions: rawCall,
 					transport: route.transport,

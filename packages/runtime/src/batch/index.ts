@@ -42,6 +42,7 @@ export {
 	DEFAULT_MIN_BATCH_SIZE,
 	SELFTEST_ALLOW_SINGLE_BATCH,
 	candidateProvidersForModel,
+	isBatchRouteDisabled,
 	resolveBatchRoute,
 	resolveEffectiveMaxConcurrentBatches,
 	resolveEffectiveMinBatchSize,

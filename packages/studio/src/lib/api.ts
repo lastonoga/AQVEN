@@ -13,6 +13,7 @@ import {
 	type AcceptanceRecordView,
 	type AcceptanceView,
 	type ApiPulseSnapshot,
+	type BatchCancelRequest,
 	type BatchJobSummary,
 	type BatchNotificationsSummary,
 	type BatchRetryRequest,
@@ -258,10 +259,15 @@ export interface StudioApi {
 		pipelineId: string,
 	): Promise<PipelineBatchReadinessReport | null>;
 	syncBatches?(body?: BatchSyncRequest): Promise<BatchSyncResult>;
-	cancelBatch?(batchJobId: string): Promise<{
+	cancelBatch?(
+		batchJobId: string,
+		body?: BatchCancelRequest,
+	): Promise<{
 		batchJobId: string;
 		status: BatchJobStatus;
 		batch: BatchJobSummary | null;
+		fallbackToSync?: boolean;
+		jobId?: string | null;
 	}>;
 	retryBatch?(
 		batchJobId: string,
@@ -609,12 +615,14 @@ export const httpApi: StudioApi = {
 		),
 	syncBatches: (body) =>
 		apiPost<BatchSyncResult>("/api/batches/sync", body ?? {}),
-	cancelBatch: (batchJobId) =>
+	cancelBatch: (batchJobId, body) =>
 		apiPost<{
 			batchJobId: string;
 			status: BatchJobStatus;
 			batch: BatchJobSummary | null;
-		}>(`/api/batches/${encodeURIComponent(batchJobId)}/cancel`, {}),
+			fallbackToSync?: boolean;
+			jobId?: string | null;
+		}>(`/api/batches/${encodeURIComponent(batchJobId)}/cancel`, body ?? {}),
 	retryBatch: (batchJobId, body) =>
 		apiPost<BatchRetryResult>(
 			`/api/batches/${encodeURIComponent(batchJobId)}/retry`,
@@ -1598,36 +1606,42 @@ export function useCancelBatch(): {
 	pending: boolean;
 	cancellingId: string | null;
 	error: Error | null;
-	cancelBatch: (batchJobId: string) => Promise<boolean>;
+	cancelBatch: (
+		batchJobId: string,
+		body?: BatchCancelRequest,
+	) => Promise<boolean>;
 } {
 	const [pending, setPending] = useState(false);
 	const [cancellingId, setCancellingId] = useState<string | null>(null);
 	const [error, setError] = useState<Error | null>(null);
 
-	const cancelBatch = useCallback(async (batchJobId: string) => {
-		setPending(true);
-		setCancellingId(batchJobId);
-		setError(null);
-		try {
-			const api = await resolveApi();
-			if (!api.cancelBatch) {
-				throw new StudioApiError(
-					501,
-					"Mock mode — batch cancellation requires the live API.",
-					{ code: "studio_mock_unsupported" },
-				);
+	const cancelBatch = useCallback(
+		async (batchJobId: string, body?: BatchCancelRequest) => {
+			setPending(true);
+			setCancellingId(batchJobId);
+			setError(null);
+			try {
+				const api = await resolveApi();
+				if (!api.cancelBatch) {
+					throw new StudioApiError(
+						501,
+						"Mock mode — batch cancellation requires the live API.",
+						{ code: "studio_mock_unsupported" },
+					);
+				}
+				await api.cancelBatch(batchJobId, body);
+				refreshAll();
+				return true;
+			} catch (err) {
+				setError(toStudioError(err));
+				return false;
+			} finally {
+				setPending(false);
+				setCancellingId(null);
 			}
-			await api.cancelBatch(batchJobId);
-			refreshAll();
-			return true;
-		} catch (err) {
-			setError(toStudioError(err));
-			return false;
-		} finally {
-			setPending(false);
-			setCancellingId(null);
-		}
-	}, []);
+		},
+		[],
+	);
 
 	return { pending, cancellingId, error, cancelBatch };
 }
@@ -2243,7 +2257,7 @@ export function resolveAlertActionDescriptor(alert: ControllerAlertItem): {
 		};
 	}
 	if (alert.code === "controller_stopped_with_active_work") {
-		return { kind: "start_controller", label: "Start controller" };
+		return { kind: "start_controller", label: "Start background runner" };
 	}
 	if (
 		(alert.code === "waiting_batch_deadlock" ||
@@ -2254,14 +2268,14 @@ export function resolveAlertActionDescriptor(alert: ControllerAlertItem): {
 	) {
 		return {
 			kind: "recover_stuck_batches",
-			label: "Recover failed & stuck batches",
+			label: "Retry as batch",
 		};
 	}
 	if (
 		alert.code === "batch_collecting_starved" ||
 		alert.code === "batch_poll_stale"
 	) {
-		return { kind: "sync_batches", label: "Poll & sync batches" };
+		return { kind: "sync_batches", label: "Check status now" };
 	}
 	if (
 		(alert.code === "job_crash_loop_backoff" ||
@@ -2270,14 +2284,14 @@ export function resolveAlertActionDescriptor(alert: ControllerAlertItem): {
 			alert.code === "job_spawn_stalled") &&
 		alert.jobId
 	) {
-		return { kind: "restart_job_now", label: "Retry job now" };
+		return { kind: "restart_job_now", label: "Retry now" };
 	}
 	if (
 		(alert.code === "pipeline_job_status_divergence" ||
 			alert.code === "waiting_barrier_deadlock") &&
 		alert.pipelineRunId
 	) {
-		return { kind: "retry_pipeline", label: "Retry pipeline" };
+		return { kind: "retry_pipeline", label: "Resume run" };
 	}
 	return null;
 }

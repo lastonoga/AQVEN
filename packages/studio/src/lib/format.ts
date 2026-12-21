@@ -22,10 +22,42 @@ export function fmtUsd(value: number | null | undefined, digits = 4): string {
 	return `$${value.toFixed(digits)}`;
 }
 
-/** ms → seconds, one decimal (58600 → «58.6s»). */
+/**
+ * Human-readable duration:
+ * - `< 60s` → `"58.6s"`
+ * - `< 1h`  → `"14m 20s"` (or `"14m"` when exact)
+ * - `< 24h` → `"3h 14m"` (or `"3h"`)
+ * - `>= 24h` → `"12d 2h"` (or `"12d"`)
+ */
 export function fmtDuration(ms: number | null | undefined): string {
 	if (ms == null || !Number.isFinite(ms)) return "—";
-	return `${(ms / 1000).toFixed(1)}s`;
+	if (ms < 0) return "0.0s";
+	if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+	const totalSecs = Math.round(ms / 1000);
+	if (totalSecs < 3_600) {
+		const mins = Math.floor(totalSecs / 60);
+		const secs = totalSecs % 60;
+		return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+	}
+	const totalMins = Math.floor(totalSecs / 60);
+	if (totalMins < 1_440) {
+		const hours = Math.floor(totalMins / 60);
+		const mins = totalMins % 60;
+		return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+	}
+	const totalHours = Math.floor(totalMins / 60);
+	const days = Math.floor(totalHours / 24);
+	const hours = totalHours % 24;
+	return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
+/** Simple English count + singular/plural noun (`1 batch`, `2 batches`). */
+export function fmtCountNoun(
+	count: number,
+	singular: string,
+	plural = `${singular}s`,
+): string {
+	return `${count.toLocaleString("en-US")} ${count === 1 ? singular : plural}`;
 }
 
 /** Integer/decimal with en-US grouping for tabular columns (413,967). */

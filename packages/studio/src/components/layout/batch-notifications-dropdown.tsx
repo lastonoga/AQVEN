@@ -8,6 +8,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { fmtRelativeTime, fmtUsd } from "@/lib/format";
+import { humanizeTechnicalError } from "@/lib/humanize-error";
 import { isActiveBatchStatus, statusMeta } from "@/lib/tones";
 import { cn } from "@/lib/utils";
 import type { BatchJobStatus } from "@aqven/db/enums";
@@ -211,7 +212,7 @@ export function terminalBatchHeadline(
 	if (status === "failed") {
 		if (canRetry === false) {
 			return {
-				title: "Batch failed · Superseded",
+				title: "Batch failed · Replaced by retry",
 				tone: "neutral",
 			};
 		}
@@ -223,7 +224,7 @@ export function terminalBatchHeadline(
 	if (status === "expired") {
 		if (canRetry === false) {
 			return {
-				title: "Batch expired · Superseded",
+				title: "Batch expired · Replaced by retry",
 				tone: "neutral",
 			};
 		}
@@ -278,12 +279,18 @@ export function BatchNotificationsSection({
 					<ul className="m-0 list-none space-y-2 p-0">
 						{activeBatches.map((batch) => {
 							const progress = computeBatchProgress(batch);
+							const humanizedError = batch.error
+								? humanizeTechnicalError(batch.error)
+								: null;
 							return (
-								<li key={batch.batchJobId}>
+								<li
+									key={batch.batchJobId}
+									className="flex flex-col gap-1 rounded-md border border-border bg-card p-2.5 transition-colors hover:border-info/60 hover:bg-secondary/35"
+								>
 									<button
 										type="button"
 										onClick={() => onOpenBatch(batch)}
-										className="group flex w-full cursor-pointer flex-col gap-1.5 rounded-md border border-border bg-card p-2.5 text-left transition-colors hover:border-info/60 hover:bg-secondary/35 focus-visible:ring-2 focus-visible:ring-ring"
+										className="group flex w-full cursor-pointer flex-col gap-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
 									>
 										<div className="flex items-center justify-between gap-2">
 											<span className="line-clamp-1 font-mono text-xs font-semibold text-foreground group-hover:text-accent">
@@ -305,7 +312,7 @@ export function BatchNotificationsSection({
 													TONE_BADGE_SOFT.info,
 												)}
 											>
-												wave #{batch.waveIndex}
+												Batch #{batch.waveIndex}
 											</Badge>
 											<Badge
 												variant="outline"
@@ -344,14 +351,15 @@ export function BatchNotificationsSection({
 											/>
 										</div>
 
-										{batch.error && (
+										{humanizedError && (
 											<div
+												title={batch.error ?? undefined}
 												className={cn(
-													"rounded border border-warning/30 bg-warning/5 px-2 py-1 font-mono text-[10px] leading-snug break-words",
+													"rounded border border-warning/30 bg-warning/5 px-2 py-1 text-[11px] font-medium leading-snug break-words",
 													TONE_TEXT.warning,
 												)}
 											>
-												{batch.error}
+												{humanizedError.headline}
 											</div>
 										)}
 
@@ -360,6 +368,17 @@ export function BatchNotificationsSection({
 											<ArrowRight className="size-3" aria-hidden />
 										</div>
 									</button>
+									{humanizedError?.showTechnicalDetails &&
+										humanizedError.raw && (
+											<details className="px-0.5">
+												<summary className="cursor-pointer select-none text-[10px] font-medium text-secondary-foreground hover:text-foreground">
+													Technical details
+												</summary>
+												<div className="mt-1 rounded border border-border/70 bg-background/80 px-2 py-1 font-mono text-[10px] leading-relaxed break-words text-secondary-foreground">
+													{humanizedError.raw}
+												</div>
+											</details>
+										)}
 								</li>
 							);
 						})}
@@ -393,56 +412,52 @@ export function BatchNotificationsSection({
 							);
 							const progress = computeBatchProgress(batch);
 							const cost = batch.actualCostUsd ?? batch.estimatedCostUsd;
+							const humanizedError = batch.error
+								? humanizeTechnicalError(batch.error)
+								: null;
 							return (
 								<li
 									key={`${batch.batchJobId}:${batch.status}`}
 									className={cn(
-										"flex items-start gap-1.5 rounded-md border p-2 transition-colors",
+										"flex flex-col gap-1 rounded-md border p-2 transition-colors",
 										unread
 											? TONE_SURFACE[headline.tone]
 											: "border-border bg-card/60 opacity-80",
 									)}
 								>
-									<button
-										type="button"
-										onClick={() => onOpenBatch(batch)}
-										className="group flex min-w-0 flex-1 cursor-pointer flex-col gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-									>
-										<div className="flex items-center justify-between gap-2">
-											<span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground group-hover:text-accent">
-												{unread && (
-													<span
-														aria-label="Unread"
-														className="size-1.5 shrink-0 rounded-full bg-info"
-													/>
-												)}
-												<span className="truncate">{headline.title}</span>
-											</span>
-											<span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-												{fmtRelativeTime(batch.completedAt ?? batch.createdAt)}
-											</span>
-										</div>
+									<div className="flex items-start gap-1.5">
+										<button
+											type="button"
+											onClick={() => onOpenBatch(batch)}
+											className="group flex min-w-0 flex-1 cursor-pointer flex-col gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+										>
+											<div className="flex items-center justify-between gap-2">
+												<span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground group-hover:text-accent">
+													{unread && (
+														<span
+															aria-label="Unread"
+															className="size-1.5 shrink-0 rounded-full bg-info"
+														/>
+													)}
+													<span className="truncate">{headline.title}</span>
+												</span>
+												<span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+													{fmtRelativeTime(
+														batch.completedAt ?? batch.createdAt,
+													)}
+												</span>
+											</div>
 
-										<div className="flex flex-wrap items-center gap-1">
-											<StatusBadge
-												domain="batchJob"
-												value={batch.status}
-												size="xs"
-												soft
-											/>
-											<span className="truncate font-mono text-[11px] text-foreground">
-												{batch.pipelineId} · {batch.stageId}
-											</span>
-											<Badge
-												variant="outline"
-												className={cn(
-													"h-4 px-1.5 font-mono text-[10px]",
-													TONE_BADGE_SOFT.neutral,
-												)}
-											>
-												w#{batch.waveIndex}
-											</Badge>
-											{batch.providerPin && (
+											<div className="flex flex-wrap items-center gap-1">
+												<StatusBadge
+													domain="batchJob"
+													value={batch.status}
+													size="xs"
+													soft
+												/>
+												<span className="truncate font-mono text-[11px] text-foreground">
+													{batch.pipelineId} · {batch.stageId}
+												</span>
 												<Badge
 													variant="outline"
 													className={cn(
@@ -450,51 +465,84 @@ export function BatchNotificationsSection({
 														TONE_BADGE_SOFT.neutral,
 													)}
 												>
-													pin:{batch.providerPin}
+													Batch #{batch.waveIndex}
 												</Badge>
-											)}
-										</div>
-
-										{batch.error && (
-											<div
-												className={cn(
-													"rounded border px-2 py-1 font-mono text-[10px] leading-snug break-words",
-													batch.canRetry === false
-														? "border-border bg-muted/50 text-muted-foreground"
-														: cn("border-error/25 bg-error/5", TONE_TEXT.error),
+												{batch.providerPin && (
+													<Badge
+														variant="outline"
+														className={cn(
+															"h-4 px-1.5 font-mono text-[10px]",
+															TONE_BADGE_SOFT.neutral,
+														)}
+													>
+														pin:{batch.providerPin}
+													</Badge>
 												)}
-											>
-												{batch.error}
 											</div>
+
+											{humanizedError && (
+												<div
+													title={batch.error ?? undefined}
+													className={cn(
+														"space-y-0.5 rounded border px-2 py-1 text-[11px] leading-snug break-words",
+														batch.canRetry === false
+															? "border-border bg-muted/50 text-muted-foreground"
+															: cn(
+																	"border-error/25 bg-error/5",
+																	TONE_TEXT.error,
+																),
+													)}
+												>
+													<div className="font-medium">
+														{humanizedError.headline}
+													</div>
+													{batch.canRetry !== false && humanizedError.hint && (
+														<div className="text-[10px] leading-relaxed text-secondary-foreground">
+															{humanizedError.hint}
+														</div>
+													)}
+												</div>
+											)}
+
+											<div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-secondary-foreground tabular-nums">
+												<span className="font-mono">
+													{progress.completed}/{progress.total} ok
+													{progress.failed > 0
+														? ` · ${progress.failed} failed`
+														: ""}
+													{" · "}
+													{batch.transportId}
+													{cost != null ? ` · ${fmtUsd(cost, 4)}` : ""}
+												</span>
+												<span className="inline-flex items-center gap-1 font-medium text-accent">
+													View run <ArrowRight className="size-3" aria-hidden />
+												</span>
+											</div>
+										</button>
+
+										{unread && (
+											<Button
+												size="xs"
+												variant="ghost"
+												aria-label={`Dismiss notification for batch ${batch.shortBatchJobId}`}
+												onClick={() => onDismissTerminal(batch)}
+												className="h-5 w-5 shrink-0 p-0 text-muted-foreground hover:text-foreground"
+											>
+												<X className="size-3" aria-hidden />
+											</Button>
 										)}
-
-										<div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-secondary-foreground tabular-nums">
-											<span className="font-mono">
-												{progress.completed}/{progress.total} ok
-												{progress.failed > 0
-													? ` · ${progress.failed} failed`
-													: ""}
-												{" · "}
-												{batch.transportId}
-												{cost != null ? ` · ${fmtUsd(cost, 4)}` : ""}
-											</span>
-											<span className="inline-flex items-center gap-1 font-medium text-accent">
-												View run <ArrowRight className="size-3" aria-hidden />
-											</span>
-										</div>
-									</button>
-
-									{unread && (
-										<Button
-											size="xs"
-											variant="ghost"
-											aria-label={`Dismiss notification for batch ${batch.shortBatchJobId}`}
-											onClick={() => onDismissTerminal(batch)}
-											className="h-5 w-5 shrink-0 p-0 text-muted-foreground hover:text-foreground"
-										>
-											<X className="size-3" aria-hidden />
-										</Button>
-									)}
+									</div>
+									{humanizedError?.showTechnicalDetails &&
+										humanizedError.raw && (
+											<details className="px-0.5">
+												<summary className="cursor-pointer select-none text-[10px] font-medium text-secondary-foreground hover:text-foreground">
+													Technical details
+												</summary>
+												<div className="mt-1 rounded border border-border/70 bg-background/80 px-2 py-1 font-mono text-[10px] leading-relaxed break-words text-secondary-foreground">
+													{humanizedError.raw}
+												</div>
+											</details>
+										)}
 								</li>
 							);
 						})}

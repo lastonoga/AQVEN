@@ -131,6 +131,7 @@ export class ControllerClient implements ControllerClientPort {
 		this.target = parseWireEndpoint(wireEndpoint, transportHint);
 		this.agent = new HttpAgent({
 			keepAlive: true,
+			keepAliveMsecs: 10_000,
 			maxSockets: 64,
 		});
 	}
@@ -157,6 +158,56 @@ export class ControllerClient implements ControllerClientPort {
 	}
 
 	async requestJson<T>(
+		method: string,
+		pathWithQuery: string,
+		body?: unknown,
+		options?: { timeoutMs?: number; signal?: AbortSignal },
+	): Promise<T> {
+		const isSafeSocketRetryRoute =
+			method === "GET" ||
+			pathWithQuery === "/internal/llm/backpressure" ||
+			pathWithQuery === "/internal/llm/release" ||
+			pathWithQuery === "/internal/llm/acquire";
+		const maxAttempts = 3;
+		for (let attempt = 1; ; attempt += 1) {
+			try {
+				return await this.requestJsonOnce<T>(
+					method,
+					pathWithQuery,
+					body,
+					options,
+				);
+			} catch (err) {
+				if (options?.signal?.aborted || attempt >= maxAttempts) {
+					throw err;
+				}
+				const shape =
+					err && typeof err === "object"
+						? (err as {
+								code?: unknown;
+								message?: unknown;
+								reusedSocket?: unknown;
+							})
+						: {};
+				const code = typeof shape.code === "string" ? shape.code : "";
+				const msg = typeof shape.message === "string" ? shape.message : "";
+				const reused = shape.reusedSocket === true;
+				const isBrokenKeepAliveWrite =
+					code === "EPIPE" || /\bwrite EPIPE\b/i.test(msg);
+				const isEarlyHangUp =
+					code === "ECONNRESET" || /\bsocket hang up\b/i.test(msg);
+				const canRetry =
+					isBrokenKeepAliveWrite ||
+					(isEarlyHangUp && (reused || isSafeSocketRetryRoute));
+				if (!canRetry) {
+					throw err;
+				}
+				await abortSleep(15 * attempt, options?.signal);
+			}
+		}
+	}
+
+	private async requestJsonOnce<T>(
 		method: string,
 		pathWithQuery: string,
 		body?: unknown,
@@ -267,7 +318,12 @@ export class ControllerClient implements ControllerClientPort {
 				timeoutTimer.unref?.();
 			}
 
-			req.on("error", (err) => finish(() => reject(err)));
+			req.on("error", (err) => {
+				if (err && typeof err === "object" && req.reusedSocket) {
+					(err as { reusedSocket?: boolean }).reusedSocket = true;
+				}
+				finish(() => reject(err));
+			});
 			if (payload !== undefined) req.write(payload);
 			req.end();
 		});
@@ -687,11 +743,22 @@ export class ControllerClient implements ControllerClientPort {
 
 	cancelBatch(
 		batchJobId: string,
-	): Promise<{ batchJobId: string; status: string }> {
-		return this.requestJson<{ batchJobId: string; status: string }>(
+		request?: import("@aqven/shared").BatchCancelRequest,
+	): Promise<{
+		batchJobId: string;
+		status: string;
+		fallbackToSync?: boolean;
+		jobId?: string | null;
+	}> {
+		return this.requestJson<{
+			batchJobId: string;
+			status: string;
+			fallbackToSync?: boolean;
+			jobId?: string | null;
+		}>(
 			"POST",
 			`/internal/batch/${encodeURIComponent(batchJobId)}/cancel`,
-			{},
+			request ?? {},
 			{ timeoutMs: DEFAULT_RECONCILE_RPC_TIMEOUT_MS },
 		);
 	}
@@ -877,9 +944,23 @@ export class RemoteLlmQueue implements LlmQueuePort {
 	}
 
 	async waitForBackpressure(key?: string): Promise<void> {
-		await this.client.requestJson("POST", "/internal/llm/backpressure", {
-			...(key ? { routeKey: key } : {}),
-		});
+		try {
+			await this.client.requestJson(
+				"POST",
+				"/internal/llm/backpressure",
+				{
+					...(key ? { routeKey: key } : {}),
+				},
+				{ timeoutMs: DEFAULT_FAST_RPC_TIMEOUT_MS },
+			);
+		} catch (err) {
+			// Pull-gate backpressure is strictly an advisory pre-map throttle before
+			// `acquireSlot` enforces real broker concurrency/RPM; never abort an entire
+			// `andForEach` stage on a transient local IPC socket blip or timeout.
+			if (err instanceof ControllerRpcError) {
+				throw err;
+			}
+		}
 	}
 
 	maxQuotaWaitMsOf(key: string): number {

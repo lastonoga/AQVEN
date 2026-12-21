@@ -22,6 +22,7 @@ import {
 	isOneOf,
 } from "@aqven/db/enums";
 import type {
+	BatchCancelRequest,
 	BatchRetryRequest,
 	BatchRetryResult,
 	BatchSyncRequest,
@@ -155,7 +156,13 @@ export interface ControllerTransportHandlers {
 	) => Promise<BatchRetryResult>;
 	cancelBatch: (
 		batchJobId: string,
-	) => Promise<{ batchJobId: string; status: string }>;
+		req?: BatchCancelRequest,
+	) => Promise<{
+		batchJobId: string;
+		status: string;
+		fallbackToSync?: boolean;
+		jobId?: string | null;
+	}>;
 	retryPipeline: (
 		pipelineRunId: string,
 		req: PipelineRetryRequest,
@@ -240,6 +247,10 @@ export class ControllerTransportServer {
 		const server = createServer((req, res) => {
 			void this.routeRequest(req, res);
 		});
+		// Keep server idle timeout well above Node's 5s default so worker pods holding
+		// pooled keep-alive Unix/TCP sockets across 10–60s LLM calls do not race EOF/EPIPE.
+		server.keepAliveTimeout = 65_000;
+		server.headersTimeout = 70_000;
 		server.on("connection", (socket) => {
 			this.sockets.add(socket);
 			socket.once("close", () => this.sockets.delete(socket));
@@ -555,8 +566,10 @@ export class ControllerTransportServer {
 				pathname,
 			);
 			if (method === "POST" && batchCancelMatch) {
+				const body = (await readJsonBody(req)) as BatchCancelRequest;
 				const result = await this.opts.handlers.cancelBatch(
 					decodeURIComponent(batchCancelMatch[1] ?? ""),
+					body ?? {},
 				);
 				sendJson(res, 200, result);
 				return;

@@ -85,6 +85,11 @@ import {
 import { readDatasetPreview } from "./datasets";
 import { datasetMeta, msBetween, round4 } from "./journal";
 import { ApiError } from "./routes";
+import {
+	enrichGenericStageFailureText,
+	parseGenericStageFailureStageId,
+	resolveStageFailureDetails,
+} from "./stage-error-resolver";
 
 type Row = Record<string, unknown>;
 
@@ -855,6 +860,22 @@ export async function pipelineRunDetailOf(
 
 	const items: PipelineItemRow[] = [];
 	const stagesTotal = graph.nodes.length;
+	const genericItemFailures: Array<{ runId: string; stageId: string }> = [];
+	for (const r of itemRunRows.rows as unknown as Row[]) {
+		const runId = String(r.run_id);
+		const errorRaw = decodeStoredBody(r.error, r.error_storage);
+		const parsedStageId =
+			typeof errorRaw === "string"
+				? parseGenericStageFailureStageId(errorRaw)
+				: null;
+		if (parsedStageId) {
+			genericItemFailures.push({ runId, stageId: parsedStageId });
+		}
+	}
+	const itemFailureDetails = await resolveStageFailureDetails(
+		ctx.client,
+		genericItemFailures,
+	);
 
 	for (const r of itemRunRows.rows as unknown as Row[]) {
 		const runId = String(r.run_id);
@@ -864,8 +885,13 @@ export async function pipelineRunDetailOf(
 		const startedAt = String(r.started_at ?? "");
 		const finishedAt = r.finished_at ? String(r.finished_at) : null;
 		const errorRaw = decodeStoredBody(r.error, r.error_storage);
-		const error =
+		const rawErrorStr =
 			typeof errorRaw === "string" && errorRaw.length > 0 ? errorRaw : null;
+		const error = enrichGenericStageFailureText(
+			rawErrorStr,
+			runId,
+			itemFailureDetails,
+		);
 		const runSuspension = parseSuspensionView(
 			decodeStoredBody(r.suspend_json, r.suspend_json_storage),
 		);
@@ -1201,6 +1227,7 @@ export async function retryPipelineRunViaApi(
 					stageId: body.stageId,
 					itemKeys: body.itemKeys,
 					forceDanger: body.forceDanger === true,
+					...(body.async === true ? { async: true } : {}),
 					...(modelOverride ? { modelOverride } : {}),
 					probesDir: ctx.probeDir,
 					pipelinesDir: ctx.pipelineDir,
@@ -2372,7 +2399,9 @@ export async function stopPipelineRunViaApi(
 		);
 		for (const batch of activeBatches) {
 			try {
-				await cancelBatchViaApi(ctx, batch.batchJobId);
+				await cancelBatchViaApi(ctx, batch.batchJobId, {
+					fallbackToSync: false,
+				});
 				cancelledBatches += 1;
 			} catch (err) {
 				if (err instanceof ApiError && err.status === 409) {

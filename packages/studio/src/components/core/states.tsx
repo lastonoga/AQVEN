@@ -1,6 +1,7 @@
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Progress } from "@/components/ui/progress";
 import { fmtDateTime } from "@/lib/format";
+import { humanizeTechnicalError } from "@/lib/humanize-error";
 import { cn } from "@/lib/utils";
 import type { Tone } from "@aqven/shared";
 import {
@@ -263,14 +264,38 @@ export function StateBlock({
 	className?: string;
 }) {
 	const d = STATE_DEFAULTS[kind];
+	const humanizedErr =
+		kind === "error" && typeof reason === "string" && reason.trim().length > 0
+			? humanizeTechnicalError(reason)
+			: null;
+	const effectiveTitle =
+		title ?? (humanizedErr ? humanizedErr.headline : d.title);
+	const effectiveHint =
+		hint ??
+		(humanizedErr
+			? (humanizedErr.hint ??
+				"Inspect technical details below or retry from saved checkpoints.")
+			: d.hint);
 	const body = (
 		<>
-			{hint ?? d.hint}
-			{reason && (
-				<span className="mt-1 block text-xs text-foreground/90">
-					Reason: {reason}
-				</span>
-			)}
+			{effectiveHint}
+			{humanizedErr
+				? humanizedErr.showTechnicalDetails &&
+					humanizedErr.raw && (
+						<details className="mt-1.5 block">
+							<summary className="cursor-pointer select-none text-[11px] font-medium text-secondary-foreground hover:text-foreground">
+								Technical details
+							</summary>
+							<span className="mt-1 block rounded border border-border/70 bg-background/80 px-2 py-1 font-mono text-[11px] leading-relaxed break-words text-foreground/90">
+								{humanizedErr.raw}
+							</span>
+						</details>
+					)
+				: reason && (
+						<span className="mt-1 block text-xs text-foreground/90">
+							Reason: {reason}
+						</span>
+					)}
 			{computedAt && (
 				<span className="mt-1 block text-[11px] text-muted-foreground">
 					Computed {fmtDateTime(computedAt)}
@@ -294,7 +319,7 @@ export function StateBlock({
 			<ToneAlert
 				tone={d.tone}
 				icon={d.icon}
-				title={title ?? d.title}
+				title={effectiveTitle}
 				actions={actions}
 				className={cn(kind === "running" && "[&>svg]:animate-spin", className)}
 			>
@@ -306,7 +331,7 @@ export function StateBlock({
 		<EmptyState
 			tone={d.tone}
 			icon={d.icon}
-			title={title ?? d.title}
+			title={effectiveTitle}
 			hint={body}
 			actions={actions}
 			className={className}

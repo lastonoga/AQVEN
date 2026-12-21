@@ -78,8 +78,7 @@ export function DataTable<T>({
 }) {
 	const compact = size === "sm";
 	const cellPad = compact ? "px-2.5 py-1" : "px-2.5 py-1.5";
-	const stickyCls =
-		"sticky left-0 z-[1] bg-background group-hover/row:bg-muted";
+	const stickyCls = "sticky left-0 z-[1] bg-card group-hover/row:bg-muted";
 
 	/* R83 (@360): wide tables (up to 20 reps) scroll horizontally INSIDE the
 	   table container only. Edge fades signal hidden columns; the region is

@@ -83,29 +83,32 @@ function lookupRouteRule(
 	routes: Readonly<Record<string, BatchRouteRule>> | undefined,
 	provider: string | undefined,
 	model: string,
+	providerPin?: string,
 ): BatchRouteRule | undefined {
 	if (!routes) return undefined;
-	const keys: string[] = [];
-	if (provider) {
-		keys.push(`${provider}|${model}`);
-	}
-	keys.push(model);
-	if (provider) {
-		keys.push(provider);
-	}
-	keys.push("*");
+	const slashIdx = model.indexOf("/");
+	const modelNamespace = slashIdx > 0 ? model.slice(0, slashIdx) : undefined;
+	const candidates: (string | undefined)[] = [
+		provider ? `${provider}|${model}` : undefined,
+		providerPin && providerPin !== provider
+			? `${providerPin}|${model}`
+			: undefined,
+		modelNamespace &&
+		modelNamespace !== provider &&
+		modelNamespace !== providerPin
+			? `${modelNamespace}|${model}`
+			: undefined,
+		model,
+		provider,
+		providerPin && providerPin !== provider ? providerPin : undefined,
+		modelNamespace,
+		"*",
+	];
 
-	// Preserve exact `provider|model` -> `provider` / `model` -> `*` lookup semantics:
-	// specific model rule overrides broad provider rule only when `provider|model` or
-	// direct `model` is matched; check `provider|model`, `provider`, `model`, `*`.
-	const orderedKeys = provider
-		? [`${provider}|${model}`, model, provider, "*"]
-		: [model, "*"];
-
-	// If both `routes[provider]` and `routes[model]` exist, model-specific rule
-	// (`routes[model]`, e.g. `enabled: false` for a single model) is more specific
-	// than a broad provider rule.
-	for (const key of orderedKeys) {
+	const seen = new Set<string>();
+	for (const key of candidates) {
+		if (!key || seen.has(key)) continue;
+		seen.add(key);
 		if (Object.hasOwn(routes, key) && routes[key]) {
 			return routes[key];
 		}
@@ -149,6 +152,37 @@ export function resolveTransportById(
 	);
 }
 
+export function resolveFallbackTransportForCacheLookup(
+	batchConfig: AqvenBatchConfig | undefined,
+	transportOverride?: BatchTransport,
+): BatchTransport | undefined {
+	if (transportOverride) return transportOverride;
+	if (!batchConfig?.transports) return undefined;
+	if (batchConfig.defaultTransport) {
+		const def = lookupConfiguredTransport(
+			batchConfig.transports,
+			batchConfig.defaultTransport,
+		);
+		if (def) return def;
+	}
+	return Object.values(batchConfig.transports)[0];
+}
+
+export function isBatchRouteDisabled(input: {
+	batchConfig: AqvenBatchConfig | undefined;
+	provider?: string;
+	model: string;
+	providerPin?: string;
+}): boolean {
+	const rule = lookupRouteRule(
+		input.batchConfig?.routes,
+		input.provider,
+		input.model,
+		input.providerPin,
+	);
+	return rule?.enabled === false;
+}
+
 export async function resolveBatchRoute(input: {
 	batchConfig: AqvenBatchConfig | undefined;
 	transportOverride?: BatchTransport;
@@ -156,8 +190,14 @@ export async function resolveBatchRoute(input: {
 	model: string;
 	providerPin?: string;
 }): Promise<ResolvedBatchRoute | null> {
-	const { batchConfig, transportOverride, provider, model } = input;
-	const rule = lookupRouteRule(batchConfig?.routes, provider, model);
+	const { batchConfig, transportOverride, provider, model, providerPin } =
+		input;
+	const rule = lookupRouteRule(
+		batchConfig?.routes,
+		provider,
+		model,
+		providerPin,
+	);
 
 	if (rule?.enabled === false) {
 		return null;

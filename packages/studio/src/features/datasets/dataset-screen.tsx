@@ -69,15 +69,37 @@ export default function DatasetScreen() {
 		},
 		{
 			key: "probeId",
-			label: "Probe",
-			render: (r) => (
-				<Link
-					to={`/probes/${r.probeId}`}
-					className="font-mono text-[11px] text-secondary-foreground underline-offset-3 hover:underline"
-				>
-					{r.probeId}
-				</Link>
-			),
+			label: "Probe / Pipeline",
+			render: (r) => {
+				const pipelineId = r.pipelineId ?? (r.pipelineRunId ? r.probeId : null);
+				return (
+					<div className="flex flex-wrap items-center gap-1.5">
+						<Link
+							to={
+								pipelineId
+									? `/pipelines/${encodeURIComponent(pipelineId)}`
+									: `/probes/${encodeURIComponent(r.probeId)}`
+							}
+							className="font-mono text-[11px] text-secondary-foreground underline-offset-3 hover:underline"
+						>
+							{pipelineId ?? r.probeId}
+						</Link>
+						{r.pipelineRunId && (
+							<Link
+								to={`/pipeline-runs/${encodeURIComponent(r.pipelineRunId)}`}
+								className="font-mono text-[10px] text-accent underline-offset-3 hover:underline"
+							>
+								({r.pipelineRunId.slice(0, 8)})
+							</Link>
+						)}
+						{r.itemKey && (
+							<span className="font-mono text-[10px] text-muted-foreground">
+								· {r.itemKey}
+							</span>
+						)}
+					</div>
+				);
+			},
 		},
 		{
 			key: "status",

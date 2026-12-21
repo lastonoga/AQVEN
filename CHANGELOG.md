@@ -4,6 +4,29 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-21
+
+### Added
+
+- **Per-Provider / Per-Route Async Batch Bypass (`enabled: false`), `$0` Prior-Wave Hydration & Local Batch Detach (`@aqven/runtime`, `@aqven/shared`, `@aqven/studio`):**
+  - `batch.routes[key].enabled = false` in `aqven.config.ts` now bypasses new `/v1/batches` submissions onto immediate live `LlmQueue` execution while preserving `$0` cache hydration of responses already completed in prior batch waves (`router.ts`, `interceptor.ts`).
+  - `POST /api/batches/:id/cancel` (`BatchCancelRequest.fallbackToSync`) gracefully detaches locally when an upstream provider disables remote batch cancellation (`HTTP 400`), automatically quarantines non-completed `batch_job_items` to `manual_sync_fallback`, and schedules an isolated `batch_sync` Worker Pod; added a `"Run remaining requests immediately via live API"` toggle (enabled by default) to Studio's `Cancel Batch` confirmation popover.
+- **Human-Centered Studio UX Redesign, Plain-English Error Diagnostics & `useHookAtTopLevel` Enforcement (`@aqven/studio`, `@aqven/shared`, `biome.json`):**
+  - Simplified `PipelineRunScreen` and `SystemScreen` layouts (`1360px` container, zero-jitter `<LiveIndicator>`, zero-clip `<Badge>`/`<StatusBadge>`, consolidated secondary header actions, and deduplicated global vs page-level incident banners).
+  - Added `humanizeTechnicalError` (`humanize-error.ts`) across `PipelineRunScreen`, `SystemScreen`, `RunScreen`, and `<StateBlock kind="error">`, translating provider credit/pin/rate-limit, SQLite contention, worker interruption, and socket errors into plain-English headlines with stage/step attribution, recovery hints, and collapsible verbatim `Technical details`.
+  - Grouped multi-item pipeline runs by `pipelineRunId` into a single worker-owned campaign row in `SystemScreen` (`Active Runs & Process Ownership`), wired pipeline-aware links and `waiting_batch` badges on `DatasetScreen` (`runsUsing`), and enabled `lint/correctness/useHookAtTopLevel: "error"` across React packages in `biome.json`.
+
+### Fixed
+
+- **Worker-Controller Keep-Alive IPC `EPIPE` / `socket hang up` Resilience (`@aqven/runtime`):**
+  - Raised `ControllerTransportServer` `keepAliveTimeout` (`65s`) and `headersTimeout` (`70s`) above Node's `5s` default so pooled worker keep-alive sockets do not close mid-flight across `10–60s` LLM requests, added automatic `ControllerClient.requestJson` retries on stale keep-alive socket drops (`EPIPE`, `ECONNRESET` / `socket hang up`), and added an explicit RPC timeout plus transient transport error isolation in `RemoteLlmQueue.waitForBackpressure` so advisory pull-gate blips never abort `andForEach` steps outside `containment: "collect"`.
+- **Child-Stage Error Surfacing & Mixed Batch/Sync Step Journaling (`@aqven/runtime`):**
+  - Updated `executeProbeStage` (`stage-executor.ts`) to extract and persist underlying `execRes.error`, cancellation reasons, and failed child-step diagnostics instead of generic `Stage "<id>" failed (error)` placeholders, and added `stage-error-resolver.ts` to resolve exact error messages and step names from `voltagent_memory_workflow_states` for historical and active runs on `/api/runs/:id` and `/api/pipeline-runs/:id`.
+  - Updated `createBatchPassJournalProxy` (`wave-barrier.ts`) to suppress new `steps` rows only after a wave pass seals (`passControl.sealed`), ensuring concurrent `minBatchSize` sync-bypass shards journal real step rows instead of orphaning attempts into `(unassigned attempts)`.
+- **Dormant `waiting_batch` Job Coalescing & Non-Blocking Recovery Worker Pods (`@aqven/runtime`):**
+  - Restricted `JobStore.createJob` coalescing strictly to active worker/queued phases (`pending`, `spawning`, `running`, `network_wait`, `crash_loop_backoff` with matching `spec_json` on `checkpoint_retry`), superseding older dormant `waiting_batch` retry shells on the same `lock_key` so manual `Retry failed` and live fallback jobs always enqueue immediately.
+  - Moved `daemon.ts` `retryBatch`, `recoverPipelineBatchesViaApi` (`mode: "fallback_sync"`), and `retryPipelineRunViaApi` (`async: true`) off the HTTP/daemon thread onto isolated Worker Pods.
+
 ## [0.4.1] - 2026-12-20
 
 ### Fixed

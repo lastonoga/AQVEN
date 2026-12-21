@@ -23,6 +23,7 @@ import {
 } from "@aqven/db";
 import type {
 	ApiPulseSnapshot,
+	BatchCancelRequest,
 	BatchJobSummary,
 	BatchNotificationsSummary,
 	BatchSyncRequest,
@@ -756,7 +757,8 @@ export function createApiApp(
 	});
 
 	app.post("/api/batches/:id/cancel", async (c) => {
-		const res = await cancelBatchViaApi(ctx, c.req.param("id"));
+		const body = (await c.req.json().catch(() => ({}))) as BatchCancelRequest;
+		const res = await cancelBatchViaApi(ctx, c.req.param("id"), body ?? {});
 		return c.json(res);
 	});
 

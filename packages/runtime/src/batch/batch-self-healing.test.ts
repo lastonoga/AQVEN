@@ -1342,4 +1342,63 @@ describe("Self-healing batch outbox, orphaned submitting recovery, cancel no-reb
 			}
 		});
 	});
+
+	test("8. Provider-level batch disable (`openai: { enabled: false }`) disables batching across providerPin / model namespace and still hydrates prior completed batch_job_items at $0", async () => {
+		const { resolveBatchRoute } = await import("./router");
+		const mockTransport: BatchTransport = {
+			id: "mock",
+			capabilities: FULL_MOCK_BATCH_CAPABILITIES,
+			submitBatch: async () => ({
+				externalBatchId: "ext-1",
+				status: "in_progress",
+			}),
+			getBatchStatus: async () => ({
+				externalBatchId: "ext-1",
+				status: "completed",
+			}),
+			getBatchResults: async () => [],
+		};
+
+		const batchCfg: AqvenBatchConfig = {
+			transports: { mock: mockTransport },
+			defaultTransport: "mock",
+			routes: {
+				openai: { enabled: false },
+			},
+		};
+
+		// Matches direct provider="openai", OpenRouter providerPin="openai", and model namespace "openai/..."
+		assert.equal(
+			await resolveBatchRoute({
+				batchConfig: batchCfg,
+				provider: "openai",
+				model: "openai/gpt-6-luna",
+			}),
+			null,
+		);
+		assert.equal(
+			await resolveBatchRoute({
+				batchConfig: batchCfg,
+				provider: "openrouter.chat",
+				providerPin: "openai",
+				model: "openai/gpt-6-luna",
+			}),
+			null,
+		);
+		assert.equal(
+			await resolveBatchRoute({
+				batchConfig: batchCfg,
+				provider: "openrouter.chat",
+				model: "openai/gpt-6-luna-20260922",
+			}),
+			null,
+		);
+		// Non-disabled provider continues routing to Batch API normally
+		const allowed = await resolveBatchRoute({
+			batchConfig: batchCfg,
+			provider: "together",
+			model: "z-ai/glm-5.3-flash",
+		});
+		assert.equal(allowed?.transport.id, "mock");
+	});
 });

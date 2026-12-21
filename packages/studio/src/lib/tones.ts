@@ -572,7 +572,8 @@ const ORCHESTRATOR_JOB_PHASE: Record<
 		glyph: "↻",
 		icon: "RotateCw",
 		live: true,
-		label: "CrashLoopBackOff",
+		label: "Auto-retry backoff",
+		tip: "Waiting briefly before the next automatic restart attempt",
 	},
 	succeeded: {
 		tone: "success",
@@ -926,63 +927,63 @@ const CONTROLLER_ALERT_CODE_MAP: Record<
 	{ label: string; tone: Tone }
 > = {
 	waiting_batch_deadlock: {
-		label: "Waiting-batch deadlock",
+		label: "Batch queue stalled",
 		tone: "error",
 	},
 	batch_stuck_submitting: {
-		label: "Batch stuck submitting",
+		label: "Batch submission stalled",
 		tone: "error",
 	},
 	batch_collecting_starved: {
-		label: "Batch queue starved",
+		label: "Batch queue delayed",
 		tone: "warning",
 	},
 	campaign_parked_batch_failure: {
-		label: "Campaign parked on failed batch",
+		label: "Batch failed",
 		tone: "error",
 	},
 	batch_expired_unsettled: {
-		label: "Expired batch unsettled",
+		label: "Batch past deadline",
 		tone: "warning",
 	},
 	batch_poll_stale: {
-		label: "Batch polling stale",
+		label: "Batch check overdue",
 		tone: "warning",
 	},
 	worker_progress_stalled: {
-		label: "Worker progress stalled",
+		label: "Task progress stalled",
 		tone: "error",
 	},
 	job_spawn_stalled: {
-		label: "Job spawn stalled",
+		label: "Task startup delayed",
 		tone: "warning",
 	},
 	job_crash_loop_backoff: {
-		label: "CrashLoopBackOff",
+		label: "Auto-retry backoff",
 		tone: "warning",
 	},
 	network_outage_hold: {
-		label: "Network outage hold",
+		label: "Waiting for network",
 		tone: "warning",
 	},
 	pipeline_job_status_divergence: {
-		label: "Pipeline / job state divergence",
+		label: "Run status out of sync",
 		tone: "error",
 	},
 	waiting_barrier_deadlock: {
-		label: "Barrier cohort deadlock",
+		label: "Stage sync barrier stalled",
 		tone: "error",
 	},
 	llm_route_circuit_open: {
-		label: "LLM circuit breaker open",
+		label: "Model paused after errors",
 		tone: "error",
 	},
 	llm_route_rate_limited: {
-		label: "LLM route rate-limited",
+		label: "Model rate-limited",
 		tone: "warning",
 	},
 	controller_stopped_with_active_work: {
-		label: "Controller stopped with active work",
+		label: "Background runner stopped",
 		tone: "error",
 	},
 };

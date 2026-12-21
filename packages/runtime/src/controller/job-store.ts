@@ -350,29 +350,65 @@ export class JobStore {
 						matrixId,
 					});
 
-		// Coalesce duplicate active (`non-terminal`, non-cancelling) `batch_sync` or
-		// `checkpoint_retry` jobs with identical `(lock_key, kind)` to prevent stampeding pods.
+		// Coalesce duplicate active (`pending` / `spawning` / `running` / backoff) `batch_sync`
+		// or identical-spec `checkpoint_retry` jobs with the same `lock_key` to prevent stampeding pods.
+		// NEVER coalesce against `waiting_batch`, `waiting_children`, or `paused` jobs whose worker has
+		// already detached — otherwise new failed/orphaned items cannot enqueue a fresh retry pass.
+		const serializedSpec = JSON.stringify(validatedSpec);
 		if (
 			lockKey !== null &&
 			(validatedSpec.kind === "batch_sync" ||
 				validatedSpec.kind === "checkpoint_retry")
 		) {
-			const existingRes = await this.client.execute({
-				sql: `SELECT * FROM orchestrator_jobs
-				      WHERE kind = ?
-				        AND lock_key = ?
-				        AND desired_state != 'cancelled'
-				        AND phase NOT IN ('succeeded', 'failed', 'cancelled')
-				      ORDER BY created_at DESC, rowid DESC
-				      LIMIT 1`,
-				args: [validatedSpec.kind, lockKey],
-			});
+			const existingRes =
+				validatedSpec.kind === "checkpoint_retry"
+					? await this.client.execute({
+							sql: `SELECT * FROM orchestrator_jobs
+							      WHERE kind = ?
+							        AND lock_key = ?
+							        AND spec_json = ?
+							        AND desired_state != 'cancelled'
+							        AND phase IN ('pending', 'spawning', 'running', 'network_wait', 'crash_loop_backoff')
+							      ORDER BY created_at DESC, rowid DESC
+							      LIMIT 1`,
+							args: [validatedSpec.kind, lockKey, serializedSpec],
+						})
+					: await this.client.execute({
+							sql: `SELECT * FROM orchestrator_jobs
+							      WHERE kind = ?
+							        AND lock_key = ?
+							        AND desired_state != 'cancelled'
+							        AND phase IN ('pending', 'spawning', 'running', 'network_wait', 'crash_loop_backoff')
+							      ORDER BY created_at DESC, rowid DESC
+							      LIMIT 1`,
+							args: [validatedSpec.kind, lockKey],
+						});
 			const existingRow = existingRes.rows[0] as
 				| Record<string, unknown>
 				| undefined;
 			if (existingRow) {
 				return mapJobRow(existingRow);
 			}
+		}
+
+		// Supersede older detached `waiting_batch` `checkpoint_retry` shells on the same `lock_key`
+		// so a campaign never accumulates multiple dormant `waiting_batch` retry rows in `/system`.
+		if (
+			lockKey !== null &&
+			(validatedSpec.kind === "checkpoint_retry" ||
+				validatedSpec.kind === "pipeline_run")
+		) {
+			await this.client.execute({
+				sql: `UPDATE orchestrator_jobs
+				      SET phase = 'succeeded',
+				          observed_generation = spec_generation,
+				          finished_at = COALESCE(finished_at, ?),
+				          updated_at = ?
+				      WHERE kind = 'checkpoint_retry'
+				        AND lock_key = ?
+				        AND phase = 'waiting_batch'`,
+				args: [nowIso, nowIso, lockKey],
+			});
 		}
 
 		const jobId = input.jobId ?? randomUUID();
@@ -392,7 +428,7 @@ export class JobStore {
 				input.expectedHash ?? null,
 				priority,
 				input.maxCrashes ?? DEFAULT_MAX_CRASHES,
-				JSON.stringify(validatedSpec),
+				serializedSpec,
 				runId,
 				matrixId,
 				pipelineRunId,

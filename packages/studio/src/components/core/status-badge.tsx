@@ -50,8 +50,10 @@ export function StatusBadge({
 			data-unknown={known ? undefined : "true"}
 			variant="outline"
 			className={cn(
-				"gap-1 rounded-[6px] font-medium",
-				size === "xs" ? "h-4 px-1.5 text-[11px]" : "h-5 px-2 text-xs",
+				"gap-1 rounded-[6px] leading-none font-medium",
+				size === "xs"
+					? "min-h-[18px] px-1.5 py-0.5 text-[11px]"
+					: "min-h-[22px] px-2 py-0.5 text-xs",
 				toneClass,
 				className,
 			)}

@@ -832,6 +832,19 @@ export default function RunScreen() {
 						: !liveControlEntry.alive
 							? "Owner process is no longer alive."
 							: undefined;
+	const latestFailedStep = isFailed
+		? [...r.steps]
+				.reverse()
+				.find(
+					(s) =>
+						s.status === "error" &&
+						!s.superseded &&
+						typeof s.error === "string" &&
+						s.error.trim().length > 0,
+				)
+		: undefined;
+	const primaryErrorReason =
+		latestFailedStep?.error ?? r.headlineVerdict?.sentence;
 	const stateBlock = isWaitingBatch ? (
 		<StateBlock
 			kind="running"
@@ -894,7 +907,7 @@ export default function RunScreen() {
 	) : isFailed ? (
 		<StateBlock
 			kind="error"
-			reason={r.headlineVerdict?.sentence}
+			reason={primaryErrorReason}
 			actions={
 				<>
 					{r.resume &&

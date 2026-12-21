@@ -334,7 +334,10 @@ test("EntityHeader & PanelHeading action buttons preserve identical h-8 / text-x
 	}
 });
 
-import { CriticalIncidentBannerView } from "@/components/layout/app-shell";
+import {
+	CriticalIncidentBannerView,
+	filterGlobalBannerAlertsForPath,
+} from "@/components/layout/app-shell";
 import {
 	BatchNotificationsSection,
 	computeUnifiedNotificationBadgeCount,
@@ -535,10 +538,7 @@ test("Global CriticalIncidentBannerView, SystemActiveIncidentsPanel, and Control
 		resolveAlertTargetHref(critical).to,
 		"/pipeline-runs/c0b1a8ca-1111-2222-3333-444444444444?tab=batches",
 	);
-	assert.equal(
-		resolveAlertActionDescriptor(critical)?.label,
-		"Recover failed & stuck batches",
-	);
+	assert.equal(resolveAlertActionDescriptor(critical)?.label, "Retry as batch");
 
 	assert.equal(
 		computeUnifiedNotificationBadgeCount({
@@ -563,8 +563,8 @@ test("Global CriticalIncidentBannerView, SystemActiveIncidentsPanel, and Control
 			}),
 		),
 	);
-	assert.ok(bannerHtml.includes("Waiting-batch deadlock"));
-	assert.ok(bannerHtml.includes("Recover failed &amp; stuck batches"));
+	assert.ok(bannerHtml.includes("Batch queue stalled"));
+	assert.ok(bannerHtml.includes("Retry as batch"));
 	assert.ok(bannerHtml.includes("+1 more"));
 
 	const systemPanelHtml = renderToStaticMarkup(
@@ -864,14 +864,19 @@ test("BatchRecoveryAlertView, CriticalIncidentBannerView, and BatchNotifications
 	assert.equal(groups[0]?.reason, exactBalanceError);
 	assert.equal(groups[0]?.waves.length, 2);
 
-	// 2. BatchRecoveryAlertView renders full verbatim error reason and wave/pin badges inline
+	// 2. BatchRecoveryAlertView renders human headline + hint AND preserves full verbatim error reason & wave/pin badges in Technical details
 	const alertHtml = renderToStaticMarkup(
 		React.createElement(BatchRecoveryAlertView, {
 			failedBatches: [w17, w18],
 			stuckBatches: [],
 		}),
 	);
-	assert.ok(alertHtml.includes("Provider batch recovery required — 2 failed"));
+	assert.ok(
+		alertHtml.includes("Batch processing paused — provider returned an error"),
+	);
+	assert.ok(alertHtml.includes("2 failed batches"));
+	assert.ok(alertHtml.includes("Not enough provider credits for this batch"));
+	assert.ok(alertHtml.includes("Technical details"));
 	assert.ok(alertHtml.includes("w#17 · extract-batched · pin:ambient/fp4"));
 	assert.ok(alertHtml.includes("w#18 · extract-batched · pin:ambient/fp4"));
 	assert.ok(alertHtml.includes(exactBalanceError));
@@ -954,4 +959,31 @@ test("BatchRecoveryAlertView, CriticalIncidentBannerView, and BatchNotifications
 	});
 	assert.equal(starvedDiag.stuckBatches.length, 1);
 	assert.equal(starvedDiag.needsBatchRecovery, true);
+
+	// 6. Global banner suppresses alerts for the currently open `/pipeline-runs/:id` or `/system` page,
+	//    and cancelled batches render warm "Batch cancelled — choose how to continue" instead of "provider returned an error"
+	assert.equal(
+		filterGlobalBannerAlertsForPath(
+			[richAlert],
+			"/pipeline-runs/c0b1a8ca-1111-2222-3333-444444444444",
+		).length,
+		0,
+	);
+	assert.equal(
+		filterGlobalBannerAlertsForPath([richAlert], "/system").length,
+		0,
+	);
+	assert.equal(
+		filterGlobalBannerAlertsForPath([richAlert], "/probes").length,
+		1,
+	);
+
+	const cancelledHtml = renderToStaticMarkup(
+		React.createElement(BatchRecoveryAlertView, {
+			failedBatches: [{ ...w18, status: "cancelled" }],
+			stuckBatches: [],
+		}),
+	);
+	assert.ok(cancelledHtml.includes("Batch cancelled — choose how to continue"));
+	assert.ok(cancelledHtml.includes("1 cancelled batch"));
 });
