@@ -29,6 +29,7 @@ import {
 } from "../api/pipelines";
 import { loadAqvenConfig } from "../config";
 import { McpProtocolError } from "../errors";
+import { withHotImportScope } from "../hot-import";
 import { executeJournalCommand } from "../journal-read";
 import type { JournalCommand, JournalCommandArgs } from "../journal-read";
 import type { FinalizeDto, JsonEnvelope } from "../journal-read/dto";
@@ -36,10 +37,13 @@ import { envelope } from "../journal-read/dto";
 import { JournalCliError } from "../journal-read/errors";
 import {
 	discoverPipelines,
+	exportPipelineRunToDirectory,
+	readPipelineRunResults,
 	resolvePipelinesDir,
 	validatePipelineDefinition,
 } from "../pipeline";
 import { discoverProbes } from "../registry";
+import { AmbiguousEntityIdError } from "../repositories";
 import {
 	readMatrixCompare,
 	readMatrixSlices,
@@ -830,9 +834,9 @@ export function createPlatformMcpServer(
 			handleEnvelope(async () => {
 				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
 				const pipelinesDir = resolvePipelinesDir(probesDir);
-				const discoveredPipelines = await discoverPipelines(
-					pipelinesDir,
-					probesDir,
+				const { result: discoveredPipelines } = await withHotImportScope(
+					(importer) =>
+						discoverPipelines(pipelinesDir, probesDir, { importer }),
 				);
 				const client = await createPlatformReadDb(options.dbUrl);
 				try {
@@ -872,9 +876,9 @@ export function createPlatformMcpServer(
 			handleEnvelope(async () => {
 				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
 				const pipelinesDir = resolvePipelinesDir(probesDir);
-				const discoveredPipelines = await discoverPipelines(
-					pipelinesDir,
-					probesDir,
+				const { result: discoveredPipelines } = await withHotImportScope(
+					(importer) =>
+						discoverPipelines(pipelinesDir, probesDir, { importer }),
 				);
 				const client = await createPlatformReadDb(options.dbUrl);
 				try {
@@ -923,12 +927,16 @@ export function createPlatformMcpServer(
 			handleEnvelope(async () => {
 				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
 				const pipelinesDir = resolvePipelinesDir(probesDir);
-				const [discoveredPipelines, discoveredProbes] = await Promise.all([
-					discoverPipelines(pipelinesDir, probesDir),
-					probesDir
-						? discoverProbes(probesDir)
-						: Promise.resolve({ probes: new Map(), errors: [] }),
-				]);
+				const {
+					result: [discoveredPipelines, discoveredProbes],
+				} = await withHotImportScope((importer) =>
+					Promise.all([
+						discoverPipelines(pipelinesDir, probesDir, { importer }),
+						probesDir
+							? discoverProbes(probesDir, { importer })
+							: Promise.resolve({ probes: new Map(), errors: [] }),
+					]),
+				);
 				const client = await createPlatformReadDb(options.dbUrl);
 				try {
 					const detail = await pipelineRunDetailOf(
@@ -990,7 +998,31 @@ export function createPlatformMcpServer(
 			handleEnvelope(async () => {
 				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
 				const pipelinesDir = resolvePipelinesDir(probesDir);
-				const discovered = await discoverPipelines(pipelinesDir, probesDir);
+				const {
+					result: { discovered, config, discoveredProbes },
+				} = await withHotImportScope(async (importer) => {
+					const disc = await discoverPipelines(pipelinesDir, probesDir, {
+						importer,
+					});
+					if (!checkBatch) {
+						return {
+							discovered: disc,
+							config: undefined,
+							discoveredProbes: { probes: new Map(), errors: [] },
+						};
+					}
+					const [cfg, discProbes] = await Promise.all([
+						loadAqvenConfig(probesDir, { importer }),
+						probesDir
+							? discoverProbes(probesDir, { importer })
+							: Promise.resolve({ probes: new Map(), errors: [] }),
+					]);
+					return {
+						discovered: disc,
+						config: cfg,
+						discoveredProbes: discProbes,
+					};
+				});
 				const loaded = discovered.pipelines.get(pipelineId);
 				if (!loaded) {
 					throw new JournalCliError(
@@ -1002,12 +1034,6 @@ export function createPlatformMcpServer(
 				if (!checkBatch) {
 					return envelope(validation);
 				}
-				const [config, discoveredProbes] = await Promise.all([
-					loadAqvenConfig(probesDir),
-					probesDir
-						? discoverProbes(probesDir)
-						: Promise.resolve({ probes: new Map(), errors: [] }),
-				]);
 				const batchReadiness = await evaluatePipelineBatchReadiness(
 					loaded.definition,
 					{
@@ -1021,6 +1047,133 @@ export function createPlatformMcpServer(
 					...validation,
 					batchReadiness,
 				});
+			}),
+	);
+
+	server.registerTool(
+		"aqven_pipeline_results",
+		{
+			description:
+				"Read final completed item results of a Pipeline Run: omit itemKey to list completed item keys, byte sizes, and optional jsonPath projections; pass itemKey to read that item's final result JSON (with optional jsonPath extraction and UTF-8/base64 byte-range pagination).",
+			inputSchema: z
+				.object({
+					pipelineRunId: boundedText,
+					itemKey: boundedText.optional(),
+					status: z.enum(RUN_STATUSES).optional(),
+					match: boundedText.optional(),
+					jsonPath: boundedText.optional(),
+					limit: detailLimit.optional(),
+					offset: chunkOffset.optional(),
+					chunkOffset: chunkOffset.optional(),
+					chunkLimit: chunkLimit.optional(),
+					encoding: z.enum(["utf8", "base64"]).optional(),
+				})
+				.strict(),
+			annotations: READ_ONLY,
+		},
+		async ({
+			pipelineRunId,
+			itemKey,
+			status,
+			match,
+			jsonPath,
+			limit,
+			offset,
+			chunkOffset: cOffset,
+			chunkLimit: cLimit,
+			encoding,
+		}) =>
+			handleEnvelope(async () => {
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const res = await readPipelineRunResults({
+						client,
+						pipelineRunId,
+						itemKey,
+						status,
+						match,
+						jsonPath,
+						limit,
+						offset,
+						chunkOffset: cOffset,
+						chunkLimit: cLimit,
+						encoding,
+					});
+					return envelope(res.data, res.page);
+				} finally {
+					client.close();
+				}
+			}),
+	);
+
+	server.registerTool(
+		"aqven_pipeline_export",
+		{
+			description:
+				"Export all completed item results of a Pipeline Run to a local directory as per-item JSON files (items/<itemKey>.json) + manifest.json, with optional local media asset bundling (includeMedia=true -> media/<itemKey>/...). Returns a compact export summary.",
+			inputSchema: z
+				.object({
+					pipelineRunId: boundedText,
+					outputDir: z.string().min(1).max(2048),
+					includeMedia: z.boolean().optional(),
+					itemKeys: z.array(boundedText).max(5000).optional(),
+					compact: z.boolean().optional(),
+					overwrite: z.boolean().optional(),
+				})
+				.strict(),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
+		},
+		async ({
+			pipelineRunId,
+			outputDir,
+			includeMedia,
+			itemKeys,
+			compact,
+			overwrite,
+		}) =>
+			handleEnvelope(async () => {
+				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
+				const pipelinesDir = resolvePipelinesDir(probesDir);
+				const { result: discovered } = await withHotImportScope((importer) =>
+					discoverPipelines(pipelinesDir, probesDir, { importer }),
+				);
+				const client = await createPlatformReadDb(options.dbUrl);
+				try {
+					const headerRes = await client.execute({
+						sql: `SELECT pipeline_id FROM pipeline_runs
+						      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
+						      ORDER BY started_at DESC LIMIT 2`,
+						args: [pipelineRunId, pipelineRunId.length, pipelineRunId],
+					});
+					const matchedPipelineId =
+						headerRes.rows.length === 1
+							? String(headerRes.rows[0]?.pipeline_id ?? "")
+							: "";
+					const loaded = matchedPipelineId
+						? discovered.pipelines.get(matchedPipelineId)
+						: undefined;
+					const summary = await exportPipelineRunToDirectory({
+						client,
+						pipelineRunId,
+						outputDir,
+						pipeline: loaded?.definition,
+						includeMedia,
+						itemKeys,
+						compact,
+						overwrite,
+						cwd: options.cwd,
+						dbUrl: options.dbUrl,
+						probesDir,
+					});
+					return envelope(summary);
+				} finally {
+					client.close();
+				}
 			}),
 	);
 
@@ -1080,14 +1233,17 @@ export function createPlatformMcpServer(
 			handleEnvelope(async () => {
 				const probesDir = options.probesDir ?? process.env.PROBE_DIR;
 				const pipelinesDir = resolvePipelinesDir(probesDir);
-				const [config, discoveredPipelines, discoveredProbes] =
-					await Promise.all([
-						loadAqvenConfig(probesDir),
-						discoverPipelines(pipelinesDir, probesDir),
+				const {
+					result: [config, discoveredPipelines, discoveredProbes],
+				} = await withHotImportScope((importer) =>
+					Promise.all([
+						loadAqvenConfig(probesDir, { importer }),
+						discoverPipelines(pipelinesDir, probesDir, { importer }),
 						probesDir
-							? discoverProbes(probesDir)
+							? discoverProbes(probesDir, { importer })
 							: Promise.resolve({ probes: new Map(), errors: [] }),
-					]);
+					]),
+				);
 				const effectiveDbUrl = options.dbUrl ?? "file:./.aqven/platform.db";
 				const client = await createPlatformReadDb(options.dbUrl);
 				const apiCtx: ApiContext = {
@@ -1311,9 +1467,15 @@ function envelopeResult(envelope: unknown): CallToolResult {
 
 function errorResult(error: unknown): CallToolResult {
 	const known =
-		error instanceof JournalCliError || error instanceof McpToolError;
+		error instanceof JournalCliError ||
+		error instanceof McpToolError ||
+		error instanceof AqvenError;
 	const candidates =
-		error instanceof JournalCliError ? error.candidates : undefined;
+		error instanceof JournalCliError
+			? error.candidates
+			: error instanceof AmbiguousEntityIdError
+				? [...error.candidates]
+				: undefined;
 	return {
 		isError: true,
 		content: [

@@ -21,6 +21,7 @@ export const USAGE = `Usage:
   aqven pipeline run <id> --dataset <path> [--smoke N|--full] [--batch|--batch-detach] [--mode settle|fail_fast|auto] [--on-check-fail block|continue|suspend] [--only k1,k2] [--from-run <id> [--stage <id>] [--reason <code>]]
   aqven pipeline resume <pipeline-run-id> --action <name> [--stage <id>] [--reason <code>] [--items k1,k2]
   aqven pipeline retry <pipeline-run-id> [--stage <stage-id>] [--items <k1,k2>] [--model <id>] [--force-danger] [--json]
+  aqven pipeline export <pipeline-run-id> --out <dir> [--include-media] [--items <k1,k2>] [--compact] [--overwrite] [--json]
   aqven batch list [--pipeline-run <id>] [--active] [--json]
   aqven batch sync [--pipeline-run <id>] [--batch <id>] [--no-resume] [--json]
   aqven batch retry <batch-job-id> [--provider <slug>|--auto-provider|--fallback-sync] [--json]

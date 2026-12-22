@@ -140,9 +140,11 @@ import {
 	resumeSingleRunHitlViaApi,
 	retryPipelineRunViaApi,
 	stopPipelineRunViaApi,
+	streamPipelineRunExportViaApi,
 } from "./pipelines";
 import { probeDetailOf, probeSummariesOf, probeVersionsOf } from "./probes";
 import {
+	ensureFreshApiDefinitions,
 	isAllowedStudioOrigin,
 	matchesIfNoneMatch,
 	readApiPulse,
@@ -450,6 +452,18 @@ export function createApiApp(
 	app.notFound((c) =>
 		c.json({ error: `No such API route: ${c.req.path}` }, 404),
 	);
+
+	app.use("/api/*", async (c, next) => {
+		if (
+			c.req.method === "GET" &&
+			(c.req.path === "/api/health" ||
+				c.req.path.startsWith("/api/probes") ||
+				c.req.path.startsWith("/api/pipelines"))
+		) {
+			await ensureFreshApiDefinitions(ctx);
+		}
+		await next();
+	});
 
 	app.get("/api/health", (c) =>
 		c.json({
@@ -834,6 +848,28 @@ export function createApiApp(
 			c.req.param("id"),
 		);
 		return c.json(res satisfies EvaluationRecomputeResult);
+	});
+
+	app.get("/api/pipeline-runs/:id/export", async (c) => {
+		const url = new URL(c.req.url);
+		const includeMedia = ["1", "true"].includes(
+			(url.searchParams.get("includeMedia") ?? "").toLowerCase(),
+		);
+		const compact = ["1", "true"].includes(
+			(url.searchParams.get("compact") ?? "").toLowerCase(),
+		);
+		const itemsRaw = url.searchParams.get("items");
+		const itemKeys = itemsRaw
+			? itemsRaw
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: undefined;
+		return streamPipelineRunExportViaApi(ctx, c.req.param("id"), {
+			includeMedia,
+			itemKeys,
+			compact,
+		});
 	});
 
 	app.post("/api/runs/:id/hitl/resume", async (c) => {

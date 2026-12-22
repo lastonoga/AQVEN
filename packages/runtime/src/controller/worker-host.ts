@@ -64,9 +64,18 @@ export interface WorkerHostCallbacks {
 	) => void;
 }
 
+export const DEFAULT_WORKER_MAX_OLD_SPACE_MB = 8_192;
+
 export function resolveChildTsxExecArgs(entryPath: string): string[] {
 	const isTsSource = entryPath.endsWith(".ts");
 	const args: string[] = [];
+
+	const hasExplicitHeapCeiling =
+		process.execArgv.some((arg) => arg.startsWith("--max-old-space-size")) ||
+		(process.env.NODE_OPTIONS ?? "").includes("--max-old-space-size");
+	if (!hasExplicitHeapCeiling) {
+		args.push(`--max-old-space-size=${DEFAULT_WORKER_MAX_OLD_SPACE_MB}`);
+	}
 
 	if (isTsSource || process.execArgv.includes("--conditions=@aqven/source")) {
 		args.push("--conditions=@aqven/source");

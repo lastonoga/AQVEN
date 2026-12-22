@@ -72,9 +72,35 @@ log = open(log_path, 'a', buffering=1)
 os.dup2(log.fileno(), 1)
 os.dup2(log.fileno(), 2)
 
+# Project-agnostic watch exclusions: user probes, pipelines, shared project modules,
+# and aqven.config.* hot-reload in-process via withHotImportScope without restarting
+# the HTTP API or interrupting active requests; tsx watch restarts ONLY on platform (packages/*) edits.
+ignore_globs = ['.aqven/**', 'datasets/**', '**/datasets/**', '**/aqven.config.*']
+for user_dir in (env['PROBE_DIR'], env['PIPELINE_DIR']):
+    abs_u = os.path.abspath(os.path.join(root, user_dir))
+    rel_u = os.path.relpath(abs_u, root)
+    if not rel_u.startswith('..'):
+        ignore_globs.append(f'{rel_u}/**')
+    else:
+        ignore_globs.append(f'{abs_u}/**')
+    parent_u = os.path.dirname(abs_u)
+    rel_parent = os.path.relpath(parent_u, root)
+    if rel_parent not in ('.', 'packages') and not rel_parent.startswith('packages/'):
+        if not rel_parent.startswith('..'):
+            ignore_globs.append(f'{rel_parent}/**')
+        else:
+            ignore_globs.append(f'{parent_u}/**')
+    elif rel_parent == '.':
+        for sibling in ('agents', 'schemas', 'utils'):
+            ignore_globs.append(f'{sibling}/**')
+
+ignore_args = []
+for g in dict.fromkeys(ignore_globs):
+    ignore_args.extend(['--ignore', g])
+
 cmd = [
     'node_modules/.bin/tsx', 'watch', '--env-file=.env',
-    '--ignore', '.aqven/**', '--ignore', 'datasets/**', '--ignore', 'example/datasets/**',
+    *ignore_args,
     '--conditions=@aqven/source', 'packages/runtime/src/api/main.ts',
     '--port', str(port),
 ]

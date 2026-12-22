@@ -524,3 +524,193 @@ test("multi-wave detached hybrid stage (batch repair + sync enabled:false critic
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("retryPipelineRun invalidates only failed batch foreach-item shards so retry runs a fresh Round 1 without re-hydrating poisoned batch output while reusing healthy sibling shards at $0", async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), "aqven-failed-shard-batch-"));
+	const dbUrl = `file:${path.join(dir, "platform.db")}`;
+
+	try {
+		const shardPromptsSeenByLiveSync: string[] = [];
+		let allowLiveRepairOrRound1ToSucceed = false;
+
+		const liveSyncModel = createNonDeterministicSyncModel({
+			modelId: "shard-dedup-model",
+			provider: "mock-batch-prov",
+			onGenerate: async (_idx, promptJson) => {
+				shardPromptsSeenByLiveSync.push(promptJson);
+				if (!allowLiveRepairOrRound1ToSucceed) {
+					// During initial run's repair turn on shard-bad, keep returning broken output
+					// so shard-bad exhausts repair and fails `coverage` check (`onCheckFail: "block"`).
+					return {
+						text: JSON.stringify({
+							shardId: "shard-bad",
+							mergeValid: false,
+						}),
+					};
+				}
+				// On retry, assert this is a FRESH Round 1 call (no `<previous_output>` repair wrapper!)
+				assert.equal(
+					promptJson.includes("<previous_output>"),
+					false,
+					"Failed batch shard must run a clean Round 1 from scratch on retry, not repair cached poisoned batch JSON",
+				);
+				return {
+					text: JSON.stringify({
+						shardId: "shard-bad",
+						mergeValid: true,
+					}),
+				};
+			},
+		});
+
+		const mockBatch = createMockBatchTransport({
+			id: "mock-shard-batch",
+			pollsBeforeComplete: 0,
+			generateResponse: (item) => {
+				const bodyStr = JSON.stringify(item.body.messages);
+				const isBadShard = bodyStr.includes("shard-bad");
+				return {
+					json: {
+						shardId: isBadShard ? "shard-bad" : "shard-ok",
+						mergeValid: !isBadShard,
+					},
+					finishReason: "stop",
+					inputTokens: 20,
+					outputTokens: 10,
+					costUsd: 0.0005,
+				};
+			},
+		});
+
+		const shardSchema = z
+			.object({
+				shardId: z.string(),
+				mergeValid: z.boolean(),
+			})
+			.strict();
+
+		const shardAgent = defineAgent({
+			name: "shard-dedup-agent",
+			instructions: "Process shard.",
+			model: liveSyncModel.model as never,
+		});
+
+		const shardInf = defineInference({
+			agent: shardAgent,
+			input: z.object({ shardId: z.string() }).strict(),
+			prompt: {
+				template: "Deduplicate {{shardId}}",
+				vars: { shardId: (x) => x.shardId },
+			},
+			output: shardSchema,
+			validate: ({ output }) =>
+				output.mergeValid ? [] : ["cannot merge into dropped node"],
+		});
+
+		const multiShardProbe = defineProbe({
+			id: "shards.prepare",
+			version: 1,
+			workflow: defineWorkflow({
+				id: "shards.prepare",
+				input: z.object({ itemId: z.string() }).strict(),
+				result: z
+					.object({
+						totalShards: z.number(),
+						okShards: z.number(),
+					})
+					.strict(),
+				inferences: { shardInf },
+				build: (infs, { chain }) =>
+					chain
+						.andForEach({
+							id: "prepare-shards",
+							items: () => [
+								{ shardId: "shard-ok-1" },
+								{ shardId: "shard-ok-2" },
+								{ shardId: "shard-bad" },
+							],
+							itemKey: (s) => s.shardId,
+							containment: "collect",
+							step: {
+								id: "run-shard",
+								execute: async ({ data: s }) => infs.shardInf.run(s),
+							},
+						})
+						.andThen({
+							id: "reduce-shards",
+							execute: ({ data }) => {
+								const list = data as Array<{ status: string }>;
+								return {
+									totalShards: list.length,
+									okShards: list.filter((r) => r.status === "ok").length,
+								};
+							},
+						}),
+			}),
+			evaluate: ({ check }) => ({
+				checks: [
+					check.everyItem({
+						name: "all-shards-ok",
+						items: ({ result }) => [result],
+						key: () => "shards",
+						where: (r) => r.okShards === r.totalShards,
+					}),
+				],
+			}),
+		});
+
+		const pipeline = definePipeline({
+			id: "shards.pipeline",
+			version: 1,
+			input: z.object({ itemId: z.string() }).strict(),
+			prepareItems: async () => [
+				{ key: "item-1", input: { itemId: "item-1" } },
+			],
+			execution: { mode: "settle", onCheckFail: "block" },
+			build: ({ chain }) =>
+				chain.andProbe(multiShardProbe, { id: "shards.prepare" }),
+		});
+
+		const runtime = await createProbeRuntime({
+			dbUrl,
+			blobsDir: path.join(dir, "blobs"),
+			config: {
+				batch: {
+					transports: { mock: mockBatch },
+					defaultTransport: "mock",
+					minBatchSize: 2,
+					pollIntervalMs: 5,
+				},
+			},
+		});
+		try {
+			const first = await runPipeline(runtime, pipeline, {
+				datasetRef: "mem",
+				kind: "smoke",
+				batch: true,
+			});
+			assert.equal(first.counts.error, 1);
+			assert.equal(mockBatch.counters.submitBatch, 1);
+
+			// Before retry: flip switch so a clean Round 1 succeeds, clear prompt log
+			const callsBeforeRetry = liveSyncModel.getLiveCalls();
+			shardPromptsSeenByLiveSync.length = 0;
+			allowLiveRepairOrRound1ToSucceed = true;
+
+			const retried = await retryPipelineRun(runtime, pipeline, {
+				pipelineRunId: first.pipelineRunId,
+			});
+			assert.equal(retried.status, "done");
+			assert.equal(retried.counts.done, 1);
+			// Healthy sibling shards (`shard-ok-1`, `shard-ok-2`) hydrated from `batch_job_items` at $0;
+			// ONLY `shard-bad` executed 1 fresh live Round 1 call (1 < minBatchSize=2 -> sync bypass)!
+			assert.equal(liveSyncModel.getLiveCalls() - callsBeforeRetry, 1);
+			assert.equal(shardPromptsSeenByLiveSync.length, 1);
+			assert.equal(mockBatch.counters.submitBatch, 1);
+		} finally {
+			await runtime.close();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

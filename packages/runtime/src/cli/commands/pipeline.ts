@@ -1,11 +1,12 @@
 import type { ConcurrencyPolicy, RetryPolicyName } from "@aqven/core";
 import type { PipelineExecutionMode, StageCheckPolicy } from "@aqven/db";
-import { createPlatformDb } from "@aqven/db";
+import { createPlatformDb, createPlatformReadDb } from "@aqven/db";
 import { selfTestPipelineBatch } from "../../batch-selftest";
 import { validatePipelineBatchReadiness } from "../../batch-validate";
 import { loadAqvenConfig } from "../../config";
 import {
 	discoverPipelines,
+	exportPipelineRunToDirectory,
 	resolvePipelinesDir,
 	resumePipelineHitl,
 	retryPipelineRun,
@@ -18,6 +19,7 @@ import {
 	type ParsedArgs,
 	installSignalHandlers,
 	resolveCliDbUrl,
+	resolveCliWorkspaceRoot,
 	resolveProbesDir,
 } from "../env";
 
@@ -442,8 +444,89 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 		}
 	}
 
+	if (sub === "export") {
+		const outDir = parsed.flags.get("--out");
+		const includeMedia = parsed.flags.has("--include-media");
+		const compact = parsed.flags.has("--compact");
+		const overwrite = parsed.flags.has("--overwrite");
+		const jsonOut = parsed.flags.has("--json");
+		const exportRunArg =
+			targetArg ??
+			(() => {
+				for (const flagName of [
+					"--include-media",
+					"--compact",
+					"--overwrite",
+					"--json",
+				]) {
+					const val = parsed.flags.get(flagName);
+					if (val && val !== "true") return val;
+				}
+				return undefined;
+			})();
+		if (!exportRunArg || !outDir || outDir === "true") {
+			console.error(
+				"pipeline export requires <pipeline-run-id> --out <dir> [--include-media] [--items <k1,k2>] [--compact] [--overwrite] [--json]",
+			);
+			return 1;
+		}
+		const itemsRaw = parsed.flags.get("--items");
+		const itemKeys = itemsRaw
+			? itemsRaw
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: undefined;
+		const client = await createPlatformReadDb(dbUrl);
+		try {
+			const headerRes = await client.execute({
+				sql: `SELECT pipeline_id FROM pipeline_runs
+				      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
+				      ORDER BY started_at DESC LIMIT 2`,
+				args: [exportRunArg, exportRunArg.length, exportRunArg],
+			});
+			const matchedPipelineId =
+				headerRes.rows.length === 1
+					? String(headerRes.rows[0]?.pipeline_id ?? "")
+					: "";
+			const loaded = matchedPipelineId
+				? discovered.pipelines.get(matchedPipelineId)
+				: undefined;
+			const summary = await exportPipelineRunToDirectory({
+				client,
+				pipelineRunId: exportRunArg,
+				outputDir: outDir,
+				pipeline: loaded?.definition,
+				includeMedia,
+				itemKeys,
+				compact,
+				overwrite,
+				cwd: resolveCliWorkspaceRoot(),
+				dbUrl,
+				probesDir,
+			});
+			if (jsonOut) {
+				console.log(JSON.stringify(summary, null, 2));
+			} else {
+				const mediaPart = summary.includeMedia
+					? `, media_files=${summary.counts.mediaFilesCopied} (${summary.counts.totalMediaBytes} bytes)`
+					: "";
+				console.log(
+					`exported pipeline_run ${summary.pipelineRunId} (${summary.pipelineId}) -> ${summary.outputDir} (exported=${summary.counts.exportedItems}/${summary.counts.totalItems}, skipped=${summary.counts.skippedItems}, json_bytes=${summary.counts.totalJsonBytes}${mediaPart})`,
+				);
+				console.log(`manifest: ${summary.manifestPath}`);
+			}
+			return 0;
+		} catch (err) {
+			console.error(err instanceof Error ? err.message : String(err));
+			return 1;
+		} finally {
+			client.close();
+		}
+	}
+
 	console.error(
-		`Unknown pipeline subcommand "${String(sub)}". Expected: validate | test | run | resume | retry`,
+		`Unknown pipeline subcommand "${String(sub)}". Expected: validate | test | run | resume | retry | export`,
 	);
 	return 1;
 }

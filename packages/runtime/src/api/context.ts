@@ -27,6 +27,7 @@ import {
 	readControllerStatus,
 } from "../controller/ensure-controller";
 import { RuntimeConfigError } from "../errors";
+import { withHotImportScope } from "../hot-import";
 import {
 	type GoldenState,
 	type LifecycleContext,
@@ -76,6 +77,8 @@ export interface ApiContext {
 	controller?: ControllerClient;
 	/** When true, `withApiController` automatically reconnects / respawns `aqven controller` after daemon `SIGKILL` or idle TTL shutdown. */
 	controllerEnabled?: boolean;
+	/** All local user files traversed during the last hot-import epoch (probes, pipelines, shared agents/schemas/utils, aqven.config.ts) in ANY project directory. */
+	watchedDefinitionFiles?: Set<string>;
 }
 
 export const DEFAULT_API_PROBE_DIR = "probes";
@@ -110,10 +113,21 @@ export async function createApiContext(options?: {
 		options?.dbUrl ??
 		process.env.PLATFORM_DB_URL ??
 		"file:./.aqven/platform.db";
-	const [discovered, discoveredPipelines] = await Promise.all([
-		discoverProbes(probeDir),
-		discoverPipelines(pipelineDir, probeDir),
-	]);
+	const {
+		result: { discovered, discoveredPipelines, config },
+		watchedFiles,
+	} = await withHotImportScope(async (importer) => {
+		const [discProbes, discPipelines] = await Promise.all([
+			discoverProbes(probeDir, { importer }),
+			discoverPipelines(pipelineDir, probeDir, { importer }),
+		]);
+		const cfg = await loadAqvenConfig(probeDir, { importer });
+		return {
+			discovered: discProbes,
+			discoveredPipelines: discPipelines,
+			config: cfg,
+		};
+	});
 	if (discovered.probes.size === 0) {
 		const detail =
 			discovered.errors.length > 0
@@ -123,7 +137,6 @@ export async function createApiContext(options?: {
 			`No probes loaded from PROBE_DIR "${probeDir}" — cannot serve probe/golden reads. ${detail}`,
 		);
 	}
-	const config = await loadAqvenConfig(probeDir);
 	const client = await createPlatformReadDb(dbUrl);
 	// Preload the golden invariant once per probe (owner @669/@676): the
 	// golden file/approved set is immutable within the process; freshness
@@ -153,6 +166,7 @@ export async function createApiContext(options?: {
 		dbUrl,
 		...(options?.cwd ? { cwd: options.cwd } : {}),
 		goldenStates,
+		watchedDefinitionFiles: new Set(watchedFiles),
 	};
 }
 
@@ -291,22 +305,142 @@ export function embedderModelOf(embedder: unknown): string | null {
 	return "unlabelled";
 }
 
+/**
+ * Full in-process hot-reload of probes, pipelines, and `aqven.config.ts` in an
+ * isolated ESM namespace — zero API process restart, zero Controller/worker disruption,
+ * works identically in any project folder layout.
+ */
+export async function reloadApiDefinitions(ctx: ApiContext): Promise<void> {
+	const hasProbesDir = Boolean(ctx.probeDir && existsSync(ctx.probeDir));
+	const hasPipelinesDir = Boolean(
+		ctx.pipelineDir && existsSync(ctx.pipelineDir),
+	);
+	if (!hasProbesDir && !hasPipelinesDir) return;
+
+	const {
+		result: { discovered, discoveredPipelines, nextConfig, configFailed },
+		watchedFiles,
+	} = await withHotImportScope(async (importer) => {
+		const [discProbes, discPipelines] = await Promise.all([
+			hasProbesDir
+				? discoverProbes(ctx.probeDir, { importer })
+				: Promise.resolve(null),
+			hasPipelinesDir && ctx.pipelineDir
+				? discoverPipelines(ctx.pipelineDir, ctx.probeDir, { importer })
+				: Promise.resolve(null),
+		]);
+		let cfg: AqvenConfig | undefined;
+		let cfgFailed = false;
+		if (hasProbesDir) {
+			try {
+				cfg = await loadAqvenConfig(ctx.probeDir, { importer });
+			} catch {
+				// Preserve last valid config during mid-save syntax errors
+				cfgFailed = true;
+			}
+		}
+		return {
+			discovered: discProbes,
+			discoveredPipelines: discPipelines,
+			nextConfig: cfg,
+			configFailed: cfgFailed,
+		};
+	});
+
+	if (discovered) {
+		for (const [id, loaded] of discovered.probes) {
+			const prevHash = ctx.probes.get(id)?.definition.sourceHash;
+			ctx.probes.set(id, loaded);
+			if (prevHash !== loaded.definition.sourceHash) {
+				ctx.goldenStates?.delete(id);
+			}
+		}
+		// Remove only probes whose on-disk directory was actually deleted; preserve
+		// last-known definition during transient syntax errors (still refreshing its
+		// on-disk folder sourceHash) while surfacing probeErrors.
+		for (const [id, existingEntry] of [...ctx.probes.entries()]) {
+			if (!discovered.probes.has(id) && existingEntry.dir) {
+				const fullProbeDir = path.join(ctx.probeDir, existingEntry.dir);
+				if (!existsSync(fullProbeDir)) {
+					ctx.probes.delete(id);
+					ctx.goldenStates?.delete(id);
+				} else {
+					try {
+						const [sourceHash, contractMeta] = await Promise.all([
+							computeProbeSourceHash(fullProbeDir, existingEntry.definition),
+							readProbeContractMeta(fullProbeDir),
+						]);
+						existingEntry.definition = {
+							...existingEntry.definition,
+							sourceHash,
+							...(contractMeta ? { contractMeta } : {}),
+						};
+						ctx.goldenStates?.delete(id);
+					} catch {
+						/* ignore mid-write race */
+					}
+				}
+			}
+		}
+		ctx.probeErrors = discovered.errors;
+	}
+
+	if (discoveredPipelines) {
+		ctx.pipelines ??= new Map();
+		for (const [id, loaded] of discoveredPipelines.pipelines) {
+			ctx.pipelines.set(id, loaded);
+		}
+		for (const [id, existingEntry] of [...ctx.pipelines.entries()]) {
+			if (
+				!discoveredPipelines.pipelines.has(id) &&
+				existingEntry.dir &&
+				ctx.pipelineDir &&
+				!existsSync(path.join(ctx.pipelineDir, existingEntry.dir))
+			) {
+				ctx.pipelines.delete(id);
+			}
+		}
+		ctx.pipelineErrors = discoveredPipelines.errors;
+	}
+
+	if (hasProbesDir && !configFailed) {
+		ctx.config = nextConfig;
+	}
+
+	if (watchedFiles.length > 0) {
+		if (!ctx.watchedDefinitionFiles) {
+			ctx.watchedDefinitionFiles = new Set(watchedFiles);
+		} else {
+			// Keep previously tracked files if a mid-save syntax error prevented traversal,
+			// while pruning deleted files and adding newly imported files.
+			const hadSyntaxErrors =
+				(discovered?.errors.length ?? 0) > 0 ||
+				(discoveredPipelines?.errors.length ?? 0) > 0 ||
+				configFailed;
+			if (!hadSyntaxErrors) {
+				ctx.watchedDefinitionFiles = new Set(watchedFiles);
+			} else {
+				for (const f of watchedFiles) ctx.watchedDefinitionFiles.add(f);
+				for (const f of [...ctx.watchedDefinitionFiles]) {
+					if (!existsSync(f)) ctx.watchedDefinitionFiles.delete(f);
+				}
+			}
+		}
+	}
+}
+
 /** Refresh on-disk probe sourceHash, contractMeta sidecar, and golden signal
  *  for `probeId` (or all loaded probes) so the long-lived API server never
  *  compares a freshly worker-recomputed report against a stale startup
- *  `sourceHash` (e.g. when unimported files in `PROBE_DIR` change without
- *  triggering a `tsx watch` restart). */
+ *  `sourceHash`. */
 export async function refreshApiProbeState(
 	ctx: ApiContext,
 	probeId?: string,
 ): Promise<void> {
 	if (!ctx.probeDir || !existsSync(ctx.probeDir)) return;
 	if (probeId && !ctx.probes.has(probeId)) {
-		const discovered = await discoverProbes(ctx.probeDir);
-		for (const [id, loaded] of discovered.probes) {
-			ctx.probes.set(id, loaded);
-		}
-		ctx.probeErrors = discovered.errors;
+		await reloadApiDefinitions(ctx);
+		return;
 	}
 	const targetIds = probeId ? [probeId] : [...ctx.probes.keys()];
 	for (const id of targetIds) {

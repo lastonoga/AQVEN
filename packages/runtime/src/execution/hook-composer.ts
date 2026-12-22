@@ -7,7 +7,10 @@ import {
 	bindJournalCall,
 	createJournalHooks,
 } from "@aqven/journal";
-import type { PlatformAgentConfig } from "@aqven/patterns";
+import {
+	type PlatformAgentConfig,
+	guardBinaryMediaInInput,
+} from "@aqven/patterns";
 import type { Agent, AgentHooks, PrepareStep } from "@voltagent/core";
 import {
 	currentOperatorGuidance,
@@ -145,6 +148,7 @@ export function wrapAgentGenerateText(params: {
 	const baseGenerateText = builtAgent.generateText.bind(builtAgent);
 
 	builtAgent.generateText = ((input: unknown, callOptions: unknown) => {
+		guardBinaryMediaInInput(input);
 		const incoming = isPlainRecord(callOptions) ? callOptions : undefined;
 		const {
 			system,

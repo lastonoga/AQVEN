@@ -55,6 +55,7 @@ import {
 import { NotFound, ScreenError, useTabParam } from "@/features/shared/screen";
 import {
 	activeAlertsOf,
+	pipelineRunExportUrl,
 	resolveAlertActionDescriptor,
 	useApiMode,
 	useCancelBatch,
@@ -107,6 +108,9 @@ import type {
 import {
 	ArrowRight,
 	Ban,
+	Check,
+	Copy,
+	Download,
 	FileCode2,
 	LoaderCircle,
 	MoreHorizontal,
@@ -1152,6 +1156,9 @@ export default function PipelineRunScreen() {
 	const [batchesPageSize, setBatchesPageSize] = useState<PageSizeOption>(20);
 	const [showReplacedBatches, setShowReplacedBatches] = useState(false);
 	const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+	const [exportPopoverOpen, setExportPopoverOpen] = useState(false);
+	const [exportIncludeMedia, setExportIncludeMedia] = useState(false);
+	const [exportCliCopied, setExportCliCopied] = useState(false);
 
 	const data = run.data;
 	const defaultTab =
@@ -2331,6 +2338,124 @@ export default function PipelineRunScreen() {
 									? "Retrying…"
 									: `Retry failed (${retryableItems.length || data.counts.error + data.counts.aborted + unstartedItemsCount || data.counts.blocked})`}
 							</Button>
+						)}
+						{data.counts.done > 0 && (
+							<Popover
+								open={exportPopoverOpen}
+								onOpenChange={setExportPopoverOpen}
+							>
+								<PopoverTrigger asChild>
+									<Button
+										size="sm"
+										variant="outline"
+										className="tabular-nums"
+										disabled={mode === "mocks"}
+									>
+										<Download aria-hidden />
+										Export ({data.counts.done})
+									</Button>
+								</PopoverTrigger>
+								<PopoverContent align="end" className="w-80 space-y-3 p-3.5">
+									<div className="space-y-1">
+										<div className="text-xs font-semibold text-foreground">
+											Export final pipeline results
+										</div>
+										<p className="text-[11px] leading-relaxed text-secondary-foreground">
+											Packages{" "}
+											<span className="font-medium text-foreground tabular-nums">
+												{fmtCountNoun(
+													data.counts.done,
+													"completed item",
+													"completed items",
+												)}
+											</span>{" "}
+											into per-item JSON files (
+											<span className="font-mono text-[10px]">
+												items/&lt;itemKey&gt;.json
+											</span>
+											) plus{" "}
+											<span className="font-mono text-[10px]">
+												manifest.json
+											</span>
+											.
+											{data.itemsTotal > data.counts.done
+												? ` ${data.itemsTotal - data.counts.done} non-completed item(s) are listed in manifest.skippedItems.`
+												: ""}
+										</p>
+									</div>
+
+									<CfgCheck
+										id="export-pipeline-include-media"
+										checked={exportIncludeMedia}
+										onChange={setExportIncludeMedia}
+										label="Include local media files"
+									/>
+
+									<div className="rounded-md border border-border/70 bg-secondary/30 p-2">
+										<div className="mb-1 flex items-center justify-between gap-2">
+											<span className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+												CLI directory export
+											</span>
+											<button
+												type="button"
+												onClick={() => {
+													const cliCmd = `npx aqven pipeline export ${data.shortId} --out ./export/${data.pipelineId}-${data.shortId}${exportIncludeMedia ? " --include-media" : ""}`;
+													void navigator.clipboard
+														?.writeText(cliCmd)
+														.then(() => {
+															setExportCliCopied(true);
+															window.setTimeout(
+																() => setExportCliCopied(false),
+																1800,
+															);
+														});
+												}}
+												className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground transition-colors hover:bg-secondary hover:text-foreground"
+											>
+												{exportCliCopied ? (
+													<>
+														<Check aria-hidden className="size-3" /> Copied
+													</>
+												) : (
+													<>
+														<Copy aria-hidden className="size-3" /> Copy
+													</>
+												)}
+											</button>
+										</div>
+										<div className="break-all font-mono text-[10px] leading-relaxed text-secondary-foreground">
+											npx aqven pipeline export {data.shortId} --out ./export/
+											{data.pipelineId}-{data.shortId}
+											{exportIncludeMedia ? " --include-media" : ""}
+										</div>
+									</div>
+
+									<div className="flex items-center justify-end gap-2 pt-0.5">
+										<Button
+											size="sm"
+											variant="outline"
+											onClick={() => setExportPopoverOpen(false)}
+										>
+											Close
+										</Button>
+										<Button
+											size="sm"
+											asChild
+											onClick={() => setExportPopoverOpen(false)}
+										>
+											<a
+												href={pipelineRunExportUrl(data.id, {
+													includeMedia: exportIncludeMedia,
+												})}
+												download
+											>
+												<Download aria-hidden />
+												Download ZIP
+											</a>
+										</Button>
+									</div>
+								</PopoverContent>
+							</Popover>
 						)}
 						<Popover open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
 							<PopoverTrigger asChild>

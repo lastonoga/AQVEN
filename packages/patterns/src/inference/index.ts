@@ -5,6 +5,10 @@ export {
 } from "./agent";
 export { prepareInferenceContract } from "./contract";
 export {
+	guardBinaryMediaInInput,
+	markBinaryJsonSafe,
+} from "./media-loader";
+export {
 	collectPromptVariables,
 	definePrompt,
 	extractPromptPlaceholders,

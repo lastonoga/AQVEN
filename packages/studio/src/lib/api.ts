@@ -346,6 +346,27 @@ function apiOrigin(): string {
 		: "http://localhost";
 }
 
+export function pipelineRunExportUrl(
+	pipelineRunId: string,
+	options?: {
+		includeMedia?: boolean;
+		items?: readonly string[];
+		compact?: boolean;
+	},
+): string {
+	return apiUrl(
+		`/api/pipeline-runs/${encodeURIComponent(pipelineRunId)}/export`,
+		{
+			includeMedia: options?.includeMedia ? "1" : undefined,
+			compact: options?.compact ? "1" : undefined,
+			items:
+				options?.items && options.items.length > 0
+					? options.items.join(",")
+					: undefined,
+		},
+	);
+}
+
 function apiUrl(path: string, params?: QueryParams): string {
 	const url = new URL(`${API_BASE}${path}`, apiOrigin());
 	for (const [key, value] of Object.entries(params ?? {})) {

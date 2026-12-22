@@ -4,6 +4,7 @@ import path from "node:path";
 import { createPlatformReadDb } from "@aqven/db";
 import type { Client } from "@libsql/client";
 import { loadAqvenConfig } from "../config";
+import { withHotImportScope } from "../hot-import";
 import { PROBE_DIR_CANDIDATES } from "../journal-read/commands";
 import {
 	type BodyDescriptor,
@@ -345,10 +346,14 @@ export async function readMatrixContent(options: MatrixContentOptions) {
 /** Validate a probe definition by probeId with loaded project AqvenConfig. */
 export async function readProbeValidation(options: ProbeValidateOptions) {
 	const probesDir = resolveMcpProbesDir(options.probesDir);
-	const [discovered, config] = await Promise.all([
-		discoverProbes(probesDir),
-		loadAqvenConfig(probesDir),
-	]);
+	const {
+		result: [discovered, config],
+	} = await withHotImportScope((importer) =>
+		Promise.all([
+			discoverProbes(probesDir, { importer }),
+			loadAqvenConfig(probesDir, { importer }),
+		]),
+	);
 	const loaded = discovered.probes.get(options.probeId);
 	if (!loaded) {
 		throw new JournalCliError(

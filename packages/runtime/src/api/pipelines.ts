@@ -61,6 +61,7 @@ import {
 	type PipelineDefinition,
 	type PipelineGraph,
 	compilePipelineItemProbe,
+	createPipelineRunExportZipStream,
 	resumePipelineHitl,
 	retryPipelineRun,
 	validatePipelineDefinition,
@@ -2578,4 +2579,54 @@ export async function stopPipelineRunViaApi(
 	} finally {
 		writeClient.close();
 	}
+}
+
+export async function streamPipelineRunExportViaApi(
+	ctx: ApiContext,
+	pipelineRunIdOrPrefix: string,
+	query: {
+		includeMedia?: boolean;
+		itemKeys?: readonly string[];
+		compact?: boolean;
+	},
+): Promise<Response> {
+	const headerRes = await ctx.client.execute({
+		sql: `SELECT pipeline_id FROM pipeline_runs
+		      WHERE pipeline_run_id = ? OR substr(pipeline_run_id, 1, ?) = ?
+		      ORDER BY started_at DESC LIMIT 2`,
+		args: [
+			pipelineRunIdOrPrefix,
+			pipelineRunIdOrPrefix.length,
+			pipelineRunIdOrPrefix,
+		],
+	});
+	const matchedPipelineId =
+		headerRes.rows.length === 1
+			? String(headerRes.rows[0]?.pipeline_id ?? "")
+			: "";
+	const loaded = matchedPipelineId
+		? ctx.pipelines?.get(matchedPipelineId)
+		: undefined;
+
+	const prepared = await createPipelineRunExportZipStream({
+		client: ctx.client,
+		pipelineRunId: pipelineRunIdOrPrefix,
+		pipeline: loaded?.definition,
+		includeMedia: query.includeMedia,
+		itemKeys: query.itemKeys,
+		compact: query.compact,
+		cwd: ctx.cwd,
+		dbUrl: ctx.dbUrl,
+		probesDir: ctx.probeDir,
+	});
+
+	return new Response(prepared.stream as unknown as BodyInit, {
+		status: 200,
+		headers: {
+			"content-type": "application/zip",
+			"content-disposition": `attachment; filename="${prepared.filename}"`,
+			"cache-control": "no-store",
+			"x-content-type-options": "nosniff",
+		},
+	});
 }

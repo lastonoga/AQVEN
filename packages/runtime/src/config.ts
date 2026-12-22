@@ -41,6 +41,7 @@ import {
 } from "@aqven/matching";
 import type { AqvenBatchConfig } from "./batch-types";
 import { RuntimeConfigError } from "./errors";
+import type { HotModuleImporter } from "./hot-import";
 import type {
 	LlmQueue,
 	LlmQueueOptions,
@@ -134,10 +135,15 @@ function candidatePaths(probesDir?: string): string[] {
  * silent config loss is worse than a loud failure. */
 export async function loadAqvenConfig(
 	probesDir?: string,
+	options?: { importer?: HotModuleImporter },
 ): Promise<AqvenConfig | undefined> {
 	for (const candidate of candidatePaths(probesDir)) {
 		if (!existsSync(candidate)) continue;
-		const module = (await import(pathToFileURL(candidate).href)) as {
+		const module = (
+			options?.importer
+				? await options.importer(candidate)
+				: await import(pathToFileURL(candidate).href)
+		) as {
 			default?: AqvenConfig;
 		};
 		return module.default ?? {};

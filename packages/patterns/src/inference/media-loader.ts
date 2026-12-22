@@ -9,14 +9,64 @@ import type { InferenceRunOptions } from "./types";
 const LOCAL_MEDIA_EXT_RE =
 	/\.(?:jpe?g|png|webp|gif|bmp|avif|svg|pdf|mp4|webm|mov|mp3|wav|ogg|m4a|flac)$/i;
 
+/**
+ * Attach a non-enumerable `O(1)` `toJSON` descriptor onto a `Uint8Array` (or `Buffer`)
+ * media payload so third-party telemetry/tracing `JSON.stringify` / `safeStringify`
+ * passes never enumerate millions of byte indices (`"0":255,"1":216,...`) into V8 heap OOM,
+ * while keeping `bytes instanceof Uint8Array`, `ArrayBuffer.isView(bytes)`, byte indexing,
+ * `Buffer.from(bytes)`, and SHA-256 / blob offloading 100% intact.
+ */
+export function markBinaryJsonSafe<T extends Uint8Array>(bytes: T): T {
+	if (!Object.prototype.hasOwnProperty.call(bytes, "toJSON")) {
+		Object.defineProperty(bytes, "toJSON", {
+			value: () => ({
+				__binary: "Uint8Array",
+				byteLength: bytes.byteLength,
+			}),
+			enumerable: false,
+			configurable: true,
+		});
+	}
+	return bytes;
+}
+
+/**
+ * Walk `Agent.generateText` input messages in place (non-mutating on message objects;
+ * attaches non-enumerable `toJSON` on any `Uint8Array` / `Buffer` media views) so
+ * direct `agent.generateText(messages)` calls are equally protected from `safeStringify` OOM.
+ */
+export function guardBinaryMediaInInput<T>(input: T): T {
+	if (!Array.isArray(input)) return input;
+	for (const msg of input) {
+		if (!msg || typeof msg !== "object") continue;
+		const rec = msg as Record<string, unknown>;
+		if (Array.isArray(rec.content)) {
+			for (const part of rec.content) {
+				if (!part || typeof part !== "object") continue;
+				const p = part as Record<string, unknown>;
+				if (p.image instanceof Uint8Array) {
+					markBinaryJsonSafe(p.image);
+				}
+				if (p.data instanceof Uint8Array) {
+					markBinaryJsonSafe(p.data);
+				}
+			}
+		}
+	}
+	return input;
+}
+
 async function resolveSingleLocalMediaPayload(
 	payload: unknown,
 ): Promise<unknown> {
+	if (payload instanceof Uint8Array) {
+		return markBinaryJsonSafe(payload);
+	}
 	if (payload instanceof URL) {
 		if (payload.protocol === "file:") {
 			const fsPath = fileURLToPath(payload);
 			if (existsSync(fsPath)) {
-				return new Uint8Array(await readFile(fsPath));
+				return markBinaryJsonSafe(new Uint8Array(await readFile(fsPath)));
 			}
 		}
 		return payload;
@@ -36,7 +86,7 @@ async function resolveSingleLocalMediaPayload(
 		try {
 			const fsPath = fileURLToPath(trimmed);
 			if (existsSync(fsPath)) {
-				return new Uint8Array(await readFile(fsPath));
+				return markBinaryJsonSafe(new Uint8Array(await readFile(fsPath)));
 			}
 		} catch {
 			return payload;
@@ -51,7 +101,7 @@ async function resolveSingleLocalMediaPayload(
 	) {
 		const resolved = path.resolve(trimmed);
 		if (existsSync(resolved)) {
-			return new Uint8Array(await readFile(resolved));
+			return markBinaryJsonSafe(new Uint8Array(await readFile(resolved)));
 		}
 	}
 	return payload;

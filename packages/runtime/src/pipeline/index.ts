@@ -13,3 +13,5 @@ export * from "./hitl";
 export * from "./retry";
 export * from "./batch-sync";
 export * from "./selftest";
+export * from "./zip-stream";
+export * from "./export";

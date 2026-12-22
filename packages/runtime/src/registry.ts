@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { contentHash } from "@aqven/core";
 import type { MetricKind, MetricPolarity, MetricTarget } from "@aqven/shared";
+import type { HotModuleImporter } from "./hot-import";
 import { serializeAgentConfigForHash } from "./model-spec";
 import type { ProbeDefinition } from "./runtime";
 
@@ -72,6 +73,7 @@ function isProbeDefinition(value: unknown): value is ProbeDefinition {
  */
 export async function discoverProbes(
 	probesDir = path.resolve("src/probes"),
+	options?: { importer?: HotModuleImporter },
 ): Promise<DiscoveredProbes> {
 	const probes = new Map<string, LoadedProbe>();
 	const errors: ProbeLoadError[] = [];
@@ -85,7 +87,11 @@ export async function discoverProbes(
 		const probeDir = path.join(probesDir, entry);
 		const probeFile = path.join(probeDir, "probe.ts");
 		try {
-			const module = (await import(pathToFileURL(probeFile).href)) as {
+			const module = (
+				options?.importer
+					? await options.importer(probeFile)
+					: await import(pathToFileURL(probeFile).href)
+			) as {
 				probe?: unknown;
 			};
 			if (isProbeDefinition(module.probe)) {

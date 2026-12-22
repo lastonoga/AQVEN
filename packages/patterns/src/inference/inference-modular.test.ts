@@ -12,7 +12,11 @@ import { promptedEnum } from "../describe";
 import * as legacyInference from "../inference";
 import { AQVEN_AGENT_META_KEY, getAqvenAgentMeta } from "./agent";
 import * as modularInference from "./index";
-import { resolveLocalMediaPartsInMessages } from "./media-loader";
+import {
+	guardBinaryMediaInInput,
+	markBinaryJsonSafe,
+	resolveLocalMediaPartsInMessages,
+} from "./media-loader";
 import { validatePromptTemplateSyntax } from "./prompt";
 import {
 	REPAIR_ISSUES_CHAR_BUDGET,
@@ -191,6 +195,52 @@ test("resolveLocalMediaPartsInMessages lazily resolves local media paths and fil
 		);
 		assert.ok(parts[3]?.data instanceof Uint8Array);
 		assert.deepEqual(Array.from(parts[3].data as Uint8Array), [37, 80, 68, 70]);
+
+		// Regression guard for SIGABRT V8 heap OOM when VoltAgent AgentTraceContext
+		// calls safeStringify (JSON.stringify with replacer) on ModelMessage[] holding multi-MB Uint8Arrays:
+		assert.equal(
+			Object.keys(parts[1].image as Uint8Array).includes("toJSON"),
+			false,
+		);
+		const largeBytes = markBinaryJsonSafe(new Uint8Array(4 * 1024 * 1024));
+		const largeBuf = Buffer.alloc(2 * 1024 * 1024, 0xff);
+		const directMsgs: ModelMessage[] = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Batch of high-res photos" },
+					{ type: "image", image: largeBytes },
+					{ type: "image", image: largeBuf },
+				],
+			},
+		];
+		guardBinaryMediaInInput(directMsgs);
+
+		const t0 = performance.now();
+		const plainJson = JSON.stringify(directMsgs);
+		const replacerJson = JSON.stringify(directMsgs, (_k, v) => {
+			if (
+				v &&
+				typeof v === "object" &&
+				typeof (v as { toJSON?: unknown }).toJSON === "function"
+			) {
+				return (v as { toJSON: () => unknown }).toJSON();
+			}
+			return v;
+		});
+		const elapsedMs = performance.now() - t0;
+
+		assert.ok(
+			plainJson.length < 512,
+			`expected O(1) descriptor JSON, got ${plainJson.length} chars`,
+		);
+		assert.equal(plainJson, replacerJson);
+		assert.ok(plainJson.includes('"byteLength":4194304'));
+		assert.ok(plainJson.includes('"byteLength":2097152'));
+		assert.ok(
+			elapsedMs < 200,
+			`expected O(1) stringify (<200ms), took ${elapsedMs.toFixed(1)}ms`,
+		);
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
 	}

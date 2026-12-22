@@ -125,6 +125,8 @@ export {
 	defineInference,
 	definePrompt,
 	extractPromptPlaceholders,
+	guardBinaryMediaInInput,
+	markBinaryJsonSafe,
 	sanitizeProviderJsonSchema,
 	type AgentFactoryContext,
 	type AllowedEnumMap,

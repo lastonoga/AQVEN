@@ -32,8 +32,6 @@ import {
 	readControllerInfo,
 	resolveControllerPaths,
 } from "../controller/paths";
-import { discoverPipelines } from "../pipeline";
-import { discoverProbes } from "../registry";
 import {
 	TERMINAL_BATCH_JOB_STATUSES,
 	evaluateControllerWatchdog,
@@ -41,7 +39,7 @@ import {
 	isProcessAlive,
 } from "../repositories";
 import { syncBatchesViaApi } from "./batches";
-import { type ApiContext, refreshApiProbeState } from "./context";
+import { type ApiContext, reloadApiDefinitions } from "./context";
 
 type Row = Record<string, unknown>;
 
@@ -317,18 +315,38 @@ async function computeSingleDirStamp(dir: string | undefined): Promise<string> {
 	return `${acc.dirs}:${acc.files}:${acc.maxMtimeMs}:${shortDigest(acc.names.join("|"))}`;
 }
 
-async function computeDefinitionsFsStamp(
-	probeDir: string | undefined,
-	pipelineDir: string | undefined,
+async function computeWatchedFilesStamp(
+	watchedFiles: ReadonlySet<string> | undefined,
 ): Promise<string> {
-	const [probesStamp, pipelinesStamp] = await Promise.all([
-		computeSingleDirStamp(probeDir),
-		computeSingleDirStamp(pipelineDir),
+	if (!watchedFiles || watchedFiles.size === 0) return "none";
+	const sorted = [...watchedFiles].sort();
+	const parts = await Promise.all(
+		sorted.map(async (filePath) => {
+			try {
+				const info = await stat(filePath);
+				return `${filePath}:${Math.trunc(info.mtimeMs)}:${info.size}`;
+			} catch {
+				return `${filePath}:absent`;
+			}
+		}),
+	);
+	return `${sorted.length}:${shortDigest(parts.join("|"))}`;
+}
+
+async function computeDefinitionsFsStamp(ctx: ApiContext): Promise<string> {
+	const [probesStamp, pipelinesStamp, depsStamp] = await Promise.all([
+		computeSingleDirStamp(ctx.probeDir),
+		computeSingleDirStamp(ctx.pipelineDir),
+		computeWatchedFilesStamp(ctx.watchedDefinitionFiles),
 	]);
-	return `p=${probesStamp};pl=${pipelinesStamp}`;
+	return `p=${probesStamp};pl=${pipelinesStamp};d=${depsStamp}`;
 }
 
 const refreshLocks = new WeakMap<ApiContext, Promise<void>>();
+const standaloneFsMemo = new WeakMap<
+	ApiContext,
+	{ stamp: string; lastCheckMs: number }
+>();
 
 async function refreshDefinitionsOnDiskChange(ctx: ApiContext): Promise<void> {
 	const existing = refreshLocks.get(ctx);
@@ -338,43 +356,53 @@ async function refreshDefinitionsOnDiskChange(ctx: ApiContext): Promise<void> {
 	}
 	const task = (async () => {
 		try {
-			await refreshApiProbeState(ctx);
-			if (ctx.probeDir && existsSync(ctx.probeDir)) {
-				const discovered = await discoverProbes(ctx.probeDir);
-				for (const [id, loaded] of discovered.probes) {
-					ctx.probes.set(id, loaded);
-				}
-				// Remove only probes whose on-disk directory was removed; keep last-known
-				// definition intact during transient save/syntax errors while surfacing
-				// `ctx.probeErrors` so Studio's validation dropdown updates live.
-				for (const [id, existingEntry] of [...ctx.probes.entries()]) {
-					if (
-						!discovered.probes.has(id) &&
-						existingEntry.dir &&
-						!existsSync(path.join(ctx.probeDir, existingEntry.dir))
-					) {
-						ctx.probes.delete(id);
-					}
-				}
-				ctx.probeErrors = discovered.errors;
-			}
-			if (ctx.pipelineDir && existsSync(ctx.pipelineDir)) {
-				const discoveredPipelines = await discoverPipelines(
-					ctx.pipelineDir,
-					ctx.probeDir,
-				);
-				ctx.pipelines ??= new Map();
-				for (const [id, loaded] of discoveredPipelines.pipelines) {
-					ctx.pipelines.set(id, loaded);
-				}
-				ctx.pipelineErrors = discoveredPipelines.errors;
-			}
+			await reloadApiDefinitions(ctx);
 		} finally {
 			refreshLocks.delete(ctx);
 		}
 	})();
 	refreshLocks.set(ctx, task);
 	await task;
+}
+
+/**
+ * Lightweight debounced check (`<= 1` filesystem stat pass per `1,000 ms`) so
+ * direct API reads (`/api/probes*`, `/api/pipelines*`, `/api/health`) reflect
+ * hot-reloaded definitions even when no browser tab is polling `/api/pulse`.
+ */
+export async function ensureFreshApiDefinitions(
+	ctx: ApiContext,
+	options?: { force?: boolean; nowMs?: number },
+): Promise<void> {
+	const nowMs = options?.nowMs ?? Date.now();
+	const pulseState = pulseMemo.get(ctx);
+	const memo = standaloneFsMemo.get(ctx);
+	const lastChecked = Math.max(
+		pulseState?.lastFsCheckMs ?? 0,
+		memo?.lastCheckMs ?? 0,
+	);
+	if (
+		!options?.force &&
+		lastChecked > 0 &&
+		nowMs - lastChecked < DEFINITIONS_FS_CHECK_INTERVAL_MS
+	) {
+		return;
+	}
+	const currentStamp = await computeDefinitionsFsStamp(ctx);
+	const prevStamp = memo?.stamp ?? pulseState?.definitionsFsStamp;
+	if (prevStamp !== undefined && currentStamp !== prevStamp) {
+		await refreshDefinitionsOnDiskChange(ctx);
+		const postReloadStamp = await computeDefinitionsFsStamp(ctx);
+		standaloneFsMemo.set(ctx, { stamp: postReloadStamp, lastCheckMs: nowMs });
+		if (pulseState) {
+			pulseState.definitionsFsStamp = postReloadStamp;
+			pulseState.lastFsCheckMs = nowMs;
+			// Force next /api/pulse read to emit updated definitionsMemDigest & ETag
+			pulseMemo.delete(ctx);
+		}
+		return;
+	}
+	standaloneFsMemo.set(ctx, { stamp: currentStamp, lastCheckMs: nowMs });
 }
 
 /* ---------- Stateless Watermark Pulse (`GET /api/pulse`) ---------- */
@@ -509,14 +537,16 @@ async function readApiPulseInternal(
 		definitionsFsStamp = cached.definitionsFsStamp;
 		lastFsCheckMs = cached.lastFsCheckMs;
 	} else {
-		definitionsFsStamp = await computeDefinitionsFsStamp(
-			ctx.probeDir,
-			ctx.pipelineDir,
-		);
+		definitionsFsStamp = await computeDefinitionsFsStamp(ctx);
 		lastFsCheckMs = nowMs;
 		if (cached && definitionsFsStamp !== cached.definitionsFsStamp) {
 			await refreshDefinitionsOnDiskChange(ctx);
+			definitionsFsStamp = await computeDefinitionsFsStamp(ctx);
 		}
+		standaloneFsMemo.set(ctx, {
+			stamp: definitionsFsStamp,
+			lastCheckMs: nowMs,
+		});
 	}
 
 	// Fast path: 0 table reads when SQLite data_version and definitions fs stamp are unchanged
@@ -888,7 +918,10 @@ async function readApiPulseInternal(
 		.join(",");
 	const loadedPipelineSummary = [...(ctx.pipelines?.entries() ?? [])]
 		.sort(([a], [b]) => a.localeCompare(b))
-		.map(([id, entry]) => `${id}@${entry.definition.version ?? ""}`)
+		.map(
+			([id, entry]) =>
+				`${id}@${entry.definition.version ?? ""}:${entry.definition.sourceHash ?? ""}`,
+		)
 		.join(",");
 	const definitionsMemDigest = shortDigest(
 		[

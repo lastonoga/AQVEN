@@ -1869,3 +1869,66 @@ export type OrchestratorJobDesiredStateResult = {
 	desiredState: OrchestratorDesiredState;
 	updatedJobIds: string[];
 };
+
+export type PipelineExportMediaFile = {
+	id?: string;
+	mediaType: string;
+	file: string;
+	bytes: number;
+};
+
+export type PipelineExportItemEntry = {
+	itemKey: string;
+	itemLabel: string;
+	runId: string;
+	status: RunStatus;
+	finishedAt: string | null;
+	file: string;
+	bytes: number;
+	sha256: string;
+	mediaFiles?: PipelineExportMediaFile[];
+};
+
+export type PipelineExportSkippedItem = {
+	itemKey: string;
+	itemLabel: string;
+	runId: string;
+	status: RunStatus;
+	stageId: string | null;
+	error: string | null;
+};
+
+export type PipelineExportCounts = {
+	totalItems: number;
+	exportedItems: number;
+	skippedItems: number;
+	mediaFilesCopied: number;
+	totalJsonBytes: number;
+	totalMediaBytes: number;
+};
+
+export type PipelineExportManifest = {
+	schemaVersion: 1;
+	exportedAt: string;
+	pipelineRunId: string;
+	pipelineId: string;
+	pipelineHash: string;
+	datasetRef: string;
+	status: PipelineRunStatus;
+	includeMedia: boolean;
+	counts: PipelineExportCounts;
+	items: PipelineExportItemEntry[];
+	skippedItems: PipelineExportSkippedItem[];
+};
+
+export type PipelineExportSummary = {
+	pipelineRunId: string;
+	pipelineId: string;
+	pipelineHash: string;
+	datasetRef: string;
+	status: PipelineRunStatus;
+	outputDir: string;
+	manifestPath: string;
+	includeMedia: boolean;
+	counts: PipelineExportCounts;
+};

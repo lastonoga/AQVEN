@@ -18,6 +18,7 @@ import type {
 import type { Client } from "@libsql/client";
 import { parseContractMetrics } from "../api/journal";
 import { probeContractSnapshot } from "../contract-snapshot";
+import { withHotImportScope } from "../hot-import";
 import { PROBE_DIR_CANDIDATES } from "../journal-read/commands";
 import { decodeStoredBody, envelope, storedJson } from "../journal-read/dto";
 import { JournalCliError, invalidArgument } from "../journal-read/errors";
@@ -121,9 +122,10 @@ export function flattenNumericMetric(
 	return out;
 }
 
+const LIVE_CONTRACTS_CACHE_TTL_MS = 2_500;
 const liveContractsByDirCache = new Map<
 	string,
-	Promise<Map<string, MetricContract[]>>
+	{ expiresAt: number; pending: Promise<Map<string, MetricContract[]>> }
 >();
 
 function resolveCandidateProbesDirs(explicit?: string): string[] {
@@ -148,14 +150,17 @@ async function loadLiveProbeMetricContracts(
 	probesDir?: string,
 ): Promise<MetricContract[]> {
 	const dirs = resolveCandidateProbesDirs(probesDir);
+	const now = Date.now();
 	for (const dir of dirs) {
-		let pending = liveContractsByDirCache.get(dir);
-		if (!pending) {
-			pending = discoverProbes(dir)
-				.then((registry) => {
+		let entry = liveContractsByDirCache.get(dir);
+		if (!entry || now >= entry.expiresAt) {
+			const pending = withHotImportScope((importer) =>
+				discoverProbes(dir, { importer }),
+			)
+				.then(({ result: registry }) => {
 					const map = new Map<string, MetricContract[]>();
-					for (const [id, entry] of registry.probes.entries()) {
-						const snap = probeContractSnapshot(entry.definition);
+					for (const [id, loaded] of registry.probes.entries()) {
+						const snap = probeContractSnapshot(loaded.definition);
 						if (snap?.metrics) {
 							map.set(id, snap.metrics);
 						}
@@ -163,9 +168,10 @@ async function loadLiveProbeMetricContracts(
 					return map;
 				})
 				.catch(() => new Map<string, MetricContract[]>());
-			liveContractsByDirCache.set(dir, pending);
+			entry = { expiresAt: now + LIVE_CONTRACTS_CACHE_TTL_MS, pending };
+			liveContractsByDirCache.set(dir, entry);
 		}
-		const map = await pending;
+		const map = await entry.pending;
 		const hit = map.get(probeId);
 		if (hit && hit.length > 0) return hit;
 	}

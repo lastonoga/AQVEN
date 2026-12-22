@@ -4,6 +4,25 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-22
+
+### Added
+
+- **Pipeline Campaign Results Inspection & Streaming ZIP / Directory Export (`@aqven/runtime`, `@aqven/shared`, `@aqven/studio`, `@aqven/harness`):**
+  - Added domain-agnostic pipeline export primitives (`exportPipelineRunToDirectory`, `createPipelineRunExportZipStream`, `readPipelineRunResults`, and zero-dependency streaming PKWARE ZIP/ZIP64 writer `ZipStreamWriter` in `zip-stream.ts` & `export.ts`) producing `manifest.json` + per-item `items/<itemKey>.json` + optional schema-declared local media assets (`media/<itemKey>/...`, discovered via `inspectZodMediaFields` across pipeline/stage Zod schemas and `.aqven/blobs` with `fs.realpath` workspace containment).
+  - Wired pipeline result access across all surfaces: CLI `aqven pipeline export <id> --out <dir> [--include-media] [--items <k1,k2>] [--compact] [--overwrite] [--json]`, MCP tools `aqven_pipeline_results` (paginated JSON / `jsonPath` item inspection) and `aqven_pipeline_export` (plus `AqvenError` code/message propagation in MCP `errorResult`), REST endpoint `GET /api/pipeline-runs/:id/export` (`application/zip` stream), and Studio's `Export (N)` popover on `PipelineRunScreen` (with `Include local media files` toggle, copyable CLI command, and direct `Download ZIP` action).
+- **Project-Agnostic Zero-Restart Hot-Reload Loader Across JSON API, Studio & MCP (`@aqven/runtime`, `scripts/api-dev.sh`):**
+  - Added `withHotImportScope` (`hot-import.ts`), isolating each probe, pipeline, and `aqven.config.*` reload epoch inside a scoped `tsx/esm/api` namespace (`onImport` dependency tracking + query-busted ESM fallback) so transitive edits anywhere in a user's import graph (including shared modules outside `PROBE_DIR` / `PIPELINE_DIR` in any directory layout) hot-reload in-process without restarting the HTTP API server or interrupting active Controller / Worker Pods.
+  - Wired `reloadApiDefinitions`, `watchedDefinitionFiles` filesystem watermarks, and `ensureFreshApiDefinitions` middleware across `/api/pulse`, `/api/health`, `/api/probes*`, and `/api/pipelines*`, updated MCP probe/pipeline/batch/analytics loaders (`mcp/server.ts`, `mcp/content.ts`, `mcp/analytics.ts`) to use `withHotImportScope`, updated `scripts/api-dev.sh` to exclude user probe/pipeline/config trees from full-process `tsx watch` restarts, and added end-to-end transitive hot-reload coverage in `hot-reload.test.ts`.
+
+### Fixed
+
+- **Multimodal `Uint8Array` / `Buffer` Trace Serialization Heap OOM Guard & `8 GB` Worker Pod Heap Ceiling (`@aqven/patterns`, `@aqven/runtime`):**
+  - Added `markBinaryJsonSafe` and `guardBinaryMediaInInput` (`media-loader.ts`, wired into local media loading and `builtAgent.generateText` in `hook-composer.ts`), attaching a non-enumerable `O(1)` `toJSON` descriptor (`{ __binary: "Uint8Array", byteLength }`) onto binary `ImagePart` / `FilePart` views so third-party tracing `JSON.stringify` / `safeStringify` passes never enumerate multi-megabyte byte arrays into V8 heap `SIGABRT` OOM while keeping `Uint8Array` buffers and `.aqven/blobs` SHA-256 offloading intact (`inference-modular.test.ts`).
+  - Configured spawned Worker Pods (`resolveChildTsxExecArgs` in `worker-host.ts`) with a default `--max-old-space-size=8192` (`8 GB`) V8 heap ceiling whenever no explicit heap limit is set in `process.execArgv` or `NODE_OPTIONS`.
+- **Targeted Failed-Shard Batch Cache Invalidation on In-Place Stage Retries (`@aqven/runtime`):**
+  - Updated `deleteEvictedStageRecords` (`checkpoint-helper.ts`) so `status = 'completed'` rows in `batch_job_items` whose hydrated step or attempt failed schema/business `validate()`, required repair attempts, or settled as a failed `andForEach` shard (`$.status = "error"`) are selectively invalidated (`status = 'cancelled', error_code = 'stage_evicted'`) on `pipeline retry`, forcing a clean live regeneration of the broken shard while preserving `$0` cache hits for all healthy sibling shards (`sync-cache.test.ts`).
+
 ## [0.4.4] - 2026-12-21
 
 ### Fixed

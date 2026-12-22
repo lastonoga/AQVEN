@@ -2,6 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { contentHash } from "@aqven/core";
+import type { HotModuleImporter } from "../hot-import";
 import {
 	computeProbeSourceHash,
 	isProbeIgnoredSourceDir,
@@ -103,6 +104,7 @@ export function resolvePipelinesDir(
 export async function discoverPipelines(
 	pipelinesDir = resolvePipelinesDir(),
 	probesDir?: string,
+	options?: { importer?: HotModuleImporter },
 ): Promise<DiscoveredPipelines> {
 	const pipelines = new Map<string, LoadedPipeline>();
 	const errors: PipelineLoadError[] = [];
@@ -123,7 +125,11 @@ export async function discoverPipelines(
 		const pipelineDir = path.join(pipelinesDir, entry);
 		const pipelineFile = path.join(pipelineDir, "pipeline.ts");
 		try {
-			const mod = (await import(pathToFileURL(pipelineFile).href)) as {
+			const mod = (
+				options?.importer
+					? await options.importer(pipelineFile)
+					: await import(pathToFileURL(pipelineFile).href)
+			) as {
 				pipeline?: unknown;
 			};
 			if (isPipelineDefinition(mod.pipeline)) {

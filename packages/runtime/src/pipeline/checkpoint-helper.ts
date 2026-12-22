@@ -10,6 +10,7 @@ import {
 } from "../checkpoints/state-surgery";
 import { CheckpointStateError } from "../errors";
 import type { StageCheckpointEvictionPlan } from "../ports/checkpoint-port";
+import { hasBatchTables } from "../repositories/batch-repository";
 import type { ProbeRuntime } from "../runtime";
 import {
 	type DurableCompletedStageMeta,
@@ -90,15 +91,49 @@ export async function deleteEvictedStageRecords(
 		} catch {
 			// Legacy DBs without batch_sync_calls
 		}
-		try {
+		if (await hasBatchTables(runtime.client)) {
 			await runtime.client.execute({
 				sql: `UPDATE batch_job_items
 				      SET status = 'cancelled',
-				          error_code = COALESCE(error_code, 'stage_evicted'),
+				          error_code = 'stage_evicted',
 				          completed_at = COALESCE(completed_at, ?)
 				      WHERE run_id = ?
 				        AND stage_id IN (${placeholders})
-				        AND status IN ('pending', 'failed')`,
+				        AND (
+				          status IN ('pending', 'failed')
+				          OR (
+				            status = 'completed'
+				            AND EXISTS (
+				              SELECT 1
+				              FROM attempts a
+				              LEFT JOIN steps s ON s.step_row_id = a.step_row_id
+				              WHERE a.run_id = batch_job_items.run_id
+				                AND a.usage_json IS NOT NULL
+				                AND json_valid(a.usage_json) = 1
+				                AND json_extract(a.usage_json, '$.raw.batchJobId') = batch_job_items.batch_job_id
+				                AND json_extract(a.usage_json, '$.raw.customId') = batch_job_items.custom_id
+				                AND (
+				                  a.status != 'ok'
+				                  OR (s.step_row_id IS NOT NULL AND s.status != 'success')
+				                  OR (
+				                    a.step_row_id IS NOT NULL
+				                    AND EXISTS (
+				                      SELECT 1 FROM attempts a2
+				                      WHERE a2.step_row_id = a.step_row_id
+				                        AND a2.attempt_id != a.attempt_id
+				                    )
+				                  )
+				                  OR (
+				                    s.step_row_id IS NOT NULL
+				                    AND s.step_type = 'foreach-item'
+				                    AND s.output_json IS NOT NULL
+				                    AND json_valid(s.output_json) = 1
+				                    AND json_extract(s.output_json, '$.status') = 'error'
+				                  )
+				                )
+				            )
+				          )
+				        )`,
 				args: [now, params.runId, ...evictedList],
 			});
 			await runtime.client.execute({
@@ -116,8 +151,6 @@ export async function deleteEvictedStageRecords(
 				        )`,
 				args: [now, now, params.pipelineRunId, ...evictedList],
 			});
-		} catch {
-			// Legacy DBs without batch_jobs / batch_job_items
 		}
 	}
 }
