@@ -92,7 +92,7 @@ export type DeclarativeEvaluateContext<
 	TInput = unknown,
 > = ProbeEvaluateContext & BoundEvaluateHelpers<TResult, TInput>;
 
-const IMPERATIVE_EVALUATE = Symbol("aqven.imperativeEvaluate");
+const IMPERATIVE_EVALUATE = Symbol.for("@aqven/runtime/imperativeEvaluate");
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
 	return (

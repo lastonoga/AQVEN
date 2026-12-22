@@ -1,8 +1,8 @@
 /** Runtime brands prevent accidentally treating arbitrary functions as prepared
  * matcher/extractor implementations while keeping the call signatures small. */
-export const fieldExtractorBrand = Symbol("@aqven/matching/FieldExtractor");
-export const fieldMatcherBrand = Symbol("@aqven/matching/FieldMatcher");
-export const factoryDescriptorBrand = Symbol(
+export const fieldExtractorBrand = Symbol.for("@aqven/matching/FieldExtractor");
+export const fieldMatcherBrand = Symbol.for("@aqven/matching/FieldMatcher");
+export const factoryDescriptorBrand = Symbol.for(
 	"@aqven/matching/FactoryDescriptor",
 );
 

@@ -614,8 +614,12 @@ interface RuntimeRule {
 	context: FieldMatchContext<unknown, unknown>;
 }
 
-const runtimeRuleBrand = Symbol("stability.resolvedRuntimeRule");
-const syntheticDisplayMarker = Symbol("stability.syntheticDisplayMarker");
+const runtimeRuleBrand = Symbol.for(
+	"@aqven/runtime/stability.resolvedRuntimeRule",
+);
+const syntheticDisplayMarker = Symbol.for(
+	"@aqven/runtime/stability.syntheticDisplayMarker",
+);
 const identityValue = (value: unknown): unknown => value;
 const strictTopLevelExact = exactMatcher<unknown>();
 const legacyDeferredEmbedding = embeddingMatcher<unknown>();
@@ -3314,11 +3318,13 @@ export function goldenAlignmentIssues(
 			field,
 			...resolved,
 			select: runtime?.select,
-			skipNullish: runtime?.explicitNullish === "skip",
+			allowsNullish:
+				runtime?.explicitNullish === "skip" ||
+				runtime?.explicitNullish === "bothNullMatch",
 		};
 	});
-	for (const { field, type, select, skipNullish } of fields) {
-		if (typeof type === "function" || skipNullish) continue;
+	for (const { field, type, select, allowsNullish } of fields) {
+		if (typeof type === "function" || allowsNullish) continue;
 		for (const item of items) {
 			const value = select
 				? item.fields

@@ -1484,3 +1484,48 @@ test("H5 & ambiguous-primary-metric: non-ASCII/malformed {{var}} placeholders an
 	const resClean = await validateProbeDefinition(resolvedDef);
 	assert.deepEqual(resClean.warnings, []);
 });
+
+test("golden-alignment allows null golden field values when stability.fields uses withNullish('bothNullMatch', ...)", async () => {
+	const def = defineProbe({
+		version: 1,
+		workflow: modernWorkflow(),
+		prepareInput: async () => ({ items: [] }),
+		stability: {
+			identity: "slug",
+			items: (result) =>
+				(result as { items: Array<{ slug: string; minRub: number | null }> })
+					.items,
+			fields: {
+				slug: exactMatcher(),
+				minRub: withNullish("bothNullMatch", exactMatcher()),
+			},
+		},
+		golden: {
+			set: "nullable-pricing-golden",
+			adapt: (payload: Record<string, unknown>, itemKey) => ({
+				slug: typeof payload?.slug === "string" ? payload.slug : itemKey,
+				minRub: typeof payload?.minRub === "number" ? payload.minRub : null,
+			}),
+		},
+		evaluate: {
+			checks: [{ name: "ok", run: () => true }],
+			metrics: [],
+		},
+	});
+	const res = await validateProbeDefinition(def, {
+		loadGoldenSetRows: async () => [
+			{
+				item_key: "neg-control",
+				payload_json: JSON.stringify({ slug: "neg-control", minRub: null }),
+			},
+			{
+				item_key: "priced",
+				payload_json: JSON.stringify({ slug: "priced", minRub: 4800 }),
+			},
+		],
+	});
+	assert.deepEqual(
+		res.issues.filter((i) => i.code === "golden-alignment"),
+		[],
+	);
+});

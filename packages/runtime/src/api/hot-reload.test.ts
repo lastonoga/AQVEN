@@ -25,6 +25,9 @@ test("project-agnostic zero-restart hot reload: updates transitive external depe
 	const patternsIndexUrl = pathToFileURL(
 		path.resolve("packages/patterns/src/index.ts"),
 	).href;
+	const matchingIndexUrl = pathToFileURL(
+		path.resolve("packages/matching/src/index.ts"),
+	).href;
 	const zodUrl = pathToFileURL(path.resolve("node_modules/zod/index.js")).href;
 
 	// Arbitrary custom directory layout (NOT named `probes` or `example`)
@@ -53,9 +56,19 @@ test("project-agnostic zero-restart hot reload: updates transitive external depe
 	const writer = await createPlatformDb(dbUrl);
 
 	const sharedConstFile = path.join(sharedDir, "constants.ts");
+	const goldenFile = path.join(customProjectDir, "alpha-golden.json");
 	const probeAlphaFile = path.join(probeAlphaDir, "probe.ts");
 	const pipelineAlphaFile = path.join(pipelineDir, "pipeline.ts");
 
+	writeFileSync(
+		goldenFile,
+		JSON.stringify({
+			items: [
+				{ id: "1", y: 1, opt: null },
+				{ id: "2", y: 2, opt: 10 },
+			],
+		}),
+	);
 	writeFileSync(
 		sharedConstFile,
 		`export const SHARED_DESC = "desc-v1-from-external-shared-folder";\nexport const METRIC_NAME = "score-v1";\n`,
@@ -64,6 +77,7 @@ test("project-agnostic zero-restart hot reload: updates transitive external depe
 		probeAlphaFile,
 		`import { defineProbe } from ${JSON.stringify(runtimeIndexUrl)};
 import { defineWorkflow } from ${JSON.stringify(patternsIndexUrl)};
+import { exactMatcher, withNullish } from ${JSON.stringify(matchingIndexUrl)};
 import { z } from ${JSON.stringify(zodUrl)};
 import { SHARED_DESC, METRIC_NAME } from "../../shared-domain/constants";
 
@@ -71,12 +85,12 @@ const wf = defineWorkflow({
 	id: "alpha.check",
 	name: "Alpha Check",
 	input: z.object({ x: z.number() }).strict(),
-	result: z.object({ y: z.number() }).strict(),
+	result: z.object({ y: z.number(), opt: z.number().nullable() }).strict(),
 	inferences: {},
 	build(_deps, { chain }) {
 		return chain.andThen({
 			id: "step-1",
-			execute: ({ data }) => ({ y: data.x }),
+			execute: ({ data }) => ({ y: data.x, opt: null }),
 		});
 	},
 });
@@ -86,6 +100,18 @@ export const probe = defineProbe({
 	description: SHARED_DESC,
 	workflow: wf,
 	prepareInput: async () => ({ x: 1 }),
+	stability: {
+		identity: "id",
+		items: (res) => [{ id: "1", y: res.y, opt: res.opt }],
+		fields: {
+			id: exactMatcher(),
+			y: exactMatcher(),
+			opt: withNullish("bothNullMatch", exactMatcher()),
+		},
+	},
+	golden: {
+		file: ${JSON.stringify(goldenFile)},
+	},
 	evaluate: ({ check, metric }) => ({
 		checks: [check.attempts({ maxFailed: 0 })],
 		metrics: [
@@ -127,8 +153,12 @@ export const pipeline = definePipeline({
 	try {
 		const baseUrl = `http://127.0.0.1:${server.port}`;
 
-		// 1. Initial load reflects v1 from arbitrary directory
+		// 1. Initial load reflects v1 from arbitrary directory with 0 definition validation issues
 		const pulse1 = await (await fetch(`${baseUrl}/api/pulse`)).json();
+		const detail1Resp = await fetch(`${baseUrl}/api/probes/alpha.check`);
+		assert.equal(detail1Resp.status, 200);
+		const detail1 = await detail1Resp.json();
+		assert.equal(detail1.validation, undefined);
 		const def1 = await (
 			await fetch(`${baseUrl}/api/probes/alpha.check/definition`)
 		).json();
@@ -156,6 +186,14 @@ export const pipeline = definePipeline({
 			"definitions watermark must advance when an external shared dependency changes",
 		);
 
+		const detail2Resp = await fetch(`${baseUrl}/api/probes/alpha.check`);
+		assert.equal(detail2Resp.status, 200);
+		const detail2 = await detail2Resp.json();
+		assert.equal(
+			detail2.validation,
+			undefined,
+			"branded FieldMatchers, withNullish('bothNullMatch'), and Zod schemas must validate with 0 issues after hot reload",
+		);
 		const def2 = await (
 			await fetch(`${baseUrl}/api/probes/alpha.check/definition`)
 		).json();

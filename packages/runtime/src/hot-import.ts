@@ -1,40 +1,54 @@
 /**
- * Project-agnostic, zero-restart TypeScript/ESM hot-module loader for long-lived
- * AQVEN servers (Studio, JSON API, MCP).
+ * Project-agnostic, zero-restart TypeScript/ESM/CJS hot-module loader for
+ * long-lived AQVEN servers (Studio, JSON API, MCP).
  *
- * Uses an isolated `tsx/esm/api` loader namespace per reload epoch so:
- * 1. Transitive edits anywhere in the user's import graph (`probe.ts`, `prompt.ts`,
- *    `schema.ts`, `workflow.ts`, `agents/*.ts`, `pipelines/*.ts`, `aqven.config.ts`
- *    in ANY directory structure) reload with fresh module instances without
- *    restarting the HTTP API process or interrupting Controller / Worker Pods.
+ * Design:
+ * 1. Uses Node's synchronous `module.registerHooks({ resolve })` (plus selective
+ *    CommonJS `require.cache` eviction for directories without `"type": "module"`)
+ *    to cache-bust ONLY user project source files (`isTrackableUserSourceFile`),
+ *    keeping `node_modules/*` (`zod`, `@voltagent/core`, `ai`, `remeda`, …) and
+ *    `@aqven/*` platform packages as single shared host instances (100% prototype,
+ *    `instanceof z.ZodType`, and Symbol parity with zero memory bloat across reloads).
  * 2. Even when the platform dev server runs under `tsx watch`, user probe/pipeline
- *    imports stay isolated from the root `tsx watch` graph and never trigger whole-API
- *    process restarts.
- * 3. Every local user file traversed during loading is captured via `onImport` so
- *    `/api/pulse` detects edits to shared files outside `PROBE_DIR` / `PIPELINE_DIR`
- *    automatically without directory-name hardcoding.
+ *    edits reload in-process without restarting the HTTP API or interrupting jobs.
+ * 3. Every local user file traversed during loading is captured automatically so
+ *    `/api/pulse` detects transitive edits anywhere in the user's repo without
+ *    directory-name hardcoding.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import module, { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type HotModuleImporter = (filePath: string) => Promise<unknown>;
 
-const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const RUNTIME_PKG_DIR = path.resolve(HERE_DIR, "..");
-const MONOREPO_PACKAGES_DIR = path.resolve(RUNTIME_PKG_DIR, "..");
+function safeRealpath(filePath: string): string {
+	try {
+		return realpathSync(filePath);
+	} catch {
+		return path.resolve(filePath);
+	}
+}
+
+const HERE_DIR = safeRealpath(path.dirname(fileURLToPath(import.meta.url)));
+const RUNTIME_PKG_DIR = safeRealpath(path.resolve(HERE_DIR, ".."));
+const MONOREPO_PACKAGES_DIR = safeRealpath(path.resolve(RUNTIME_PKG_DIR, ".."));
 
 const INTERNAL_PLATFORM_PACKAGE_NAMES = new Set([
+	"boilerplate",
 	"core",
+	"create-aqven",
 	"db",
 	"docs",
 	"harness",
 	"journal",
 	"matching",
+	"mcp",
 	"patterns",
 	"runtime",
 	"shared",
+	"site",
 	"studio",
 ]);
 
@@ -43,7 +57,8 @@ const IS_MONOREPO_LAYOUT =
 	path.basename(MONOREPO_PACKAGES_DIR) === "packages" &&
 	existsSync(path.join(MONOREPO_PACKAGES_DIR, "core"));
 
-function isTrackableUserSourceFile(filePath: string): boolean {
+function isTrackableUserSourceFile(rawFilePath: string): boolean {
+	const filePath = safeRealpath(rawFilePath);
 	if (filePath.includes(`${path.sep}node_modules${path.sep}`)) {
 		return false;
 	}
@@ -63,15 +78,43 @@ function isTrackableUserSourceFile(filePath: string): boolean {
 	return true;
 }
 
+function stripUrlQueryAndHash(rawUrl: string): string {
+	return rawUrl.split("?")[0]?.split("#")[0] ?? rawUrl;
+}
+
 function tryFileUrlToPath(rawUrl: string): string | null {
 	if (!rawUrl.startsWith("file://")) return null;
 	try {
-		const cleanUrl = rawUrl.split("?")[0]?.split("#")[0] ?? rawUrl;
-		return fileURLToPath(cleanUrl);
+		return safeRealpath(fileURLToPath(stripUrlQueryAndHash(rawUrl)));
 	} catch {
 		return null;
 	}
 }
+
+type RegisterHooksHandle = {
+	deregister: () => void;
+};
+
+type RegisterHooksFn = (hooks: {
+	resolve?: (
+		specifier: string,
+		context: { parentURL?: string; conditions?: string[] },
+		nextResolve: (
+			specifier: string,
+			context?: { parentURL?: string; conditions?: string[] },
+		) => { url: string; format?: string | null; shortCircuit?: boolean },
+	) => { url: string; format?: string | null; shortCircuit?: boolean };
+}) => RegisterHooksHandle;
+
+const registerHooksFn: RegisterHooksFn | null =
+	typeof (module as unknown as { registerHooks?: unknown }).registerHooks ===
+	"function"
+		? (
+				module as unknown as { registerHooks: RegisterHooksFn }
+			).registerHooks.bind(module)
+		: null;
+
+const cjsRequire = createRequire(import.meta.url);
 
 type TsxScopedHandle = {
 	import: (specifier: string, parent: string) => Promise<unknown>;
@@ -99,6 +142,28 @@ async function loadTsxRegister(): Promise<TsxRegisterFn | null> {
 	return cachedTsxRegister;
 }
 
+function evictTrackedCjsCache(): void {
+	const cache = cjsRequire.cache;
+	if (!cache) return;
+	for (const key of Object.keys(cache)) {
+		const cleanKey = stripUrlQueryAndHash(key);
+		if (path.isAbsolute(cleanKey) && isTrackableUserSourceFile(cleanKey)) {
+			delete cache[key];
+		}
+	}
+}
+
+function collectTrackedCjsCache(watchedSet: Set<string>): void {
+	const cache = cjsRequire.cache;
+	if (!cache) return;
+	for (const key of Object.keys(cache)) {
+		const cleanKey = stripUrlQueryAndHash(key);
+		if (path.isAbsolute(cleanKey) && isTrackableUserSourceFile(cleanKey)) {
+			watchedSet.add(safeRealpath(cleanKey));
+		}
+	}
+}
+
 // Serialize scoped loader registrations so concurrent calls never interleave
 // Node module customization hooks within the same process.
 let scopeMutex: Promise<void> = Promise.resolve();
@@ -114,13 +179,53 @@ export async function withHotImportScope<T>(
 	await prev;
 
 	try {
-		const namespace = `aqven-hot-${randomUUID()}`;
+		const epoch = `aqven-hot-${randomUUID()}`;
 		const watchedSet = new Set<string>();
-		const tsxRegister = await loadTsxRegister();
 
+		// Preferred path (Node 22.15+ / 23.5+ / 24+): synchronous `module.registerHooks`
+		// selectively cache-busts ONLY user source files while sharing host `node_modules`
+		// and `@aqven/*` singletons across all reloads.
+		if (registerHooksFn) {
+			evictTrackedCjsCache();
+			const hook = registerHooksFn({
+				resolve(specifier, context, nextResolve) {
+					const resolved = nextResolve(specifier, context);
+					const resolvedPath = tryFileUrlToPath(resolved.url);
+					if (resolvedPath && isTrackableUserSourceFile(resolvedPath)) {
+						watchedSet.add(resolvedPath);
+						const cleanUrl = stripUrlQueryAndHash(resolved.url);
+						return {
+							...resolved,
+							url: `${cleanUrl}?aqven_hot=${epoch}`,
+						};
+					}
+					return resolved;
+				},
+			});
+			try {
+				const importer: HotModuleImporter = async (filePath: string) => {
+					const absPath = safeRealpath(path.resolve(filePath));
+					if (isTrackableUserSourceFile(absPath)) {
+						watchedSet.add(absPath);
+					}
+					return import(pathToFileURL(absPath).href);
+				};
+				const result = await fn(importer);
+				collectTrackedCjsCache(watchedSet);
+				return {
+					result,
+					watchedFiles: [...watchedSet].sort(),
+				};
+			} finally {
+				hook.deregister();
+			}
+		}
+
+		// Fallback for older Node versions without `module.registerHooks`
+		const tsxRegister = await loadTsxRegister();
 		if (tsxRegister) {
 			const scoped = tsxRegister({
-				namespace,
+				namespace: epoch,
 				onImport: (url) => {
 					const resolved = tryFileUrlToPath(url);
 					if (resolved && isTrackableUserSourceFile(resolved)) {
@@ -130,7 +235,7 @@ export async function withHotImportScope<T>(
 			});
 			try {
 				const importer: HotModuleImporter = async (filePath: string) => {
-					const absPath = path.resolve(filePath);
+					const absPath = safeRealpath(path.resolve(filePath));
 					if (isTrackableUserSourceFile(absPath)) {
 						watchedSet.add(absPath);
 					}
@@ -143,8 +248,7 @@ export async function withHotImportScope<T>(
 					} catch (err) {
 						const msg = err instanceof Error ? err.message : String(err);
 						if (msg.includes("?namespace=")) {
-							// CJS directory without `"type": "module"` — fall back to query-busted ESM import
-							return import(`${fileUrl}?v=${namespace}`);
+							return import(`${fileUrl}?v=${epoch}`);
 						}
 						throw err;
 					}
@@ -159,14 +263,12 @@ export async function withHotImportScope<T>(
 			}
 		}
 
-		// Fallback for plain Node environments without `tsx` (e.g. pre-compiled .js/.mjs)
 		const importer: HotModuleImporter = async (filePath: string) => {
-			const absPath = path.resolve(filePath);
+			const absPath = safeRealpath(path.resolve(filePath));
 			if (isTrackableUserSourceFile(absPath)) {
 				watchedSet.add(absPath);
 			}
-			const bustUrl = `${pathToFileURL(absPath).href}?v=${namespace}`;
-			return import(bustUrl);
+			return import(`${pathToFileURL(absPath).href}?v=${epoch}`);
 		};
 		const result = await fn(importer);
 		return {

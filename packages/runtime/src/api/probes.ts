@@ -17,7 +17,10 @@ import type { Freshness } from "@aqven/shared";
 import type { Client } from "@libsql/client";
 import { decodeStoredBody, storedJson } from "../journal-read/dto";
 import { diffFingerprintInputs, readStabilityReportMeta } from "../lifecycle";
-import { validateProbeDefinition } from "../probe-validate";
+import {
+	createApprovedGoldenSetLoader,
+	validateProbeDefinition,
+} from "../probe-validate";
 import {
 	embedderModelOf,
 	embedderOf,
@@ -437,25 +440,7 @@ export async function probeDetailOf(
 			const result = await validateProbeDefinition(liveDefinition, {
 				config: ctx.config,
 				allProbes: [...ctx.probes.values()].map((entry) => entry.definition),
-				loadGoldenSetRows: async (setName) => {
-					const set = (
-						await ctx.client.execute({
-							sql: `SELECT golden_id FROM golden_sets
-							      WHERE name = ? AND status = 'approved'
-							      ORDER BY version DESC LIMIT 1`,
-							args: [setName],
-						})
-					).rows[0];
-					if (!set) return [];
-					const items = await ctx.client.execute({
-						sql: "SELECT item_key, payload_json FROM golden_items WHERE golden_id = ?",
-						args: [String(set.golden_id)],
-					});
-					return items.rows.map((row) => ({
-						item_key: String(row.item_key),
-						payload_json: row.payload_json,
-					}));
-				},
+				loadGoldenSetRows: createApprovedGoldenSetLoader(ctx.client),
 			});
 			if (result.issues.length > 0 || result.warnings.length > 0) {
 				validation = { issues: result.issues, warnings: result.warnings };

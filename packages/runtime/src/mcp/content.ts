@@ -32,6 +32,7 @@ import {
 import { resolveJournalId } from "../journal-read/prefix";
 import {
 	type ValidateProbeOptions,
+	createApprovedGoldenSetLoader,
 	validateProbeDefinition,
 } from "../probe-validate";
 import { discoverProbes } from "../registry";
@@ -367,26 +368,7 @@ export async function readProbeValidation(options: ProbeValidateOptions) {
 	if (options.checkGoldenSet && loaded.definition.golden?.set) {
 		try {
 			readClient = await createPlatformReadDb(options.dbUrl);
-			const db = readClient;
-			loadGoldenSetRows = async (setName) => {
-				const set = (
-					await db.execute({
-						sql: `SELECT golden_id FROM golden_sets
-						      WHERE name = ? AND status = 'approved'
-						      ORDER BY version DESC LIMIT 1`,
-						args: [setName],
-					})
-				).rows[0];
-				if (!set) return [];
-				const items = await db.execute({
-					sql: "SELECT item_key, payload_json FROM golden_items WHERE golden_id = ?",
-					args: [String(set.golden_id)],
-				});
-				return items.rows.map((row) => ({
-					item_key: String(row.item_key),
-					payload_json: row.payload_json,
-				}));
-			};
+			loadGoldenSetRows = createApprovedGoldenSetLoader(readClient);
 		} catch {
 			// No readable journal DB yet — validateProbeDefinition emits an honest note.
 			readClient = undefined;

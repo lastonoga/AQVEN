@@ -4,6 +4,17 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-22
+
+### Fixed
+
+- **Selective `module.registerHooks` Hot-Reload Singleton Preservation & Cross-Realm Brand Parity (`@aqven/runtime`, `@aqven/matching`):**
+  - Upgraded `withHotImportScope` (`hot-import.ts`) to use Node's synchronous `module.registerHooks({ resolve })` alongside selective CommonJS `require.cache` eviction and `realpathSync` canonicalization, cache-busting strictly user project source files while sharing host `node_modules/*` (`zod`, `@voltagent/core`, `ai`, `remeda`, …) and `@aqven/*` singletons across reload epochs with full `instanceof z.ZodType` parity and zero duplicate-module memory bloat.
+  - Switched internal runtime brands across `@aqven/matching` (`fieldExtractorBrand`, `fieldMatcherBrand`, `factoryDescriptorBrand`, `deferredEmbeddingMatcherBrand`) and `@aqven/runtime` (`runtimeRuleBrand`, `syntheticDisplayMarker`, `IMPERATIVE_EVALUATE`) to `Symbol.for(...)` so cross-realm and fallback scoped-loader instances preserve 100% brand identity, and wired `withHotImportScope` into CLI `probes`, `probe validate`, `pipelines`, and `pipeline validate` (`hot-reload.test.ts`).
+- **Unified `golden.set` SQLite Validation & `withNullish("bothNullMatch", ...)` Alignment (`@aqven/runtime`):**
+  - Updated `golden-alignment` validation (`stability.ts`) to accept `null` Golden field values whenever `stability.fields` uses `withNullish("bothNullMatch", ...)` alongside `"skip"` (`probe-validate.test.ts`).
+  - Extracted shared `createApprovedGoldenSetLoader` (`probe-validate.ts`) and wired it into CLI `aqven probe validate` (`cli/commands/probe.ts`), Studio API (`api/probes.ts`), and MCP `aqven_probe_validate` (`mcp/content.ts`) so `golden.set` alignment checks run identically across all surfaces.
+
 ## [0.4.5] - 2026-12-22
 
 ### Added

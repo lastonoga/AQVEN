@@ -97,7 +97,7 @@ export interface EmbeddingMatcherOptions
 	extends EmbeddingPreparationOptions,
 		DeferredEmbeddingMatcherOptions {}
 
-export const deferredEmbeddingMatcherBrand = Symbol(
+export const deferredEmbeddingMatcherBrand = Symbol.for(
 	"@aqven/matching/DeferredEmbeddingMatcher",
 );
 

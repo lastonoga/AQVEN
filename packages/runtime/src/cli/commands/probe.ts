@@ -1,9 +1,14 @@
+import { createPlatformReadDb } from "@aqven/db";
+import type { Client } from "@libsql/client";
 import { loadAqvenConfig } from "../../config";
+import { withHotImportScope } from "../../hot-import";
 import { discoverProbes } from "../../registry";
-import { type ParsedArgs, resolveProbesDir } from "../env";
+import { type ParsedArgs, resolveCliDbUrl, resolveProbesDir } from "../env";
 
 export async function probesCommand(): Promise<number> {
-	const discovered = await discoverProbes(resolveProbesDir());
+	const { result: discovered } = await withHotImportScope((importer) =>
+		discoverProbes(resolveProbesDir(), { importer }),
+	);
 	for (const [id, loaded] of discovered.probes) {
 		console.log(`${id}  (${loaded.dir})`);
 	}
@@ -24,7 +29,9 @@ export async function probeCommand(parsed: ParsedArgs): Promise<number> {
 		return 1;
 	}
 	const probesDir = resolveProbesDir();
-	const discovered = await discoverProbes(probesDir);
+	const { result: discovered } = await withHotImportScope((importer) =>
+		discoverProbes(probesDir, { importer }),
+	);
 	const loaded = discovered.probes.get(probeId);
 	if (!loaded) {
 		console.error(`Unknown probe "${probeId}".`);
@@ -35,14 +42,38 @@ export async function probeCommand(parsed: ParsedArgs): Promise<number> {
 	}
 
 	if (subcommand === "validate") {
-		const { validateProbeDefinition, validationItemText } = await import(
-			"../../probe-validate"
+		const {
+			createApprovedGoldenSetLoader,
+			validateProbeDefinition,
+			validationItemText,
+		} = await import("../../probe-validate");
+		const { result: config } = await withHotImportScope((importer) =>
+			loadAqvenConfig(probesDir, { importer }),
 		);
-		const config = await loadAqvenConfig(probesDir);
-		const result = await validateProbeDefinition(loaded.definition, {
-			config,
-			allProbes: [...discovered.probes.values()].map((e) => e.definition),
-		});
+		let readClient: Client | undefined;
+		let loadGoldenSetRows:
+			| ReturnType<typeof createApprovedGoldenSetLoader>
+			| undefined;
+		if (loaded.definition.golden?.set) {
+			try {
+				readClient = await createPlatformReadDb(resolveCliDbUrl());
+				loadGoldenSetRows = createApprovedGoldenSetLoader(readClient);
+			} catch {
+				readClient = undefined;
+				loadGoldenSetRows = undefined;
+			}
+		}
+		const result = await (async () => {
+			try {
+				return await validateProbeDefinition(loaded.definition, {
+					config,
+					allProbes: [...discovered.probes.values()].map((e) => e.definition),
+					...(loadGoldenSetRows ? { loadGoldenSetRows } : {}),
+				});
+			} finally {
+				readClient?.close();
+			}
+		})();
 		for (const note of result.notes) console.log(note);
 		for (const warning of result.warnings) {
 			console.log(`WARN ${validationItemText(warning)}`);

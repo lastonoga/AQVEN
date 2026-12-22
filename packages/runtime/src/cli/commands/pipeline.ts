@@ -4,6 +4,7 @@ import { createPlatformDb, createPlatformReadDb } from "@aqven/db";
 import { selfTestPipelineBatch } from "../../batch-selftest";
 import { validatePipelineBatchReadiness } from "../../batch-validate";
 import { loadAqvenConfig } from "../../config";
+import { withHotImportScope } from "../../hot-import";
 import {
 	discoverPipelines,
 	exportPipelineRunToDirectory,
@@ -26,7 +27,9 @@ import {
 export async function pipelinesListCommand(): Promise<number> {
 	const probesDir = resolveProbesDir();
 	const pipelinesDir = resolvePipelinesDir(probesDir);
-	const discovered = await discoverPipelines(pipelinesDir, probesDir);
+	const { result: discovered } = await withHotImportScope((importer) =>
+		discoverPipelines(pipelinesDir, probesDir, { importer }),
+	);
 	for (const [id, loaded] of discovered.pipelines) {
 		const def = loaded.definition;
 		console.log(
@@ -45,7 +48,9 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 	const probesDir = resolveProbesDir();
 	const pipelinesDir = resolvePipelinesDir(probesDir);
 	const dbUrl = resolveCliDbUrl();
-	const discovered = await discoverPipelines(pipelinesDir, probesDir);
+	const { result: discovered } = await withHotImportScope((importer) =>
+		discoverPipelines(pipelinesDir, probesDir, { importer }),
+	);
 
 	if (sub === "validate") {
 		const checkBatch = parsed.flags.has("--batch");
@@ -73,7 +78,13 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 			return 1;
 		}
 		const res = validatePipelineDefinition(loaded.definition);
-		const config = checkBatch ? await loadAqvenConfig(probesDir) : undefined;
+		const config = checkBatch
+			? (
+					await withHotImportScope((importer) =>
+						loadAqvenConfig(probesDir, { importer }),
+					)
+				).result
+			: undefined;
 		const batchReport = checkBatch
 			? validatePipelineBatchReadiness(loaded.definition, config)
 			: undefined;
