@@ -1,6 +1,6 @@
 ---
 import "../../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
@@ -13,7 +13,7 @@ import {
 	PRODUCTION_WORKFLOWS_CODE_TABS,
 	ProductionWorkflowsHero,
 	ProductionWorkflowsOutcomes,
-	ProductionWorkflowsProcess,
+	ProductionWorkflowsStats,
 } from "@/components/landing/features-data";
 import {
 	AUTH,
@@ -30,9 +30,10 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "Connect Tested AI Steps Into Production Workflows | AQVEN";
+const TITLE =
+	"Self-Healing AI Workflow Orchestrator & Checkpoint Recovery | AQVEN";
 const DESCRIPTION =
-	"Assemble tested TypeScript steps into durable multi-stage AI workflows with human review queues for borderline items and checkpoint restarts without re-paying earlier stages.";
+	"Run multi-stage TypeScript AI pipelines inside isolated worker pods that recover crashed steps from SQLite checkpoints in under 50ms without paying twice.";
 
 const release = await latestRelease;
 
@@ -82,22 +83,22 @@ const jsonLd = {
 		<main>
 			<Breadcrumb items={PRODUCTION_WORKFLOWS_BREADCRUMBS} />
 			<ProductionWorkflowsHero />
+			<ProductionWorkflowsStats />
 			<ProductionWorkflowsOutcomes />
-			<ProductionWorkflowsProcess />
 
 			<CodeShowcase
 				client:load
-				heading="Chain tested steps and restart from checkpoints."
-				description="Compose verified TypeScript steps into one workflow, pause uncertain items for human review, and retry failed downstream stages in place."
+				heading="Connect tested steps and retry any failed stage in place."
+				description="Clean items finish immediately, ambiguous items wait in your browser review queue, and fixed stages resume from disk."
 				tabs={PRODUCTION_WORKFLOWS_CODE_TABS}
 			/>
 
-			<Cta10
-				heading="Next step: run thousands of records at up to half the API cost."
-				description="Switch high-volume workflows to official provider Batch APIs without changing your step logic."
+			<Cta13
+				heading="Next: cut inference spend by 50–70% on high-volume runs."
+				description="Dispatch background waves through official 24-hour provider Batch APIs with multimodal staging and backup provider failover."
 				buttons={{
 					primary: {
-						text: "Next: Cut Batch Costs in Half",
+						text: "Next: Automatic Batch API",
 						url: FEATURE_PATHS.batchProcessing,
 					},
 					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },

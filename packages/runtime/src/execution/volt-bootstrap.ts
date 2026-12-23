@@ -13,6 +13,7 @@ import {
 	createVoltAgentObservability,
 } from "@voltagent/core";
 import { createPinoLogger } from "@voltagent/logger";
+import { writeStepIoCompressed } from "../step-io-file";
 import { PlatformWorkflowMemory } from "../workflow-memory";
 import type { DurableWorkflow } from "./types";
 
@@ -106,17 +107,14 @@ export async function createScopedVoltBootstrap(options: {
 	const journal = new Journal(client, {
 		blobsDir: options.blobsDir ?? path.resolve(".aqven", "blobs"),
 		stepIoWriter: async ({ runId, stepRowId, kind, payloadJson }) => {
-			const { mkdir, rename, writeFile } = await import("node:fs/promises");
 			const probe = await client.execute({
 				sql: "SELECT probe_id FROM runs WHERE run_id = ?",
 				args: [runId],
 			});
 			const probeId = String(probe.rows[0]?.probe_id ?? "_unknown");
-			const rel = `${runId}.steps/${stepRowId}.${kind}.json`;
+			const rel = `${runId}.steps/${stepRowId}.${kind}.json.zst`;
 			const target = path.resolve(".aqven", "runs", probeId, rel);
-			await mkdir(path.dirname(target), { recursive: true });
-			await writeFile(`${target}.tmp`, payloadJson, "utf8");
-			await rename(`${target}.tmp`, target);
+			await writeStepIoCompressed(target, payloadJson);
 			return rel;
 		},
 	});

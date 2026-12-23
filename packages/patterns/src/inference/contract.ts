@@ -146,6 +146,30 @@ export function createDeclaredInference<I, O>(
 	};
 }
 
+function normalizeSingleValidateIssue(
+	issue: string | ValidateIssue,
+	output: unknown,
+): {
+	code: "custom";
+	path?: (string | number)[];
+	message: string;
+	input: unknown;
+} {
+	if (typeof issue === "string") {
+		return {
+			code: "custom",
+			message: issue,
+			input: output,
+		};
+	}
+	return {
+		code: "custom",
+		...(issue.path ? { path: issue.path } : {}),
+		message: String(issue.message),
+		input: output,
+	};
+}
+
 function normalizeValidateIssues(
 	result: ValidateResult,
 	output: unknown,
@@ -163,12 +187,7 @@ function normalizeValidateIssues(
 		return [{ code: "custom", message: result, input: output }];
 	}
 	if (Array.isArray(result)) {
-		return result.map((issue) => ({
-			code: "custom" as const,
-			...(issue.path ? { path: issue.path } : {}),
-			message: String(issue.message),
-			input: output,
-		}));
+		return result.map((issue) => normalizeSingleValidateIssue(issue, output));
 	}
 	if (
 		isRecord(result) &&
@@ -176,14 +195,7 @@ function normalizeValidateIssues(
 		typeof result.message === "string"
 	) {
 		const issue = result as unknown as ValidateIssue;
-		return [
-			{
-				code: "custom",
-				...(issue.path ? { path: issue.path } : {}),
-				message: issue.message,
-				input: output,
-			},
-		];
+		return [normalizeSingleValidateIssue(issue, output)];
 	}
 	if (isRecord(result)) {
 		const ok =
@@ -195,16 +207,11 @@ function normalizeValidateIssues(
 						? result.ok
 						: true;
 		const issues = Array.isArray(result.issues)
-			? (result.issues as ValidateIssue[])
+			? (result.issues as Array<string | ValidateIssue>)
 			: [];
 		if (ok && issues.length === 0) return [];
 		if (issues.length > 0) {
-			return issues.map((issue) => ({
-				code: "custom" as const,
-				...(issue.path ? { path: issue.path } : {}),
-				message: String(issue.message),
-				input: output,
-			}));
+			return issues.map((issue) => normalizeSingleValidateIssue(issue, output));
 		}
 		return [{ code: "custom", message: "Validation failed", input: output }];
 	}

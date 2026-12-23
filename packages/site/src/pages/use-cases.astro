@@ -1,6 +1,6 @@
 ---
 import "../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import { Hero1 } from "@/components/hero1";
 import SeoHead from "@/components/landing/SeoHead.astro";
@@ -33,9 +33,9 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "Use Cases: Real-world TypeScript AI workflows built with AQVEN";
+const TITLE = "Use Cases: Multimodal TypeScript AI Workflows Built With AQVEN";
 const DESCRIPTION =
-	"See how engineering teams use AQVEN to clean and deduplicate multi-source catalogs, classify thousands of photos and PDFs, extract financial tables without dropped rows, and split slow mega-prompts.";
+	"See how teams use AQVEN to push multi-source catalog pipelines from 60% to 98%, classify video, audio, photos, and PDFs, extract dense tables without dropped rows, and cut mega-prompt bills by 50–70%.";
 
 const release = await latestRelease;
 
@@ -88,9 +88,9 @@ const jsonLd = {
 			<Breadcrumb items={breadcrumbItems} />
 
 			<Hero1
-				badge={{ text: "Use Cases" }}
-				heading="Four messy data jobs where small tested steps beat one big prompt."
-				description="Whenever an AI task touches hundreds or thousands of real records, missing a single row or silently inventing an ID forces a human to re-check the whole batch. Here is how teams structure those workloads in AQVEN."
+				badge={{ text: "Multimodal Production Workloads" }}
+				heading="Built for messy, multimodal business data at scale."
+				description="Whenever an AI workload touches hundreds of sources or media files, one silent drop ruins trust in the whole batch. See how teams structure four high-volume workloads in AQVEN."
 				buttons={{
 					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 					secondary: { text: "Explore Features", url: FEATURES_PATH },
@@ -100,9 +100,10 @@ const jsonLd = {
 
 			<SituationSections />
 
-			<Cta10
-				heading="Test your first AI step in two minutes."
-				description="Scaffold a local project with one command, verify 3 real examples in your browser, and scale when your numbers hold up."
+			<Cta13
+				heading="Stop babysitting prompts. Put your coding agent to work."
+				description="Scaffold Visual Studio, the self-healing orchestrator, and agent skills locally in two minutes, with zero cloud signup."
+				command="npx @aqven/create@latest my-project"
 				buttons={{
 					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 					secondary: { text: "View on GitHub", url: REPO },

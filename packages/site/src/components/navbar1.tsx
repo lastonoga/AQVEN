@@ -8,6 +8,7 @@ import {
 	CheckSquare,
 	ChevronDown,
 	Coins,
+	HeartPulse,
 	Layers,
 	Menu,
 	Monitor,
@@ -36,6 +37,7 @@ export type NavIconName =
 	| "bot"
 	| "check-square"
 	| "monitor"
+	| "heart-pulse"
 	| "workflow"
 	| "coins"
 	| "layers";
@@ -59,6 +61,12 @@ const NAV_ICONS: Record<NavIconName, React.ReactNode> = {
 	),
 	monitor: (
 		<Monitor className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
+	),
+	"heart-pulse": (
+		<HeartPulse
+			className="mt-0.5 size-4 shrink-0 text-brand"
+			aria-hidden="true"
+		/>
 	),
 	workflow: (
 		<Workflow
@@ -313,7 +321,10 @@ const Navbar1 = ({
 
 const renderMenuItem = (item: MenuItem) => {
 	if (item.items) {
+		const isEvenMultiColumn =
+			item.items.length >= 4 && item.items.length % 2 === 0;
 		const hasFooterSummary =
+			!isEvenMultiColumn &&
 			item.items.length >= 5 &&
 			item.items[item.items.length - 1]?.url === item.url;
 		const primaryItems = hasFooterSummary
@@ -349,7 +360,11 @@ const renderMenuItem = (item: MenuItem) => {
 							)}
 						>
 							{primaryItems.map((subItem) => (
-								<SubMenuLink key={subItem.title} item={subItem} />
+								<SubMenuLink
+									key={subItem.title}
+									item={subItem}
+									emphasized={isEvenMultiColumn && subItem.url === item.url}
+								/>
 							))}
 						</div>
 						{footerItem && (
@@ -414,17 +429,34 @@ const renderMobileMenuItem = (item: MenuItem) => {
 	);
 };
 
-const SubMenuLink = ({ item }: { item: MenuItem }) => {
+const SubMenuLink = ({
+	item,
+	emphasized = false,
+}: {
+	item: MenuItem;
+	emphasized?: boolean;
+}) => {
 	const resolvedIcon =
 		item.icon ?? (item.iconName ? NAV_ICONS[item.iconName] : null);
 	return (
 		<a
-			className="flex flex-row items-start gap-3.5 rounded-lg p-3 leading-none no-underline transition-colors outline-none select-none hover:bg-muted hover:text-accent-foreground"
+			className={cn(
+				"flex flex-row items-start gap-3.5 rounded-lg p-3 leading-none no-underline transition-colors outline-none select-none hover:bg-muted hover:text-accent-foreground",
+				emphasized && "border border-dashed border-border bg-muted/40",
+			)}
 			href={item.url}
 		>
 			{resolvedIcon && <div className="text-foreground">{resolvedIcon}</div>}
 			<div className="space-y-1">
-				<div className="text-sm font-semibold">{item.title}</div>
+				<div className="flex items-center gap-1.5 text-sm font-semibold">
+					<span>{item.title}</span>
+					{emphasized && (
+						<ArrowRight
+							className="size-3.5 shrink-0 text-brand"
+							aria-hidden="true"
+						/>
+					)}
+				</div>
 				{item.description && (
 					<p className="text-xs leading-relaxed text-muted-foreground">
 						{item.description}

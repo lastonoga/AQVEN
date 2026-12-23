@@ -66,26 +66,45 @@ export interface StudioScreenshotProps {
 	className?: string;
 }
 
+const SCREENSHOT_DIMENSIONS: Readonly<
+	Record<string, readonly [width: number, height: number]>
+> = {
+	"crop-ari-heatmap": [1400, 911],
+	"crop-attempt-trace": [1500, 1376],
+	"crop-compare-kpis": [1400, 963],
+	"crop-golden-diff": [1400, 1079],
+	"crop-hero-run": [1500, 1038],
+	"crop-matrix-flaky": [1400, 657],
+};
+
 export const StudioScreenshot = ({
 	name,
 	alt,
 	className,
-}: StudioScreenshotProps) => (
-	<picture
-		className={cn(
-			"block w-full overflow-hidden rounded-xl border border-border bg-[#0b0c10] shadow-sm",
-			className,
-		)}
-	>
-		<source type="image/webp" srcSet={`/screenshots/${name}.webp`} />
-		<img
-			src={`/screenshots/${name}.png`}
-			alt={alt}
-			width={1600}
-			height={1000}
-			loading="lazy"
-			decoding="async"
-			className="block h-auto w-full"
-		/>
-	</picture>
-);
+}: StudioScreenshotProps) => {
+	const [width, height] = SCREENSHOT_DIMENSIONS[name] ?? [1600, 1000];
+	return (
+		<picture
+			className={cn(
+				"block w-full overflow-hidden rounded-xl border border-border bg-[#0b0c10] shadow-sm",
+				className,
+			)}
+		>
+			<source
+				type="image/webp"
+				srcSet={`/screenshots/${name}.webp`}
+				width={width}
+				height={height}
+			/>
+			<img
+				src={`/screenshots/${name}.png`}
+				alt={alt}
+				width={width}
+				height={height}
+				loading="lazy"
+				decoding="async"
+				className="block h-auto w-full"
+			/>
+		</picture>
+	);
+};

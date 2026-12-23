@@ -39,6 +39,7 @@ export const USAGE = `Usage:
   aqven golden list
   aqven stabilize <probe-id> --dataset <path> [-n 10]
   aqven stability recompute <matrix-id>
+  aqven db gc [--keep-days N] [--done-keep-days N] [--dry-run] [--vacuum] [--json]
   aqven db prune-checkpoints [--older-than Nd] [--dry-run]
   aqven controller [start|stop|status|logs] [--lines N] [--json]
   aqven studio [--port 4174] launch bundled AQVEN Studio SPA + JSON API

@@ -1,42 +1,41 @@
 ---
 title: Welcome to AQVEN
-description: Turn fragile prompts into verified, composable AI workflows. Test hypotheses fast as isolated probes, prove every step with Golden benchmarks and stability matrices, and assemble them into production pipelines.
+description: Let your AI coding agent build and tune multi-step TypeScript workflows from rough draft to 98% stability, verify visually on localhost in Studio, and run self-healing Batch API pipelines for 50–70% less.
 ---
 
-## The problem with building AI workflows
+## Why AI workflows stall between demo and production
 
-Most AI features start in a prompt playground or a quick script. They look impressive on three hand-picked examples, then silently break on real data:
+A first AI script looks impressive on three clean files, then stalls around 75–85% accuracy on messy real customer data:
 
-- Editing a prompt to fix one edge case quietly regresses five others.
-- Evaluation scripts live in a separate YAML harness, forcing you to rewrite everything for production and lose your checks.
-- Teams jump straight into multi-agent loops before proving whether a single constrained LLM call already solves the problem.
-- Passing one test run hides stochastic flakiness, silent provider fallbacks, and dropped input items.
+- At 80% accuracy, someone on your team still has to re-check 100% of the output by hand.
+- Manual prompt edits fix one edge case while silently breaking three records that worked an hour ago.
+- Left completely unguided, AI coding agents drown in raw JSON logs, tune settings in circles, or hardcode test strings to fake a high score.
+- Separate Python or YAML evaluation scripts force you to rewrite everything for TypeScript production, losing your checks, checkpoints, and cost controls.
+- High-volume runs hit live rate limits, lose paid progress when a worker crashes mid-run, and pay full `1x` token rates on background workloads.
 
-## What AQVEN does
+## Built for two users at once: your AI agent and you
 
-**AQVEN** is a TypeScript platform—built on top of **VoltAgent**—for engineers and AI coding agents who build reliable LLM workflows.
-
-Instead of separating "evaluation tests" from "production code", AQVEN treats every LLM step as a **Probe**: a self-contained, versioned workflow unit (`InputSchema -> Pure Workflow -> ResultSchema`) paired with deterministic invariant checks, metrics, Golden benchmarks, and multi-run stability analytics.
+**AQVEN** is a TypeScript workflow harness, self-healing local orchestrator, and Visual Studio UI built on top of **VoltAgent** and the **Vercel AI SDK**. It handles **every modality your chosen model supports**—text, documents, images, audio, video, and structured JSON—and connects out of the box to **any AI coding agent** (`OpenCode`, `Claude Code`, `Cursor`, `Codex`, or any MCP and CLI agent).
 
 ```mermaid
 flowchart LR
-    A["1. Slice<br/>Break business process<br/>into typed steps"] --> B["2. Prove Each Probe<br/>Start small, check coverage,<br/>Golden & stability"]
-    B --> C["3. Snap Together<br/>Unite proven workflows<br/>with proofs out of the box"]
+    A["1. Slice & Guard<br/>Coding agent splits work<br/>into typed Probes"] --> B["2. Tune & Verify<br/>$0 saved re-checks, 10x stability<br/>& 30s Visual Studio review"]
+    B --> C["3. Scale & Self-Heal<br/>Checkpointed Pipelines &<br/>50-70% cheaper Batch APIs"]
 ```
 
-## The 3-Act workflow
+## Two core building blocks
 
-1. **Slice the business process:** Separate deterministic TypeScript logic from the exact steps where neural reasoning is needed. Give each step a strict Zod `Input -> Output` contract.
-2. **Prove each probe in isolation:** Start with a single `andAgent` call. Run free static validation and mock self-tests, inspect smoke runs in **AQVEN Studio**, bootstrap a **Golden Dataset**, and measure run-to-run **Stability**. Escalate to batching, semantic merging, critic loops, or multi-model divergence *only* when metrics prove a simple call hit a ceiling.
-3. **Assemble without rewriting:** Because every probe is already a pure `DefinedWorkflow`, you snap proven probes together (`chain.andWorkflow`) into one end-to-end pipeline—keeping shared rate-limit queues, durable checkpoints, hierarchical traces, and Studio visibility out of the box.
+1. **Probe (`defineProbe` — a small, verifiable AI step):** Every LLM call starts as one pure `Input -> Output` TypeScript module paired with compile-time prompt checks, strict ID conservation (`allowedField`, `withCompleteness`), `$0.00` saved-output re-scoring (`aqven evaluate recompute`), immutable **Golden Datasets**, and **10-run Stability Matrices**. Your coding agent grinds through single-variable experiments under anti-cheat rules, escalating to chunking (`andForEach`), semantic deduplication (`andMerge`), 2-step critic loops (`andCriticLoop`), or multi-model divergence (`andDivergent`) *only* when metrics prove a single call hit a ceiling.
+2. **Pipeline (`definePipeline` — a self-healing multi-stage workflow):** Snap proven probes directly into a production pipeline with zero rewrite. The local control plane (`aqven controller`) runs isolated worker pods with `< 50ms` crash detection and in-place SQLite stage checkpoint recovery, pauses only the rare ~2% borderline items for zero-token human review in Studio, exports verified `JSON + media` ZIP bundles, and routes high-volume waves through official 24-hour provider **Batch APIs** (`--batch-detach`) to cut total inference spend by **50–70%**.
 
-## Built for humans and AI coding agents together
+## How humans and coding agents split the work
 
-- **Humans** own domain meaning: reviewing visual traces in Studio, adjudicating ambiguous items into Golden datasets, and gating full runs.
-- **Coding agents** (Claude Code, Cursor, Codex, Antigravity) own rapid iteration: editing one variable at a time, running zero-cost checks, inspecting bounded traces via `aqven mcp`, and drafting candidate verdicts.
+- **Your AI coding agent** handles ~85% of the iteration grind: running `$0.00` offline validations, reading compact 3-call failure diffs via `aqven mcp`, testing one variable per run without hardcoding domain words, and benchmarking candidate models in seconds when an active model hits a representation ceiling.
+- **You** keep engineering judgment: reviewing visual field diffs and inline media in **AQVEN Studio** (`127.0.0.1:4174`), steering model/architecture choices in 30 seconds, approving Sync versus Batch API spend gates, and resolving rare paused edge cases.
 
 ## Where to go next
 
-- [Platform architecture](/start/architecture/) — How AQVEN builds on VoltAgent and how its 4 parts fit together.
-- [Mental model & complexity ladder](/start/mental-model/) — How to decompose processes and decide when to escalate patterns.
-- [Quickstart](/start/quickstart/) — Scaffold a workspace, write your first probe, and inspect a live smoke run in 10 minutes.
+- [2-Minute Quickstart](/start/quickstart/) — Scaffold a workspace, connect your coding agent, and inspect your first live smoke run in Studio.
+- [Platform architecture](/start/architecture/) — How AQVEN's SDK, self-healing controller, SQLite journal, MCP server, and Studio fit together.
+- [Mental model & complexity ladder](/start/mental-model/) — How to slice tasks into sequential probes and know when to switch models versus escalate workflow patterns.
+- [Working with coding agents](/tooling/coding-agents/) — Pre-wired MCP tools and the 6 engineering skills for OpenCode, Claude Code, Cursor, and Codex.

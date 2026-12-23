@@ -31,44 +31,44 @@ export const MENU: MenuItem[] = [
 		url: FEATURES_PATH,
 		items: [
 			{
-				title: "Work With Your Coding Agent",
+				title: "AI Agent Workflow",
 				description:
-					"Let Claude Code, Cursor, or Codex test and refine one small AI step at a time.",
+					"Delegate 85% of step tuning to any coding agent under anti-cheat metrics.",
 				iconName: "bot",
 				url: FEATURE_PATHS.agentWorkflow,
 			},
 			{
-				title: "Test Small Steps First",
+				title: "Step Testing & Stability",
 				description:
-					"Catch skipped rows, made-up IDs, and flipping answers on 3 examples before running thousands.",
+					"Catch dropped rows and flipping answers on 3 items, and re-score saved runs for $0.00.",
 				iconName: "check-square",
 				url: FEATURE_PATHS.stepTesting,
 			},
 			{
-				title: "Inspect Visually in Your Browser",
+				title: "Local Visual Studio",
 				description:
-					"Review prompts, diffs, images, PDFs, and cent-level costs on localhost instead of reading raw JSON.",
+					"Preview any media file, diff runs, check Batch ROI, and export ZIPs on localhost.",
 				iconName: "monitor",
 				url: FEATURE_PATHS.visualStudio,
 			},
 			{
-				title: "Connect Steps Into Production",
+				title: "Self-Healing Orchestrator",
 				description:
-					"Snap tested steps into one workflow with human review on edge cases and checkpoint restarts.",
-				iconName: "workflow",
+					"Recover crashed workers from saved checkpoints without paying twice for earlier stages.",
+				iconName: "heart-pulse",
 				url: FEATURE_PATHS.productionWorkflows,
 			},
 			{
-				title: "Cut Batch API Costs in Half",
+				title: "Automatic Batch API",
 				description:
-					"Process large volumes in the background for up to 50% less through official provider Batch APIs.",
+					"Cut inference spend by 50–70% across official 24-hour provider Batch APIs.",
 				iconName: "coins",
 				url: FEATURE_PATHS.batchProcessing,
 			},
 			{
-				title: "See all features",
+				title: "All 5 Features",
 				description:
-					"Full overview of the 5-step workflow from first test to production scale.",
+					"See how all five engines connect inside one TypeScript repository.",
 				iconName: "layers",
 				url: FEATURES_PATH,
 			},
@@ -92,7 +92,7 @@ export const FOOTER_LOGO = {
 };
 
 export const FOOTER_DESCRIPTION =
-	"Open-source TypeScript toolkit and local browser UI for building, testing, and running multi-step AI workflows alongside your coding agent.";
+	"TypeScript workflow harness, self-healing local orchestrator, and Visual Studio for building 98%-stable AI pipelines with your coding agent at 50–70% lower inference cost.";
 
 export const FOOTER_SECTIONS = [
 	{
@@ -100,19 +100,19 @@ export const FOOTER_SECTIONS = [
 		links: [
 			{ name: "Features Overview", href: FEATURES_PATH },
 			{
-				name: "Work With Your Coding Agent",
+				name: "AI Agent Workflow",
 				href: FEATURE_PATHS.agentWorkflow,
 			},
-			{ name: "Test Small Steps First", href: FEATURE_PATHS.stepTesting },
+			{ name: "Step Testing & Stability", href: FEATURE_PATHS.stepTesting },
 			{
-				name: "Inspect Visually in Browser",
+				name: "Local Visual Studio",
 				href: FEATURE_PATHS.visualStudio,
 			},
 			{
-				name: "Connect Steps Into Production",
+				name: "Self-Healing Orchestrator",
 				href: FEATURE_PATHS.productionWorkflows,
 			},
-			{ name: "Cut Batch Costs in Half", href: FEATURE_PATHS.batchProcessing },
+			{ name: "Automatic Batch API", href: FEATURE_PATHS.batchProcessing },
 		],
 	},
 	{
@@ -127,9 +127,9 @@ export const FOOTER_SECTIONS = [
 		title: "Documentation",
 		links: [
 			{ name: "2-Minute Quickstart", href: QUICKSTART },
-			{ name: "Core Guides", href: "/core/" },
+			{ name: "Coding Agents Guide", href: "/tooling/coding-agents/" },
 			{
-				name: "Assembling Workflows",
+				name: "Assembling Pipelines",
 				href: "/workflows/assembling-pipelines/",
 			},
 			{ name: "Batch Processing Guide", href: "/workflows/batch-inference/" },
@@ -137,19 +137,19 @@ export const FOOTER_SECTIONS = [
 		],
 	},
 	{
-		title: "Open Source",
+		title: "Project",
 		links: [
 			{ name: "GitHub Repository", href: REPO },
-			{ name: "Apache-2.0 License", href: LICENSE_URL },
+			{ name: "AQVEN License 1.0.0", href: LICENSE_URL },
 			{ name: "AI-Readable Docs (llms.txt)", href: LLMS_TXT },
 		],
 	},
 ];
 
 export const FOOTER_COPYRIGHT =
-	"AQVEN. Open-source under Apache-2.0. Built on VoltAgent and Vercel AI SDK.";
+	"AQVEN. Source-available under AQVEN License 1.0.0. Built on VoltAgent and Vercel AI SDK.";
 
 export const FOOTER_LEGAL = [
 	{ name: "GitHub", href: REPO },
-	{ name: "Apache-2.0", href: LICENSE_URL },
+	{ name: "AQVEN License 1.0.0", href: LICENSE_URL },
 ];

@@ -118,83 +118,110 @@ function highlightCodeLine(line: string, lineKey: string): ReactNode {
 export const HOME_CODE_TABS: readonly CodeTab[] = [
 	{
 		id: "step",
-		title: "1. Define one safe step",
+		title: "1. Test a typed step",
 		subtitle:
-			"Require every input ID in the output so records cannot vanish silently.",
-		file: "step.ts",
+			"Lock output IDs to live inputs and re-score saved outputs on disk for $0.00.",
+		file: "inference.ts",
 		statusSummary:
-			"40 / 40 items covered · 0 made-up IDs · $0.00 saved-answer re-checks",
-		linkText: "Read data contract guide",
-		linkHref: "/core/schemas/",
-		code: `const priority = promptedEnum("priority", [
-  { value: "urgent", description: "Outage or blocked customer order" },
-  { value: "normal", description: "Standard support request" },
-]);
+			"0 dropped rows · $0.00 saved-output recompute · 10-run flip check",
+		linkText: "Read step testing guide",
+		linkHref: "/evaluate/checks-and-metrics/",
+		code: `import { defineInference, withCompleteness } from "@aqven/runtime";
 
-export const triageStep = defineInference({
-  agent: fastAgent,
-  input: ticketInputSchema,
-  prompt: { template: "Classify every ticket in {{items}}." },
-  allowedSets: { ticketId: (i) => i.items.map((t) => t.id) },
-  output: withCompleteness(triageOutputSchema, {
-    universe: "ticketId",
-    refs: (o) => o.decisions.map((d) => d.ticketId),
+export const extractServices = defineInference({
+  agent: extractorAgent,
+  input: pageInputSchema,
+  prompt: { template: "Extract every service from {{records}}." },
+  allowedSets: { recordId: (input) => input.records.map((r) => r.id) },
+  output: withCompleteness(serviceOutputSchema, {
+    universe: "recordId",
+    refs: (out) => out.services.map((item) => item.recordId),
   }),
-});`,
+});
+
+// Re-score yesterday's saved answers against newly added rules for $0.00:
+// $ npx aqven evaluate recompute <run-id>`,
 	},
 	{
-		id: "workflow",
-		title: "2. Connect steps for production",
+		id: "pipeline",
+		title: "2. Self-healing pipeline",
 		subtitle:
-			"Chain tested steps and pause only uncertain items for human review.",
-		file: "workflow.ts",
+			"Chain tested steps, pause the rare 2% edge cases, and recover crashes in place.",
+		file: "pipeline.ts",
 		statusSummary:
-			"Checks carried over · borderline items pause for review · checkpoint restart",
-		linkText: "Read workflow assembly guide",
+			"<50ms crash recovery · $0.00 upstream stage reuse · browser review & ZIP export",
+		linkText: "Read pipeline assembly guide",
 		linkHref: "/workflows/assembling-pipelines/",
 		code: `import { definePipeline } from "@aqven/runtime";
-import { probe as extractOrder } from "../../probes/order-extract";
-import { probe as verifyTotals } from "../../probes/order-verify";
+import { probe as extractItems } from "../../probes/item-extract";
+import { probe as verifyTerms } from "../../probes/terms-verify";
 
-export const orderWorkflow = definePipeline({
-  id: "orders.fulfillment",
+export const catalogPipeline = definePipeline({
+  id: "catalog.enrich",
   version: 1,
-  prepareItems: loadOrderItems,
+  prepareItems: loadClientSources, // Text, docs, images, audio, or video
   execution: { mode: "settle", onCheckFail: "block" },
   build: ({ chain }) =>
     chain
-      .andProbe(extractOrder)
-      .andProbe(verifyTotals, {
-        onCheckFail: "suspend", // Pause borderline items for human review
-        adapt: ({ data }) => ({ order: data }),
+      .andProbe(extractItems, { id: "extract" })
+      .andProbe(verifyTerms, {
+        id: "verify",
+        onCheckFail: "suspend", // Pause only borderline items for human click
+        adapt: ({ data }) => ({ items: data }),
       }),
 });`,
 	},
 	{
 		id: "batch",
-		title: "3. Enable 50%-off batch runs",
+		title: "3. Automatic Batch API",
 		subtitle:
-			"Route high-volume jobs to official provider Batch APIs with one config block.",
+			"Cut inference bills 50–70% across 24-hour provider Batch APIs with failover.",
 		file: "aqven.config.ts",
 		statusSummary:
-			"Up to 50% lower token rate · detached background sync · bad-file quarantine",
+			"50% Batch API discount · backup provider failover · bad-file quarantine",
 		linkText: "Read batch processing guide",
 		linkHref: "/workflows/batch-inference/",
-		code: `import { defineAqvenConfig } from "@aqven/runtime";
-import { openaiBatchTransport } from "@aqven/runtime/batch/openai";
+		code: `import { createHttpBatchTransport, defineAqvenConfig } from "@aqven/runtime";
 
 export default defineAqvenConfig({
   batch: {
-    defaultTransport: "openai",
+    defaultTransport: "openrouter",
     transports: {
-      openai: openaiBatchTransport({ completionWindow: "24h" }),
+      openrouter: createHttpBatchTransport({
+        id: "openrouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+        apiKey: () => process.env.OPENROUTER_API_KEY,
+      }),
+    },
+    routes: {
+      "openrouter|deepseek/deepseek-chat-v3": {
+        providerPin: "morph/fp8",
+        fallbackProviderPins: ["deepinfra/fp8"],
+      },
     },
   },
 });
 
-// Dry-run for $0.00, then submit a detached background batch:
-// $ npx aqven pipeline test orders.fulfillment --dataset ./orders.json --batch --simulate-disconnect
-// $ npx aqven pipeline run orders.fulfillment --dataset ./orders.json --full --batch-detach`,
+// $ npx aqven pipeline run catalog.enrich --dataset ./sources.json --full --batch-detach`,
+	},
+	{
+		id: "agent",
+		title: "4. Connect any AI agent",
+		subtitle:
+			"Pre-wired MCP and 6 workflow skills for OpenCode, Claude Code, Cursor, or Codex.",
+		file: ".mcp.json",
+		statusSummary:
+			"Pre-wired by create@latest · 3-call MCP failure diffs · anti-cheat guardrails",
+		linkText: "Read coding-agent guide",
+		linkHref: "/tooling/coding-agents/",
+		code: `{
+  "mcpServers": {
+    "aqven": {
+      "command": "npx",
+      "args": ["aqven", "mcp"]
+    }
+  }
+}`,
 	},
 ];
 
@@ -208,8 +235,8 @@ export interface CodeShowcaseProps {
 
 export const CodeShowcase = ({
 	id = "code",
-	heading = "Plain TypeScript files in git. Your own API keys.",
-	description = "Every step and workflow is standard TypeScript built on Zod, VoltAgent, and the Vercel AI SDK. Switch or mix OpenAI, Anthropic, Google Gemini, OpenRouter, and local models anytime.",
+	heading = "The exact TypeScript step you test is the pipeline you ship.",
+	description = "Connect any coding agent, bring your own keys for any model or modality, and keep every contract in git.",
 	tabs = HOME_CODE_TABS,
 	className,
 }: CodeShowcaseProps = {}) => {
@@ -229,6 +256,13 @@ export const CodeShowcase = ({
 		}
 	};
 
+	const tabGridCols =
+		tabs.length === 2
+			? "md:grid-cols-2"
+			: tabs.length === 4
+				? "sm:grid-cols-2 lg:grid-cols-4"
+				: "md:grid-cols-3";
+
 	return (
 		<section
 			id={id}
@@ -237,7 +271,12 @@ export const CodeShowcase = ({
 				className,
 			)}
 		>
-			<div className="container mx-auto max-w-5xl px-6">
+			<div
+				className={cn(
+					"container mx-auto px-6",
+					tabs.length === 4 ? "max-w-6xl" : "max-w-5xl",
+				)}
+			>
 				<div className="mx-auto mb-12 max-w-2xl text-center">
 					<h2 className="text-3xl font-semibold tracking-tight text-balance text-foreground md:text-4xl lg:text-5xl">
 						{heading}
@@ -254,10 +293,7 @@ export const CodeShowcase = ({
 						<div
 							role="tablist"
 							aria-label="AQVEN code examples"
-							className={cn(
-								"grid gap-4",
-								tabs.length === 2 ? "md:grid-cols-2" : "md:grid-cols-3",
-							)}
+							className={cn("grid gap-3.5", tabGridCols)}
 						>
 							{tabs.map((item) => {
 								const selected = item.id === tab.id;
@@ -272,21 +308,21 @@ export const CodeShowcase = ({
 											setCopied(false);
 										}}
 										className={cn(
-											"group flex cursor-pointer flex-col justify-between rounded-xl border p-5 text-left transition-all",
+											"group flex cursor-pointer flex-col justify-between rounded-xl border p-4.5 text-left transition-all",
 											selected
 												? "border-brand bg-card shadow-xs"
 												: "border-border bg-card/60 hover:border-foreground/25 hover:bg-card",
 										)}
 									>
 										<div>
-											<h3 className="text-base font-semibold tracking-tight text-foreground">
+											<h3 className="text-sm font-semibold tracking-tight text-foreground sm:text-base">
 												{item.title}
 											</h3>
-											<p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+											<p className="mt-1.5 text-xs leading-relaxed text-muted-foreground sm:text-sm">
 												{item.subtitle}
 											</p>
 										</div>
-										<div className="mt-4 flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
+										<div className="mt-3.5 flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
 											<span className={cn(selected ? "text-brand" : "")}>
 												{item.file}
 											</span>
@@ -336,18 +372,19 @@ export const CodeShowcase = ({
 
 						<div className="overflow-x-auto px-5 py-5">
 							<pre className="font-mono text-[13px] leading-6 text-zinc-100">
-								<code>
+								<code className="block">
 									{lines.map((line, i) => {
 										const lineKey = `${tab.id}-${i + 1}`;
 										return (
-											<div key={lineKey} className="table-row">
-												<span className="table-cell select-none pr-5 text-right text-xs text-zinc-500">
+											<span key={lineKey} className="flex">
+												<span className="w-9 shrink-0 pr-4 text-right text-xs leading-6 text-zinc-500 select-none">
 													{i + 1}
 												</span>
-												<span className="table-cell whitespace-pre">
+												<span className="whitespace-pre">
 													{highlightCodeLine(line, lineKey)}
+													{"\n"}
 												</span>
-											</div>
+											</span>
 										);
 									})}
 								</code>

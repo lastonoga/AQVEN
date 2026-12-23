@@ -184,15 +184,17 @@ export interface ValidateIssue {
 	code?: string;
 }
 
+export type ValidateIssueEntry = string | ValidateIssue;
+
 export type ValidateResult =
 	| undefined
 	| boolean
 	| string
 	| ValidateIssue
-	| readonly ValidateIssue[]
-	| { valid: boolean; issues?: readonly ValidateIssue[] }
-	| { pass: boolean; issues?: readonly ValidateIssue[] }
-	| { ok: boolean; issues?: readonly ValidateIssue[] };
+	| readonly ValidateIssueEntry[]
+	| { valid: boolean; issues?: readonly ValidateIssueEntry[] }
+	| { pass: boolean; issues?: readonly ValidateIssueEntry[] }
+	| { ok: boolean; issues?: readonly ValidateIssueEntry[] };
 
 export type ValidateVerdict = ValidateResult;
 

@@ -4,6 +4,23 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-23
+
+### Added
+
+- **Lossless Storage Garbage Collector, Transparent Zstandard Step I/O & Binary `embedding_cache` (`@aqven/runtime`, `@aqven/journal`):**
+  - Added transparent Zstandard external step I/O (`step-io-file.ts`, `volt-bootstrap.ts`, `checkpoints/tokens.ts`, `journal-read/inspection.ts`, `pipeline/checkpoint-helper.ts`, `pipeline/export.ts`, `ui.ts`): externalized step payloads write atomically as `<stepRowId>.<kind>.json.zst` while all checkpoint, journal, stage-hydration, export, and UI readers probe both `.json` and `.json.zst` variants and auto-detect Zstandard frames (`0xFD2FB528`) without rewriting database pointers; reduced externalized `steps` inline `head` previews from `256 KB` to `4 KB` (`journal.ts`).
+  - Upgraded `createDbEmbeddingCache` (`embedding-cache.ts`) to store cached vectors as Zstandard-compressed little-endian IEEE-754 `Float64` BLOBs (`encodeEmbeddingVectorBlob`, ~3.5x–5x smaller than ASCII `JSON.stringify` with bit-for-bit `Object.is` parity) while dual-reading legacy `'text'` JSON and `'blob'` rows.
+  - Added unified 5-layer storage garbage collection (`runStorageGc` in `checkpoints/storage-gc.ts`, CLI `aqven db gc [--keep-days N] [--done-keep-days N] [--dry-run] [--vacuum] [--json]`, and offline compactor `scripts/compact-storage.ts`), reclaiming settled `voltagent_memory_workflow_states` (including `${runId}::stage::*` stage checkpoints and transitive `replayedFromExecutionId` chains, also hardened in `scripts/prune-checkpoints.ts`) + orphaned `voltagent_checkpoint_payloads`, completed `batch_job_items` / `batch_sync_calls` payloads on `done` campaigns, oversized `> 4 KB` truncated `steps` heads, legacy `'text'` `embedding_cache` rows, and settled `.steps/*.json` files while protecting active, `suspended`, and `waiting_batch` runs.
+  - Wired cooperative automatic idle GC into `Reconciler` and `ControllerDaemon` (`retention.gc.{enabled, intervalMs}` and `retention.checkpoints.doneOlderThanDays` in `aqven.config.ts`, plus a pre-`idle_ttl` sweep before daemon shutdown), yielding immediately when a Worker Pod or `batch_sync` starts (`controller-idle-gc.test.ts`).
+- **Full CLI Delegation to `aqven controller` Across Pipelines, Checkpoint Retries, HITL Resumes & Stability Matrices (`@aqven/runtime`):**
+  - Updated `aqven pipeline run`, `aqven pipeline resume`, `aqven pipeline retry`, `aqven resume` (`--hitl-action` / `--hitl-data` and `--step` / `--restart`), and `aqven stabilize` to auto-start and delegate execution to `aqven controller` Worker Pods by default (`--in-process` opt-out) with unified `SIGINT`/`SIGTERM` cancellation (`cli/commands/{pipeline,run,stabilize}.ts`).
+  - Extended `pipeline_run` wire job specs (`ports/controller-port.ts`) and Worker Pod executors (`worker/executors.ts`) to forward `fromPipelineRunId`, `filterStageId`, `filterReasonCode`, `filterStatus`, and `policyOverride`, forward `stepId` / `modelOverride` on single-run HITL resumes, and bind `runId` on `run_replay` jobs.
+- **String Shorthand Entries in Inference `validate()` Issue Arrays (`@aqven/patterns`):**
+  - Extended `ValidateIssueEntry` / `ValidateResult` (`inference/types.ts`, `inference/contract.ts`) so `validate()` callbacks returning arrays or `{ valid | pass | ok, issues }` objects accept plain `string` issue messages alongside `{ path?, message, code? }` objects (`inference-modular.test.ts`).
+- **Documentation & Site Refresh (`packages/site`):**
+  - Refreshed landing, feature, comparison, roadmap, and use-case pages, `start/index.md` overview, and `llms.txt` / `llms-full.txt` bundles.
+
 ## [0.4.6] - 2026-12-22
 
 ### Fixed

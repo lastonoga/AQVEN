@@ -5,30 +5,43 @@ import {
 } from "@/components/landing/site-nav";
 import { SITUATIONS, type SituationId } from "@/components/landing/situations";
 import {
-	BatchWaveSavingsVisual,
+	CatalogCase98Mockup,
 	InvoiceTableCheckVisual,
 	MegaPromptSplitVisual,
 	PhotoPdfFallbackVisual,
 } from "@/components/landing/visuals";
 import { Timeline3, type Timeline3Item } from "@/components/timeline3";
-import { ArrowRight } from "lucide-react";
+import {
+	ArrowDownRight,
+	Database,
+	Scissors,
+	Table2,
+	Video,
+} from "lucide-react";
 import type { ReactNode } from "react";
 
 const WORKLOAD_SUBTITLES: Readonly<Record<SituationId, string>> = {
-	catalogs: "Extract, deduplicate, and run overnight batches at half price",
-	"photos-and-pdfs":
-		"Automatic backup vision models and human review on blurry files",
+	catalogs: "Agent-driven 60% → 98% stability across 100+ messy sources",
+	"multimodal-archives":
+		"Video, audio, photos, and PDFs with backup models and media staging",
 	"tables-and-invoices":
-		"Strict row completeness and 10-run table header checks",
+		"100% row completeness and 10-run table header stability",
 	"split-mega-prompts":
-		"Turn one slow 4,000-word prompt into three fast TypeScript steps",
+		"Turn one costly frontier prompt into fast steps at 50–70% lower spend",
+};
+
+const WORKLOAD_ICONS: Readonly<Record<SituationId, ReactNode>> = {
+	catalogs: <Database className="size-4" aria-hidden="true" />,
+	"multimodal-archives": <Video className="size-4" aria-hidden="true" />,
+	"tables-and-invoices": <Table2 className="size-4" aria-hidden="true" />,
+	"split-mega-prompts": <Scissors className="size-4" aria-hidden="true" />,
 };
 
 const CasesHeroList = () => (
-	<div className="w-full overflow-hidden rounded-xl border border-border bg-card shadow-2xs">
+	<div className="w-full overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
 		<div className="flex items-center justify-between border-b border-border bg-muted/40 px-5 py-3 font-mono text-xs text-muted-foreground">
-			<span>4 Real-World Workloads</span>
-			<span>Jump to pattern</span>
+			<span>4 Production Workloads</span>
+			<span>Jump to workload</span>
 		</div>
 		<ol className="divide-y divide-border">
 			{SITUATIONS.map((item) => (
@@ -37,12 +50,15 @@ const CasesHeroList = () => (
 						href={`#${item.id}`}
 						className="group flex items-center justify-between gap-4 px-5 py-3.5 text-sm transition-colors hover:bg-muted/60"
 					>
-						<span className="flex items-start gap-3.5">
-							<span className="mt-0.5 font-mono text-xs font-medium text-brand">
-								{item.num}
+						<span className="flex items-start gap-3">
+							<span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background-subtle text-brand">
+								{WORKLOAD_ICONS[item.id]}
 							</span>
 							<span className="space-y-0.5 text-left">
 								<span className="block font-medium text-foreground transition-colors group-hover:text-brand">
+									<span className="mr-2 font-mono text-xs text-muted-foreground">
+										{item.num}
+									</span>
 									{item.indexLabel}
 								</span>
 								<span className="block text-xs text-muted-foreground">
@@ -50,8 +66,8 @@ const CasesHeroList = () => (
 								</span>
 							</span>
 						</span>
-						<ArrowRight
-							className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-brand"
+						<ArrowDownRight
+							className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:translate-y-0.5 group-hover:text-brand"
 							aria-hidden="true"
 						/>
 					</a>
@@ -70,10 +86,10 @@ const WORKLOAD_MEDIA: Readonly<
 	>
 > = {
 	catalogs: {
-		media: <BatchWaveSavingsVisual />,
-		featureUrl: FEATURE_PATHS.batchProcessing,
+		media: <CatalogCase98Mockup />,
+		featureUrl: FEATURE_PATHS.agentWorkflow,
 	},
-	"photos-and-pdfs": {
+	"multimodal-archives": {
 		media: <PhotoPdfFallbackVisual />,
 		featureUrl: FEATURE_PATHS.visualStudio,
 	},
@@ -83,7 +99,7 @@ const WORKLOAD_MEDIA: Readonly<
 	},
 	"split-mega-prompts": {
 		media: <MegaPromptSplitVisual />,
-		featureUrl: FEATURE_PATHS.agentWorkflow,
+		featureUrl: FEATURE_PATHS.batchProcessing,
 	},
 };
 
@@ -103,8 +119,8 @@ const CASE_ITEMS: readonly Timeline3Item[] = SITUATIONS.map((situation) => ({
 export const SituationSections = () => (
 	<Timeline3
 		className="bg-background-subtle"
-		heading="How teams structure four real-world data workloads"
-		description="Each pattern splits messy inputs into small TypeScript steps with automated checks, local browser inspection, and half-price batch execution when volume grows."
+		heading="Four real workloads where tested steps beat one giant prompt."
+		description="Every pattern below works across any LLM provider and scales via 50%-off provider Batch APIs."
 		buttons={{
 			primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 			secondary: { text: "Explore Features", url: FEATURES_PATH },

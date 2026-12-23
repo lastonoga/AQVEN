@@ -696,17 +696,26 @@ test("step io over the DB cap: full payload goes to a file, DB keeps a linked ma
 	const marker = JSON.parse(String(steps[0]?.output_json));
 	assert.equal(marker.truncated, true, "marker must flag truncation");
 	assert.ok(marker.file, "marker must link the full-payload file");
-	assert.ok(marker.head.length <= 256 * 1024);
+	assert.ok(marker.head.length <= 4 * 1024);
 
-	// Файл — истина: полное содержимое на диске, байт-в-байт.
+	// File on disk is authoritative: full zstd-compressed payload, byte-for-byte identical once decoded.
 	const { readFileSync, existsSync } = await import("node:fs");
+	const { isZstdFrame, readStepIoTextFromCandidates } = await import(
+		"./step-io-file"
+	);
 	const filePath = path.resolve(
 		".aqven/runs",
 		"test.big-step-io",
 		String(marker.file),
 	);
 	assert.ok(existsSync(filePath), `full-payload file must exist: ${filePath}`);
-	const full = JSON.parse(readFileSync(filePath, "utf8"));
+	assert.ok(
+		isZstdFrame(readFileSync(filePath)),
+		"new external step I/O file must be Zstandard-compressed on disk",
+	);
+	const decodedText = await readStepIoTextFromCandidates([filePath]);
+	assert.ok(decodedText !== null);
+	const full = JSON.parse(decodedText);
 	assert.equal(full.blob.length, big.length);
 });
 

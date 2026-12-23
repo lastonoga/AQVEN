@@ -1,6 +1,6 @@
 ---
 import "../../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
@@ -14,6 +14,7 @@ import {
 	BatchProcessingBenefits,
 	BatchProcessingCompare,
 	BatchProcessingHero,
+	BatchProcessingStats,
 } from "@/components/landing/features-data";
 import {
 	AUTH,
@@ -31,9 +32,10 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "Cut High-Volume AI Batch Costs by Up to 50% | AQVEN";
+const TITLE =
+	"Cut AI Workflow Inference Spend by 50–70% With Batch APIs | AQVEN";
 const DESCRIPTION =
-	"Run multi-step TypeScript AI workflows through official OpenAI, Anthropic, Gemini, and OpenRouter Batch APIs for up to 50% lower token costs, with automatic bad-file isolation.";
+	"Run multi-stage TypeScript AI workflows across OpenAI, Anthropic, Gemini, and OpenRouter Batch APIs with multimodal staging, backup provider failover, and $0 checkpoint reuse.";
 
 const release = await latestRelease;
 
@@ -83,19 +85,21 @@ const jsonLd = {
 		<main>
 			<Breadcrumb items={BATCH_PROCESSING_BREADCRUMBS} />
 			<BatchProcessingHero />
+			<BatchProcessingStats />
 			<BatchProcessingCompare />
 			<BatchProcessingBenefits />
 
 			<CodeShowcase
 				client:load
 				heading="Configure batch routing once. Dry-run for $0.00."
-				description="Test batch serialization and disconnect recovery offline for $0.00, then dispatch detached background waves with one CLI flag."
+				description="Validate batch serialization and disconnect recovery offline for $0.00, then dispatch detached background waves with one CLI flag."
 				tabs={BATCH_PROCESSING_CODE_TABS}
 			/>
 
-			<Cta10
-				heading="Ready to build your first workflow?"
-				description="Create a project in two minutes, test your first step on 3 items, and scale when your numbers hold up."
+			<Cta13
+				heading="Stop babysitting prompts. Put your coding agent to work."
+				description="Scaffold Visual Studio, the self-healing orchestrator, and agent skills locally in two minutes, with zero cloud signup."
+				command="npx @aqven/create@latest my-project"
 				buttons={{
 					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 					secondary: { text: "View on GitHub", url: REPO },

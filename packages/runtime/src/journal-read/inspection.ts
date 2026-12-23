@@ -1,8 +1,8 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { PLATFORM_SCHEMA_VERSION } from "@aqven/db";
 import type { StepRetryTraceEntry, StepToolCallTrace } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import { readStepIoBufferFromCandidates } from "../step-io-file";
 import {
 	type BodyDescriptor,
 	type DbInfoDto,
@@ -478,12 +478,9 @@ export async function readFullStepBody(
 							: []),
 						path.resolve(projectDir, marker.file),
 					];
-			for (const candidate of candidates) {
-				try {
-					return await readFile(candidate);
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-				}
+			const found = await readStepIoBufferFromCandidates(candidates);
+			if (found) {
+				return found.buffer;
 			}
 			throw new JournalCliError(
 				"missing_body",

@@ -1,6 +1,6 @@
 ---
 import "../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import { Hero1 } from "@/components/hero1";
 import SeoHead from "@/components/landing/SeoHead.astro";
@@ -29,9 +29,9 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "AQVEN Roadmap: Now, next, and later";
+const TITLE = "AQVEN Roadmap: Shipped in Beta today, next, and later";
 const DESCRIPTION =
-	"Plain priorities without fake dates: zero-glue pipeline assembly, cost-aware model cascading, prompt cache analytics, and CI regression gates.";
+	"Self-healing orchestration, multimodal Batch API failover, Visual Studio launch controls, and ZIP exports are live in Beta v0.4.6. Plain priorities ahead, zero fake dates.";
 
 const release = await latestRelease;
 
@@ -67,7 +67,7 @@ const jsonLd = {
 
 const startButtons = {
 	primary: { text: "Start in 2 Minutes", url: QUICKSTART },
-	secondary: { text: "GitHub", url: REPO },
+	secondary: { text: "View on GitHub", url: REPO },
 };
 ---
 
@@ -83,9 +83,9 @@ const startButtons = {
 			<Breadcrumb items={breadcrumbItems} />
 
 			<Hero1
-				badge={{ text: "Roadmap" }}
-				heading="Reliability proof before token spend."
-				description="Everything on the roadmap makes AI workflows easier to test, cheaper to run, and safer to connect into production. Three plain lists, no fake dates."
+				badge={{ text: "AQVEN Beta Roadmap" }}
+				heading="What ships in Beta today, and where we are heading next."
+				description="Self-healing orchestration, multimodal Batch API failover, Visual Studio launch controls, and ZIP exports are live in Beta v0.4.6. Plain priorities ahead, zero fake dates."
 				buttons={startButtons}
 				visual={roadmapHeroVisual}
 			/>
@@ -93,9 +93,10 @@ const startButtons = {
 			<RoadmapHorizons />
 			<RoadmapFeedback />
 
-			<Cta10
+			<Cta13
 				heading="Help shape what ships next."
-				description="Try AQVEN on one real AI step and tell us what broke or what you need next on GitHub Discussions."
+				description="Try AQVEN on one real AI step with your coding agent and tell us what you need next on GitHub Discussions."
+				command="npx @aqven/create@latest my-project"
 				buttons={{
 					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 					secondary: { text: "GitHub Discussions", url: `${REPO}/discussions` },

@@ -92,11 +92,19 @@ export interface AqvenConfig {
 	config?: Record<string, unknown>;
 	/** Per-probe configuration overrides keyed by probe id. */
 	probes?: Record<string, Record<string, unknown>>;
-	/** Explicit CLI retention policies; no automatic deletion from lifecycle hooks. */
+	/** Retention & automatic controller idle garbage-collection policies. */
 	retention?: {
 		checkpoints?: {
-			/** Default for aqven db prune-checkpoints (days; default 7). */
+			/** Days to retain failed/aborted checkpoints (and CLI default for prune-checkpoints; default 7). */
 			olderThanDays?: number;
+			/** Days to retain completed (`done`) checkpoints & batch payloads in automatic idle GC (default 1). */
+			doneOlderThanDays?: number;
+		};
+		gc?: {
+			/** Enable automatic idle storage GC in `aqven controller` (default true). */
+			enabled?: boolean;
+			/** Minimum interval between automatic idle GC passes in ms (default 600_000 = 10m). */
+			intervalMs?: number;
 		};
 	};
 	/** Project lifecycle adapters. Built-ins run first and their ids are reserved. */

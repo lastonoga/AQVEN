@@ -82,6 +82,8 @@ export interface StartControllerDaemonOptions {
 	maxBackoffMs?: number;
 	maxConcurrentWorkers?: number;
 	batchPollIntervalMs?: number;
+	storageGcEnabled?: boolean;
+	storageGcIntervalMs?: number;
 	config?: AqvenConfig;
 	installSignalHandlers?: boolean;
 	writeLogsToConsole?: boolean;
@@ -233,6 +235,8 @@ export async function startControllerDaemon(
 		maxBackoffMs: options.maxBackoffMs,
 		maxConcurrentWorkers: options.maxConcurrentWorkers,
 		batchPollIntervalMs: options.batchPollIntervalMs,
+		storageGcEnabled: options.storageGcEnabled,
+		storageGcIntervalMs: options.storageGcIntervalMs,
 		eventLog,
 		onJobEvent: (frame) => {
 			refs.transport?.broadcastJobEvent(frame);
@@ -808,6 +812,9 @@ export async function startControllerDaemon(
 					return;
 				}
 				if (performance.now() - lastActivityMono >= idleTtlMs) {
+					if (reconciler.hasPendingIdleStorageGc()) {
+						await reconciler.runIdleStorageGc({ force: true }).catch(() => {});
+					}
 					await refs.stopFn?.("idle_ttl");
 				}
 			})();

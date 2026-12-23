@@ -1,6 +1,6 @@
 ---
 import "../../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
@@ -30,10 +30,9 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE =
-	"Work With Your Coding Agent (Claude Code, Cursor, Codex) | AQVEN";
+const TITLE = "Delegate AI Workflow Tuning to Any Coding Agent | AQVEN";
 const DESCRIPTION =
-	"Give Claude Code, Cursor, or Codex structured test tools and built-in engineering rules so your agent improves AI workflows one small step at a time.";
+	"Connect OpenCode, Claude Code, Cursor, Codex, or any MCP and CLI agent to anti-cheat metrics, $0.00 saved re-checks, and fast multi-model benchmarks.";
 
 const release = await latestRelease;
 
@@ -88,17 +87,17 @@ const jsonLd = {
 
 			<CodeShowcase
 				client:load
-				heading="Pre-wired MCP server and $0.00 offline checks."
-				description="Every scaffolded repository connects Claude Code, Cursor, Codex, and OpenCode to structured local validation and trace tools out of the box."
+				heading="Pre-wired configs for every major coding agent."
+				description="One scaffold command sets up bounded MCP diagnostics and all six workflow engineering skills."
 				tabs={AGENT_WORKFLOW_CODE_TABS}
 			/>
 
-			<Cta10
-				heading="Next step: see how each small AI step is tested."
-				description="Learn how AQVEN catches skipped items, made-up IDs, and inconsistent answers on tiny samples before you scale."
+			<Cta13
+				heading="Next: catch dropped rows and flipping answers on 3 items."
+				description="See how each isolated step enforces 100% ID coverage, re-scores saved runs for $0.00, and proves 10-run consistency."
 				buttons={{
 					primary: {
-						text: "Next: Test Small Steps First",
+						text: "Next: Step Testing & Stability",
 						url: FEATURE_PATHS.stepTesting,
 					},
 					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },

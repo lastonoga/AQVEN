@@ -216,6 +216,60 @@ export async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 		const resumeData =
 			hitlDataRaw !== undefined ? JSON.parse(hitlDataRaw) : undefined;
 		const probesDir = resolveProbesDir();
+		if (shouldDelegateToController(parsed)) {
+			const ctl = await ensureControllerRunning({
+				workspaceRoot: resolveCliWorkspaceRoot(),
+				dbUrl,
+				probesDir,
+			});
+			let submittedJobId: string | undefined;
+			const removeSignals = installSignalHandlers(async () => {
+				if (submittedJobId) {
+					await ctl
+						.setDesiredState(submittedJobId, "cancelled")
+						.catch(() => {});
+				}
+				ctl.close();
+				process.exit(130);
+			});
+			try {
+				if (run.pipeline_run_id && run.pipeline_id && run.item_key) {
+					const resumed = await ctl.resumeHitl(
+						"pipeline_run",
+						String(run.pipeline_run_id),
+						{
+							...(hitlAction ? { action: hitlAction } : {}),
+							...(resumeData !== undefined ? { resumeData } : {}),
+							itemKeys: [String(run.item_key)],
+							probesDir,
+							pipelinesDir: resolvePipelinesDir(probesDir),
+						},
+					);
+					console.log(
+						`pipeline_run ${String(run.pipeline_run_id)} matched=${resumed.matchedCount} status=${resumed.status}`,
+					);
+					return resumed.status === "done" ||
+						resumed.status === "suspended" ||
+						resumed.status === "waiting_batch"
+						? 0
+						: 1;
+				}
+				const resumed = await ctl.resumeHitl("run", String(run.run_id), {
+					...(hitlAction ? { action: hitlAction } : {}),
+					...(resumeData !== undefined ? { resumeData } : {}),
+					probesDir,
+				});
+				console.log(
+					`run ${String(run.run_id)} probe=${String(run.probe_id)} status=${resumed.status}`,
+				);
+				return resumed.status === "done" || resumed.status === "suspended"
+					? 0
+					: 1;
+			} finally {
+				removeSignals();
+				ctl.close();
+			}
+		}
 		if (run.pipeline_run_id && run.pipeline_id && run.item_key) {
 			const discoveredPipelines = await discoverPipelines(
 				resolvePipelinesDir(probesDir),
@@ -304,6 +358,78 @@ export async function resumeCommand(parsed: ParsedArgs): Promise<number> {
 		console.error(
 			`[FORCE-DANGER] Resuming run ${String(run.run_id)} across potential probe_hash changes — ensure upstream checkpoint schemas remain compatible.`,
 		);
+	}
+	if (shouldDelegateToController(parsed)) {
+		const ctl = await ensureControllerRunning({
+			workspaceRoot: resolveCliWorkspaceRoot(),
+			dbUrl,
+			probesDir,
+		});
+		let submittedJobId: string | undefined;
+		const removeSignals = installSignalHandlers(async () => {
+			if (submittedJobId) {
+				await ctl.setDesiredState(submittedJobId, "cancelled").catch(() => {});
+			}
+			ctl.close();
+			process.exit(130);
+		});
+		try {
+			const wirePolicyOverride =
+				parsed.flags.has("--concurrency") || parsed.flags.has("--retry")
+					? {
+							...(parsed.flags.get("--concurrency")
+								? { concurrency: parsed.flags.get("--concurrency") }
+								: {}),
+							...(parsed.flags.get("--retry")
+								? { retry: parsed.flags.get("--retry") }
+								: {}),
+						}
+					: undefined;
+			const submitted = await ctl.submitJob({
+				kind: "checkpoint_retry",
+				targetType: restart ? "run_restart" : "run_replay",
+				targetId: String(run.run_id),
+				...(!restart && explicitStep ? { stepId: explicitStep } : {}),
+				...(!restart && forceDanger ? { forceDanger: true } : {}),
+				...(parsed.flags.get("--model")
+					? { modelOverride: parsed.flags.get("--model") }
+					: {}),
+				...(wirePolicyOverride ? { policyOverride: wirePolicyOverride } : {}),
+				probesDir,
+			});
+			submittedJobId = submitted.jobId;
+			const settled = await ctl.waitForJob(submitted.jobId);
+			const targetRunId = settled.runId ?? (restart ? String(run.run_id) : "");
+			if (!targetRunId) {
+				console.error(settled.error ?? "resume failed");
+				return 1;
+			}
+			const readDb = await createPlatformDb(dbUrl);
+			try {
+				const row = (
+					await readDb.execute({
+						sql: "SELECT probe_hash, status, error FROM runs WHERE run_id = ? LIMIT 1",
+						args: [targetRunId],
+					})
+				).rows[0];
+				const probeHash = String(row?.probe_hash ?? "");
+				const status = String(row?.status ?? "error");
+				console.log(
+					`run ${targetRunId} probe=${String(run.probe_id)} hash=${probeHash} status=${status} ${restart ? "restart=true" : `resumedFrom=${String(run.run_id)} step=${stepId}`}`,
+				);
+				if (row?.error) console.error(String(row.error));
+				else if (settled.error) console.error(settled.error);
+				return status === "done" ? 0 : 1;
+			} finally {
+				readDb.close();
+			}
+		} catch (error) {
+			console.error(error instanceof Error ? error.message : String(error));
+			return 1;
+		} finally {
+			removeSignals();
+			ctl.close();
+		}
 	}
 	const runtime = await createProbeRuntime({
 		dbUrl,

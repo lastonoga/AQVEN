@@ -1,6 +1,6 @@
 ---
 import "../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import { Hero1 } from "@/components/hero1";
 import SeoHead from "@/components/landing/SeoHead.astro";
@@ -31,9 +31,9 @@ import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
 const TITLE =
-	"Compare AQVEN with AI tracing platforms, prompt eval runners, and agent SDKs";
+	"Compare AQVEN With AI Tracing Platforms, Eval Runners & Agent SDKs";
 const DESCRIPTION =
-	"An honest look at when to choose production tracing tools (LangSmith, Langfuse), standalone prompt runners (Promptfoo, DeepEval), workflow builders (n8n, LangGraph), or AQVEN.";
+	"See how AQVEN's coding-agent harness, Visual Studio, self-healing orchestrator, and 50–70% Batch API savings compare with LangSmith, Langfuse, Promptfoo, DeepEval, n8n, and LangGraph.";
 
 const release = await latestRelease;
 
@@ -85,20 +85,21 @@ const startButtons = {
 			<Breadcrumb items={breadcrumbItems} />
 
 			<Hero1
-				badge={{ text: "Comparison Guide · Updated December 2026" }}
-				heading="How AQVEN fits alongside tracing tools, eval runners, and SDKs."
-				description="Production tracers record live traffic after launch. Prompt test runners score templates in separate configs. AQVEN gives you and your coding agent a local TypeScript workspace to build, test, and run the actual multi-step workflow code you ship."
+				badge={{ text: "Comparison Guide · AQVEN Beta" }}
+				heading="Logs show what broke in production. AQVEN makes workflows hold up first."
+				description="See how AQVEN compares with cloud tracing dashboards, standalone prompt test runners, visual no-code builders, and raw agent SDKs."
 				buttons={startButtons}
 				visual={compareHeroVisual}
 			/>
 
 			<WhoDoesWhat />
-			<ComparisonAtGlance />
+			<ComparisonAtGlance client:load />
 			<UseTogether />
 
-			<Cta10
-				heading="Test your first AI step in two minutes."
-				description="Run $0.00 offline checks, verify 3 real examples in your local browser UI, and scale when your numbers hold up."
+			<Cta13
+				heading="Stop babysitting prompts. Put your coding agent to work."
+				description="Scaffold Visual Studio, the self-healing orchestrator, and agent skills locally in two minutes, with zero cloud signup."
+				command="npx @aqven/create@latest my-project"
 				buttons={startButtons}
 			/>
 		</main>

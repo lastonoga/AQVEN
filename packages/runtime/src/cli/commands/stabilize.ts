@@ -1,6 +1,7 @@
 import path from "node:path";
 import { createPlatformDb } from "@aqven/db";
 import { loadAqvenConfig, resolveWorkflowMaxInFlight } from "../../config";
+import { ensureControllerRunning } from "../../controller/ensure-controller";
 import { RuntimeConfigError } from "../../errors";
 import {
 	createLifecycleRegistry,
@@ -15,7 +16,9 @@ import {
 	type ParsedArgs,
 	installSignalHandlers,
 	resolveCliDbUrl,
+	resolveCliWorkspaceRoot,
 	resolveProbesDir,
+	shouldDelegateToController,
 } from "../env";
 
 export async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
@@ -65,132 +68,212 @@ export async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 		);
 	}
 	const matrixId = `stab-${probeId}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "")}`;
-	const runtime = await createProbeRuntime({
-		dbUrl,
-		probesDir,
-	});
-
-	const poolAbort = new AbortController();
-	const removeSignals = installSignalHandlers(async (signal) => {
-		if (parallelReps === 1) {
-			console.error(
-				`[stabilize] received ${signal} — aborting the current rep of ${matrixId}`,
-			);
-			await runtime.abortCurrentRun();
-		} else {
-			console.error(
-				`[stabilize] received ${signal} — aborting all in-flight reps of ${matrixId}`,
-			);
-			poolAbort.abort();
-			const client = await createPlatformDb(dbUrl);
-			try {
-				const rows = await client.execute({
-					sql: `SELECT run_id FROM runs
-					      WHERE matrix_id = ? AND status IN ('running', 'evaluating')`,
-					args: [matrixId],
-				});
-				for (const row of rows.rows) {
-					await runtime.journal.finishRun(String(row.run_id), "aborted", {
-						error: "aborted by signal",
-					});
-				}
-			} finally {
-				client.close();
-			}
-		}
-		await runtime.close();
-		process.exit(130);
-	});
-
 	const runIds: string[] = [];
-	markMatrixBatchRunning(matrixId);
-	try {
-		if (parallelReps === 1) {
-			for (let rep = 1; rep <= n; rep++) {
-				const summary = await runtime.runProbe(loaded.definition, {
-					datasetRef: dataset,
-					kind: "full",
-					matrixId,
-					variant: { rep },
-					policyOverride: {
-						concurrency: parsed.flags.get("--concurrency") as never,
-						retry: parsed.flags.get("--retry") as never,
-					},
-				});
-				runIds.push(summary.runId);
-				if (rep === 1) {
-					await runtime.journal.emit(summary.runId, "stability_launch", {
-						matrixId,
-						n,
-						probeId,
-						dataset,
-					});
-				}
-				console.log(
-					`rep ${rep}/${n}: run ${summary.runId.slice(0, 8)} ${summary.status}`,
-				);
+	let computedByControllerWorker = false;
+
+	if (shouldDelegateToController(parsed)) {
+		const ctl = await ensureControllerRunning({
+			workspaceRoot: resolveCliWorkspaceRoot(),
+			dbUrl,
+			probesDir,
+		});
+		let submittedJobId: string | undefined;
+		const removeSignals = installSignalHandlers(async (signal) => {
+			console.error(
+				`[stabilize] received ${signal} — cancelling controller matrix job ${matrixId}`,
+			);
+			if (submittedJobId) {
+				await ctl.setDesiredState(submittedJobId, "cancelled").catch(() => {});
 			}
-		} else {
-			let launchEmitted = false;
-			const preRunErrors: string[] = [];
-			const pool = new AdaptiveRepPool<number, RunSummary>({
-				maxLimit: parallelReps,
-				executeRep: async (rep) => {
-					let summary: RunSummary;
-					try {
-						summary = await runtime.runProbe(loaded.definition, {
-							datasetRef: dataset,
-							kind: "full",
-							matrixId,
-							variant: { rep },
-							policyOverride: {
-								concurrency: parsed.flags.get("--concurrency") as never,
-								retry: parsed.flags.get("--retry") as never,
-							},
+			ctl.close();
+			process.exit(130);
+		});
+		try {
+			const policyOverride =
+				parsed.flags.has("--concurrency") || parsed.flags.has("--retry")
+					? {
+							...(parsed.flags.get("--concurrency")
+								? { concurrency: parsed.flags.get("--concurrency") }
+								: {}),
+							...(parsed.flags.get("--retry")
+								? { retry: parsed.flags.get("--retry") }
+								: {}),
+						}
+					: undefined;
+			const submitted = await ctl.submitJob({
+				kind: "matrix_run",
+				probeId,
+				datasetRef: dataset,
+				matrixId,
+				repeats: n,
+				parallelReps,
+				...(parsed.flags.get("--model")
+					? { modelOverride: parsed.flags.get("--model") }
+					: {}),
+				...(policyOverride ? { policyOverride } : {}),
+				...(parsed.flags.has("--force") ? { force: true } : {}),
+				probesDir,
+			});
+			submittedJobId = submitted.jobId;
+			const settled = await ctl.waitForJob(submitted.jobId);
+			const readClient = await createPlatformDb(dbUrl);
+			try {
+				const rows = (
+					await readClient.execute({
+						sql: "SELECT run_id, status FROM runs WHERE matrix_id = ? ORDER BY started_at ASC",
+						args: [matrixId],
+					})
+				).rows;
+				if (rows.length === 0) {
+					const errText =
+						settled.error ?? `stabilize matrix ${matrixId} failed`;
+					console.error(errText);
+					return errText.includes("Smoke gate") || errText.includes("smoke run")
+						? 2
+						: 1;
+				}
+				rows.forEach((r, idx) => {
+					const rid = String(r.run_id);
+					runIds.push(rid);
+					console.log(
+						`rep ${idx + 1}/${n}: run ${rid.slice(0, 8)} ${String(r.status)}`,
+					);
+				});
+				computedByControllerWorker = true;
+			} finally {
+				readClient.close();
+			}
+		} finally {
+			removeSignals();
+			ctl.close();
+		}
+	} else {
+		const runtime = await createProbeRuntime({
+			dbUrl,
+			probesDir,
+		});
+
+		const poolAbort = new AbortController();
+		const removeSignals = installSignalHandlers(async (signal) => {
+			if (parallelReps === 1) {
+				console.error(
+					`[stabilize] received ${signal} — aborting the current rep of ${matrixId}`,
+				);
+				await runtime.abortCurrentRun();
+			} else {
+				console.error(
+					`[stabilize] received ${signal} — aborting all in-flight reps of ${matrixId}`,
+				);
+				poolAbort.abort();
+				const client = await createPlatformDb(dbUrl);
+				try {
+					const rows = await client.execute({
+						sql: `SELECT run_id FROM runs
+						      WHERE matrix_id = ? AND status IN ('running', 'evaluating')`,
+						args: [matrixId],
+					});
+					for (const row of rows.rows) {
+						await runtime.journal.finishRun(String(row.run_id), "aborted", {
+							error: "aborted by signal",
 						});
-					} catch (error) {
-						const message =
-							error instanceof Error ? error.message : String(error);
-						preRunErrors.push(`rep ${rep}/${n}: ${message}`);
-						console.error(`rep ${rep}/${n}: ${message}`);
-						return { status: "error", error };
 					}
-					if (!launchEmitted) {
-						launchEmitted = true;
+				} finally {
+					client.close();
+				}
+			}
+			await runtime.close();
+			process.exit(130);
+		});
+
+		markMatrixBatchRunning(matrixId);
+		try {
+			if (parallelReps === 1) {
+				for (let rep = 1; rep <= n; rep++) {
+					const summary = await runtime.runProbe(loaded.definition, {
+						datasetRef: dataset,
+						kind: "full",
+						matrixId,
+						variant: { rep },
+						policyOverride: {
+							concurrency: parsed.flags.get("--concurrency") as never,
+							retry: parsed.flags.get("--retry") as never,
+						},
+					});
+					runIds.push(summary.runId);
+					if (rep === 1) {
 						await runtime.journal.emit(summary.runId, "stability_launch", {
 							matrixId,
 							n,
 							probeId,
 							dataset,
-							parallelReps,
 						});
 					}
 					console.log(
 						`rep ${rep}/${n}: run ${summary.runId.slice(0, 8)} ${summary.status}`,
 					);
-					return {
-						status: summary.status === "done" ? "passed" : "error",
-						...(summary.error !== undefined ? { error: summary.error } : {}),
-						...(summary.rateLimitedRetries !== undefined
-							? { rateLimitedRetries: summary.rateLimitedRetries }
-							: {}),
-						result: summary,
-					};
-				},
-			});
-			const results = await pool.run(
-				Array.from({ length: n }, (_, index) => index + 1),
-				{ signal: poolAbort.signal },
-			);
-			for (const settled of results) {
-				if (settled.result) runIds.push(settled.result.runId);
+				}
+			} else {
+				let launchEmitted = false;
+				const preRunErrors: string[] = [];
+				const pool = new AdaptiveRepPool<number, RunSummary>({
+					maxLimit: parallelReps,
+					executeRep: async (rep) => {
+						let summary: RunSummary;
+						try {
+							summary = await runtime.runProbe(loaded.definition, {
+								datasetRef: dataset,
+								kind: "full",
+								matrixId,
+								variant: { rep },
+								policyOverride: {
+									concurrency: parsed.flags.get("--concurrency") as never,
+									retry: parsed.flags.get("--retry") as never,
+								},
+							});
+						} catch (error) {
+							const message =
+								error instanceof Error ? error.message : String(error);
+							preRunErrors.push(`rep ${rep}/${n}: ${message}`);
+							console.error(`rep ${rep}/${n}: ${message}`);
+							return { status: "error", error };
+						}
+						if (!launchEmitted) {
+							launchEmitted = true;
+							await runtime.journal.emit(summary.runId, "stability_launch", {
+								matrixId,
+								n,
+								probeId,
+								dataset,
+								parallelReps,
+							});
+						}
+						console.log(
+							`rep ${rep}/${n}: run ${summary.runId.slice(0, 8)} ${summary.status}`,
+						);
+						return {
+							status: summary.status === "done" ? "passed" : "error",
+							...(summary.error !== undefined ? { error: summary.error } : {}),
+							...(summary.rateLimitedRetries !== undefined
+								? { rateLimitedRetries: summary.rateLimitedRetries }
+								: {}),
+							result: summary,
+						};
+					},
+				});
+				const results = await pool.run(
+					Array.from({ length: n }, (_, index) => index + 1),
+					{ signal: poolAbort.signal },
+				);
+				for (const settled of results) {
+					if (settled.result) runIds.push(settled.result.runId);
+				}
+				if (preRunErrors.length > 0) return 1;
 			}
-			if (preRunErrors.length > 0) return 1;
+		} finally {
+			unmarkMatrixBatchRunning(matrixId);
+			removeSignals();
+			await runtime.close();
 		}
-	} finally {
-		unmarkMatrixBatchRunning(matrixId);
-		removeSignals();
-		await runtime.close();
 	}
 
 	const client = await createPlatformDb(dbUrl);
@@ -202,8 +285,16 @@ export async function stabilizeCommand(parsed: ParsedArgs): Promise<number> {
 			config,
 			recomputeWorker: { dbUrl, probeDir: probesDir },
 		};
-		await createLifecycleRegistry(config?.hooks).matrixCompleted(matrixId, ctx);
-		const result = await readStabilityReport(matrixId, ctx);
+		let result = computedByControllerWorker
+			? await readStabilityReport(matrixId, ctx)
+			: null;
+		if (!result || result.state === "not_computed") {
+			await createLifecycleRegistry(config?.hooks).matrixCompleted(
+				matrixId,
+				ctx,
+			);
+			result = await readStabilityReport(matrixId, ctx);
+		}
 		if (result.state === "not_computed") {
 			throw new RuntimeConfigError(
 				`Lifecycle hook did not persist matrix ${matrixId}`,

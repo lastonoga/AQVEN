@@ -4,6 +4,7 @@ import { createPlatformDb, createPlatformReadDb } from "@aqven/db";
 import { selfTestPipelineBatch } from "../../batch-selftest";
 import { validatePipelineBatchReadiness } from "../../batch-validate";
 import { loadAqvenConfig } from "../../config";
+import { ensureControllerRunning } from "../../controller/ensure-controller";
 import { withHotImportScope } from "../../hot-import";
 import {
 	discoverPipelines,
@@ -15,6 +16,9 @@ import {
 	selfTestPipeline,
 	validatePipelineDefinition,
 } from "../../pipeline";
+import { computeCampaignRollupSnapshot } from "../../repositories/campaign-rollup";
+
+type PipelineRetrySummary = Awaited<ReturnType<typeof retryPipelineRun>>;
 import { SmokeGateError, createProbeRuntime } from "../../runtime";
 import {
 	type ParsedArgs,
@@ -22,6 +26,7 @@ import {
 	resolveCliDbUrl,
 	resolveCliWorkspaceRoot,
 	resolveProbesDir,
+	shouldDelegateToController,
 } from "../env";
 
 export async function pipelinesListCommand(): Promise<number> {
@@ -226,6 +231,133 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 			: parsed.flags.has("--batch")
 				? true
 				: undefined;
+		const policyOverride =
+			parsed.flags.has("--concurrency") || parsed.flags.has("--retry")
+				? {
+						...(parsed.flags.get("--concurrency")
+							? { concurrency: parsed.flags.get("--concurrency") }
+							: {}),
+						...(parsed.flags.get("--retry")
+							? { retry: parsed.flags.get("--retry") }
+							: {}),
+					}
+				: undefined;
+
+		if (shouldDelegateToController(parsed)) {
+			const ctl = await ensureControllerRunning({
+				workspaceRoot: resolveCliWorkspaceRoot(),
+				dbUrl,
+				probesDir,
+			});
+			let submittedJobId: string | undefined;
+			const removeSignals = installSignalHandlers(async () => {
+				if (submittedJobId) {
+					await ctl
+						.setDesiredState(submittedJobId, "cancelled")
+						.catch(() => {});
+				}
+				ctl.close();
+				process.exit(130);
+			});
+			try {
+				const submitted = await ctl.submitJob({
+					kind: "pipeline_run",
+					pipelineId: targetArg,
+					datasetRef: dataset,
+					runKind: kind,
+					...(limit !== undefined ? { limit } : {}),
+					...(only ? { only } : {}),
+					...(batchMode === "detach"
+						? { batchMode: "detach" }
+						: batchMode === true
+							? { batchMode: "attached" }
+							: {}),
+					...(parsed.flags.get("--mode")
+						? { mode: parsed.flags.get("--mode") as PipelineExecutionMode }
+						: {}),
+					...(parsed.flags.get("--on-check-fail")
+						? {
+								onCheckFail: parsed.flags.get(
+									"--on-check-fail",
+								) as StageCheckPolicy,
+							}
+						: {}),
+					...(parsed.flags.has("--skip-breakpoints")
+						? { skipBreakpoints: true }
+						: {}),
+					...(parsed.flags.has("--force") ? { force: true } : {}),
+					...(parsed.flags.get("--model")
+						? { modelOverride: parsed.flags.get("--model") }
+						: {}),
+					...(policyOverride ? { policyOverride } : {}),
+					...(parsed.flags.get("--from-run")
+						? { fromPipelineRunId: parsed.flags.get("--from-run") }
+						: {}),
+					...(parsed.flags.get("--stage")
+						? { filterStageId: parsed.flags.get("--stage") }
+						: {}),
+					...(parsed.flags.get("--reason")
+						? { filterReasonCode: parsed.flags.get("--reason") }
+						: {}),
+					...(parsed.flags.get("--status")
+						? { filterStatus: parsed.flags.get("--status") as never }
+						: {}),
+					probesDir,
+					pipelinesDir,
+				});
+				submittedJobId = submitted.jobId;
+				const settled = await ctl.waitForJob(submitted.jobId);
+				if (!settled.pipelineRunId) {
+					const errText =
+						settled.error ?? "pipeline run failed before campaign binding";
+					console.error(errText);
+					return errText.includes("Smoke gate") || errText.includes("smoke run")
+						? 2
+						: 1;
+				}
+				const readDb = await createPlatformReadDb(dbUrl);
+				try {
+					const prRow = (
+						await readDb.execute({
+							sql: "SELECT pipeline_id, pipeline_hash, status, items_total FROM pipeline_runs WHERE pipeline_run_id = ? LIMIT 1",
+							args: [settled.pipelineRunId],
+						})
+					).rows[0];
+					const snap = await computeCampaignRollupSnapshot(
+						readDb,
+						settled.pipelineRunId,
+					);
+					const pipeId = String(prRow?.pipeline_id ?? targetArg);
+					const pipeHash = String(prRow?.pipeline_hash ?? "");
+					const st = String(snap?.rollup.status ?? prRow?.status ?? "error");
+					const itemsTotal = Number(
+						snap?.totalItems ?? prRow?.items_total ?? 0,
+					);
+					const c = snap?.rollup.counts ?? {
+						done: 0,
+						waitingBatch: 0,
+						suspended: 0,
+						error: 0,
+					};
+					console.log(
+						`pipeline_run ${settled.pipelineRunId} pipeline=${pipeId} hash=${pipeHash.slice(0, 12)} status=${st} items=${itemsTotal} (done=${c.done}, waiting_batch=${c.waitingBatch ?? 0}, suspended=${c.suspended}, error=${c.error})`,
+					);
+					return st === "done" || st === "suspended" || st === "waiting_batch"
+						? 0
+						: 1;
+				} finally {
+					readDb.close();
+				}
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				console.error(msg);
+				return msg.includes("Smoke gate") || msg.includes("smoke run") ? 2 : 1;
+			} finally {
+				removeSignals();
+				ctl.close();
+			}
+		}
+
 		const runtime = await createProbeRuntime({ dbUrl, probesDir });
 		try {
 			const summary = await runPipeline(
@@ -317,6 +449,72 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 					.map((s) => s.trim())
 					.filter(Boolean)
 			: undefined;
+		const parsedResumeData =
+			resumeDataRaw !== undefined ? JSON.parse(resumeDataRaw) : undefined;
+
+		if (shouldDelegateToController(parsed)) {
+			const ctl = await ensureControllerRunning({
+				workspaceRoot: resolveCliWorkspaceRoot(),
+				dbUrl,
+				probesDir,
+			});
+			let submittedJobId: string | undefined;
+			const removeSignals = installSignalHandlers(async () => {
+				if (submittedJobId) {
+					await ctl
+						.setDesiredState(submittedJobId, "cancelled")
+						.catch(() => {});
+				}
+				ctl.close();
+				process.exit(130);
+			});
+			try {
+				const resumed = await ctl.resumeHitl(
+					"pipeline_run",
+					fullPipelineRunId,
+					{
+						...(action ? { action } : {}),
+						...(parsedResumeData !== undefined
+							? { resumeData: parsedResumeData }
+							: {}),
+						...(parsed.flags.get("--stage")
+							? { stageId: parsed.flags.get("--stage") }
+							: {}),
+						...(parsed.flags.get("--reason")
+							? { reasonCode: parsed.flags.get("--reason") }
+							: {}),
+						...(itemKeys ? { itemKeys } : {}),
+						probesDir,
+						pipelinesDir,
+					},
+				);
+				const readDb = await createPlatformReadDb(dbUrl);
+				try {
+					const snap = await computeCampaignRollupSnapshot(
+						readDb,
+						fullPipelineRunId,
+					);
+					const st = String(snap?.rollup.status ?? resumed.status);
+					const c = snap?.rollup.counts ?? {
+						done: 0,
+						suspended: 0,
+						error: 0,
+					};
+					console.log(
+						`pipeline_run ${fullPipelineRunId} matched=${resumed.matchedCount} status=${st} (done=${c.done}, suspended=${c.suspended}, error=${c.error})`,
+					);
+					return st === "done" || st === "suspended" || st === "waiting_batch"
+						? 0
+						: 1;
+				} finally {
+					readDb.close();
+				}
+			} finally {
+				removeSignals();
+				ctl.close();
+			}
+		}
+
 		const runtime = await createProbeRuntime({ dbUrl, probesDir });
 		try {
 			const summary = await resumePipelineHitl(
@@ -325,8 +523,7 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 				{
 					pipelineRunId: fullPipelineRunId,
 					action,
-					resumeData:
-						resumeDataRaw !== undefined ? JSON.parse(resumeDataRaw) : undefined,
+					resumeData: parsedResumeData,
 					stageId: parsed.flags.get("--stage"),
 					reasonCode: parsed.flags.get("--reason"),
 					itemKeys,
@@ -404,6 +601,121 @@ export async function pipelineCommand(parsed: ParsedArgs): Promise<number> {
 					.map((s) => s.trim())
 					.filter(Boolean)
 			: undefined;
+		const retryPolicyOverride =
+			parsed.flags.has("--concurrency") || parsed.flags.has("--retry")
+				? {
+						...(parsed.flags.get("--concurrency")
+							? { concurrency: parsed.flags.get("--concurrency") }
+							: {}),
+						...(parsed.flags.get("--retry")
+							? { retry: parsed.flags.get("--retry") }
+							: {}),
+					}
+				: undefined;
+
+		if (shouldDelegateToController(parsed)) {
+			const ctl = await ensureControllerRunning({
+				workspaceRoot: resolveCliWorkspaceRoot(),
+				dbUrl,
+				probesDir,
+			});
+			let submittedJobId: string | undefined;
+			const removeSignals = installSignalHandlers(async () => {
+				if (submittedJobId) {
+					await ctl
+						.setDesiredState(submittedJobId, "cancelled")
+						.catch(() => {});
+				}
+				ctl.close();
+				process.exit(130);
+			});
+			try {
+				const retried = await ctl.retryPipeline(fullPipelineRunId, {
+					...(parsed.flags.get("--stage")
+						? { stageId: parsed.flags.get("--stage") }
+						: {}),
+					...(itemKeys ? { itemKeys } : {}),
+					...(forceDanger ? { forceDanger: true } : {}),
+					...(parsed.flags.get("--model")
+						? { modelOverride: parsed.flags.get("--model") }
+						: {}),
+					probesDir,
+					pipelinesDir,
+				});
+				const readDb = await createPlatformReadDb(dbUrl);
+				try {
+					const snap = await computeCampaignRollupSnapshot(
+						readDb,
+						fullPipelineRunId,
+					);
+					const retriedItems: PipelineRetrySummary["retriedItems"] = [];
+					if (retried.retriedRunIds.length > 0) {
+						const ph = retried.retriedRunIds.map(() => "?").join(",");
+						const rRows = (
+							await readDb.execute({
+								sql: `SELECT run_id, item_key, item_label, status, error FROM runs WHERE run_id IN (${ph})`,
+								args: retried.retriedRunIds,
+							})
+						).rows;
+						const byId = new Map(rRows.map((r) => [String(r.run_id), r]));
+						for (const rid of retried.retriedRunIds) {
+							const r = byId.get(rid);
+							if (!r) continue;
+							retriedItems.push({
+								itemKey: String(r.item_key ?? rid),
+								itemLabel: String(r.item_label ?? r.item_key ?? rid),
+								runId: rid,
+								status: String(r.status) as never,
+								...(r.error ? { error: String(r.error) } : {}),
+							});
+						}
+					}
+					const st = (snap?.rollup.status ??
+						retried.status) as PipelineRetrySummary["status"];
+					const counts = snap?.rollup.counts ?? {
+						done: 0,
+						suspended: 0,
+						error: 0,
+						aborted: 0,
+						running: 0,
+					};
+					const costUsd = snap?.rollup.costUsd ?? 0;
+					const summary: PipelineRetrySummary = {
+						pipelineRunId: fullPipelineRunId,
+						pipelineId,
+						matchedCount: retried.matchedCount,
+						status: st,
+						costUsd,
+						counts,
+						retriedItems,
+					};
+					if (jsonOut) {
+						console.log(JSON.stringify(summary, null, 2));
+					} else {
+						console.log(
+							`pipeline_run ${summary.pipelineRunId} pipeline=${summary.pipelineId} retried=${summary.matchedCount} status=${summary.status} cost=$${summary.costUsd.toFixed(4)} (done=${summary.counts.done}, suspended=${summary.counts.suspended}, error=${summary.counts.error}, aborted=${summary.counts.aborted})`,
+						);
+						for (const item of summary.retriedItems) {
+							console.log(
+								`  item ${item.itemKey} (${item.runId.slice(0, 8)}): ${item.status}${item.error ? ` — ${item.error}` : ""}`,
+							);
+						}
+					}
+					return st === "done" || st === "suspended" || st === "waiting_batch"
+						? 0
+						: 1;
+				} finally {
+					readDb.close();
+				}
+			} catch (err) {
+				console.error(err instanceof Error ? err.message : String(err));
+				return 1;
+			} finally {
+				removeSignals();
+				ctl.close();
+			}
+		}
+
 		const runtime = await createProbeRuntime({ dbUrl, probesDir });
 		const removeSignals = installSignalHandlers(async () => {
 			await runtime.abortCurrentRun();

@@ -1,6 +1,5 @@
 import { Changelog1, type Changelog1Entry } from "@/components/changelog1";
 import { REPO } from "@/components/landing/site-nav";
-import { RoadmapCompareVisual } from "@/components/landing/visuals";
 import { cn } from "cn";
 import { CircleAlert } from "lucide-react";
 import type { ReactNode } from "react";
@@ -8,17 +7,22 @@ import type { ReactNode } from "react";
 const DISCUSSIONS_URL = `${REPO}/discussions`;
 
 const HORIZONS_PREVIEW = [
-	{ id: "now", label: "Now", note: "In progress today.", active: true },
+	{
+		id: "now",
+		label: "Beta v0.4.6",
+		note: "Live and shipped today.",
+		active: true,
+	},
 	{
 		id: "next",
 		label: "Next",
-		note: "Queued next, no fake dates.",
+		note: "Queued next, zero fake dates.",
 		active: false,
 	},
 	{
 		id: "later",
 		label: "Later",
-		note: "Direction, shaped by feedback.",
+		note: "Direction shaped by feedback.",
 		active: false,
 	},
 ] as const;
@@ -26,46 +30,46 @@ const HORIZONS_PREVIEW = [
 const ROADMAP_ENTRIES: readonly Changelog1Entry[] = [
 	{
 		id: "now",
-		version: "Now",
-		date: "Shipped & active today",
+		version: "Beta v0.4",
+		date: "Shipped & live today",
 		active: true,
 		title:
-			"Connected production workflows, 50%-off batch mode, human review queues, and multi-provider fallbacks",
+			"Self-healing orchestrator, universal coding-agent harness, Visual Studio launch controls, and 50–70% Batch API engine",
 		description:
-			"Connecting tested TypeScript steps end-to-end with up to 50%-cheaper provider batch waves, browser review queues for edge cases, checkpoint restarts, and any Vercel AI SDK model.",
+			"Everything needed for an AI coding agent and an engineer to push multi-step TypeScript workflows from a rough draft to 98% stability and run them reliably at scale.",
 		items: [
-			"Multi-stage workflows that inherit every step's data checks, metric summaries, and saved-checkpoint restarts without re-paying for completed stages.",
-			"Detached background batch execution across official provider Batch APIs (OpenAI, Anthropic, Google Gemini, OpenRouter) with automatic bad-file isolation and live batch tracking in local Studio.",
-			"Human review pauses for rare borderline items managed from Studio's browser workbench, notification center, CLI, or REST API.",
-			"Provider-agnostic Vercel AI SDK model arrays, multi-provider backup chains for text, PDFs, and images, and adaptive request concurrency.",
-			"Pre-wired MCP tools, six coding-agent skills, and machine-readable /llms.txt documentation.",
+			"Self-healing local control plane (aqven controller) with isolated worker pods, <50ms crash detection, SQLite stage checkpoint recovery, laptop sleep guard, central LlmBroker rate-limit governance, and zero-restart hot reload.",
+			"Detached 24-hour provider Batch API engine (--batch-detach) with transactional outbox, batch-to-batch provider failover, SHA-256 multimodal staging (video, audio, images, PDFs), bad-file quarantine, and $0.00 prior-wave cache hydration.",
+			"Visual Studio operational control room on localhost: side-by-side run diffs, inline media previews, live Sync versus Batch ROI calculator, human review queue for the rare 2% edge cases, and streaming ZIP + media exports.",
+			"Universal AI coding-agent harness: bounded MCP server, CLI, /llms.txt, and six anti-cheat engineering skills pre-wired for OpenCode, Claude Code, Cursor, Codex, and custom agents.",
 		],
-		media: <RoadmapCompareVisual />,
 	},
 	{
 		id: "next",
 		version: "Next",
 		date: "Queued next",
-		title: "Model cost cascading, prompt cache tracking, and CI budget gates",
+		title:
+			"Automatic model cost cascading, prompt prefix-cache analytics, and CI budget gates",
 		description:
-			"Lowering everyday token spend automatically and catching regressions inside pull requests.",
+			"Cutting everyday live token spend further and catching workflow regressions automatically inside pull requests.",
 		items: [
-			"Cost-aware model cascading: run a fast, inexpensive model first and route only uncertain items to a larger reasoning model.",
-			"Prompt prefix-cache diagnostics and cached-token savings breakdowns inside local Studio.",
-			"Pull-request regression gates in CI with clear pass/fail score and cost summaries.",
+			"Cost-aware model cascading: route clear records through a fast lightweight model first and escalate only uncertain items to a frontier reasoning model.",
+			"Prompt prefix-cache diagnostics and cached-token savings breakdowns inside Visual Studio.",
+			"Pull-request regression gates in CI with pass/fail stability and dollar-cost summaries.",
 		],
 	},
 	{
 		id: "later",
 		version: "Later",
 		date: "Shaped by feedback",
-		title: "Production edge-case imports and git-native team benchmarks",
+		title:
+			"One-command failure dataset imports and git-native team review bundles",
 		description:
-			"Turning real production mistakes into repeatable local test examples without requiring a hosted vendor cloud.",
+			"Turning rare production mistakes into permanent local regression tests without requiring a hosted vendor cloud.",
 		items: [
-			"One-command import of real production failure examples into local test datasets.",
-			"Expanded visual, document, and tabular comparison helpers out of the box.",
-			"Git-native workflows for sharing approved reference sets and review decisions across an engineering team.",
+			"One-command import of real production edge-case items straight into local benchmark datasets.",
+			"Expanded multimodal comparison matchers for audio, video timestamps, and dense financial tables out of the box.",
+			"Git-native workflows for sharing approved Golden sets and human review decisions across an engineering team.",
 		],
 		button: {
 			url: DISCUSSIONS_URL,
@@ -85,7 +89,7 @@ const Section = ({
 );
 
 const HorizonPreview = () => (
-	<div className="w-full overflow-hidden rounded-xl border border-border bg-card">
+	<div className="w-full overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
 		<ol className="divide-y divide-border">
 			{HORIZONS_PREVIEW.map((horizon) => (
 				<li key={horizon.id}>
@@ -125,8 +129,8 @@ export const roadmapHeroVisual = <HorizonPreview />;
 export const RoadmapHorizons = () => (
 	<Changelog1
 		id="horizons"
-		title="Now, next, and later."
-		description="Plain priorities without fake dates."
+		title="Shipped in Beta, next, and later."
+		description="Plain engineering priorities without fake dates."
 		entries={ROADMAP_ENTRIES}
 	/>
 );
@@ -143,11 +147,11 @@ export const RoadmapFeedback = () => (
 					Priorities follow real usage.
 				</h2>
 				<p className="text-sm leading-relaxed text-muted-foreground">
-					Tell us what broke in your AI workflow or which feature would save you
-					the most time on{" "}
+					Tell us what broke in your AI workflow or which capability would save
+					your team the most time on{" "}
 					<a
 						href={DISCUSSIONS_URL}
-						className="whitespace-nowrap font-medium text-foreground underline underline-offset-4 hover:text-brand"
+						className="font-medium whitespace-nowrap text-foreground underline underline-offset-4 hover:text-brand"
 						rel="noopener"
 					>
 						GitHub Discussions

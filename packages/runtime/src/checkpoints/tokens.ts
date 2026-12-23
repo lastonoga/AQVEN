@@ -3,11 +3,11 @@
  * `assertBoundedWorkflowState` inline-media / 512 KiB bloat guards.
  */
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Client } from "@libsql/client";
 import type { WorkflowStateEntry } from "@voltagent/core";
 import { CheckpointStateError } from "../errors";
+import { readStepIoTextFromCandidates } from "../step-io-file";
 
 export const CHECKPOINT_PAYLOADS_TABLE = "voltagent_checkpoint_payloads";
 export const RESTART_CHECKPOINT_KEY = "__voltagent_restart_checkpoint";
@@ -121,14 +121,7 @@ export async function readExternalStepIoText(
 				path.resolve(".aqven", "runs", probeId, file),
 				path.resolve(file),
 			];
-	for (const candidate of candidates) {
-		try {
-			return await readFile(candidate, "utf8");
-		} catch {
-			// try next candidate
-		}
-	}
-	return null;
+	return readStepIoTextFromCandidates(candidates);
 }
 
 function findInlineMediaInState(

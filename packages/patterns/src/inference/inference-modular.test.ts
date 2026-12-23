@@ -11,6 +11,7 @@ import { allowedField, withCompleteness } from "../allowed";
 import { promptedEnum } from "../describe";
 import * as legacyInference from "../inference";
 import { AQVEN_AGENT_META_KEY, getAqvenAgentMeta } from "./agent";
+import { buildValidateValidator } from "./contract";
 import * as modularInference from "./index";
 import {
 	guardBinaryMediaInInput,
@@ -412,4 +413,46 @@ test("language-agnostic structural repair hints synthesize completeness, referen
 	assert.ok(
 		feedback.length < REPAIR_ISSUES_CHAR_BUDGET + REPAIR_RAW_OUTPUT_CAP + 2048,
 	);
+});
+
+test("buildValidateValidator preserves string[], ValidateIssue[], and { ok, issues: string[] } messages without 'undefined'", () => {
+	const baseSchema = z.object({ items: z.array(z.string()) }).strict();
+	const ctx = {
+		input: {},
+		valuesOf: () => [],
+		allowed: {},
+	};
+
+	const stringArraySchema = baseSchema.check(
+		buildValidateValidator(() => ["first problem", "second problem"])(ctx),
+	);
+	const res1 = stringArraySchema.safeParse({ items: ["a"] });
+	assert.equal(res1.success, false);
+	if (!res1.success) {
+		assert.deepEqual(
+			res1.error.issues.map((i) => i.message),
+			["first problem", "second problem"],
+		);
+	}
+
+	const mixedRecordSchema = baseSchema.check(
+		buildValidateValidator(() => ({
+			ok: false,
+			issues: [
+				"plain string issue",
+				{ path: ["items", 0], message: "path issue" },
+			],
+		}))(ctx),
+	);
+	const res2 = mixedRecordSchema.safeParse({ items: ["a"] });
+	assert.equal(res2.success, false);
+	if (!res2.success) {
+		assert.deepEqual(
+			res2.error.issues.map((i) => ({ path: i.path, message: i.message })),
+			[
+				{ path: [], message: "plain string issue" },
+				{ path: ["items", 0], message: "path issue" },
+			],
+		);
+	}
 });

@@ -265,6 +265,64 @@ export const pipeline = definePipeline({
 		assert.match(runRes.stdout, /run [0-9a-f-]{36} probe=cli\.sample/);
 		assert.match(runRes.stdout, /status=done/);
 
+		// 5b. `pipeline run --controller` delegates `pipeline_run` to controller daemon
+		const pipeRunRes = await captureCli(
+			[
+				"pipeline",
+				"run",
+				"cli.sample-pipe",
+				"--dataset",
+				datasetPath,
+				"--smoke",
+				"1",
+				"--controller",
+			],
+			env,
+		);
+		assert.equal(
+			pipeRunRes.code,
+			0,
+			`${pipeRunRes.stdout}\n${pipeRunRes.stderr}`,
+		);
+		assert.match(
+			pipeRunRes.stdout,
+			/pipeline_run [0-9a-f-]{36} pipeline=cli\.sample-pipe/,
+		);
+		assert.match(pipeRunRes.stdout, /status=done/);
+
+		// 5c. `stabilize -n 2 --controller` delegates `matrix_run` to controller daemon
+		const stabRes = await captureCli(
+			[
+				"stabilize",
+				"cli.sample",
+				"--dataset",
+				datasetPath,
+				"-n",
+				"2",
+				"--controller",
+			],
+			env,
+		);
+		assert.equal(stabRes.code, 0, `${stabRes.stdout}\n${stabRes.stderr}`);
+		assert.match(stabRes.stdout, /rep 1\/2: run [0-9a-f]{8} done/);
+		assert.match(stabRes.stdout, /rep 2\/2: run [0-9a-f]{8} done/);
+
+		// 5d. `db gc --keep-days 0 --json` runs unified storage GC cleanly
+		const gcRes = await captureCli(
+			["db", "gc", "--keep-days", "0", "--json"],
+			env,
+		);
+		assert.equal(gcRes.code, 0, `${gcRes.stdout}\n${gcRes.stderr}`);
+		const gcJson = JSON.parse(gcRes.stdout) as {
+			dryRun: boolean;
+			checkpoints: { statesDeleted: number };
+		};
+		assert.equal(gcJson.dryRun, false);
+		assert.ok(
+			gcJson.checkpoints.statesDeleted >= 2,
+			`expected settled probe & pipeline checkpoints to be garbage-collected (got ${gcJson.checkpoints.statesDeleted})`,
+		);
+
 		// 6. `controller logs --json` & `controller stop --json`
 		const logsRes = await captureCli(["controller", "logs", "--json"], env);
 		assert.equal(logsRes.code, 0);

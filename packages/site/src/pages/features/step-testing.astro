@@ -1,6 +1,6 @@
 ---
 import "../../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import SeoHead from "@/components/landing/SeoHead.astro";
 import {
@@ -30,9 +30,9 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "Test Small AI Steps First & Re-Check Saved Runs for $0 | AQVEN";
+const TITLE = "Step Testing, 10-Run Stability & $0 Saved Re-Checks | AQVEN";
 const DESCRIPTION =
-	"Catch skipped records, invented IDs, and flipping LLM answers on 3 examples. Add new quality checks and re-score saved outputs for $0.00.";
+	"Catch skipped records, invented IDs, and flipping LLM answers on 3 items across any modality, and re-score saved outputs for $0.00.";
 
 const release = await latestRelease;
 
@@ -87,17 +87,17 @@ const jsonLd = {
 
 			<CodeShowcase
 				client:load
-				heading="Lock every input ID in TypeScript and recheck for $0.00"
-				description="Tie output IDs directly to the live input records, then add new checks anytime and re-evaluate saved runs locally without calling a model."
+				heading="Enforce 100% input-to-output ID coverage in twelve lines."
+				description="Missing rows or hallucinated references trigger immediate self-repair before a step can pass."
 				tabs={STEP_TESTING_CODE_TABS}
 			/>
 
-			<Cta10
-				heading="Next step: inspect every answer visually in your browser."
-				description="See how local Studio turns prompts, PDFs, photos, and multi-run consistency into clear visual views on localhost."
+			<Cta13
+				heading="Next: inspect every diff, media file, and cent in your browser."
+				description="Tour local Visual Studio to see inline multimodal previews, Sync versus Batch ROI checks, and one-click ZIP exports."
 				buttons={{
 					primary: {
-						text: "Next: Inspect Visually in Browser",
+						text: "Next: Local Visual Studio",
 						url: FEATURE_PATHS.visualStudio,
 					},
 					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },

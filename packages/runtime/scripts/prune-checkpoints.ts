@@ -57,7 +57,7 @@ const CHECKPOINT_PAYLOADS_TABLE = "voltagent_checkpoint_payloads";
 // everywhere and unbounded in total).
 const NOT_IN_CHUNK = 900;
 
-const ACTIVE_RUN_STATUSES = new Set(["running", "evaluating"]);
+const ACTIVE_RUN_STATUSES = new Set(["running", "evaluating", "suspended"]);
 const TERMINAL_RUN_STATUSES = RUN_STATUSES.filter(
 	(status) => !ACTIVE_RUN_STATUSES.has(status),
 );
@@ -163,28 +163,161 @@ async function tableExists(client: Client, table: string): Promise<boolean> {
 	return result.rows.length === 1;
 }
 
-/**
- * Journal-authoritative classification. LEFT JOIN is 1:1 — the unique index
- * idx_runs_workflow_execution guarantees at most one run per ws.id. No lineage
- * guard: owner @96 confirmed settled runs never need resume again.
- */
-function classifiedStatesSql(): string {
-	return `
-		WITH classified AS (
-			SELECT ws.id, ${PAYLOAD_BYTES_SQL} AS payload_bytes,
-				CASE
-					WHEN r.run_id IS NULL THEN 'unlinked'
-					WHEN r.status NOT IN (${TERMINAL_PLACEHOLDERS}) THEN 'non_terminal'
-					WHEN MAX(
-						COALESCE(r.finished_at, ''),
-						COALESCE(ws.updated_at, ''),
-						COALESCE(r.started_at, '')
-					) >= ? THEN 'recent'
-					ELSE 'eligible'
-				END AS reason
-			FROM ${WORKFLOW_STATES_TABLE} ws
-			LEFT JOIN runs r ON r.workflow_execution_id = ws.id
-		)`;
+interface RunClassificationMeta {
+	runId: string;
+	workflowExecutionId: string | null;
+	nonTerminal: boolean;
+	startedAt: string;
+	finishedAt: string;
+}
+
+interface WsMetaRow {
+	id: string;
+	baseId: string;
+	replayedFrom: string | null;
+	updatedAt: string;
+	bytes: number;
+}
+
+const TERMINAL_RUN_SET = new Set<string>(TERMINAL_RUN_STATUSES);
+
+function baseExecutionId(wsId: string): string {
+	const idx = wsId.indexOf("::");
+	return idx > 0 ? wsId.slice(0, idx) : wsId;
+}
+
+async function classifyWorkflowStates(
+	client: Client,
+	cutoff: string,
+): Promise<
+	Array<{
+		id: string;
+		bytes: number;
+		reason: "eligible" | PruneProtectedReason;
+	}>
+> {
+	const activePipelineIds = new Set<string>();
+	if (await tableExists(client, "pipeline_runs")) {
+		const prRows = await client.execute(
+			"SELECT pipeline_run_id FROM pipeline_runs WHERE status IN ('running', 'suspended', 'waiting_batch')",
+		);
+		for (const r of prRows.rows) {
+			activePipelineIds.add(String(r.pipeline_run_id));
+		}
+	}
+
+	const runRows = await client.execute(
+		"SELECT run_id, workflow_execution_id, status, pipeline_run_id, started_at, finished_at FROM runs",
+	);
+	const ownerByExecKey = new Map<string, RunClassificationMeta>();
+	for (const r of runRows.rows) {
+		const runId = String(r.run_id);
+		const wfExecId =
+			r.workflow_execution_id === null || r.workflow_execution_id === undefined
+				? null
+				: String(r.workflow_execution_id);
+		const status = String(r.status);
+		const pipelineRunId =
+			r.pipeline_run_id === null || r.pipeline_run_id === undefined
+				? null
+				: String(r.pipeline_run_id);
+		const nonTerminal =
+			!TERMINAL_RUN_SET.has(status) ||
+			(pipelineRunId !== null && activePipelineIds.has(pipelineRunId));
+		const meta: RunClassificationMeta = {
+			runId,
+			workflowExecutionId: wfExecId,
+			nonTerminal,
+			startedAt: r.started_at ? String(r.started_at) : "",
+			finishedAt: r.finished_at ? String(r.finished_at) : "",
+		};
+		ownerByExecKey.set(runId, meta);
+		if (wfExecId) {
+			ownerByExecKey.set(wfExecId, meta);
+		}
+	}
+
+	const wsQuery = await client.execute(`
+		SELECT ws.id,
+		       COALESCE(ws.updated_at, '') AS updated_at,
+		       CASE
+		         WHEN ws.metadata IS NOT NULL AND json_valid(ws.metadata) = 1
+		         THEN json_extract(ws.metadata, '$.replayedFromExecutionId')
+		         ELSE NULL
+		       END AS replayed_from,
+		       ${PAYLOAD_BYTES_SQL} AS payload_bytes
+		FROM ${WORKFLOW_STATES_TABLE} ws
+	`);
+
+	const wsList: WsMetaRow[] = [];
+	const wsById = new Map<string, WsMetaRow>();
+	const childrenByReplayParent = new Map<string, string[]>();
+	for (const row of wsQuery.rows) {
+		const id = String(row.id);
+		const replayedFrom =
+			typeof row.replayed_from === "string" && row.replayed_from.length > 0
+				? row.replayed_from
+				: null;
+		const item: WsMetaRow = {
+			id,
+			baseId: baseExecutionId(id),
+			replayedFrom,
+			updatedAt: String(row.updated_at ?? ""),
+			bytes: Number(row.payload_bytes ?? 0),
+		};
+		wsList.push(item);
+		wsById.set(id, item);
+		if (replayedFrom) {
+			const arr = childrenByReplayParent.get(replayedFrom) ?? [];
+			arr.push(id);
+			childrenByReplayParent.set(replayedFrom, arr);
+		}
+	}
+
+	// Propagate run ownership both backward (tip -> replayedFrom ancestors)
+	// and forward (root -> replay descendants) in O(N).
+	const queue: string[] = [];
+	for (const ws of wsList) {
+		const direct = ownerByExecKey.get(ws.id) ?? ownerByExecKey.get(ws.baseId);
+		if (direct) {
+			ownerByExecKey.set(ws.id, direct);
+			queue.push(ws.id);
+		}
+	}
+	while (queue.length > 0) {
+		const curId = queue.pop() as string;
+		const owner = ownerByExecKey.get(curId);
+		if (!owner) continue;
+		const curWs = wsById.get(curId);
+		if (curWs?.replayedFrom && !ownerByExecKey.has(curWs.replayedFrom)) {
+			ownerByExecKey.set(curWs.replayedFrom, owner);
+			queue.push(curWs.replayedFrom);
+		}
+		for (const childId of childrenByReplayParent.get(curId) ?? []) {
+			if (!ownerByExecKey.has(childId)) {
+				ownerByExecKey.set(childId, owner);
+				queue.push(childId);
+			}
+		}
+	}
+
+	return wsList.map((ws) => {
+		const owner = ownerByExecKey.get(ws.id) ?? ownerByExecKey.get(ws.baseId);
+		if (!owner) {
+			return { id: ws.id, bytes: ws.bytes, reason: "unlinked" };
+		}
+		if (owner.nonTerminal) {
+			return { id: ws.id, bytes: ws.bytes, reason: "non_terminal" };
+		}
+		const latestTs = [owner.finishedAt, ws.updatedAt, owner.startedAt].reduce(
+			(max, cur) => (cur > max ? cur : max),
+			"",
+		);
+		if (latestTs >= cutoff) {
+			return { id: ws.id, bytes: ws.bytes, reason: "recent" };
+		}
+		return { id: ws.id, bytes: ws.bytes, reason: "eligible" };
+	});
 }
 
 interface EligibleRow {
@@ -373,22 +506,16 @@ export async function pruneSettledCheckpoints(
 	if (!(await tableExists(client, WORKFLOW_STATES_TABLE))) return report;
 	report.tablePresent = true;
 
-	// One classification pass; ids+bytes are small, payload content is not read.
-	const classified = await client.execute({
-		sql: `${classifiedStatesSql()} SELECT id, reason, payload_bytes FROM classified`,
-		args: [...TERMINAL_RUN_STATUSES, cutoff],
-	});
+	const classifiedRows = await classifyWorkflowStates(client, cutoff);
 	const eligible: EligibleRow[] = [];
-	for (const row of classified.rows) {
-		const reason = String(row.reason);
-		const bytes = Number(row.payload_bytes);
+	for (const row of classifiedRows) {
 		report.total += 1;
-		if (reason === "eligible") {
+		if (row.reason === "eligible") {
 			report.candidates += 1;
-			report.estimatedBytes += bytes;
-			eligible.push({ id: String(row.id), bytes });
+			report.estimatedBytes += row.bytes;
+			eligible.push({ id: row.id, bytes: row.bytes });
 		} else {
-			report.protected[reason as PruneProtectedReason] += 1;
+			report.protected[row.reason] += 1;
 		}
 	}
 	onProgress?.(

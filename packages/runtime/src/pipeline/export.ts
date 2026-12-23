@@ -672,14 +672,20 @@ async function readStepPayloadForExport(params: {
 				candidates.push(path.join(root, relFile));
 			}
 		}
-		for (const candidate of candidates) {
-			try {
-				const rp = await realpath(candidate);
-				if (!params.allowedRoots.some((r) => isWithinRoot(rp, r))) continue;
-				const text = await readFile(rp, "utf8");
-				return JSON.parse(text);
-			} catch {
-				// Try next candidate
+		const { decodeStepIoBytes, expandStepIoPathVariants } = await import(
+			"../step-io-file"
+		);
+		for (const baseCandidate of candidates) {
+			for (const candidate of expandStepIoPathVariants(baseCandidate)) {
+				try {
+					const rp = await realpath(candidate);
+					if (!params.allowedRoots.some((r) => isWithinRoot(rp, r))) continue;
+					const raw = await readFile(rp);
+					const text = decodeStepIoBytes(raw).toString("utf8");
+					return JSON.parse(text);
+				} catch {
+					// Try next candidate
+				}
 			}
 		}
 		return undefined;

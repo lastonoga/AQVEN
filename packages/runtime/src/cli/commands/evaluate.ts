@@ -1,3 +1,5 @@
+import { statSync, statfsSync } from "node:fs";
+import path from "node:path";
 import {
 	createPlatformDb,
 	createPlatformJournalWriteDb,
@@ -8,6 +10,7 @@ import {
 	pruneWorkflowCheckpoints,
 	resolveCheckpointRetentionDays,
 } from "../../checkpoint-retention";
+import { runStorageGc } from "../../checkpoints/storage-gc";
 import { loadAqvenConfig } from "../../config";
 import {
 	type RecomputeEvaluationResult,
@@ -22,6 +25,7 @@ import { discoverProbes } from "../../registry";
 import {
 	type ParsedArgs,
 	resolveCliDbUrl,
+	resolveCliWorkspaceRoot,
 	resolveProbesDir,
 	resolveRunId,
 } from "../env";
@@ -158,12 +162,122 @@ export async function evaluateCommand(parsed: ParsedArgs): Promise<number> {
 }
 
 export async function dbCommand(parsed: ParsedArgs): Promise<number> {
+	const sub = parsed.positionals[0];
+	if (sub === "gc" && parsed.positionals.length === 1) {
+		const config = await loadAqvenConfig(process.env.PROBE_DIR);
+		const dryRun = parsed.flags.has("--dry-run");
+		const jsonOut = parsed.flags.has("--json");
+		const vacuum = parsed.flags.has("--vacuum");
+		if (vacuum && dryRun) {
+			console.error("--vacuum cannot be combined with --dry-run");
+			return 1;
+		}
+		const keepRaw = parsed.flags.get("--keep-days");
+		const doneKeepRaw = parsed.flags.get("--done-keep-days");
+		const failedDays =
+			keepRaw !== undefined
+				? Number(keepRaw)
+				: (config?.retention?.checkpoints?.olderThanDays ?? 7);
+		const doneDays =
+			doneKeepRaw !== undefined
+				? Number(doneKeepRaw)
+				: keepRaw !== undefined
+					? Number(keepRaw)
+					: (config?.retention?.checkpoints?.doneOlderThanDays ?? 1);
+		if (
+			!Number.isSafeInteger(failedDays) ||
+			failedDays < 0 ||
+			!Number.isSafeInteger(doneDays) ||
+			doneDays < 0
+		) {
+			console.error(
+				"--keep-days and --done-keep-days must be non-negative integers",
+			);
+			return 1;
+		}
+
+		const dbUrl = resolveCliDbUrl();
+		const workspaceRoot = resolveCliWorkspaceRoot();
+		const runsDir = path.join(workspaceRoot, ".aqven", "runs");
+		const client = dryRun
+			? await createPlatformReadDb(dbUrl)
+			: await createPlatformJournalWriteDb(dbUrl);
+		try {
+			const report = await runStorageGc(client, {
+				dryRun,
+				doneOlderThanDays: doneDays,
+				failedOlderThanDays: failedDays,
+				runsDir,
+			});
+			let vacuumed = false;
+			let dbBytesAfter: number | null = null;
+			if (vacuum && dbUrl.startsWith("file:")) {
+				const dbFile = path.resolve(
+					dbUrl.slice("file:".length).split("?")[0] as string,
+				);
+				const pageSize = Number(
+					(await client.execute("PRAGMA page_size")).rows[0]?.page_size ?? 4096,
+				);
+				const pageCount = Number(
+					(await client.execute("PRAGMA page_count")).rows[0]?.page_count ?? 0,
+				);
+				const freelist = Number(
+					(await client.execute("PRAGMA freelist_count")).rows[0]
+						?.freelist_count ?? 0,
+				);
+				const expectedFinal = Math.max(0, pageCount - freelist) * pageSize;
+				const dirStat = statfsSync(path.dirname(dbFile));
+				const free = dirStat.bavail * dirStat.bsize;
+				const need = expectedFinal + 2 * 1024 * 1024 * 1024;
+				if (free < need) {
+					console.error(
+						`insufficient disk space for VACUUM: free ${(free / 1073741824).toFixed(2)} GiB < required ${(need / 1073741824).toFixed(2)} GiB`,
+					);
+					return 1;
+				}
+				await client.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+				await client.execute("VACUUM");
+				await client.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+				vacuumed = true;
+				dbBytesAfter = statSync(dbFile).size;
+			}
+			if (jsonOut) {
+				console.log(
+					JSON.stringify({ ...report, vacuumed, dbBytesAfter }, null, 2),
+				);
+			} else {
+				const mib = (b: number) => `${(b / (1024 * 1024)).toFixed(1)} MiB`;
+				console.log(
+					`storage gc (${dryRun ? "dry-run" : "apply"}): doneKeepDays=${doneDays}d failedKeepDays=${failedDays}d reclaimed~=${mib(report.reclaimedBytesEstimate)}`,
+				);
+				console.log(
+					`  checkpoints: states=${report.checkpoints.statesCandidates}/${report.checkpoints.statesTotal} (deleted=${report.checkpoints.statesDeleted}) orphanPayloads=${report.checkpoints.payloadsOrphanCandidates ?? 0}/${report.checkpoints.payloadsTotal} (deleted=${report.checkpoints.payloadsOrphanDeleted}, ${mib(report.checkpoints.payloadsBytesSaved)})`,
+				);
+				console.log(
+					`  batches: items=${report.settledBatches.itemCandidates} (compacted=${report.settledBatches.itemsCompacted}) syncCalls=${report.settledBatches.syncCallCandidates} (deleted=${report.settledBatches.syncCallsDeleted}, ${mib(report.settledBatches.bytesSaved)})`,
+				);
+				console.log(
+					`  steps: oversizedHeads=${report.stepHeads.candidates} (updated=${report.stepHeads.updated}, ${mib(report.stepHeads.bytesSaved)}) stepFiles=${report.stepFiles.candidates} (compressed=${report.stepFiles.compressed}, ${mib(report.stepFiles.bytesSaved)})`,
+				);
+				console.log(
+					`  embeddings: legacyText=${report.embeddingCache.textCandidates} (converted=${report.embeddingCache.converted}, ${mib(report.embeddingCache.bytesSaved)})`,
+				);
+				if (vacuumed && dbBytesAfter !== null) {
+					console.log(`  vacuum: done (db=${mib(dbBytesAfter)})`);
+				}
+			}
+			return 0;
+		} finally {
+			client.close();
+		}
+	}
+
 	if (
 		parsed.positionals.length !== 1 ||
 		parsed.positionals[0] !== "prune-checkpoints"
 	) {
 		console.error(
-			"db prune-checkpoints [--older-than Nd] [--dry-run] — remove old terminal standalone VoltAgent states",
+			"db <gc|prune-checkpoints|info> [--keep-days N] [--done-keep-days N] [--older-than Nd] [--dry-run] [--vacuum] [--json]",
 		);
 		return 1;
 	}

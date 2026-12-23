@@ -1,7 +1,6 @@
 ---
 import "../../styles/landing.css";
-import { Cta10 } from "@/components/cta10";
-import { Feature101 } from "@/components/feature101";
+import { Cta13 } from "@/components/cta13";
 import { Footer2 } from "@/components/footer2";
 import { Hero206 } from "@/components/hero206";
 import SeoHead from "@/components/landing/SeoHead.astro";
@@ -11,6 +10,7 @@ import {
 } from "@/components/landing/breadcrumb";
 import {
 	VISUAL_STUDIO_BREADCRUMBS,
+	VisualStudioCapabilities,
 	VisualStudioTimeline,
 } from "@/components/landing/features-data";
 import {
@@ -28,9 +28,9 @@ import {
 import { Navbar1 } from "@/components/navbar1";
 import { latestRelease } from "@/lib/latest-release";
 
-const TITLE = "Local Visual Browser UI for AI Workflows | AQVEN Studio";
+const TITLE = "Local Visual Studio UI for Multimodal AI Workflows | AQVEN";
 const DESCRIPTION =
-	"Inspect rendered prompts, visual field diffs, images, PDFs, cent-level token costs, and human review queues locally in your browser with zero cloud signup.";
+	"Preview video, audio, images, and PDFs alongside model answers, compare runs side by side, check Batch API ROI, and export ZIP bundles on localhost.";
 
 const release = await latestRelease;
 
@@ -81,9 +81,9 @@ const jsonLd = {
 			<Breadcrumb items={VISUAL_STUDIO_BREADCRUMBS} />
 
 			<Hero206
-				badge="Step 3 of the Workflow · Local Browser UI"
-				heading="See every prompt, diff, photo, and cent in your browser."
-				description="Open localhost and see right away why an item failed, what changed between two prompt versions, and how much each step cost, without scrolling terminal logs or uploading client files to an external service."
+				badge="Capability 03 · Local Browser Control Room"
+				heading="See every diff, media file, and cent on localhost."
+				description="Inspect prompts, preview video, audio, images, and PDFs alongside model answers, check Sync versus Batch ROI, and export verified ZIPs in your browser."
 				buttons={{
 					primary: { text: "Start in 2 Minutes", url: QUICKSTART },
 					secondary: { text: "Studio Docs", url: "/tooling/" },
@@ -105,15 +105,15 @@ const jsonLd = {
 				}}
 			/>
 
-			<Feature101 />
+			<VisualStudioCapabilities />
 			<VisualStudioTimeline />
 
-			<Cta10
-				heading="Next step: snap your proven steps into a production workflow."
-				description="Connect tested steps together with zero rewrite, human review on rare edge cases, and checkpoint restarts."
+			<Cta13
+				heading="Next: run on an orchestrator that heals crashed processes."
+				description="Chain tested steps into isolated worker pods that recover from saved stage checkpoints without paying twice."
 				buttons={{
 					primary: {
-						text: "Next: Connect Into Production",
+						text: "Next: Self-Healing Orchestrator",
 						url: FEATURE_PATHS.productionWorkflows,
 					},
 					secondary: { text: "Start in 2 Minutes", url: QUICKSTART },

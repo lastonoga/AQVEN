@@ -2031,7 +2031,8 @@ function stepIoHtml(
 		const link = marker.file
 			? ` · <a href="/runs/${runId}/step/${encodeURIComponent(stepId)}/io/${field}">full →</a>`
 			: "";
-		const note = `<div class="kv">Truncated: showing the first 256 KB of ${marker.sizeBytes.toLocaleString()} chars${link}</div>`;
+		const previewKb = Math.max(1, Math.round(marker.head.length / 1024));
+		const note = `<div class="kv">Truncated: showing the first ${previewKb} KB of ${marker.sizeBytes.toLocaleString()} chars${link}</div>`;
 		const headJson = tryParseJsonPrefix(marker.head);
 		// Generous cap for pretty-printing a 256 KB prefix so jblock's own
 		// truncation notice does not duplicate the marker line above.
@@ -10271,12 +10272,13 @@ ${keys.length === 0 ? '<p class="kv">No variant coordinates on this run or its g
 			| { truncated?: boolean; sizeBytes?: number; file?: string }
 			| undefined;
 		if (parsed?.truncated && parsed.file) {
-			const { readFile } = await import("node:fs/promises");
 			const { default: path } = await import("node:path");
-			const full = await readFile(
+			const { readStepIoTextFromCandidates } = await import("./step-io-file");
+			const full = await readStepIoTextFromCandidates([
 				path.resolve(".aqven", "runs", String(run.probe_id), parsed.file),
-				"utf8",
-			);
+				path.resolve(parsed.file),
+			]);
+			if (full === null) return c.notFound();
 			const prefs = readPrefs(c);
 			return c.html(
 				page(

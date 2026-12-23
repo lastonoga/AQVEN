@@ -68,3 +68,13 @@ export {
 	replayRestartCheckpoint,
 	type ReplayRecoveryContext,
 } from "./workflow-memory";
+export {
+	DEFAULT_GC_BATCH_BYTES,
+	DEFAULT_GC_BATCH_ROWS,
+	DEFAULT_GC_DONE_OLDER_THAN_DAYS,
+	DEFAULT_GC_FAILED_OLDER_THAN_DAYS,
+	DEFAULT_GC_HEAD_CAP_CHARS,
+	runStorageGc,
+	type StorageGcOptions,
+	type StorageGcReport,
+} from "./storage-gc";

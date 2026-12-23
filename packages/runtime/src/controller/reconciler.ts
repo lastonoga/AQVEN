@@ -23,6 +23,7 @@ import type {
 	OrchestratorJobSummary,
 } from "@aqven/shared";
 import type { Client } from "@libsql/client";
+import { type StorageGcReport, runStorageGc } from "../checkpoints/storage-gc";
 import { type AqvenConfig, loadAqvenConfig } from "../config";
 import { resolvePipelinesDir } from "../pipeline";
 import type {
@@ -75,6 +76,7 @@ import {
 export const DEFAULT_WORKER_HEARTBEAT_TIMEOUT_MS = 90_000;
 export const DEFAULT_WORKER_STALL_TIMEOUT_MS = 35 * 60_000;
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 10_000;
+export const DEFAULT_STORAGE_GC_INTERVAL_MS = 10 * 60_000;
 
 export interface ReconcilerOptions {
 	client: Client;
@@ -105,6 +107,8 @@ export interface ReconcilerOptions {
 	watchdogIntervalMs?: number;
 	definitionsCheckIntervalMs?: number;
 	periodicLogIntervalMs?: number;
+	storageGcEnabled?: boolean;
+	storageGcIntervalMs?: number;
 	eventLog?: ControllerEventLogger;
 	onJobEvent?: (frame: JobEventFrame) => void;
 	onActivity?: () => void;
@@ -222,6 +226,9 @@ export class Reconciler {
 	private lastWatchdogMono = Number.NEGATIVE_INFINITY;
 	private lastPeriodicLogMono = Number.NEGATIVE_INFINITY;
 	private lastWalCheckpointMono = Number.NEGATIVE_INFINITY;
+	private lastStorageGcMono = 0;
+	private storageGcInFlight = false;
+	private pendingStorageGcAfterSettle = false;
 	private batchSyncInFlight = false;
 	private hasWaitingBatchWork = false;
 	private readonly stoppingJobs = new Set<string>();
@@ -238,6 +245,7 @@ export class Reconciler {
 	start(): void {
 		if (this.running) return;
 		this.running = true;
+		this.lastStorageGcMono = performance.now();
 		this.wake();
 	}
 
@@ -263,6 +271,93 @@ export class Reconciler {
 
 	hasPendingBatchWork(): boolean {
 		return this.hasWaitingBatchWork || this.batchSyncInFlight;
+	}
+
+	hasPendingIdleStorageGc(): boolean {
+		const gcEnabled =
+			this.opts.storageGcEnabled ??
+			this.opts.config?.retention?.gc?.enabled ??
+			true;
+		return gcEnabled && this.pendingStorageGcAfterSettle;
+	}
+
+	async runIdleStorageGc(options?: {
+		force?: boolean;
+		nowMs?: number;
+	}): Promise<StorageGcReport | null> {
+		if (this.storageGcInFlight) return null;
+		const gcEnabled =
+			this.opts.storageGcEnabled ??
+			this.opts.config?.retention?.gc?.enabled ??
+			true;
+		if (!gcEnabled && !options?.force) return null;
+		if (
+			this.opts.workerHost.activeCount() > 0 ||
+			this.batchSyncInFlight ||
+			this.hasWaitingBatchWork
+		) {
+			return null;
+		}
+		const active = await this.opts.jobStore.listJobRecords({
+			activeOnly: true,
+		});
+		if (active.length > 0) return null;
+
+		this.storageGcInFlight = true;
+		this.lastStorageGcMono = performance.now();
+		try {
+			const config =
+				this.opts.config ??
+				(await loadAqvenConfig(this.opts.probesDir).catch(() => undefined));
+			const doneDays = config?.retention?.checkpoints?.doneOlderThanDays ?? 1;
+			const failedDays = config?.retention?.checkpoints?.olderThanDays ?? 7;
+			const runsDir = path.join(this.opts.workspaceRoot, ".aqven", "runs");
+
+			const report = await runStorageGc(this.opts.client, {
+				dryRun: false,
+				doneOlderThanDays: doneDays,
+				failedOlderThanDays: failedDays,
+				runsDir,
+				now: options?.nowMs !== undefined ? new Date(options.nowMs) : undefined,
+				shouldAbort: () =>
+					!this.running ||
+					this.opts.workerHost.activeCount() > 0 ||
+					this.batchSyncInFlight,
+			});
+			if (!report.abortedEarly) {
+				this.pendingStorageGcAfterSettle = false;
+			}
+			const touchedCount =
+				report.checkpoints.statesDeleted +
+				report.checkpoints.payloadsOrphanDeleted +
+				report.settledBatches.itemsCompacted +
+				report.settledBatches.syncCallsDeleted +
+				report.stepHeads.updated +
+				report.embeddingCache.converted +
+				report.stepFiles.compressed;
+			if (touchedCount > 0) {
+				this.opts.eventLog?.info(
+					"reconciler",
+					"storage_gc_completed",
+					`Idle storage GC reclaimed ~${(report.reclaimedBytesEstimate / (1024 * 1024)).toFixed(1)} MiB (ws=${report.checkpoints.statesDeleted}, payloads=${report.checkpoints.payloadsOrphanDeleted}, batches=${report.settledBatches.itemsCompacted}, stepHeads=${report.stepHeads.updated}, embeddings=${report.embeddingCache.converted}, stepFiles=${report.stepFiles.compressed})`,
+					{
+						details: {
+							reclaimedBytesEstimate: report.reclaimedBytesEstimate,
+							statesDeleted: report.checkpoints.statesDeleted,
+							payloadsOrphanDeleted: report.checkpoints.payloadsOrphanDeleted,
+							batchItemsCompacted: report.settledBatches.itemsCompacted,
+							stepHeadsUpdated: report.stepHeads.updated,
+							embeddingsConverted: report.embeddingCache.converted,
+							stepFilesCompressed: report.stepFiles.compressed,
+							abortedEarly: report.abortedEarly,
+						},
+					},
+				);
+			}
+			return report;
+		} finally {
+			this.storageGcInFlight = false;
+		}
 	}
 
 	wake(): void {
@@ -308,6 +403,9 @@ export class Reconciler {
 			job: summary,
 			...(message !== undefined ? { message } : {}),
 		};
+		if (type === "settled") {
+			this.pendingStorageGcAfterSettle = true;
+		}
 		this.opts.onJobEvent?.(frame);
 		for (const listener of [...this.localListeners]) {
 			try {
@@ -1776,6 +1874,23 @@ export class Reconciler {
 						},
 					},
 				);
+			}
+		} else if (
+			remainingActive.length === 0 &&
+			this.opts.workerHost.activeCount() === 0 &&
+			!this.batchSyncInFlight &&
+			!this.storageGcInFlight
+		) {
+			const gcEnabled =
+				this.opts.storageGcEnabled ??
+				this.opts.config?.retention?.gc?.enabled ??
+				true;
+			const gcIntervalMs =
+				this.opts.storageGcIntervalMs ??
+				this.opts.config?.retention?.gc?.intervalMs ??
+				DEFAULT_STORAGE_GC_INTERVAL_MS;
+			if (gcEnabled && nowMono - this.lastStorageGcMono >= gcIntervalMs) {
+				await this.runIdleStorageGc({ nowMs }).catch(() => {});
 			}
 		}
 		return activeImmediate;

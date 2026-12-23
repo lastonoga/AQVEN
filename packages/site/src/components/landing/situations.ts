@@ -1,6 +1,6 @@
 export type SituationId =
 	| "catalogs"
-	| "photos-and-pdfs"
+	| "multimodal-archives"
 	| "tables-and-invoices"
 	| "split-mega-prompts";
 
@@ -27,77 +27,77 @@ export const SITUATIONS: readonly Situation[] = [
 	{
 		id: "catalogs",
 		num: "01",
-		eyebrow: "01 · Catalogs & Marketplaces",
-		indexLabel: "Multi-source catalog cleaning",
-		verb: "Catalogs & Marketplaces",
-		title: "Clean and deduplicate messy records across sources",
+		eyebrow: "01 · Multi-Source Catalogs & Reviews",
+		indexLabel: "Multi-source catalogs & reviews (60% → 98%)",
+		verb: "Catalogs & Reviews",
+		title: "Clean and deduplicate records across 100+ messy sources",
 		summary:
-			"Pull product listings, service menus, price lists, and customer reviews from different formats, standardize fields step by step, and merge duplicate entries without losing source evidence.",
+			"Pull listings, service menus, price pages, and customer reviews across languages, standardize fields step by step with your coding agent, and merge duplicates without losing source quotes.",
 		points: [
-			"Step 1 extracts raw items with strict source-quote checks; Step 2 merges duplicates using embeddings and focused LLM tie-breakers.",
-			"Re-run newly added price or unit checks on saved runs for $0.00 while tuning.",
-			"Process full catalog updates overnight for up to 50% less with --batch-detach.",
+			"Your coding agent tunes isolated steps from a 60% first draft up to 91% using $0.00 saved-output re-checks.",
+			"Visual Studio exposes blind embedding or LLM phrasing matches so the agent can benchmark candidate models and lock in 98% stability.",
+			"Overnight catalog updates run for 50–70% less through detached 24-hour provider Batch APIs.",
 		],
 		doc: {
-			label: "Cut Batch API Costs in Half",
-			href: "/features/batch-processing/",
+			label: "See AI agent workflow",
+			href: "/features/agent-workflow/",
 		},
 	},
 	{
-		id: "photos-and-pdfs",
+		id: "multimodal-archives",
 		num: "02",
-		eyebrow: "02 · Photos & Document Archives",
-		indexLabel: "Photo and PDF archive classification",
-		verb: "Photos & Document Archives",
-		title: "Classify thousands of images and PDFs reliably",
+		eyebrow: "02 · Video, Audio, Photos & Scanned PDFs",
+		indexLabel: "Multimodal archives: video, audio, photos & PDFs",
+		verb: "Multimodal Archives",
+		title: "Process any media file your LLM supports without broken batches",
 		summary:
-			"Match property photos, receipts, or scanned PDFs to structured categories even when files are blurry, rotated, or occasionally blocked by a provider's safety filter.",
+			"Classify, transcribe, and extract structured records across video clips, call recordings, property photos, and scanned PDFs even when files are blurry or occasionally blocked by a provider filter.",
 		points: [
-			"Automatic model fallback switches to a backup vision model when a primary provider blocks or fails on one image.",
-			"Low-confidence or unreadable files pause in the human review queue while clear files finish.",
-			"Preview the actual photo or PDF right beside the model's answer in your local browser UI.",
+			"Supports every modality your model accepts, with automatic SHA-256 blob staging for provider Batch APIs.",
+			"Heterogeneous backup models rescue individual items automatically if a primary vision or audio model blocks one file.",
+			"Preview video, audio, images, and PDFs right beside the model output in localhost Studio while rare borderline files pause for one human click.",
 		],
 		doc: {
-			label: "Inspect Visually in Your Browser",
+			label: "Tour Local Visual Studio",
 			href: "/features/visual-studio/",
 		},
 	},
 	{
 		id: "tables-and-invoices",
 		num: "03",
-		eyebrow: "03 · Invoices, Contracts & Price Tables",
-		indexLabel: "Invoices, contracts, and price tables",
-		verb: "Invoices, Contracts & Price Tables",
-		title: "Extract every row without silent drops",
+		eyebrow: "03 · Invoices, Contracts & Dense Tables",
+		indexLabel: "Invoices, contracts, and dense price tables",
+		verb: "Invoices & Tables",
+		title: "Extract every row without silent drops or invented IDs",
 		summary:
-			"Turn dense multi-page tables and schedules into typed TypeScript records where every line item, currency, and condition must be accounted for.",
+			"Turn dense multi-page financial schedules, contracts, and invoices into typed TypeScript records where every line item, currency, and condition must be accounted for.",
 		points: [
-			"Input-to-output completeness checks guarantee no row disappears silently.",
-			"10-run consistency tests catch ambiguous table headers where the model flips interpretations.",
-			"Failed downstream formatting steps restart from saved checkpoints without re-running OCR or extraction.",
+			"Input-to-output ID conservation guarantees zero rows vanish silently.",
+			"10-run consistency tests expose ambiguous table headers where a model flips interpretations.",
+			"Self-healing stage checkpoints let you fix a downstream formatting rule without re-running or re-paying for extraction.",
 		],
 		doc: {
-			label: "Test Small Steps First",
+			label: "Explore step testing & stability",
 			href: "/features/step-testing/",
 		},
 	},
 	{
 		id: "split-mega-prompts",
 		num: "04",
-		eyebrow: "04 · Refactoring Legacy Prompts",
-		indexLabel: "Splitting a slow mega-prompt",
-		verb: "Refactoring Legacy Prompts",
-		title: "Break up a slow, fragile mega-prompt",
+		eyebrow: "04 · Refactoring Expensive Mega-Prompts",
+		indexLabel: "Splitting slow frontier mega-prompts (-50–70% cost)",
+		verb: "Refactoring Mega-Prompts",
+		title: "Replace one fragile frontier prompt with fast, low-cost steps",
 		summary:
-			"Replace a 4,000-word prompt that requires an expensive frontier model with three small, testable steps that run faster and cheaper on lighter models.",
+			"Split a 4,000-word prompt that burns frontier-model budget into three small, verifiable TypeScript steps that run faster on right-sized models and batch for half price.",
 		points: [
-			"Your coding agent isolates one responsibility per step and proves quality against a saved reference set.",
-			"Compare cost and accuracy across candidate models side by side in local Studio.",
-			"Ship the connected steps as one clean TypeScript module.",
+			"Your coding agent isolates one clear job per step and proves each step against a saved reference set.",
+			"Compare dollar cost and accuracy across candidate models side by side in Visual Studio.",
+			"Combine lighter per-step models with official 24-hour Batch APIs to cut total inference spend by 50–70%.",
 		],
 		doc: {
-			label: "Work With Your Coding Agent",
-			href: "/features/agent-workflow/",
+			label: "See Batch API cost math",
+			href: "/features/batch-processing/",
 		},
 	},
 ];

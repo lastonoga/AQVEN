@@ -676,3 +676,87 @@ test("CLI rejects --vacuum without --apply and missing --db", () => {
 	);
 	assert.equal(vacuumDry.status, 2);
 });
+
+test("pipeline child stage states (runId::stage::*) are pruned for settled campaigns and protected for suspended/active campaigns", async () => {
+	const dbPath = tempDbPath();
+	const client = await createPlatformDb(`file:${dbPath}`);
+	try {
+		const initAdapter = new PlatformMemoryAdapter({
+			url: `file:${dbPath}`,
+			journalClient: client,
+		});
+		await initAdapter.getExecutionStatus("init");
+		await initAdapter.close();
+
+		const pSettledStage = makePayload("settled-child-stage");
+		const pActiveStage = makePayload("active-campaign-child-stage");
+		const pSuspendedRun = makePayload("suspended-standalone");
+		await seedPayloads(client, [pSettledStage, pActiveStage, pSuspendedRun]);
+
+		// 1. Settled pipeline_run ('done') with multi-wave timeTravel replay chain:
+		//    run_id = 'pipe-done-item', initial ws = 'pipe-done-item',
+		//    child stage = 'pipe-done-item::stage::site.collect',
+		//    intermediate wave replay = 'replay-wave-1' (replayedFromExecutionId = 'pipe-done-item'),
+		//    final wave replay = 'replay-wave-2' (replayedFromExecutionId = 'replay-wave-1', stored on runs.workflow_execution_id)
+		await seedRun(client, { runId: "pipe-done-item", status: "done" });
+		await client.execute({
+			sql: `INSERT INTO pipeline_runs (pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref, mode, on_check_fail, concurrency, items_total)
+			      VALUES ('pr-done', 'hash-pipe-done-item', 'catalog.extract', 'full', 'done', 'ds', 'settle', 'block', 4, 1)`,
+		});
+		await client.execute(
+			"UPDATE runs SET pipeline_run_id = 'pr-done', workflow_execution_id = 'replay-wave-2' WHERE run_id = 'pipe-done-item'",
+		);
+		await seedCompactState(client, "pipe-done-item", []);
+		await seedCompactState(client, "pipe-done-item::stage::site.collect", [
+			pSettledStage.hash,
+		]);
+		await client.execute({
+			sql: `INSERT INTO ${WS} (id, workflow_id, workflow_name, status, input, events, metadata, created_at, updated_at)
+			      VALUES
+			        ('replay-wave-1', 'test.prune', 'Prune fixture', 'completed', '{}', '[]', '{"replayedFromExecutionId":"pipe-done-item"}', ?, ?),
+			        ('replay-wave-2', 'test.prune', 'Prune fixture', 'completed', '{}', '[]', '{"replayedFromExecutionId":"replay-wave-1"}', ?, ?)`,
+			args: [OLD, OLD, OLD, OLD],
+		});
+
+		// 2. Active waiting_batch pipeline_run whose item 1 already finished ('done')
+		await seedRun(client, { runId: "pipe-waiting-item", status: "done" });
+		await client.execute({
+			sql: `INSERT INTO pipeline_runs (pipeline_run_id, pipeline_hash, pipeline_id, kind, status, dataset_ref, mode, on_check_fail, concurrency, items_total)
+			      VALUES ('pr-waiting', 'hash-pipe-waiting-item', 'catalog.extract', 'full', 'waiting_batch', 'ds', 'settle', 'block', 4, 2)`,
+		});
+		await client.execute(
+			"UPDATE runs SET pipeline_run_id = 'pr-waiting' WHERE run_id = 'pipe-waiting-item'",
+		);
+		await seedCompactState(client, "pipe-waiting-item", []);
+		await seedCompactState(client, "pipe-waiting-item::stage::zone.prepare", [
+			pActiveStage.hash,
+		]);
+
+		// 3. Suspended standalone HITL run
+		await seedRun(client, { runId: "hitl-suspended", status: "suspended" });
+		await seedCompactState(
+			client,
+			"hitl-suspended",
+			[pSuspendedRun.hash],
+			"suspended",
+		);
+
+		const report = await pruneSettledCheckpoints(client, {
+			dryRun: false,
+			now: NOW,
+		});
+		assert.equal(report.deleted, 4);
+		assert.equal(report.payloads.orphanDeleted, 1);
+		assert.deepEqual(await stateIds(client), [
+			"hitl-suspended",
+			"pipe-waiting-item",
+			"pipe-waiting-item::stage::zone.prepare",
+		]);
+		assert.deepEqual(
+			await payloadHashes(client),
+			[pActiveStage.hash, pSuspendedRun.hash].sort(),
+		);
+	} finally {
+		client.close();
+	}
+});

@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
 	applyStageEvictionToState as applyPipelineStageEviction,
@@ -12,6 +11,7 @@ import { CheckpointStateError } from "../errors";
 import type { StageCheckpointEvictionPlan } from "../ports/checkpoint-port";
 import { hasBatchTables } from "../repositories/batch-repository";
 import type { ProbeRuntime } from "../runtime";
+import { readStepIoTextFromCandidates } from "../step-io-file";
 import {
 	type DurableCompletedStageMeta,
 	type PipelineGraphNode,
@@ -206,13 +206,9 @@ export async function readHydratedStepOutput(
 						: []),
 					path.resolve(relFile),
 				];
-		for (const candidate of candidates) {
-			try {
-				const text = await readFile(candidate, "utf8");
-				return { found: true, value: JSON.parse(text) };
-			} catch {
-				// try next candidate
-			}
+		const text = await readStepIoTextFromCandidates(candidates);
+		if (text !== null) {
+			return { found: true, value: JSON.parse(text) };
 		}
 		throw new CheckpointStateError(
 			`Cannot hydrate stage "${stepId}" for run ${runId}: external step output file "${relFile}" not found`,

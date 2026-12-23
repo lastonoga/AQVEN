@@ -1,42 +1,38 @@
+import {
+	CaseStudies2,
+	type CaseStudies2Act,
+	type CaseStudies2Pill,
+} from "@/components/case-studies2";
 import { Compare10 } from "@/components/compare10";
-import type { Faq1Item } from "@/components/faq1";
-import { Feature43, type Feature43Item } from "@/components/feature43";
+import type { Faq3Item } from "@/components/faq3";
+import { Feature15, type Feature15Item } from "@/components/feature15";
+import { FEATURE_PATHS, QUICKSTART } from "@/components/landing/site-nav";
 import {
-	FEATURES_PATH,
-	FEATURE_PATHS,
-	QUICKSTART,
-} from "@/components/landing/site-nav";
-import {
-	AfterAqvenVisual,
-	BatchWaveSavingsVisual,
-	BeforeTerminalVisual,
-	ProcessMissingDiffVisual,
-	ProcessPromptTraceVisual,
-	ProcessShipPipelineVisual,
-	ProcessSplitGraphVisual,
+	CaseAct1AgentVisual,
+	CaseAct2StudioVisual,
+	CaseAct3ModelVisual,
 } from "@/components/landing/visuals";
-import { Process2, type Process2Step } from "@/components/process2";
-import { Bot, CheckSquare, Coins, Monitor, Workflow } from "lucide-react";
+import { Process1, type Process1Step } from "@/components/process1";
+import { Bot, CheckSquare, Coins, HeartPulse, Monitor } from "lucide-react";
 
 const TRUST_PILLS: readonly string[] = [
-	"100% Local SQLite (No Account)",
-	"Apache-2.0 Open Source",
-	"TypeScript & Zod",
-	"Claude Code, Cursor & Codex MCP",
-	"Images, PDFs & Tables",
-	"Up to 50% Off via Provider Batch APIs",
+	"Works with any AI coding agent",
+	"Every modality your model supports",
+	"Self-healing local orchestrator",
+	"50–70% lower inference spend",
+	"100% local SQLite (no cloud account)",
 ];
 
 export const TrustStrip = () => (
 	<div className="border-y border-border bg-background-subtle">
-		<div className="container mx-auto flex flex-wrap items-center justify-center gap-x-4 gap-y-2 px-6 py-3.5 font-mono text-[11px] text-muted-foreground xl:gap-x-5">
+		<div className="container mx-auto flex flex-wrap items-center justify-center gap-x-5 gap-y-2 px-6 py-3.5 font-mono text-[11px] text-muted-foreground xl:gap-x-6">
 			{TRUST_PILLS.map((item) => (
 				<span
 					key={item}
 					className="inline-flex items-center gap-1.5 whitespace-nowrap"
 				>
 					<span
-						className="size-1 rounded-full bg-brand/75"
+						className="size-1 rounded-full bg-brand/80"
 						aria-hidden="true"
 					/>
 					{item}
@@ -48,197 +44,219 @@ export const TrustStrip = () => (
 
 export const HomeCompare = () => (
 	<Compare10
-		heading="Stop debugging giant prompts by reading raw JSON."
-		description="A demo on three clean files takes an afternoon. Getting that same AI task ready for thousands of customer records usually turns into weeks of blind trial and error."
-		legacyTitle="Typical prompt-and-pray loop"
-		signalTitle="Step-by-step with AQVEN"
-		legacyVisual={<BeforeTerminalVisual />}
-		signalVisual={<AfterAqvenVisual />}
+		heading="80% accuracy still means checking 100% of the output by hand."
+		description="Demos pass on three clean files, then stall on messy real inputs because manual prompt edits break working cases and unguided agents guess blind."
+		legacyTitle="Ad-hoc scripts & unguided agents"
+		signalTitle="Agent Harness + Visual Studio"
 		legacyFeatures={[
 			{
-				text: "One big prompt drops rows or makes up IDs when inputs get long.",
+				text: "Fixing one edge case breaks three records that worked an hour ago.",
 			},
 			{
-				text: "Editing a rule to fix one edge case breaks three cases that worked an hour ago.",
+				text: "Coding agents drown in raw logs or hardcode test words to fake a high score.",
 			},
 			{
-				text: "Prompts are tested in throwaway scripts, then rewritten from scratch for production.",
+				text: "Mid-run crashes restart thousands of items from zero at full live API rates.",
 			},
 		]}
 		signalFeatures={[
 			{
-				text: "Every small step enforces input ID matching and full row coverage automatically.",
+				text: "Your coding agent tunes isolated steps against metrics that block test-cheating.",
 			},
 			{
-				text: "Add a new quality rule and re-score yesterday's saved answers for $0.00.",
+				text: "Visual Studio exposes bad assumptions and flipping answers in 30 seconds.",
 			},
 			{
-				text: "Proven TypeScript steps connect straight into your production workflow.",
+				text: "Crashed workers self-heal from saved checkpoints while Batch APIs cut spend 50–70%.",
 			},
 		]}
 	/>
 );
 
-const HOME_PROCESS_STEPS: readonly Process2Step[] = [
+const CASE_STUDY_PILLS: readonly CaseStudies2Pill[] = [
+	{ label: "60% → 98% stability", highlight: true },
+	{ label: "85% agent-automated" },
+	{ label: "5s · $0.008 fix" },
+];
+
+const CASE_STUDY_ACTS: readonly CaseStudies2Act[] = [
 	{
-		step: "01",
-		title: "Split the job into small steps with your coding agent",
+		step: "Step 01 · Agent Loop",
+		badge: "60% → 91%",
+		badgeTone: "neutral",
+		title: "Your coding agent runs the tuning grind",
 		description:
-			"Describe the business task to Claude Code, Cursor, or Codex. Together you define clear TypeScript data contracts and break the work into small, single-purpose AI steps instead of one fragile prompt.",
-		link: {
-			text: "See how coding agents work with AQVEN",
-			url: FEATURE_PATHS.agentWorkflow,
-		},
-		visual: <ProcessSplitGraphVisual />,
+			"Given raw business websites, the AI coding agent split one fragile prompt into typed steps and tested one change per run using $0.00 saved re-checks. Four prompt edits in a row then stalled at 91%.",
+		visual: <CaseAct1AgentVisual />,
 	},
 	{
-		step: "02",
-		title: "Refine one step on a few real examples",
+		step: "Step 02 · Studio UI",
+		badge: "Stalled at 91%",
+		badgeTone: "warning",
+		title: "One 30-second look exposes a blind model",
 		description:
-			"Run a 3-item test, open the visual diff in your browser, and tighten the checks until the metrics meet your bar. Re-running newly added checks on saved model answers costs $0.00 because no new API calls are made.",
-		link: {
-			text: "Explore small-step testing",
-			url: FEATURE_PATHS.stepTesting,
-		},
-		visual: <ProcessMissingDiffVisual />,
+			'Opening Visual Studio showed prompt wording was fine. The active model scored shared words like "rental" (83%) higher than real synonyms like "mineral spring" and "drinking water" (76%).',
+		visual: <CaseAct2StudioVisual />,
 	},
 	{
-		step: "03",
-		title: "Grow a reusable library of proven steps",
+		step: "Step 03 · 5-Second Fix",
+		badge: "91% → 98% ✓",
+		badgeTone: "success",
+		title: "One hint unlocks 98% across repeated runs",
 		description:
-			"Move down your task one step at a time: extract rows, clean names, match photos, verify totals. Each finished step stays in git with its own test examples and pass criteria, ready to reuse across projects.",
-		link: {
-			text: "Tour the local browser UI",
-			url: FEATURE_PATHS.visualStudio,
-		},
-		visual: <ProcessPromptTraceVisual />,
-	},
-	{
-		step: "04",
-		title: "Connect your steps into the finished workflow",
-		description:
-			"Chain those exact TypeScript steps into one end-to-end process. Clear items run straight through, rare borderline items pause for a quick human decision, and any failed step restarts from its saved checkpoint without re-paying for earlier steps.",
-		link: {
-			text: "See production workflow assembly",
-			url: FEATURE_PATHS.productionWorkflows,
-		},
-		visual: <ProcessShipPipelineVisual />,
-	},
-	{
-		step: "05",
-		title: "Run high-volume jobs for up to 50% less",
-		description:
-			"Verify the connected workflow on a small sample. When you have thousands of records to process, run the exact same workflow through official provider Batch APIs (OpenAI, Anthropic, Gemini, or OpenRouter) at up to half the standard token price.",
-		link: {
-			text: "See how batch savings work",
-			url: FEATURE_PATHS.batchProcessing,
-		},
-		visual: <BatchWaveSavingsVisual />,
+			"Asked to test alternative models on those failing pairs, the agent benchmarked 7 models in 5 seconds for $0.008, swapped in the winner, and proved 98% across 10 repeated runs.",
+		visual: <CaseAct3ModelVisual />,
 	},
 ];
 
-export const HomeProcess = () => (
-	<Process2
-		id="workflow"
-		heading="From rough idea to low-cost production in five steps."
-		description="You set the rules and approve the numbers. Your coding agent handles the repetitive test runs in between."
-		ctaText="Follow the 2-minute Quickstart"
-		ctaUrl={QUICKSTART}
-		steps={HOME_PROCESS_STEPS}
+export const HomeCaseStudy = () => (
+	<CaseStudies2
+		id="case-study"
+		className="bg-background-subtle"
+		eyebrow="Real Production Case Study"
+		heading="How an AI agent and 30 seconds in Studio took a real workflow from 60% to 98%."
+		description="Left alone, coding agents plateau around 85–90% rewriting prompts in circles. Seeing one real failure in Studio pointed the agent to the actual fix in seconds."
+		workloadLabel="Task"
+		workloadText="Deduplicate messy service catalogs across 100+ client websites"
+		pills={CASE_STUDY_PILLS}
+		acts={CASE_STUDY_ACTS}
 	/>
 );
 
-const HOME_CAPABILITY_ITEMS: readonly Feature43Item[] = [
+const HOME_CAPABILITY_ITEMS: readonly Feature15Item[] = [
 	{
-		eyebrow: "Agent Teamwork",
-		heading: "Let your coding agent run the test loop.",
+		title: "Delegate 85% of step tuning to any coding agent.",
 		description:
-			"Pre-wired MCP tools and agent skills let Claude Code, Cursor, and Codex test one change at a time without stuffing raw logs into context or hardcoding test words.",
-		link: {
-			text: "Read agent workflow",
-			url: FEATURE_PATHS.agentWorkflow,
-		},
-		icon: <Bot className="size-5 text-brand" aria-hidden="true" />,
+			"Connect OpenCode, Claude Code, Cursor, Codex, or any CLI and MCP agent to compact failure diffs and anti-cheat metrics that block hardcoded test answers.",
+		badge: "01 · AI Agent Workflow",
+		href: FEATURE_PATHS.agentWorkflow,
+		linkText: "Explore agent workflow",
+		icon: <Bot className="size-5" aria-hidden="true" />,
 	},
 	{
-		eyebrow: "Step Testing",
-		heading: "Catch bad outputs on 3 items, not 10,000.",
+		title: "Catch dropped rows and flipping answers on 3 items.",
 		description:
-			"Block made-up IDs and skipped rows, re-score saved outputs for $0.00, and repeat the same input 10 times to expose answers that flip randomly.",
-		link: {
-			text: "Read step testing",
-			url: FEATURE_PATHS.stepTesting,
-		},
-		icon: <CheckSquare className="size-5 text-brand" aria-hidden="true" />,
+			"Enforce 100% input-to-output ID conservation, re-score saved outputs on disk for $0.00 when you add a rule, and pinpoint flipping records across 10 repeated runs.",
+		badge: "02 · Step Testing",
+		href: FEATURE_PATHS.stepTesting,
+		linkText: "Explore step testing",
+		icon: <CheckSquare className="size-5" aria-hidden="true" />,
 	},
 	{
-		eyebrow: "Local Browser UI",
-		heading: "Spot mistakes in seconds without reading JSON.",
+		title: "Verify visually in 30s and review only 2% edge cases.",
 		description:
-			"Inspect exact prompts, field-by-field diffs, rendered PDFs and photos, and cent-level step costs in a fast local web UI on your own machine.",
-		link: {
-			text: "Tour the visual UI",
-			url: FEATURE_PATHS.visualStudio,
-		},
-		icon: <Monitor className="size-5 text-brand" aria-hidden="true" />,
+			"Preview text, PDFs, images, audio, and video beside model answers on localhost, check Batch ROI upfront, resolve paused items, and export ZIPs.",
+		badge: "03 · Visual Studio",
+		href: FEATURE_PATHS.visualStudio,
+		linkText: "Tour Visual Studio",
+		icon: <Monitor className="size-5" aria-hidden="true" />,
 	},
 	{
-		eyebrow: "Production Workflows",
-		heading: "Ship the exact steps you tested.",
+		title: "Recover crashed runs on a self-healing orchestrator.",
 		description:
-			"Connect proven steps into multi-stage workflows with built-in human review queues for edge cases and checkpoint restarts when a downstream step fails.",
-		link: {
-			text: "Read workflow assembly",
-			url: FEATURE_PATHS.productionWorkflows,
-		},
-		icon: <Workflow className="size-5 text-brand" aria-hidden="true" />,
+			"Isolated local workers survive process crashes, 429 rate limits, and laptop sleep by resuming in under 50ms from the last saved SQLite stage checkpoint.",
+		badge: "04 · Self-Healing",
+		href: FEATURE_PATHS.productionWorkflows,
+		linkText: "See self-healing runtime",
+		icon: <HeartPulse className="size-5" aria-hidden="true" />,
 	},
 	{
-		eyebrow: "50%-Off Batch Mode",
-		heading: "Cut large API bills in half.",
+		title: "Cut inference bills by 50–70% via Batch APIs.",
 		description:
-			"Dispatch big backfills to official provider Batch APIs for up to 50% less, with automatic cost comparison beforehand and bad-file isolation so one rejected item never ruins a batch.",
-		link: {
-			text: "Read batch processing",
-			url: FEATURE_PATHS.batchProcessing,
-		},
-		icon: <Coins className="size-5 text-brand" aria-hidden="true" />,
+			"Route high-volume waves through official 24-hour provider Batch APIs for 50% off, combine lighter per-step models, and fail over across backup providers.",
+		badge: "05 · Automatic Batch API",
+		href: FEATURE_PATHS.batchProcessing,
+		linkText: "See Batch API savings",
+		icon: <Coins className="size-5" aria-hidden="true" />,
 	},
 ];
 
 export const HomeCapabilities = () => (
-	<Feature43
+	<Feature15
 		id="capabilities"
-		title="Every piece you need, built into one TypeScript repo."
-		description="Open any capability below to see how it works and what it saves you."
+		heading="Five connected engines built for your AI agent and you."
+		description="Handle every modality your model supports, including text, documents, images, audio, video, and structured JSON, inside one local TypeScript repository."
 		features={HOME_CAPABILITY_ITEMS}
-		buttonText="View all features"
-		buttonUrl={FEATURES_PATH}
 	/>
 );
 
-export type FaqItem = Faq1Item;
+const HOME_PROCESS_STEPS: readonly Process1Step[] = [
+	{
+		step: "01",
+		title: "Point your coding agent at real inputs",
+		description:
+			"Drop raw text, documents, images, audio, or video into your repo so your coding agent slices the job into small typed steps.",
+	},
+	{
+		step: "02",
+		title: "Prove stability with $0.00 saved re-checks",
+		description:
+			"Your agent tests one variable per run, enforces full ID coverage, and checks 10-run consistency on 3 sample items.",
+	},
+	{
+		step: "03",
+		title: "Verify visual diffs and Batch ROI in Studio",
+		description:
+			"Spend 30 seconds on localhost inspecting side-by-side diffs and comparing Live versus Batch API dollar cost before scaling.",
+	},
+	{
+		step: "04",
+		title: "Run on a self-healing local orchestrator",
+		description:
+			"Isolated workers recover crashes in under 50ms from saved SQLite stage checkpoints and pause only the rare 2% edge cases.",
+	},
+	{
+		step: "05",
+		title: "Scale 50–70% cheaper via provider Batch APIs",
+		description:
+			"Dispatch detached 24-hour batch waves with backup provider failover, then export verified JSON and media ZIPs.",
+	},
+];
+
+export const HomeProcess = () => (
+	<Process1
+		className="border-t border-border"
+		heading="Your agent runs the loop. You approve the gates."
+		description="Move from three local test samples to a 10,000-item batch campaign inside the exact same TypeScript files."
+		ctaText="Follow the 2-minute Quickstart"
+		ctaHref={QUICKSTART}
+		steps={HOME_PROCESS_STEPS}
+	/>
+);
+
+export type FaqItem = Faq3Item;
 
 export const FAQS: readonly FaqItem[] = [
 	{
-		question: "Do I need to create a cloud account or upload client data?",
+		id: "faq-cost",
+		question: "Where does the 50–70% lower inference cost come from?",
 		answer:
-			"Everything runs locally on your machine. Your prompts, files, costs, and run history stay inside a local .aqven SQLite folder in your project, using your own model API keys.",
+			"Official 24-hour Batch APIs from OpenAI, Anthropic, Google Gemini, and OpenRouter cut standard token pricing by 50% automatically. Splitting one expensive mega-prompt onto right-sized per-step models, packing short records together, and reusing saved stage checkpoints for $0.00 on retries brings total workflow savings to 50–70%.",
 	},
 	{
+		id: "faq-modalities",
+		question: "Which data formats and modalities are supported?",
+		answer:
+			"Every modality your chosen LLM accepts: text, PDFs, images, audio, video, and structured JSON. AQVEN includes automatic SHA-256 media staging for Batch APIs and backup model failover when an upstream provider blocks or rejects a file.",
+	},
+	{
+		id: "faq-agents",
+		question: "Which AI coding agents work with AQVEN?",
+		answer:
+			"Any coding agent that uses CLI commands, MCP servers, or Markdown skills, including OpenCode, Claude Code, Cursor, Codex, and custom terminal agents. Running npx @aqven/create@latest pre-wires the MCP configuration and all six workflow engineering skills.",
+	},
+	{
+		id: "faq-orchestrator",
 		question:
-			"Will I have to rewrite my tested steps when moving to production?",
+			"What happens if a worker crashes, hits rate limits, or my laptop sleeps mid-run?",
 		answer:
-			"You run the exact same TypeScript modules in production. Tested steps plug directly into multi-stage workflows and inherit their data checks, human review pauses, checkpoint restarts, and batch mode automatically.",
+			"The local orchestrator runs steps in isolated worker processes, coordinates rate limits through a central broker, survives laptop sleep jumps, and restarts any crashed stage from its last saved SQLite checkpoint without paying twice for completed upstream stages.",
 	},
 	{
-		question: 'Where does the "up to 50% lower API cost" come from?',
+		id: "faq-privacy",
+		question:
+			"Do I need a cloud account or have to upload sensitive client data?",
 		answer:
-			"OpenAI Batch API, Anthropic Message Batches, Google Gemini Batch API, and OpenRouter all publish an official 50% token discount for asynchronous batch workloads completed within a 24-hour window. AQVEN packages, submits, polls, and resumes your multi-step workflow across those official endpoints automatically, and estimates your live cost first so you only use batch mode when the dollar savings are worth the wait.",
-	},
-	{
-		question: "Does it handle PDFs, photos, and custom comparison rules?",
-		answer:
-			"Yes. Steps accept text, JSON, images, and PDFs, support automatic backup models when a provider blocks a file, and let you plug in custom TypeScript comparison functions (such as image similarity or numeric tolerance).",
+			"No AQVEN cloud account exists. Your prompts, media files, token costs, and checkpoints stay inside a local .aqven SQLite folder on your own machine or server, using your own provider API keys.",
 	},
 ];

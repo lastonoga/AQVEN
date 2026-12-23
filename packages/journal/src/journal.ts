@@ -154,6 +154,7 @@ export interface AcceptanceRecord extends AcceptanceInput {
 }
 
 const STEP_PAYLOAD_CAP = 256 * 1024;
+const STEP_HEAD_PREVIEW_CAP = 4 * 1024;
 
 function nowIso(): string {
 	return new Date().toISOString();
@@ -646,10 +647,11 @@ export class Journal {
 			kind,
 			payloadJson: json,
 		});
+		const previewCap = file ? STEP_HEAD_PREVIEW_CAP : STEP_PAYLOAD_CAP;
 		return JSON.stringify({
 			truncated: true,
 			sizeBytes: json.length,
-			head: json.slice(0, STEP_PAYLOAD_CAP),
+			head: json.slice(0, previewCap),
 			...(file ? { file } : {}),
 		});
 	}

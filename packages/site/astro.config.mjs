@@ -14,7 +14,7 @@ import { TOP_NAV_LINKS } from "./src/lib/nav-links.mjs";
 
 const SITE = "https://aqvenstudio.com";
 const SITE_DESCRIPTION =
-	"Open-source TypeScript toolkit and local browser UI for building, testing, and running multi-step AI workflows alongside your coding agent, with up to 50% lower API costs on batch runs.";
+	"TypeScript workflow harness, self-healing local orchestrator, and Visual Studio for building 98%-stable AI pipelines with your coding agent at 50–70% lower inference cost.";
 const SOCIAL_CARD = Object.freeze({
 	url: `${SITE}/og.png`,
 	width: "1200",
@@ -36,14 +36,20 @@ const PAGE_SOURCES = Object.freeze({
 		"src/pages/index.astro",
 		"src/components/landing",
 		"src/components/hero206.tsx",
+		"src/components/case-studies2.tsx",
+		"src/components/feature15.tsx",
+		"src/components/faq3.tsx",
+		"src/components/cta13.tsx",
 	],
 	"/features/": [
 		"src/pages/features/index.astro",
 		"src/components/landing/features-data.tsx",
+		"src/components/feature16.tsx",
 	],
 	"/features/agent-workflow/": [
 		"src/pages/features/agent-workflow.astro",
 		"src/components/landing/features-data.tsx",
+		"src/components/feature16.tsx",
 	],
 	"/features/step-testing/": [
 		"src/pages/features/step-testing.astro",
@@ -51,15 +57,19 @@ const PAGE_SOURCES = Object.freeze({
 	],
 	"/features/visual-studio/": [
 		"src/pages/features/visual-studio.astro",
-		"src/components/feature101.tsx",
+		"src/components/feature15.tsx",
 		"src/components/landing/features-data.tsx",
 	],
 	"/features/production-workflows/": [
 		"src/pages/features/production-workflows.astro",
+		"src/components/stats8.tsx",
+		"src/components/feature15.tsx",
 		"src/components/landing/features-data.tsx",
 	],
 	"/features/batch-processing/": [
 		"src/pages/features/batch-processing.astro",
+		"src/components/stats8.tsx",
+		"src/components/feature15.tsx",
 		"src/components/landing/features-data.tsx",
 	],
 	"/use-cases/": [

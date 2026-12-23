@@ -386,7 +386,18 @@ export async function executeJobSpec(
 				...(spec.skipBreakpoints ? { skipBreakpoints: true } : {}),
 				...(resumePipelineRunId ? { resumePipelineRunId } : {}),
 				...(batchOpt !== undefined ? { batch: batchOpt } : {}),
+				...(spec.fromPipelineRunId
+					? { fromPipelineRunId: spec.fromPipelineRunId }
+					: {}),
+				...(spec.filterStageId ? { filterStageId: spec.filterStageId } : {}),
+				...(spec.filterReasonCode
+					? { filterReasonCode: spec.filterReasonCode }
+					: {}),
+				...(spec.filterStatus
+					? { filterStatus: spec.filterStatus as never }
+					: {}),
 				modelOverride: spec.modelOverride,
+				policyOverride: toPolicyOverride(spec.policyOverride),
 			},
 			probesDir,
 		);
@@ -537,6 +548,8 @@ export async function executeJobSpec(
 			runId: spec.targetId,
 			action: spec.action,
 			resumeData: spec.resumeData,
+			...(spec.stepId ? { stepId: spec.stepId } : {}),
+			...(spec.modelOverride ? { modelOverride: spec.modelOverride } : {}),
 		});
 		return {
 			phase:
@@ -655,6 +668,7 @@ export async function executeJobSpec(
 		modelOverride: spec.modelOverride,
 		policyOverride,
 	});
+	await ctx.bindIdentifiers({ runId: summary.runId });
 	return {
 		phase: summary.status === "done" ? "succeeded" : "failed",
 		result: summary,

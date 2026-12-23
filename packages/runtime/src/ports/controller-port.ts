@@ -7,6 +7,7 @@ import {
 	ORCHESTRATOR_JOB_KINDS,
 	ORCHESTRATOR_JOB_PHASES,
 	PIPELINE_EXECUTION_MODES,
+	PIPELINE_STAGE_STATUSES,
 	STAGE_CHECK_POLICIES,
 	type WorkerHeartbeatDirective,
 } from "@aqven/db/enums";
@@ -80,6 +81,10 @@ export const pipelineRunJobSpecSchema = z
 		onCheckFail: z.enum(STAGE_CHECK_POLICIES).optional(),
 		skipBreakpoints: z.boolean().optional(),
 		resumePipelineRunId: z.string().min(1).optional(),
+		fromPipelineRunId: z.string().min(1).optional(),
+		filterStageId: z.string().min(1).optional(),
+		filterReasonCode: z.string().min(1).optional(),
+		filterStatus: z.enum(PIPELINE_STAGE_STATUSES).optional(),
 		modelOverride: z.string().optional(),
 		policyOverride: policyOverrideWireSchema.optional(),
 		force: z.boolean().optional(),
