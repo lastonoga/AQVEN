@@ -115,6 +115,12 @@ Every project created with `npm create @aqven@latest` ships with a runnable **Su
 
 ---
 
+## Roadmap & Next Steps
+
+- **[ToDo: Production Mode & Next Steps](./docs/todo-production-mode.md)** — architectural roadmap for `aqven serve --prod` (immutable pre-compiled worker execution, graceful `SIGTERM` drain, idempotent HTTP payload ingestion & webhooks, RBAC, `errors_and_hitl` trace retention + automated compaction, S3/R2 blob storage, spend circuit breakers, and horizontal cluster scale-out).
+
+---
+
 ## Contributing & License
 
 Contributions and bug reports are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md) for workspace setup and architectural guidelines.
