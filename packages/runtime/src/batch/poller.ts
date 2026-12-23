@@ -17,9 +17,14 @@ import {
 } from "./admission";
 import {
 	extractOffendingCustomId,
+	isBatchWideConfigurationError,
 	persistAndSubmitBatchChunk,
 } from "./collector";
-import { candidateProvidersForModel, resolveTransportById } from "./router";
+import {
+	candidateProvidersForModel,
+	resolveBatchRoute,
+	resolveTransportById,
+} from "./router";
 import type {
 	AqvenBatchConfig,
 	BatchEndpointKind,
@@ -31,6 +36,7 @@ import type {
 export {
 	admitQueuedBatchJobs,
 	extractOffendingCustomId,
+	isBatchWideConfigurationError,
 	loadBatchRequestBodiesInSlices,
 	type AdmitQueuedBatchJobsOptions,
 };
@@ -116,6 +122,84 @@ function evaluateBatchExpiration(
 		}
 	}
 	return { expired: false };
+}
+
+async function resolveReroutedBatchModelId(args: {
+	batchConfig: AqvenBatchConfig | undefined;
+	transport: BatchTransport;
+	jobRow: Row;
+	modelRequested: string;
+	nextFallbackPin: string;
+}): Promise<string> {
+	const { batchConfig, transport, jobRow, modelRequested, nextFallbackPin } =
+		args;
+	const resolvedRoute = await resolveBatchRoute({
+		batchConfig,
+		transportOverride: transport,
+		model: modelRequested,
+		providerPin: nextFallbackPin,
+	});
+	if (
+		resolvedRoute?.batchModelId &&
+		resolvedRoute.batchModelId !== modelRequested
+	) {
+		return resolvedRoute.batchModelId;
+	}
+	if (transport.resolveBatchModelId) {
+		return transport.resolveBatchModelId(modelRequested, nextFallbackPin);
+	}
+	const previousBatchModel =
+		jobRow.batch_model_id != null ? String(jobRow.batch_model_id).trim() : "";
+	return previousBatchModel.length > 0 ? previousBatchModel : modelRequested;
+}
+
+async function extractOffendingCustomIdsByFailedMediaUrl(
+	client: Client,
+	batchJobId: string,
+	errorText: string | undefined,
+	knownCustomIds: readonly string[],
+): Promise<string[]> {
+	if (
+		!errorText ||
+		knownCustomIds.length <= 1 ||
+		isBatchWideConfigurationError(errorText)
+	) {
+		return [];
+	}
+	if (
+		!/failed to download|download failed|cannot fetch|unable to fetch|invalid image|unsupported image/i.test(
+			errorText,
+		)
+	) {
+		return [];
+	}
+	const urlMatches = errorText.match(/https?:\/\/[^\s"'<>]+/gi);
+	if (!urlMatches || urlMatches.length === 0) return [];
+	const cleanedUrls = [
+		...new Set(
+			urlMatches
+				.map((u) => u.replace(/[.,;:)\]]+$/, ""))
+				.filter((u) => u.length > 10),
+		),
+	];
+	if (cleanedUrls.length === 0) return [];
+
+	const bodyMap = await loadBatchRequestBodiesInSlices(
+		client,
+		batchJobId,
+		knownCustomIds,
+	);
+	const matched: string[] = [];
+	for (const cid of knownCustomIds) {
+		const stored = bodyMap.get(cid);
+		const rawJson = stored?.requestJson ?? "";
+		if (rawJson && cleanedUrls.some((u) => rawJson.includes(u))) {
+			matched.push(cid);
+		}
+	}
+	return matched.length > 0 && matched.length < knownCustomIds.length
+		? matched
+		: [];
 }
 
 async function resolveNextUntriedFallbackPin(
@@ -312,9 +396,13 @@ export async function pollAndHydrateBatchJobs(
 			});
 			const modelRequested = String(jobRow.model_requested ?? "");
 			const endpoint = String(jobRow.endpoint) as BatchEndpointKind;
-			const reroutedBatchModelId = transport.resolveBatchModelId
-				? transport.resolveBatchModelId(modelRequested, nextFallbackPin)
-				: modelRequested;
+			const reroutedBatchModelId = await resolveReroutedBatchModelId({
+				batchConfig,
+				transport,
+				jobRow,
+				modelRequested,
+				nextFallbackPin,
+			});
 			const reroutedChunk = await buildPendingChunkFromStoredItems(client, {
 				batchJobId,
 				pipelineId: String(jobRow.pipeline_id),
@@ -717,17 +805,30 @@ export async function pollAndHydrateBatchJobs(
 
 			if (statusOut.status === "failed") {
 				const knownCustomIds = itemRows.map((r) => String(r.custom_id));
-				const offendingId =
-					(statusOut.offendingCustomId &&
-					knownCustomIds.includes(statusOut.offendingCustomId)
-						? statusOut.offendingCustomId
-						: undefined) ??
-					extractOffendingCustomId(statusOut.error, knownCustomIds);
+				const batchWideConfigErr = isBatchWideConfigurationError(
+					statusOut.error,
+				);
+				const singleOffendingId = batchWideConfigErr
+					? undefined
+					: ((statusOut.offendingCustomId &&
+						knownCustomIds.includes(statusOut.offendingCustomId)
+							? statusOut.offendingCustomId
+							: undefined) ??
+						extractOffendingCustomId(statusOut.error, knownCustomIds));
+				const offendingIds = singleOffendingId
+					? [singleOffendingId]
+					: await extractOffendingCustomIdsByFailedMediaUrl(
+							client,
+							batchJobId,
+							statusOut.error,
+							knownCustomIds,
+						);
 
 				const completedAt = nowIso(evalNowMs());
 				const endpoint = String(jobRow.endpoint) as BatchEndpointKind;
 
-				if (offendingId) {
+				if (offendingIds.length > 0) {
+					const offendingSet = new Set(offendingIds);
 					const casPoison = await client.execute({
 						sql: `UPDATE batch_jobs
 						      SET status = 'failed',
@@ -738,7 +839,7 @@ export async function pollAndHydrateBatchJobs(
 						        AND status IN ('validating', 'in_progress', 'finalizing')`,
 						args: [
 							statusOut.error ??
-								`Poison-pill request ${offendingId} quarantined`,
+								`Poison-pill request(s) ${offendingIds.join(", ")} quarantined`,
 							polledAt,
 							completedAt,
 							batchJobId,
@@ -746,44 +847,46 @@ export async function pollAndHydrateBatchJobs(
 					});
 					if (Number(casPoison.rowsAffected ?? 0) !== 1) continue;
 
-					await client.batch(
-						[
-							{
-								sql: `UPDATE batch_job_items
-								      SET status = 'quarantined', error_code = 'content_blocked', error_message = ?, completed_at = ?
-								      WHERE batch_job_id = ? AND custom_id = ?`,
-								args: [
-									statusOut.error ?? "Quarantined by batch content screening",
-									completedAt,
-									batchJobId,
-									offendingId,
-								],
-							},
-							{
-								sql: "UPDATE batch_job_items SET status = 'cancelled', completed_at = ? WHERE batch_job_id = ? AND custom_id != ?",
-								args: [completedAt, batchJobId, offendingId],
-							},
-						],
-						"write",
+					const quarantineStatements: InStatement[] = offendingIds.map(
+						(oid) => ({
+							sql: `UPDATE batch_job_items
+							      SET status = 'quarantined', error_code = 'content_blocked', error_message = ?, completed_at = ?
+							      WHERE batch_job_id = ? AND custom_id = ?`,
+							args: [
+								statusOut.error ?? "Quarantined by batch content screening",
+								completedAt,
+								batchJobId,
+								oid,
+							],
+						}),
 					);
-
-					const offendingRow = itemRows.find(
-						(r) => String(r.custom_id) === offendingId,
+					const cleanRows = itemRows.filter(
+						(r) => !offendingSet.has(String(r.custom_id)),
 					);
-					if (offendingRow) {
-						summary.quarantinedItems.push({
-							batchJobId,
-							customId: offendingId,
-							runId: String(offendingRow.run_id),
-							itemKey: String(offendingRow.item_key),
-							stageId: String(offendingRow.stage_id),
+					for (const crow of cleanRows) {
+						quarantineStatements.push({
+							sql: "UPDATE batch_job_items SET status = 'cancelled', completed_at = ? WHERE batch_job_id = ? AND custom_id = ?",
+							args: [completedAt, batchJobId, String(crow.custom_id)],
 						});
+					}
+					await client.batch(quarantineStatements, "write");
+
+					for (const oid of offendingIds) {
+						const offendingRow = itemRows.find(
+							(r) => String(r.custom_id) === oid,
+						);
+						if (offendingRow) {
+							summary.quarantinedItems.push({
+								batchJobId,
+								customId: oid,
+								runId: String(offendingRow.run_id),
+								itemKey: String(offendingRow.item_key),
+								stageId: String(offendingRow.stage_id),
+							});
+						}
 					}
 					summary.failedJobIds.push(batchJobId);
 
-					const cleanRows = itemRows.filter(
-						(r) => String(r.custom_id) !== offendingId,
-					);
 					if (cleanRows.length > 0) {
 						const cleanChunk = await buildPendingChunkFromStoredItems(client, {
 							batchJobId,
@@ -853,9 +956,13 @@ export async function pollAndHydrateBatchJobs(
 					});
 					summary.failedJobIds.push(batchJobId);
 
-					const reroutedBatchModelId = transport.resolveBatchModelId
-						? transport.resolveBatchModelId(modelRequested, nextFallbackPin)
-						: modelRequested;
+					const reroutedBatchModelId = await resolveReroutedBatchModelId({
+						batchConfig,
+						transport,
+						jobRow,
+						modelRequested,
+						nextFallbackPin,
+					});
 					const reroutedChunk = await buildPendingChunkFromStoredItems(client, {
 						batchJobId,
 						pipelineId: String(jobRow.pipeline_id),

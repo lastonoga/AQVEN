@@ -1,13 +1,51 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ModelMessage, UIMessage } from "ai";
 import { isRecord } from "./agent";
 import type { InferenceRunOptions } from "./types";
 
 const LOCAL_MEDIA_EXT_RE =
 	/\.(?:jpe?g|png|webp|gif|bmp|avif|svg|pdf|mp4|webm|mov|mp3|wav|ogg|m4a|flac)$/i;
+
+/**
+ * Non-enumerable symbol set by `@aqven/runtime`'s `wrapModelObjectForExecution`
+ * indicating that the model wrapper natively accepts deferred `file://` `URL`
+ * media handles and hydrates their bytes inside the leased `LlmQueue` slot
+ * (preventing V8 heap OOM when large `andForEach` multimodal waves queue up).
+ */
+export const DEFERRED_LOCAL_FILE_URLS_SYMBOL = Symbol.for(
+	"aqven.execution.supportsDeferredLocalFileUrls",
+);
+
+function modelObjectSupportsDeferredFileUrls(model: unknown): boolean {
+	if (!model || (typeof model !== "object" && typeof model !== "function")) {
+		return false;
+	}
+	return (
+		(model as Record<symbol, unknown>)[DEFERRED_LOCAL_FILE_URLS_SYMBOL] === true
+	);
+}
+
+export function agentSupportsDeferredLocalFileUrls(agent: unknown): boolean {
+	if (!agent || typeof agent !== "object") return false;
+	if (modelObjectSupportsDeferredFileUrls(agent)) return true;
+	const rawModel = (agent as { model?: unknown }).model;
+	if (modelObjectSupportsDeferredFileUrls(rawModel)) return true;
+	if (Array.isArray(rawModel) && rawModel.length > 0) {
+		return rawModel.every((entry) => {
+			if (modelObjectSupportsDeferredFileUrls(entry)) return true;
+			if (entry && typeof entry === "object" && "model" in entry) {
+				return modelObjectSupportsDeferredFileUrls(
+					(entry as { model?: unknown }).model,
+				);
+			}
+			return false;
+		});
+	}
+	return false;
+}
 
 /**
  * Attach a non-enumerable `O(1)` `toJSON` descriptor onto a `Uint8Array` (or `Buffer`)
@@ -58,6 +96,7 @@ export function guardBinaryMediaInInput<T>(input: T): T {
 
 async function resolveSingleLocalMediaPayload(
 	payload: unknown,
+	deferFileReads = false,
 ): Promise<unknown> {
 	if (payload instanceof Uint8Array) {
 		return markBinaryJsonSafe(payload);
@@ -66,7 +105,9 @@ async function resolveSingleLocalMediaPayload(
 		if (payload.protocol === "file:") {
 			const fsPath = fileURLToPath(payload);
 			if (existsSync(fsPath)) {
-				return markBinaryJsonSafe(new Uint8Array(await readFile(fsPath)));
+				return deferFileReads
+					? payload
+					: markBinaryJsonSafe(new Uint8Array(await readFile(fsPath)));
 			}
 		}
 		return payload;
@@ -86,7 +127,9 @@ async function resolveSingleLocalMediaPayload(
 		try {
 			const fsPath = fileURLToPath(trimmed);
 			if (existsSync(fsPath)) {
-				return markBinaryJsonSafe(new Uint8Array(await readFile(fsPath)));
+				return deferFileReads
+					? pathToFileURL(fsPath)
+					: markBinaryJsonSafe(new Uint8Array(await readFile(fsPath)));
 			}
 		} catch {
 			return payload;
@@ -101,17 +144,77 @@ async function resolveSingleLocalMediaPayload(
 	) {
 		const resolved = path.resolve(trimmed);
 		if (existsSync(resolved)) {
-			return markBinaryJsonSafe(new Uint8Array(await readFile(resolved)));
+			return deferFileReads
+				? pathToFileURL(resolved)
+				: markBinaryJsonSafe(new Uint8Array(await readFile(resolved)));
 		}
 	}
 	return payload;
 }
 
-/** Lazily resolve local `mediaPath()` file paths and `file://` URLs into `Uint8Array` at VLM call time. */
+/**
+ * Hydrate any deferred `file://` `URL` (or `file://` string) handles inside an
+ * AI SDK `LanguageModelV3Prompt` into `markBinaryJsonSafe(Uint8Array)` right
+ * inside a leased `LlmQueue` execution slot, returning a shallow-cloned prompt
+ * so callers never retain raw binary buffers across retries or queued items.
+ */
+export async function hydrateDeferredLocalFileUrlsInPrompt(
+	prompt: unknown,
+): Promise<unknown> {
+	if (!Array.isArray(prompt) || prompt.length === 0) return prompt;
+	let promptMutated = false;
+	const nextPrompt = await Promise.all(
+		prompt.map(async (msg) => {
+			if (!msg || typeof msg !== "object") return msg;
+			const msgRec = msg as Record<string, unknown>;
+			if (!Array.isArray(msgRec.content)) return msg;
+			let contentMutated = false;
+			const nextContent = await Promise.all(
+				msgRec.content.map(async (part) => {
+					if (!part || typeof part !== "object") return part;
+					const partRec = part as Record<string, unknown>;
+					for (const field of ["data", "image"] as const) {
+						if (!(field in partRec)) continue;
+						const rawVal = partRec[field];
+						let filePath: string | null = null;
+						if (rawVal instanceof URL && rawVal.protocol === "file:") {
+							filePath = fileURLToPath(rawVal);
+						} else if (
+							typeof rawVal === "string" &&
+							/^file:\/\//i.test(rawVal.trim())
+						) {
+							try {
+								filePath = fileURLToPath(rawVal.trim());
+							} catch {
+								filePath = null;
+							}
+						}
+						if (filePath && existsSync(filePath)) {
+							const bytes = markBinaryJsonSafe(
+								new Uint8Array(await readFile(filePath)),
+							);
+							contentMutated = true;
+							return { ...partRec, [field]: bytes };
+						}
+					}
+					return part;
+				}),
+			);
+			if (!contentMutated) return msg;
+			promptMutated = true;
+			return { ...msgRec, content: nextContent };
+		}),
+	);
+	return promptMutated ? nextPrompt : prompt;
+}
+
+/** Lazily resolve local `mediaPath()` file paths and `file://` URLs into `Uint8Array` (or deferred `file://` `URL` handles when `deferFileReads` is enabled). */
 export async function resolveLocalMediaPartsInMessages(
 	messages: UIMessage[] | ModelMessage[] | undefined,
+	resolveOptions?: { deferFileReads?: boolean },
 ): Promise<UIMessage[] | ModelMessage[] | undefined> {
 	if (!messages || messages.length === 0) return messages;
+	const deferFileReads = Boolean(resolveOptions?.deferFileReads);
 	let mutated = false;
 	const resolvedMessages = await Promise.all(
 		messages.map(async (msg) => {
@@ -130,13 +233,19 @@ export async function resolveLocalMediaPartsInMessages(
 					if (!part || typeof part !== "object") return part;
 					const rec = part as unknown as Record<string, unknown>;
 					if (rec.type === "image" && "image" in rec) {
-						const nextImage = await resolveSingleLocalMediaPayload(rec.image);
+						const nextImage = await resolveSingleLocalMediaPayload(
+							rec.image,
+							deferFileReads,
+						);
 						if (nextImage !== rec.image) {
 							msgMutated = true;
 							return { ...rec, image: nextImage };
 						}
 					} else if (rec.type === "file" && "data" in rec) {
-						const nextData = await resolveSingleLocalMediaPayload(rec.data);
+						const nextData = await resolveSingleLocalMediaPayload(
+							rec.data,
+							deferFileReads,
+						);
 						if (nextData !== rec.data) {
 							msgMutated = true;
 							return { ...rec, data: nextData };
@@ -147,12 +256,16 @@ export async function resolveLocalMediaPartsInMessages(
 			);
 			if (!msgMutated) return msg;
 			mutated = true;
-			return { ...msg, content: nextContent };
+			return { ...msgRecOf(msg), content: nextContent };
 		}),
 	);
 	return mutated
 		? (resolvedMessages as UIMessage[] | ModelMessage[])
 		: messages;
+}
+
+function msgRecOf(msg: UIMessage | ModelMessage): Record<string, unknown> {
+	return msg as unknown as Record<string, unknown>;
 }
 
 export function isUIMessage(value: unknown): value is UIMessage {
@@ -183,6 +296,7 @@ export async function prepareInitialRoundMessages<I>(
 	input: I,
 	fullPrompt: string,
 	options?: InferenceRunOptions,
+	resolveOptions?: { deferFileReads?: boolean },
 ): Promise<UIMessage[] | ModelMessage[] | undefined> {
 	let roundMessages: UIMessage[] | ModelMessage[] | undefined;
 	if (options?.messages !== undefined) {
@@ -202,7 +316,7 @@ export async function prepareInitialRoundMessages<I>(
 			},
 		];
 	}
-	return resolveLocalMediaPartsInMessages(roundMessages);
+	return resolveLocalMediaPartsInMessages(roundMessages, resolveOptions);
 }
 
 export function appendRepairFeedbackToMessages(

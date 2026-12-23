@@ -105,6 +105,22 @@ export async function readCurrentControllerLeaseEpoch(
 	}
 }
 
+const BATCH_WIDE_CONFIGURATION_ERROR_RE =
+	/cannot share an upstream input|split the requests into one batch per configuration|all requests in a batch must share|does not have a :batch endpoint|unsupported response_format|schema mismatch across batch requests/i;
+
+/**
+ * Returns true when a batch failure message indicates a structural or
+ * configuration mismatch across the whole batch (such as heterogeneous per-item
+ * JSON schemas on a uniform-schema batch backend), which must NOT be treated
+ * as a single-item poison-pill quarantine.
+ */
+export function isBatchWideConfigurationError(
+	errorText: string | undefined,
+): boolean {
+	if (!errorText || errorText.length === 0) return false;
+	return BATCH_WIDE_CONFIGURATION_ERROR_RE.test(errorText);
+}
+
 /**
  * Extract an offending `custom_id` (`req_...`) from a provider batch rejection
  * or validation error message so only the poison-pill item is quarantined.
@@ -113,7 +129,13 @@ export function extractOffendingCustomId(
 	errorText: string | undefined,
 	knownCustomIds?: readonly string[],
 ): string | undefined {
-	if (!errorText || errorText.length === 0) return undefined;
+	if (
+		!errorText ||
+		errorText.length === 0 ||
+		isBatchWideConfigurationError(errorText)
+	) {
+		return undefined;
+	}
 
 	if (knownCustomIds && knownCustomIds.length > 0) {
 		const sorted = [...knownCustomIds].sort((a, b) => b.length - a.length);

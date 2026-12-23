@@ -201,6 +201,25 @@ export {
 	type WithContentMeta,
 } from "./media";
 export {
+	DEFERRED_LOCAL_FILE_URLS_SYMBOL,
+	agentSupportsDeferredLocalFileUrls,
+	hydrateDeferredLocalFileUrlsInPrompt,
+	resolveLocalMediaPartsInMessages,
+} from "./inference/media-loader";
+export {
+	assessImageQuality,
+	assessImageQualityFromGrayscale,
+	classifyImageOrientation,
+	computeVisibleAspectDimensions,
+	readImageHeaderDimensions,
+	type AssessImageQualityOptions,
+	type ImageDimensions,
+	type ImageOrientation,
+	type ImageQualityAssessment,
+	type ImageQualityThresholds,
+	type ImageTechnicalGrade,
+} from "./image-quality";
+export {
 	formatMinuteToHhMm,
 	packMergeShards,
 	parseHhMmToMinute,

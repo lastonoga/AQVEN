@@ -4,6 +4,25 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.8] - 2026-12-23
+
+### Added
+
+- **Domain-Agnostic No-Reference Image Quality Assessment (`NR-IQA`) Primitives (`@aqven/patterns`, `@aqven/harness`):**
+  - Added `assessImageQuality`, `assessImageQualityFromGrayscale`, `readImageHeaderDimensions`, `computeVisibleAspectDimensions`, and `classifyImageOrientation` (`packages/patterns/src/image-quality.ts`, exported from `@aqven/patterns`), computing target-aspect visible crop resolution, scale-invariant active-edge `acutance` (`mean(|Laplacian|) / mean(|Sobel|)` on active edges), 95th-percentile `16x16` block sharpness (`patchSharpnessP95`), native `8x8` DCT `blockiness`, composite `0..100` `technicalScore`, and `technicalGrade` (`"full_bleed" | "grid_tile" | "thumb_only" | "degraded"`) with zero-dependency binary PNG/GIF/WebP/JPEG header fallback when `sharp` is absent (`image-quality.test.ts`).
+- **End-to-End `Standalone Probe -> Sync Pipeline Smoke -> Batch Pipeline Campaign` Skill & Rule Playbooks (`@aqven/harness`, `@aqven/boilerplate`):**
+  - Codified the mandatory 3-phase execution ladder (`Standalone Probe` with metrics & `stabilize` -> `definePipeline` `$0` `--batch` pre-flight & synchronous `--smoke` -> full `--batch` / `--batch-detach` pipeline campaign & `pipeline export`), multimodal sync `mediaPath` vs batch `mediaUrl` / `stageMedia` rules, homogeneous wave `response_format` guidance, and batch poison-pill vs batch-wide failover triage across `aqven-loop`, `aqven-build`, `aqven-models`, `aqven-debug`, `aqven-docs`, and managed `AGENTS.md` templates.
+
+### Fixed
+
+- **`LlmQueue`-Slot-Gated Deferred `mediaPath()` Byte Loading (`@aqven/patterns`, `@aqven/runtime`):**
+  - Deferred local `mediaPath()` and `file://` string file reads out of pre-queue `prepareInitialRoundMessages` into lightweight `file://` `URL` handles whenever running against an execution-wrapped model/agent (`DEFERRED_LOCAL_FILE_URLS_SYMBOL`, `agentSupportsDeferredLocalFileUrls`, `hydrateDeferredLocalFileUrlsInPrompt` in `media-loader.ts` & `runner.ts`), augmenting `supportedUrls` on wrapped `LanguageModelV3` instances and hydrating raw `Uint8Array` bytes strictly inside the leased `LlmQueue` slot in `doGenerate` and `doStream` (`model-middleware.ts`, `agent-builder.ts`, plus batch wave support in `batch/converter.ts`) so high-fan-out multimodal `andForEach` and `stabilize` runs only hold active in-flight media buffers in V8 heap (`image-quality.test.ts`, `batch-multimodal-hardening.test.ts`).
+- **Batch Poller Poison-Pill Loop Guard, Failed Media-URL Quarantine & Failover `batchModelId` Preservation (`@aqven/runtime`):**
+  - Added `isBatchWideConfigurationError` (`batch/collector.ts`, `batch/poller.ts`) so batch-wide configuration/schema errors (such as heterogeneous per-request `response_format` rejections) never misclassify a mentioned `req_*` identifier as a single-item poison pill or trigger $O(N)$ resubmission loops.
+  - Added `extractOffendingCustomIdsByFailedMediaUrl` (`batch/poller.ts`) to quarantine individual requests referencing unreachable/timed-out external `http(s)://` media URLs when upstream batch validators omit `req_*` IDs, and added `resolveReroutedBatchModelId` so `fallbackProviderPins` auto-failover preserves configured `route.batchModelId` overrides (`batch-multimodal-hardening.test.ts`).
+- **Zero-Restart `/api/overview` & Studio `/probes` Discovery for Newly Created Probes (`@aqven/runtime`):**
+  - Updated `probeSummariesOf` and `probeAggregatesOf` (`api/probes.ts`) to union live `ctx.probes.keys()` with historical `runs` rows and surface live `description` / `sourceHash` metadata for 0-run probes, and added `/api/overview` to `ensureFreshApiDefinitions` (`api/routes.ts`, `hot-reload.test.ts`).
+
 ## [0.4.7] - 2026-12-23
 
 ### Added

@@ -108,6 +108,7 @@ export async function probeAggregatesOf(
 			label: datasetLabelOf(ref),
 			note: datasetMeta(ref).note,
 		}));
+	const live = probeOf(ctx, probeId);
 	const content = snapshot?.content ?? {};
 	const inferences = (content.inferences ?? []) as Array<{
 		agent?: { model?: unknown };
@@ -132,8 +133,11 @@ export async function probeAggregatesOf(
 		datasets,
 		primaryDatasetRef: datasets[0]?.ref ?? "",
 		description:
-			typeof content.description === "string" ? content.description : probeId,
-		hash: snapshot?.hash ?? "",
+			(typeof live?.description === "string" && live.description.length > 0
+				? live.description
+				: undefined) ??
+			(typeof content.description === "string" ? content.description : probeId),
+		hash: live?.sourceHash ?? snapshot?.hash ?? "",
 		model:
 			latestRun?.modelRequested ??
 			(inferences.find((inf) => typeof inf.agent?.model === "string")?.agent
@@ -246,7 +250,9 @@ export async function probeSummariesOf(
 	ctx: ApiContext,
 	index: RunRecord[],
 ): Promise<ProbeSummary[]> {
-	const probeIds = [...new Set(index.map((run) => run.probeId))].sort();
+	const probeIds = [
+		...new Set([...ctx.probes.keys(), ...index.map((run) => run.probeId)]),
+	].sort();
 	const summaries: ProbeSummary[] = await Promise.all(
 		probeIds.map(async (probeId) => {
 			const agg = await probeAggregatesOf(ctx, probeId, index);

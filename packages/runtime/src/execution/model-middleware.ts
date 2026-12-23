@@ -15,6 +15,10 @@ import {
 	classifyError,
 	currentScope,
 } from "@aqven/core";
+import {
+	DEFERRED_LOCAL_FILE_URLS_SYMBOL,
+	hydrateDeferredLocalFileUrlsInPrompt,
+} from "@aqven/patterns";
 import type { Client } from "@libsql/client";
 import { isBatchPendingSignal } from "../batch/context";
 import { createAmbientBatchCallInterceptor } from "../batch/interceptor";
@@ -220,6 +224,26 @@ export function wrapModelObjectForExecution(
 			candidateBaseProviderOptions,
 			attemptSignal: attemptAbort.signal,
 		});
+		let hydratedCallArgs = callArgs;
+		try {
+			const firstArg = callArgs[0];
+			if (isPlainRecord(firstArg) && "prompt" in firstArg) {
+				const hydratedPrompt = await hydrateDeferredLocalFileUrlsInPrompt(
+					firstArg.prompt,
+				);
+				if (hydratedPrompt !== firstArg.prompt) {
+					hydratedCallArgs = [
+						{ ...firstArg, prompt: hydratedPrompt },
+						...callArgs.slice(1),
+					];
+				}
+			}
+		} catch (hydrateErr) {
+			cleanupCallerAbort?.();
+			const classifiedHydrateErr = classifyError(hydrateErr);
+			await slot.release({ failureClass: classifiedHydrateErr.class });
+			throw classifiedHydrateErr;
+		}
 
 		let timedOutError: AttemptTimeoutError | undefined;
 		let rejectTimeout: (error: Error) => void = () => {};
@@ -241,7 +265,7 @@ export function wrapModelObjectForExecution(
 
 		const baseDoGenerate = inner.doGenerate.bind(inner);
 		const guarded = Promise.resolve(
-			baseDoGenerate(...(callArgs as never[])),
+			baseDoGenerate(...(hydratedCallArgs as never[])),
 		).catch((error: unknown) => {
 			if (timedOutError && !callAbortSignal?.aborted) {
 				throw timedOutError;
@@ -372,6 +396,25 @@ export function wrapModelObjectForExecution(
 				candidateBaseProviderOptions,
 				attemptSignal: streamAbort.signal,
 			});
+			let hydratedStreamArgs = callArgs;
+			try {
+				const firstArg = callArgs[0];
+				if (isPlainRecord(firstArg) && "prompt" in firstArg) {
+					const hydratedPrompt = await hydrateDeferredLocalFileUrlsInPrompt(
+						firstArg.prompt,
+					);
+					if (hydratedPrompt !== firstArg.prompt) {
+						hydratedStreamArgs = [
+							{ ...firstArg, prompt: hydratedPrompt },
+							...callArgs.slice(1),
+						];
+					}
+				}
+			} catch (hydrateErr) {
+				const classifiedHydrateErr = classifyError(hydrateErr);
+				await releaseSlotOnce({ failureClass: classifiedHydrateErr.class });
+				throw classifiedHydrateErr;
+			}
 
 			let initTimedOutErr: AttemptTimeoutError | undefined;
 			let rejectInitTimeout: (err: Error) => void = () => {};
@@ -391,7 +434,7 @@ export function wrapModelObjectForExecution(
 			initTimer.unref?.();
 
 			const startPromise = Promise.resolve(
-				origDoStream(...(callArgs as never[])),
+				origDoStream(...(hydratedStreamArgs as never[])),
 			);
 			startPromise.catch(() => {});
 
@@ -666,16 +709,70 @@ export function wrapModelObjectForExecution(
 		Object.getOwnPropertyDescriptors(rawObj),
 	) as Record<string, unknown>;
 	if (typeof rawObj.doStream === "function") {
-		wrapped.doStream = wrapDoStream(
-			(rawObj.doStream as (...a: never[]) => Promise<unknown>).bind(rawObj),
-			typeof rawObj.provider === "string" ? rawObj.provider : undefined,
+		Object.defineProperty(wrapped, "doStream", {
+			value: wrapDoStream(
+				(rawObj.doStream as (...a: never[]) => Promise<unknown>).bind(rawObj),
+				typeof rawObj.provider === "string" ? rawObj.provider : undefined,
+			),
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+	}
+	Object.defineProperty(wrapped, "supportedUrls", {
+		get: () =>
+			augmentSupportedUrlsForDeferredLocalFiles(
+				rawObj.supportedUrls,
+				rawObj.provider === "mock",
+			),
+		enumerable: true,
+		configurable: true,
+	});
+	Object.defineProperty(wrapped, DEFERRED_LOCAL_FILE_URLS_SYMBOL, {
+		value: true,
+		enumerable: false,
+		configurable: true,
+	});
+	Object.defineProperty(wrapped, "doGenerate", {
+		value: generateWithRetry,
+		writable: true,
+		enumerable: true,
+		configurable: true,
+	});
+	return wrapped;
+}
+
+function mergeLocalFileSchemeIntoUrlMap(
+	resolvedUrls: unknown,
+	isMockProvider: boolean,
+): Record<string, RegExp[]> {
+	const merged: Record<string, RegExp[]> = {};
+	if (isPlainRecord(resolvedUrls)) {
+		for (const [mime, patterns] of Object.entries(resolvedUrls)) {
+			if (Array.isArray(patterns)) {
+				merged[mime] = [...(patterns as RegExp[]), /^file:\/\//i];
+			}
+		}
+	}
+	const existingStar = merged["*/*"] ?? [];
+	const hasDeclaredPatterns = Object.keys(merged).length > 0;
+	merged["*/*"] =
+		isMockProvider && !hasDeclaredPatterns
+			? [...existingStar, /^https?:\/\//i, /^file:\/\//i]
+			: [...existingStar, /^file:\/\//i];
+	return merged;
+}
+
+function augmentSupportedUrlsForDeferredLocalFiles(
+	rawSupportedUrls: unknown,
+	isMockProvider: boolean,
+): unknown {
+	if (isPromiseLike(rawSupportedUrls)) {
+		return rawSupportedUrls.then((resolved) =>
+			mergeLocalFileSchemeIntoUrlMap(resolved, isMockProvider),
 		);
 	}
-	if (rawObj.provider === "mock" && wrapped.supportedUrls === undefined) {
-		wrapped.supportedUrls = { "*/*": [/^https?:\/\//i] };
-	}
-	wrapped.doGenerate = generateWithRetry;
-	return wrapped;
+	return mergeLocalFileSchemeIntoUrlMap(rawSupportedUrls, isMockProvider);
 }
 
 export function wrapModelTargetForExecution(

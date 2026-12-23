@@ -4,6 +4,9 @@
  * JSON Schema `response_format` serialization, and reasoning effort/budget mapping.
  */
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { contentHash, stableStringify } from "@aqven/core";
 import { BatchExecutionError } from "../errors";
 import {
@@ -405,7 +408,30 @@ export async function convertCallOptionsToBatchRequest(input: {
 							continue;
 						}
 
-						const decoded = decodeBinaryPayload(rawData, rawMime);
+						let effectiveRawData = rawData;
+						if (
+							effectiveRawData instanceof URL &&
+							effectiveRawData.protocol === "file:"
+						) {
+							const localPath = fileURLToPath(effectiveRawData);
+							if (existsSync(localPath)) {
+								effectiveRawData = new Uint8Array(await readFile(localPath));
+							}
+						} else if (
+							typeof effectiveRawData === "string" &&
+							/^file:\/\//i.test(effectiveRawData.trim())
+						) {
+							try {
+								const localPath = fileURLToPath(effectiveRawData.trim());
+								if (existsSync(localPath)) {
+									effectiveRawData = new Uint8Array(await readFile(localPath));
+								}
+							} catch {
+								// leave untouched for downstream unsupported_media classification
+							}
+						}
+
+						const decoded = decodeBinaryPayload(effectiveRawData, rawMime);
 						if (!decoded) {
 							return { eligible: false, reason: "unsupported_media" };
 						}

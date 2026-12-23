@@ -457,6 +457,7 @@ export function createApiApp(
 		if (
 			c.req.method === "GET" &&
 			(c.req.path === "/api/health" ||
+				c.req.path === "/api/overview" ||
 				c.req.path.startsWith("/api/probes") ||
 				c.req.path.startsWith("/api/pipelines"))
 		) {

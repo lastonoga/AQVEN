@@ -79,7 +79,7 @@ Offer complex shapes as **options backed by an experiment** (and compare multi-c
 
 - **Multimodal Messages & Media Schemas (`@aqven/patterns`):**
   - Annotate every binary/multimodal field in `schema.ts` with `mediaPath`, `mediaUrl`, `mediaBase64` (input-only; auto-offloaded to `.aqven/blobs` — never place `mediaBase64` / inline base64 in `workflow.result`, `pipeline.result`, or HITL schemas, enforced by `output-inline-media-forbidden`), `contentText`, or `withContent` — AQVEN sanitizes `x-content` / non-portable JSON Schema keys automatically for strict provider grammars, **and `$0` `aqven pipeline validate <id> --batch` inspects these Zod media tags statically** against `BatchTransportCapabilities` + `batch.stageMedia` (avoiding `batch-untyped-custom-messages` warnings when `defineInference({ messages })` is used).
-  - Assemble attachments in `defineInference({ messages })` via `buildInterleavedMediaMessages(renderedPrompt, items, { label?, data | src, mediaType, filename?, epilogue? } | { toParts, epilogue? })`, which interleaves per-item text headers with `ImagePart` (`image/*`) or `FilePart` (PDF, audio, video). Ensure prompt wording matches the exact number of attached items.
+  - Assemble attachments in `defineInference({ messages })` via `buildInterleavedMediaMessages(renderedPrompt, items, { label?, data | src, mediaType, filename?, epilogue? } | { toParts, epilogue? })`, which interleaves per-item text headers with `ImagePart` (`image/*`) or `FilePart` (PDF, audio, video). Ensure prompt wording matches the exact number of attached items. For deterministic pixel-level image technical gating (aspect-crop visible resolution, active-edge `acutance`, `patchSharpnessP95`, `8x8` DCT `blockiness`, `technicalGrade`) in `prepareInput` / `prepareItems`, use `assessImageQuality` / `readImageHeaderDimensions` from `@aqven/patterns`.
 - **L3 Graph, Shard & Schedule Primitives (`@aqven/patterns`):**
   - **Directed `keep | merge | drop` graphs:** Validate in `defineInference({ validate })` with `validateMergeGraph(decisions, spec)`, then materialize roots/members deterministically with `resolveMergeGraph(decisions, spec)`.
   - **Bounded merge sharding & aggregation:** `packMergeShards(mergeResult, items, { idOf, maxShardSize, sortKey? })`, `selectCrossShardGroups(mergeResult, { shardOf, idOf? })`, `uniqueByKey(lists, keyOf)`, `pickMostFrequent(candidates)`.
@@ -89,7 +89,9 @@ Offer complex shapes as **options backed by an experiment** (and compare multi-c
 
 ---
 
-## Composing Proven Probes into Pipelines (`definePipeline`) & Human-in-the-Loop (HITL)
+## Composing Proven Probes into Pipelines (`definePipeline`), Batch Readiness & Human-in-the-Loop (HITL)
+
+**Hard Prerequisite — Standalone Probe First:** Never write or execute `pipelines/<name>/pipeline.ts` to test an uncalibrated probe. Every stage probe MUST first pass standalone `probe validate`, `probe test`, `--smoke` metric instrumentation (`$0` `evaluate recompute`), and `stabilize` repeatability in `probes/<name>/`. Only then compose proven probes into `definePipeline` -> run `$0` `pipeline validate <id> --batch` + `pipeline test <id> --dataset <path> --batch --simulate-disconnect` -> run synchronous `pipeline run <id> --dataset <path> --smoke` -> launch full batch execution (`pipeline run <id> --dataset <path> --full --batch` / `--batch-detach`).
 
 Never copy-paste tested probe logic into a separate "production" codebase. Choose the right composition layer:
 
@@ -141,6 +143,16 @@ export const pipeline = definePipeline({
   - `chain.andPipeline(subPipeline, { id?, name?, onCheckFail?, batch?, adapt?, when? })` — composes a nested `PipelineDefinition` (`{ batch: false }` disables batching across the sub-pipeline).
   - `chain.andBarrier({ id, name?, mode?: "auto" | "pause", onErrors?: "continue" | "pause" })` / `chain.andBreakpoint({ id, name? })` — durable `$0`-RAM cohort synchronization point (`"waiting_barrier"` when `mode: "auto"`, `"suspended"` with `reasonCode: "breakpoint"` when `mode: "pause"`). Pairs with `execution.stageBarrier: "batch" | "all" | "none"` (default `"batch"` whenever batching is active, synchronizing items across multi-wave upstream batch stages before the next stage's batch submission) and `workflows.maxInFlight` in `aqven.config.ts`.
   - `chain.andThen({ id, name?, execute })` — pure deterministic data transform (`kind: "step"`, `mode: "non_llm_step"` in the pipeline graph).
+
+### Designing Batch-Ready Probes & Pipelines (`--batch` / `--batch-detach`)
+
+1. **Multimodal Media in Sync vs `--batch`:**
+   - **Sync & `stabilize` runs (`mediaPath`):** Local `mediaPath("image/*")` defers disk reads into lightweight `file://` URL handles until the exact `LlmQueue` execution slot is leased, keeping V8 heap bounded even across multi-thousand-image `andForEach` and `stabilize` matrices.
+   - **Async `--batch` campaigns (`mediaUrl` / `batch.stageMedia`):** Many Batch APIs set `capabilities.inlineBase64Images = false` and require public `https://` image/file URLs. In `pipeline.prepareItems`, pass public `https://` `mediaUrl("image/*")` when remote URLs already exist, or configure `batch.stageMedia` (`({ bytes, mediaType, sha256 }) => presignedHttpsUrl`) in `aqven.config.ts` so local `mediaPath()` / `.aqven/blobs` assets upload automatically during batch wave construction.
+2. **Batch-Homogeneous Output JSON Schemas:**
+   - Some upstream batch engines (e.g., Google Vertex Batch) compile a single shared grammar per batch file and reject waves where individual requests carry distinct per-request `response_format` JSON Schemas (such as dynamic per-item `allowedField` enum arrays when batching variable-length lists per call). Keep per-call `output` schemas structurally identical across requests in a wave (e.g., `1` asset per `andForEach` call, or check dynamic ID membership inside `validate()` / `probe.evaluate`), or configure `fallbackProviderPins` to batch providers supporting heterogeneous schemas.
+3. **Stage Barriers & Per-Stage Sync Opt-Out:**
+   - `execution.stageBarrier` defaults to `"batch"` whenever `--batch` / `--batch-detach` is active, parking fast items at `$0` RAM (`"waiting_barrier"`) until all upstream waves complete so the next stage submits maximally coalesced batch waves. Pass `{ batch: false }` on `andProbe` for any stage that must execute immediately via live `LlmQueue`.
 
 ### Designing Human-in-the-Loop (HITL) Suspension Points (`$0` Durable Pause & Resume)
 

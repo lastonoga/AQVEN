@@ -241,6 +241,24 @@ export const probe = defineProbe({
 		touchFuture(betaFile, 15_000);
 		await new Promise((r) => setTimeout(r, 2650));
 
+		const overview3 = await (await fetch(`${baseUrl}/api/overview`)).json();
+		assert.deepEqual(
+			overview3.probes.map((p: { id: string }) => p.id),
+			["alpha.check", "beta.check"],
+			"/api/overview (Probes & Overview screens) must include newly added 0-run probes without server restart",
+		);
+		const betaOverview = overview3.probes.find(
+			(p: { id: string }) => p.id === "beta.check",
+		);
+		assert.equal(betaOverview?.description, "Added live");
+
+		const pulse3 = await (await fetch(`${baseUrl}/api/pulse`)).json();
+		assert.notEqual(
+			pulse3.stamps.definitions,
+			pulse2.stamps.definitions,
+			"definitions watermark must advance when a new probe folder is added",
+		);
+
 		const health3 = await (await fetch(`${baseUrl}/api/health`)).json();
 		assert.deepEqual(health3.probes, ["alpha.check", "beta.check"]);
 

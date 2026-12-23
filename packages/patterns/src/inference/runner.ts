@@ -18,6 +18,7 @@ import {
 	resolveRawOutput,
 } from "./contract";
 import {
+	agentSupportsDeferredLocalFileUrls,
 	appendRepairFeedbackToMessages,
 	prepareInitialRoundMessages,
 } from "./media-loader";
@@ -219,6 +220,11 @@ export function defineInference<I, O>(
 			input,
 			fullPrompt,
 			options,
+			{
+				deferFileReads:
+					agentSupportsDeferredLocalFileUrls(agent) ||
+					agentSupportsDeferredLocalFileUrls(resolvedAgent),
+			},
 		);
 		const systemExtra =
 			options?.system ?? (options?.systemPrompt ? fullPrompt : undefined);

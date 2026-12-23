@@ -8,6 +8,7 @@ import type { Journal } from "@aqven/journal";
 import {
 	AQVEN_AGENT_META_KEY,
 	type AqvenAgentMeta,
+	DEFERRED_LOCAL_FILE_URLS_SYMBOL,
 	type DeclarativeSubAgentEntry,
 	type PlatformAgentConfig,
 	type ToolLike,
@@ -372,6 +373,12 @@ export function createAgentBuilder(deps: AgentBuilderDeps): AgentBuilder {
 		};
 		Object.defineProperty(builtAgent, AQVEN_AGENT_META_KEY, {
 			value: agentMeta,
+			enumerable: false,
+			writable: false,
+			configurable: true,
+		});
+		Object.defineProperty(builtAgent, DEFERRED_LOCAL_FILE_URLS_SYMBOL, {
+			value: true,
 			enumerable: false,
 			writable: false,
 			configurable: true,
