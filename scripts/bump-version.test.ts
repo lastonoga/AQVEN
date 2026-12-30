@@ -89,6 +89,24 @@ test("bumpWorkspaceVersion updates workspace packages, template markers, and roo
 			path.join(tmpRoot, "AGENTS.md"),
 			"<!-- aqven:begin 0.1.1 -->\n# Outdated Rules\n<!-- aqven:end -->\n\n# Custom repo rules\nStay intact.\n",
 		);
+		writeFileSync(
+			path.join(tmpRoot, "server.json"),
+			`${JSON.stringify(
+				{
+					name: "io.github.lastonoga/aqven",
+					version: "0.1.5",
+					packages: [
+						{
+							registryType: "npm",
+							identifier: "@aqven/runtime",
+							version: "0.1.5",
+						},
+					],
+				},
+				null,
+				"\t",
+			)}\n`,
+		);
 
 		const dry = bumpWorkspaceVersion({
 			repoRoot: tmpRoot,
@@ -137,6 +155,12 @@ test("bumpWorkspaceVersion updates workspace packages, template markers, and roo
 		assert.match(rootAgentsAfter, /<!-- aqven:begin 0\.1\.6 -->/);
 		assert.match(rootAgentsAfter, /# Canonical Rules/);
 		assert.match(rootAgentsAfter, /Stay intact\./);
+
+		const serverJsonAfter = JSON.parse(
+			readFileSync(path.join(tmpRoot, "server.json"), "utf8"),
+		);
+		assert.equal(serverJsonAfter.version, "0.1.6");
+		assert.equal(serverJsonAfter.packages[0].version, "0.1.6");
 
 		assert.throws(
 			() =>

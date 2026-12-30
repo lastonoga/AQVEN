@@ -1,0 +1,54 @@
+{
+	"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+	"name": "io.github.lastonoga/aqven",
+	"title": "AQVEN",
+	"description": "Validate, trace, and evaluate TypeScript AI workflows, probes, pipelines, and stability matrices.",
+	"websiteUrl": "https://aqvenstudio.com",
+	"repository": {
+		"url": "https://github.com/lastonoga/AQVEN",
+		"source": "github",
+		"subfolder": "packages/runtime"
+	},
+	"version": "0.4.9",
+	"icons": [
+		{
+			"src": "https://aqvenstudio.com/logo.png",
+			"mimeType": "image/png"
+		},
+		{
+			"src": "https://aqvenstudio.com/favicon.svg",
+			"mimeType": "image/svg+xml",
+			"sizes": ["any"]
+		}
+	],
+	"packages": [
+		{
+			"registryType": "npm",
+			"registryBaseUrl": "https://registry.npmjs.org",
+			"identifier": "@aqven/runtime",
+			"version": "0.4.9",
+			"transport": {
+				"type": "stdio"
+			},
+			"packageArguments": [
+				{
+					"type": "positional",
+					"value": "mcp"
+				}
+			],
+			"environmentVariables": [
+				{
+					"name": "PROBE_DIR",
+					"description": "Optional path to the project probes directory (auto-discovered when omitted).",
+					"format": "filepath",
+					"isRequired": false
+				},
+				{
+					"name": "AQVEN_DB_URL",
+					"description": "Optional LibSQL/SQLite journal URL (defaults to file:.aqven/platform.db).",
+					"isRequired": false
+				}
+			]
+		}
+	]
+}

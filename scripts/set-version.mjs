@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synchronizes or verifies lockstep semver across root package.json, all
-// workspace package.json files, internal @aqven/* dependency ranges, and
-// packages/boilerplate/template/package.json.
+// workspace package.json files, internal @aqven/* dependency ranges,
+// packages/boilerplate/template/package.json, and root MCP Registry server.json.
 //
 // Usage:
 //   node scripts/set-version.mjs 0.1.1           # set all versions to 0.1.1
@@ -50,6 +50,8 @@ const templateMarkerFiles = [
 	path.join(repoRoot, "packages", "boilerplate", "template", "AGENTS.md"),
 	path.join(repoRoot, "packages", "boilerplate", "template", "CLAUDE.md"),
 ];
+
+const mcpServerJsonPath = path.join(repoRoot, "server.json");
 
 const allPkgFiles = [rootPkgPath, ...packageDirs];
 const mismatches = [];
@@ -147,6 +149,50 @@ for (const markerFile of templateMarkerFiles) {
 			);
 			writeFileSync(markerFile, updated, "utf8");
 		}
+	}
+}
+
+if (existsSync(mcpServerJsonPath)) {
+	const rel = path.relative(repoRoot, mcpServerJsonPath);
+	const raw = readFileSync(mcpServerJsonPath, "utf8");
+	const indent = raw.includes("\n\t") ? "\t" : "  ";
+	const serverJson = JSON.parse(raw);
+
+	if (serverJson.version !== expectedVersion) {
+		if (checkMode) {
+			mismatches.push(
+				`${rel}: version is "${serverJson.version}", expected "${expectedVersion}"`,
+			);
+		} else {
+			serverJson.version = expectedVersion;
+		}
+	}
+
+	if (Array.isArray(serverJson.packages)) {
+		for (const [idx, pkgEntry] of serverJson.packages.entries()) {
+			if (
+				pkgEntry?.registryType === "npm" &&
+				typeof pkgEntry.identifier === "string" &&
+				pkgEntry.identifier.startsWith("@aqven/") &&
+				pkgEntry.version !== expectedVersion
+			) {
+				if (checkMode) {
+					mismatches.push(
+						`${rel} -> packages[${idx}].version (${pkgEntry.identifier}): "${pkgEntry.version}", expected "${expectedVersion}"`,
+					);
+				} else {
+					pkgEntry.version = expectedVersion;
+				}
+			}
+		}
+	}
+
+	if (!checkMode) {
+		writeFileSync(
+			mcpServerJsonPath,
+			`${JSON.stringify(serverJson, null, indent)}\n`,
+			"utf8",
+		);
 	}
 }
 

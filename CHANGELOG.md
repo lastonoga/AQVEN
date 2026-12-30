@@ -4,6 +4,14 @@ All notable changes to the `@aqven/*` platform are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.9] - 2026-12-30
+
+### Added
+
+- **Official MCP Registry Manifest & Automated OIDC Publishing (`@aqven/runtime`):**
+  - Added root `server.json` (`io.github.lastonoga/aqven`, schema `2025-12-11`) and `"mcpName": "io.github.lastonoga/aqven"` in `@aqven/runtime/package.json` for discovery in the Official MCP Registry (`registry.modelcontextprotocol.io`), VS Code, GitHub Copilot MCP Marketplace, and MCP clients.
+  - Extended `scripts/set-version.mjs` to synchronize and validate `server.json` versions in lockstep with workspace packages, and wired Sigstore-verified `mcp-publisher` GitHub OIDC publishing into `.github/workflows/release.yml`.
+
 ## [0.4.8] - 2026-12-23
 
 ### Added

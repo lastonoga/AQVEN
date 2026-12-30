@@ -168,3 +168,5 @@ packages/runtime/studio-dist
 packages/boilerplate/skills
 packages/*/LICENSE
 *.tgz
+.mcpregistry_*
+
