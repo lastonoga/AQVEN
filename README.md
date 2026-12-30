@@ -5,6 +5,7 @@ Built on **[VoltAgent](https://github.com/VoltAgent/voltagent)** (`@voltagent/co
 
 - **Website & Docs:** [aqvenstudio.com](https://aqvenstudio.com/)
 - **npm Organization:** [`@aqven`](https://www.npmjs.com/org/aqven)
+- **MCP Server:** [`io.github.lastonoga/aqven`](https://registry.modelcontextprotocol.io/v0.1/servers?search=aqven) · [Glama MCP Directory](https://glama.ai/mcp/servers/lastonoga/AQVEN) [![AQVEN MCP server](https://glama.ai/mcp/servers/lastonoga/AQVEN/badges/score.svg)](https://glama.ai/mcp/servers/lastonoga/AQVEN)
 - **Repository:** [github.com/lastonoga/AQVEN](https://github.com/lastonoga/AQVEN)
 - **AI Agent Docs:** [`aqvenstudio.com/llms.txt`](https://aqvenstudio.com/llms.txt) · [`aqvenstudio.com/llms-full.txt`](https://aqvenstudio.com/llms-full.txt)
 - **License:** [AQVEN License 1.0.0](./LICENSE)
