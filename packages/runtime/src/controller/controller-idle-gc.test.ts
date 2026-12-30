@@ -189,10 +189,11 @@ export const probe = defineProbe({
 		const settled = await client.waitForJob(submitted.jobId);
 		assert.equal(settled.phase, "succeeded", settled.error ?? "");
 
-		// Wait briefly for an idle tick to trigger automatic Idle-GC
+		// Wait briefly for an idle tick to complete all Idle-GC phases + persist telemetry
 		const deadline = Date.now() + 5_000;
 		let remainingWs: string[] = [];
 		let remainingPayloads: string[] = [];
+		let hasGcCompletedEvent = false;
 		const inspectDb = await createPlatformDb(dbUrl);
 		try {
 			while (Date.now() < deadline) {
@@ -210,7 +211,13 @@ export const probe = defineProbe({
 					remainingPayloads.length === 1 &&
 					remainingPayloads[0] === errPayloadHash
 				) {
-					break;
+					const gcLogs = await client.getLogs({ limit: 50 });
+					hasGcCompletedEvent = gcLogs.items.some(
+						(e) => e.action === "storage_gc_completed",
+					);
+					if (hasGcCompletedEvent) {
+						break;
+					}
 				}
 				await new Promise((r) => setTimeout(r, 60));
 			}
@@ -225,10 +232,8 @@ export const probe = defineProbe({
 				[errPayloadHash],
 				"Idle-GC must delete orphaned done checkpoint_payloads while preserving payloads referenced by protected runs",
 			);
-
-			const gcLogs = await client.getLogs({ limit: 50 });
 			assert.ok(
-				gcLogs.items.some((e) => e.action === "storage_gc_completed"),
+				hasGcCompletedEvent,
 				"controller_events must record storage_gc_completed telemetry",
 			);
 		} finally {

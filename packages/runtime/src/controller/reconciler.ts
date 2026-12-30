@@ -336,23 +336,22 @@ export class Reconciler {
 				report.embeddingCache.converted +
 				report.stepFiles.compressed;
 			if (touchedCount > 0) {
-				this.opts.eventLog?.info(
-					"reconciler",
-					"storage_gc_completed",
-					`Idle storage GC reclaimed ~${(report.reclaimedBytesEstimate / (1024 * 1024)).toFixed(1)} MiB (ws=${report.checkpoints.statesDeleted}, payloads=${report.checkpoints.payloadsOrphanDeleted}, batches=${report.settledBatches.itemsCompacted}, stepHeads=${report.stepHeads.updated}, embeddings=${report.embeddingCache.converted}, stepFiles=${report.stepFiles.compressed})`,
-					{
-						details: {
-							reclaimedBytesEstimate: report.reclaimedBytesEstimate,
-							statesDeleted: report.checkpoints.statesDeleted,
-							payloadsOrphanDeleted: report.checkpoints.payloadsOrphanDeleted,
-							batchItemsCompacted: report.settledBatches.itemsCompacted,
-							stepHeadsUpdated: report.stepHeads.updated,
-							embeddingsConverted: report.embeddingCache.converted,
-							stepFilesCompressed: report.stepFiles.compressed,
-							abortedEarly: report.abortedEarly,
-						},
+				await this.opts.eventLog?.record({
+					level: "info",
+					component: "reconciler",
+					action: "storage_gc_completed",
+					message: `Idle storage GC reclaimed ~${(report.reclaimedBytesEstimate / (1024 * 1024)).toFixed(1)} MiB (ws=${report.checkpoints.statesDeleted}, payloads=${report.checkpoints.payloadsOrphanDeleted}, batches=${report.settledBatches.itemsCompacted}, stepHeads=${report.stepHeads.updated}, embeddings=${report.embeddingCache.converted}, stepFiles=${report.stepFiles.compressed})`,
+					details: {
+						reclaimedBytesEstimate: report.reclaimedBytesEstimate,
+						statesDeleted: report.checkpoints.statesDeleted,
+						payloadsOrphanDeleted: report.checkpoints.payloadsOrphanDeleted,
+						batchItemsCompacted: report.settledBatches.itemsCompacted,
+						stepHeadsUpdated: report.stepHeads.updated,
+						embeddingsConverted: report.embeddingCache.converted,
+						stepFilesCompressed: report.stepFiles.compressed,
+						abortedEarly: report.abortedEarly,
 					},
-				);
+				});
 			}
 			return report;
 		} finally {

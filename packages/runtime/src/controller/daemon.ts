@@ -735,7 +735,10 @@ export async function startControllerDaemon(
 					resumedRunIds: [summary.runId ?? fullRunId],
 				};
 			},
-			getLogs: (query) => queryControllerLogs(client, query),
+			getLogs: async (query) => {
+				await eventLog.flush();
+				return queryControllerLogs(client, query);
+			},
 			reconcileNow: () => reconciler.runDiagnosticCheck(),
 		},
 	});
